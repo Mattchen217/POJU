@@ -202,6 +202,7 @@
     "test:unit-b-browser-task-credential": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-unit-b-browser-task-credential.ts",
     "test:unit-b-r1-final-delivery-credential": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-unit-b-r1-final-delivery-credential.ts",
     "test:unit-c-report-temp-lifecycle": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-unit-c-report-temp-lifecycle.ts",
+    "test:unit-c-r1-lifecycle-fail-closed": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-unit-c-r1-lifecycle-fail-closed.ts",
     "test:unit-d-delivery-ack-cleanup": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-unit-d-delivery-ack-cleanup.ts",
     "test:unit-a-d-privacy-integration": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-unit-a-d-privacy-integration.ts",
     "test:m9-server-authoritative-session": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-m9-server-authoritative-session.ts",

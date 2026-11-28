@@ -60,6 +60,15 @@ export async function loadReportLifecycle(job_id: string): Promise<ReportLifecyc
   return got;
 }
 
+export class ReportLifecycleError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "ReportLifecycleError";
+    this.code = code;
+  }
+}
+
 export async function ensureReportLifecycleStarted(input: {
   job_id: string;
   session_id: string;
@@ -86,16 +95,30 @@ export async function ensureReportLifecycleStarted(input: {
     ex: REPORT_JOB_ABSOLUTE_TTL_SECONDS,
     nx: true,
   });
-  return (await loadReportLifecycle(input.job_id)) ?? record;
+  const back = await loadReportLifecycle(input.job_id);
+  if (!back || back.job_id !== input.job_id || back.session_id !== input.session_id) {
+    throw new ReportLifecycleError(
+      "LIFECYCLE_START_UNCONFIRMED",
+      "report lifecycle start record could not be read back",
+    );
+  }
+  return back;
 }
 
 export async function markReportLifecycleCompleted(input: {
   job_id: string;
   now?: string;
-}): Promise<ReportLifecycleRecord | null> {
-  const cur = await loadReportLifecycle(input.job_id);
-  if (!cur) return null;
+}): Promise<ReportLifecycleRecord> {
+  let cur = await loadReportLifecycle(input.job_id);
+  if (!cur) {
+    // Heal: start then complete under the same job_id (no new PASS / job).
+    throw new ReportLifecycleError(
+      "LIFECYCLE_MISSING",
+      "report lifecycle record missing; retry after ensureReportLifecycleStarted",
+    );
+  }
   if (cur.state === "acked" || cur.state === "purged" || cur.state === "expired") return cur;
+  if (cur.state === "completed_unacked" && cur.content_expires_at) return cur;
   const now = input.now ?? new Date().toISOString();
   const next: ReportLifecycleRecord = {
     ...cur,
@@ -106,7 +129,28 @@ export async function markReportLifecycleCompleted(input: {
   await durableKv().set(reportLifecycleKey(input.job_id), next, {
     ex: REPORT_COMPLETED_UNACKED_TTL_SECONDS,
   });
-  return next;
+  const back = await loadReportLifecycle(input.job_id);
+  if (!back || back.state !== "completed_unacked" || !back.content_expires_at) {
+    throw new ReportLifecycleError(
+      "LIFECYCLE_COMPLETE_UNCONFIRMED",
+      "report lifecycle completed_unacked state could not be read back",
+    );
+  }
+  return back;
+}
+
+/** Idempotent heal used after durable report commit when lifecycle lagged. */
+export async function confirmReportLifecycleCompleted(input: {
+  job_id: string;
+  session_id: string;
+  now?: string;
+}): Promise<ReportLifecycleRecord> {
+  await ensureReportLifecycleStarted({
+    job_id: input.job_id,
+    session_id: input.session_id,
+    now: input.now,
+  });
+  return markReportLifecycleCompleted({ job_id: input.job_id, now: input.now });
 }
 
 export async function markReportLifecycleAcked(input: {
@@ -206,11 +250,60 @@ export function reportAbsoluteTtlSeconds(): number {
   return REPORT_JOB_ABSOLUTE_TTL_SECONDS;
 }
 
+/**
+ * Identity-only Inngest Batch2 event fields (code SSOT from batch2/types.ts).
+ * Platform step-output retention is NOT controlled by app KV TTL.
+ */
+export const REPORT_BATCH2_INNGEST_EVENT_FIELDS = {
+  orchestrate: ["report_id", "generation_id", "locale", "generation_epoch"] as const,
+  generate: [
+    "report_id",
+    "generation_id",
+    "page_id",
+    "locale",
+    "input_fingerprint",
+    "upstream_output_fingerprints",
+    "generation_epoch",
+  ] as const,
+  repair: [
+    "report_id",
+    "generation_id",
+    "page_id",
+    "locale",
+    "input_fingerprint",
+    "generation_epoch",
+  ] as const,
+  applicability: [
+    "report_id",
+    "generation_id",
+    "page_id",
+    "locale",
+    "upstream_output_fingerprints",
+    "generation_epoch",
+  ] as const,
+  recover: ["report_id", "generation_id", "generation_epoch", "locale"] as const,
+  forbidden_personal_content_fields: [
+    "full_text",
+    "decision_context",
+    "decision_blueprint",
+    "profile",
+    "freeze",
+    "browser_task_credential",
+    "actions",
+    "streamed_segments",
+    "main_delivery",
+  ] as const,
+} as const;
+
 /** Document platform limits that cannot be fully enforced in-app. */
 export const REPORT_LIFECYCLE_PLATFORM_LIMITS = {
-  inngest_step_output_retention: "Managed by Inngest platform; payloads carry ids only, not DC bodies.",
+  inngest_step_output_retention:
+    "Managed by Inngest platform retention policy — NOT by application KV TTL. App must keep event/step payloads identity-only (see REPORT_BATCH2_INNGEST_EVENT_FIELDS).",
   batch2_execution_ttl_seconds: KV_TTL.REPORT_BATCH2_JOB,
   xhigh_execution_ttl_seconds: KV_TTL.POJU_XHIGH_JOB,
+  authority_retention_seconds: KV_TTL.DECISION_AUTHORITY_RETENTION,
+  completed_report_ttl_seconds: REPORT_COMPLETED_UNACKED_TTL_SECONDS,
+  job_absolute_ttl_seconds: REPORT_JOB_ABSOLUTE_TTL_SECONDS,
   note:
-    "Execution KV (2h) covers in-flight page workers. Durable personal content uses 7d unacked / 14d absolute. Inngest event payloads must stay identity-only.",
+    "Execution KV (2h) covers in-flight page workers. Durable personal content uses 7d unacked / 14d absolute. Freeze/Profile/DC Ledger use DECISION_AUTHORITY_RETENTION (7d). Inngest event/step payloads must stay identity-only; platform retention is not app-TTL-controlled.",
 } as const;

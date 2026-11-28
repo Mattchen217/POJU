@@ -33,7 +33,8 @@ export type TaskCredentialGateFailure = {
     | "TASK_CREDENTIAL_INVALID"
     | "TASK_CREDENTIAL_MISMATCH"
     | "TASK_CREDENTIAL_MISSING_BINDING"
-    | "TASK_CREDENTIAL_JOB_MISMATCH";
+    | "TASK_CREDENTIAL_JOB_MISMATCH"
+    | "TASK_LIFECYCLE_UNCONFIRMED";
   error: string;
 };
 
@@ -164,6 +165,8 @@ export async function bindBrowserTaskCredential(input: {
         error: "browser_task_credential does not match this job",
       };
     }
+    const lifeOk = await confirmLifecycleStartedForBind(job_id, session_id, input.now);
+    if (!lifeOk.ok) return lifeOk;
     return { ok: true, record: existing, outcome: "existing" };
   }
 
@@ -208,15 +211,34 @@ export async function bindBrowserTaskCredential(input: {
         error: "browser_task_credential does not match this job",
       };
     }
+    const lifeOk = await confirmLifecycleStartedForBind(job_id, session_id, now);
+    if (!lifeOk.ok) return lifeOk;
     return { ok: true, record: back, outcome: "existing" };
   }
+  const lifeOk = await confirmLifecycleStartedForBind(job_id, session_id, now);
+  if (!lifeOk.ok) return lifeOk;
+  return { ok: true, record: back, outcome: "bound" };
+}
+
+/** Fail-closed: bind is not successful until lifecycle start is written and read back. */
+async function confirmLifecycleStartedForBind(
+  job_id: string,
+  session_id: string,
+  now?: string,
+): Promise<{ ok: true } | TaskCredentialGateFailure> {
   try {
     const { ensureReportLifecycleStarted } = await import("./report-data-lifecycle");
     await ensureReportLifecycleStarted({ job_id, session_id, now });
-  } catch {
-    // Lifecycle start is best-effort alongside credential bind.
+    return { ok: true };
+  } catch (e) {
+    const detail = e instanceof Error ? e.message : String(e);
+    return {
+      ok: false,
+      status: 503,
+      code: "TASK_LIFECYCLE_UNCONFIRMED",
+      error: `report lifecycle start unconfirmed: ${detail}`,
+    };
   }
-  return { ok: true, record: back, outcome: "bound" };
 }
 
 /**

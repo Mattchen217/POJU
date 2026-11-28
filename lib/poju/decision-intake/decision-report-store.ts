@@ -451,28 +451,37 @@ export async function commitCompletedReport(
   };
 
   const prior = await loadCompletedReport(candidate.session_id, candidate.job_id);
-  if (prior) return reuse(prior);
+  if (prior) {
+    await confirmLifecycleAfterReportCommit(candidate.session_id, candidate.job_id);
+    return reuse(prior);
+  }
 
   const set = await store.set(key, candidate, { ex: RETENTION, nx: true });
   const back = await loadCompletedReport(candidate.session_id, candidate.job_id);
   if (!back) {
     throw new DecisionReportStoreError("REPORT_PERSIST_UNCONFIRMED", "report record not readable after write");
   }
-  if (set !== "OK" || back.record_hash !== candidate.record_hash) return reuse(back);
-  // Unit C — start the 7-day unacked content clock at first durable commit.
-  try {
-    const { markReportLifecycleCompleted, ensureReportLifecycleStarted } = await import(
-      "./report-data-lifecycle"
-    );
-    await ensureReportLifecycleStarted({
-      job_id: candidate.job_id,
-      session_id: candidate.session_id,
-    });
-    await markReportLifecycleCompleted({ job_id: candidate.job_id });
-  } catch {
-    // Lifecycle bookkeeping must not block the durable report commit.
+  if (set !== "OK" || back.record_hash !== candidate.record_hash) {
+    await confirmLifecycleAfterReportCommit(candidate.session_id, candidate.job_id);
+    return reuse(back);
   }
+  // Unit C-R1 — fail-closed lifecycle bookkeeping. Report body stays if this throws;
+  // retry reuses the same job_id / credential and completes lifecycle without a new PASS.
+  await confirmLifecycleAfterReportCommit(candidate.session_id, candidate.job_id);
   return { record: back, outcome: "written" };
+}
+
+async function confirmLifecycleAfterReportCommit(session_id: string, job_id: string): Promise<void> {
+  try {
+    const { confirmReportLifecycleCompleted } = await import("./report-data-lifecycle");
+    await confirmReportLifecycleCompleted({ job_id, session_id });
+  } catch (e) {
+    const detail = e instanceof Error ? e.message : String(e);
+    throw new DecisionReportStoreError(
+      "REPORT_LIFECYCLE_UNCONFIRMED",
+      `report committed but lifecycle completed_unacked unconfirmed: ${detail}`,
+    );
+  }
 }
 
 /** A generation that lost the fence after writing its record takes it back. */

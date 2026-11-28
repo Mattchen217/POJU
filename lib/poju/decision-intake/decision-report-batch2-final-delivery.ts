@@ -1020,6 +1020,12 @@ async function attemptDi2Batch2FinalDeliveryBody(
           unconfirmed: true,
         });
       }
+      if (e.code === "REPORT_LIFECYCLE_UNCONFIRMED") {
+        return fail("delivery_unconfirmed", e.message, {
+          retryable: true,
+          unconfirmed: true,
+        });
+      }
       if (e.code === "REPORT_RECORD_INVALID") {
         return fail("report_verify_failed", e.message);
       }
