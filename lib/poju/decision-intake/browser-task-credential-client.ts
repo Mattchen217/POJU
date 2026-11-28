@@ -1,12 +1,16 @@
 /**
  * Unit B — originating-browser storage for the raw task credential.
  * IndexedDB only; never localStorage / URL / analytics.
+ *
+ * B-R1: pending credentials are persisted to IndexedDB BEFORE the server start
+ * request, so a tab close after create but before job association does not lose
+ * the only recoverable secret.
  */
 
 import { getPojuDb, ensurePojuDbReady } from "@/lib/db/poju-db";
 
 export type ReportTaskCredentialRow = {
-  /** `${session_id}:${job_id}` */
+  /** `${session_id}:${job_id}` — pending uses job_id `__pending__`. */
   id: string;
   session_id: string;
   job_id: string;
@@ -15,6 +19,9 @@ export type ReportTaskCredentialRow = {
   created_at: number;
   updated_at: number;
 };
+
+/** Stable pending slot until server returns job_id. */
+export const PENDING_REPORT_JOB_ID = "__pending__";
 
 function rowId(session_id: string, job_id: string): string {
   return `${session_id}:${job_id}`;
@@ -26,7 +33,6 @@ export function generateBrowserTaskCredentialClient(): string {
   crypto.getRandomValues(bytes);
   let bin = "";
   for (const b of bytes) bin += String.fromCharCode(b);
-  // btoa → base64; convert to base64url
   return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
@@ -65,26 +71,9 @@ export async function deleteReportTaskCredential(session_id: string, job_id: str
   await db.report_task_credentials.delete(rowId(session_id, job_id));
 }
 
-/** Pending credential held until start returns job_id (same browser only). */
-const pendingBySession = new Map<string, string>();
-
-export function stashPendingBrowserTaskCredential(session_id: string, credential: string): void {
-  pendingBySession.set(session_id, credential.trim());
-}
-
-export function takePendingBrowserTaskCredential(session_id: string): string | null {
-  const c = pendingBySession.get(session_id) ?? null;
-  pendingBySession.delete(session_id);
-  return c;
-}
-
-export function peekPendingBrowserTaskCredential(session_id: string): string | null {
-  return pendingBySession.get(session_id) ?? null;
-}
-
 /**
  * Resolve credential for start: reuse prior job credential when resuming,
- * otherwise mint a new one and stash until job_id is known.
+ * otherwise mint and persist to IndexedDB pending slot BEFORE any network call.
  */
 export async function resolveCredentialForReportStart(input: {
   session_id: string;
@@ -95,18 +84,39 @@ export async function resolveCredentialForReportStart(input: {
     const existing = await loadReportTaskCredential(input.session_id, pendingJob);
     if (existing) return existing;
   }
-  const stashed = peekPendingBrowserTaskCredential(input.session_id);
-  if (stashed) return stashed;
+  const pendingSlot = await loadReportTaskCredential(input.session_id, PENDING_REPORT_JOB_ID);
+  if (pendingSlot) return pendingSlot;
+
   const minted = generateBrowserTaskCredentialClient();
-  stashPendingBrowserTaskCredential(input.session_id, minted);
+  await saveReportTaskCredential({
+    session_id: input.session_id,
+    job_id: PENDING_REPORT_JOB_ID,
+    credential: minted,
+  });
+  // Confirm durable write before the caller may hit the network.
+  const confirmed = await loadReportTaskCredential(input.session_id, PENDING_REPORT_JOB_ID);
+  if (!confirmed || confirmed !== minted) {
+    throw new Error("FAILED_TO_PERSIST_PENDING_BROWSER_TASK_CREDENTIAL");
+  }
   return minted;
 }
 
+/**
+ * After server returns job_id, associate the pending credential with that job.
+ * Idempotent across tabs / retries that reuse the same credential.
+ */
 export async function persistCredentialAfterStart(input: {
   session_id: string;
   job_id: string;
   credential: string;
 }): Promise<void> {
   await saveReportTaskCredential(input);
-  takePendingBrowserTaskCredential(input.session_id);
+  const confirmed = await loadReportTaskCredential(input.session_id, input.job_id);
+  if (!confirmed || confirmed !== input.credential.trim()) {
+    throw new Error("FAILED_TO_ASSOCIATE_BROWSER_TASK_CREDENTIAL");
+  }
+  const pending = await loadReportTaskCredential(input.session_id, PENDING_REPORT_JOB_ID);
+  if (pending && pending === input.credential.trim()) {
+    await deleteReportTaskCredential(input.session_id, PENDING_REPORT_JOB_ID);
+  }
 }

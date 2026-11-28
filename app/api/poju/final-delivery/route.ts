@@ -42,6 +42,11 @@ import {
   currentDeliveryDeployGeneration,
   isDeliveryJobFromCurrentDeploy,
 } from "@/lib/poju/delivery-deploy-generation";
+import {
+  bindFinalDeliveryTaskCredential,
+  credentialFromFinalDeliveryRequest,
+  requireFinalDeliveryTaskCredential,
+} from "@/lib/poju/final-delivery-task-access";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -76,7 +81,16 @@ function isBreakthroughCore(x: unknown): x is BreakthroughCore {
   return true;
 }
 
-async function jobStatusResponse(job: PojuXhighJob) {
+async function jobStatusResponse(job: PojuXhighJob, credential?: unknown) {
+  const session_id = isFinalDeliveryJobInput(job.input) ? job.input.session_id : job.session_id;
+  // Unit B-R1 — content-bearing status never returns on job_id alone.
+  const denied = await requireFinalDeliveryTaskCredential({
+    job_id: job.job_id,
+    session_id: session_id || "",
+    credential,
+  });
+  if (denied) return denied;
+
   if (job.status === "completed" && isFinalDeliveryJobResult(job.result)) {
     return NextResponse.json({
       ok: true,
@@ -184,35 +198,11 @@ export async function POST(req: Request) {
       );
     }
 
-    const body = (await req.json().catch(() => ({}))) as {
-      session_id?: unknown;
-      agent_v2?: unknown;
-      locale?: unknown;
-      base_analysis?: unknown;
-      breakthrough_core?: unknown;
-      covered_agenda?: unknown;
-      recent_user_messages?: unknown;
-      delivery_mode?: unknown;
-      regenerate?: unknown;
-      resume_job_id?: unknown;
-      /** When true, only look up latest job for session (no create). */
-      resume_latest?: unknown;
-      /** User Continue after interrupted segment transport pause. */
-      continue_interrupted?: unknown;
-      job_id?: unknown;
-      dyad_compat_summary?: unknown;
-      partner_bazi?: unknown;
-      pivot_chart_path?: unknown;
-      dyad_matrix_pack?: unknown;
-      joint_decision?: unknown;
-      joint_pass_ref?: unknown;
-      /** Product Stage 4 — frozen DC binding / snapshot / session slice. */
-      decision_context_binding?: unknown;
-      decision_context_snapshot?: unknown;
-      decision_context?: unknown;
-      decision_context_versions?: unknown;
-      require_decision_context?: unknown;
-    };
+    const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+    const browser_task_credential = credentialFromFinalDeliveryRequest({
+      body,
+      headers: req.headers,
+    });
 
     if (body.continue_interrupted === true) {
       const jobId =
@@ -226,6 +216,13 @@ export async function POST(req: Request) {
       if (!job || job.phase !== "final_delivery") {
         return NextResponse.json({ ok: false, error: "job_not_found" }, { status: 404 });
       }
+      const contSession = isFinalDeliveryJobInput(job.input) ? job.input.session_id : job.session_id;
+      const contDenied = await requireFinalDeliveryTaskCredential({
+        job_id: jobId,
+        session_id: contSession || "",
+        credential: browser_task_credential,
+      });
+      if (contDenied) return contDenied;
       if (
         job.failure_reason === "superseded_by_deploy" ||
         ((job.status === "pending" || job.status === "running" || job.status === "failed") &&
@@ -396,13 +393,26 @@ export async function POST(req: Request) {
       if (!job || job.phase !== "final_delivery") {
         return NextResponse.json({ ok: false, error: "job_not_found" }, { status: 404 });
       }
-      return await jobStatusResponse(job);
+      return await jobStatusResponse(job, browser_task_credential);
     }
 
     const sessionIdRaw =
       typeof body.session_id === "string" && body.session_id.trim() ? body.session_id.trim() : "";
     if (!sessionIdRaw) {
       return NextResponse.json({ ok: false, error: "Missing session_id" }, { status: 400 });
+    }
+
+    // Create / regenerate require a browser credential up front (bind after job_id exists).
+    if (body.resume_latest !== true && !browser_task_credential) {
+      return NextResponse.json(
+        {
+          ok: false,
+          code: "TASK_CREDENTIAL_REQUIRED",
+          error: "browser_task_credential required",
+          retryable: false,
+        },
+        { status: 401 },
+      );
     }
 
     if (body.resume_latest === true) {
@@ -419,7 +429,7 @@ export async function POST(req: Request) {
         // 200 (not 404): empty resume is a normal probe, not a broken route — keeps Vercel logs clean.
         return NextResponse.json({ ok: true, status: "none", job_id: null });
       }
-      return await jobStatusResponse(latest);
+      return await jobStatusResponse(latest, browser_task_credential);
     }
 
     if (!isLooseAgentState(body.agent_v2)) {
@@ -733,7 +743,7 @@ export async function POST(req: Request) {
               sessionIdRaw,
             ).catch(() => null);
             if (latest) {
-              return await jobStatusResponse(latest);
+              return await jobStatusResponse(latest, browser_task_credential);
             }
             return NextResponse.json(
               {
@@ -852,6 +862,12 @@ export async function POST(req: Request) {
           execution_generation: inlineGen,
         });
         await authorizeFinalDeliveryExecution(sessionIdRaw, inlineGen, created.job_id);
+        const inlineBind = await bindFinalDeliveryTaskCredential({
+          job_id: created.job_id,
+          session_id: sessionIdRaw,
+          credential: browser_task_credential,
+        });
+        if (inlineBind) return inlineBind;
         try {
           await runFinalDeliveryJob(created.job_id);
         } catch (err) {
@@ -885,7 +901,7 @@ export async function POST(req: Request) {
         isFinalDeliveryJobResult(done.result) &&
         done.result.full_text.trim()
       ) {
-        return jobStatusResponse(done);
+        return jobStatusResponse(done, browser_task_credential);
       }
       // A running id only exists in this isolate. Polling /status would 500 on Redis.
       console.warn("[final-delivery] ephemeral book not durable — no pollable job_id", {
@@ -967,7 +983,7 @@ export async function POST(req: Request) {
             m22_claim_token = null;
             m22_claim_key = null;
           }
-          return await jobStatusResponse(latest);
+          return await jobStatusResponse(latest, browser_task_credential);
         }
         if (latest.status === "completed" && isFinalDeliveryJobResult(latest.result)) {
           if (m22_claim_token && m22_claim_key) {
@@ -981,7 +997,7 @@ export async function POST(req: Request) {
             m22_claim_token = null;
             m22_claim_key = null;
           }
-          return await jobStatusResponse(latest);
+          return await jobStatusResponse(latest, browser_task_credential);
         }
       }
     } else {
@@ -1159,6 +1175,20 @@ export async function POST(req: Request) {
       }
     }
 
+    const bindDenied = await bindFinalDeliveryTaskCredential({
+      job_id: job.job_id,
+      session_id: sessionIdRaw,
+      credential: browser_task_credential,
+    });
+    if (bindDenied) {
+      await failXhighJob(job.job_id, "browser_task_credential required", {
+        retryable: true,
+        failure_reason: "interrupted",
+      }).catch(() => undefined);
+      await releaseXhighSessionLock("final_delivery", sessionIdRaw).catch(() => undefined);
+      return bindDenied;
+    }
+
     await scheduleFinalDeliveryJob(job.job_id, sessionIdRaw);
     m22_handed_off = true;
     logDeliveryStep({
@@ -1177,6 +1207,7 @@ export async function POST(req: Request) {
       ok: true,
       job_id: job.job_id,
       status: job.status,
+      browser_task_credential_bound: true,
     });
   } catch (e) {
     if (inlineCall && isUpstashPlanLimitError(e)) {

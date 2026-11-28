@@ -200,6 +200,7 @@
     "test:m8-r1-internal-turn-trust-boundary": "tsx scripts/test-m8-r1-internal-turn-trust-boundary.ts",
     "test:unit-a-pre-report-privacy-boundary": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-unit-a-pre-report-privacy-boundary.ts",
     "test:unit-b-browser-task-credential": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-unit-b-browser-task-credential.ts",
+    "test:unit-b-r1-final-delivery-credential": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-unit-b-r1-final-delivery-credential.ts",
     "test:unit-c-report-temp-lifecycle": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-unit-c-report-temp-lifecycle.ts",
     "test:unit-d-delivery-ack-cleanup": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-unit-d-delivery-ack-cleanup.ts",
     "test:unit-a-d-privacy-integration": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-unit-a-d-privacy-integration.ts",

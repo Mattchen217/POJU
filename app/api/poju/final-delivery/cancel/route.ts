@@ -8,6 +8,10 @@ import {
   releaseXhighSessionLock,
 } from "@/lib/poju/xhigh-job-store";
 import { isFinalDeliveryJobInput } from "@/lib/poju/xhigh-job-types";
+import {
+  credentialFromFinalDeliveryRequest,
+  requireFinalDeliveryTaskCredential,
+} from "@/lib/poju/final-delivery-task-access";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -18,10 +22,7 @@ export const dynamic = "force-dynamic";
  */
 export async function POST(req: Request) {
   try {
-    const body = (await req.json().catch(() => ({}))) as {
-      job_id?: unknown;
-      session_id?: unknown;
-    };
+    const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
     const job_id = typeof body.job_id === "string" ? body.job_id.trim() : "";
     const session_id =
       typeof body.session_id === "string" ? body.session_id.trim() : "";
@@ -40,6 +41,13 @@ export async function POST(req: Request) {
     if (session_id && jobSession && session_id !== jobSession) {
       return NextResponse.json({ ok: false, error: "session_mismatch" }, { status: 403 });
     }
+
+    const denied = await requireFinalDeliveryTaskCredential({
+      job_id,
+      session_id: jobSession || session_id,
+      credential: credentialFromFinalDeliveryRequest({ body, headers: req.headers }),
+    });
+    if (denied) return denied;
 
     if (job.status === "completed") {
       return NextResponse.json({

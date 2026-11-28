@@ -32,6 +32,10 @@ import {
 } from "@/lib/poju/xhigh-job-store";
 import { isProductionV3ClosedFailure, productionDeliveryUsesV3 } from "@/lib/llm/pro/delivery/pipeline-v3/flag";
 import { isFinalDeliveryJobInput, isFinalDeliveryJobResult } from "@/lib/poju/xhigh-job-types";
+import {
+  credentialFromFinalDeliveryRequest,
+  requireFinalDeliveryTaskCredential,
+} from "@/lib/poju/final-delivery-task-access";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -338,6 +342,17 @@ async function readFinalDeliveryStatus(req: NextRequest) {
   const age_ms = Date.now() - job.created_at;
   const current_stage = job.current_stage ?? null;
   const session_id = isFinalDeliveryJobInput(job.input) ? job.input.session_id : job.session_id;
+
+  // Unit B-R1 — never return status/content on job_id alone.
+  const denied = await requireFinalDeliveryTaskCredential({
+    job_id,
+    session_id: session_id || "",
+    credential: credentialFromFinalDeliveryRequest({
+      searchParams: req.nextUrl.searchParams,
+      headers: req.headers,
+    }),
+  });
+  if (denied) return denied;
 
   // Quiet steady /status polls — they drown step logs in Vercel Live.
   // Only speak on terminal / interesting transitions.
