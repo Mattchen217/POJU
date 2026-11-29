@@ -45,7 +45,7 @@ export async function POST(req: Request) {
     const denied = await requireFinalDeliveryTaskCredential({
       job_id,
       session_id: jobSession || session_id,
-      credential: credentialFromFinalDeliveryRequest({ body, headers: req.headers }),
+      credential: credentialFromFinalDeliveryRequest({ headers: req.headers }),
     });
     if (denied) return denied;
 

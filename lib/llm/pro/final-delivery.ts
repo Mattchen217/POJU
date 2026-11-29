@@ -663,12 +663,28 @@ export async function createFinalDeliveryJobFromApi(input: {
   decision_context_binding?: import("@/lib/poju/decision-context").DecisionContextBinding | null;
   decision_context_snapshot?: import("@/lib/poju/decision-context").DecisionContext | null;
   require_decision_context?: boolean;
-}): Promise<{ job_id: string; already_complete: boolean; result?: FinalDeliveryResult }> {
+}): Promise<{
+  job_id: string;
+  already_complete: boolean;
+  browser_task_credential?: string;
+  result?: FinalDeliveryResult;
+}> {
   if (typeof window === "undefined") throw new Error("createFinalDeliveryJobFromApi is browser-only");
+
+  const { resolveCredentialForReportStart, persistCredentialAfterStart } = await import(
+    "@/lib/poju/decision-intake/browser-task-credential-client"
+  );
+  const { taskCredentialHeaders } = await import("@/lib/poju/final-delivery-task-access");
+  const browser_task_credential = await resolveCredentialForReportStart({
+    session_id: input.session_id,
+  });
 
   const res = await fetch("/api/poju/final-delivery", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...taskCredentialHeaders(browser_task_credential),
+    },
     credentials: "same-origin",
     body: JSON.stringify(input),
   });
@@ -691,10 +707,16 @@ export async function createFinalDeliveryJobFromApi(input: {
   if (!data.job_id) {
     throw new Error(data.error || "final-delivery missing job_id");
   }
+  await persistCredentialAfterStart({
+    session_id: input.session_id,
+    job_id: data.job_id,
+    credential: browser_task_credential,
+  });
   if (typeof data.full_text === "string" && data.full_text.trim()) {
     return {
       job_id: data.job_id,
       already_complete: true,
+      browser_task_credential,
       result: {
         full_text: data.full_text.trim(),
         actions: Array.isArray(data.actions) ? (data.actions as POJUAction[]) : [],
@@ -709,7 +731,7 @@ export async function createFinalDeliveryJobFromApi(input: {
       },
     };
   }
-  return { job_id: data.job_id, already_complete: false };
+  return { job_id: data.job_id, already_complete: false, browser_task_credential };
 }
 
 /** Browser: user Stop — mark running Phase-4 job cancelled (aborts server LLM on heartbeat). */
@@ -731,13 +753,27 @@ export async function cancelFinalDeliveryJob(input: {
     return { ok: true, stopped: false };
   }
   try {
+    const { taskCredentialHeaders } = await import("@/lib/poju/final-delivery-task-access");
+    const { loadReportTaskCredential } = await import(
+      "@/lib/poju/decision-intake/browser-task-credential-client"
+    );
+    const session_id = input.session_id?.trim() || "";
+    const credential = session_id
+      ? await loadReportTaskCredential(session_id, job_id)
+      : null;
+    if (!credential) {
+      return { ok: false, error: "browser_task_credential required" };
+    }
     const res = await fetch("/api/poju/final-delivery/cancel", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...taskCredentialHeaders(credential),
+      },
       credentials: "same-origin",
       body: JSON.stringify({
         job_id,
-        session_id: input.session_id?.trim() || undefined,
+        session_id: session_id || undefined,
       }),
     });
     const data = (await res.json().catch(() => ({}))) as {
@@ -780,7 +816,11 @@ export async function requestFinalDeliveryFromApi(input: {
   if (created.already_complete && created.result) return created.result;
 
   const { pollFinalDeliveryJobUntilDone } = await import("@/lib/poju/poll-final-delivery-job");
-  const polled = await pollFinalDeliveryJobUntilDone({ job_id: created.job_id });
+  const polled = await pollFinalDeliveryJobUntilDone({
+    job_id: created.job_id,
+    session_id: input.session_id,
+    browser_task_credential: created.browser_task_credential,
+  });
   if (!polled.ok) {
     throw new Error(polled.error || "final-delivery poll failed");
   }
@@ -1054,6 +1094,8 @@ export async function runFinalDeliveryForSession(
   try {
     polled = await pollFinalDeliveryJobUntilDone({
       job_id: created.job_id,
+      session_id: pendingSession.session_id,
+      browser_task_credential: created.browser_task_credential,
       locale: sessionLang,
       original_question,
       signal: opts?.signal,
@@ -1160,7 +1202,9 @@ export async function resumeFinalDeliveryJobForSession(
       const { fetchFinalDeliveryJobStatus, buildStreamedDeliveryMarkdown } = await import(
         "@/lib/poju/poll-final-delivery-job"
       );
-      const statusSnap = await fetchFinalDeliveryJobStatus(id);
+      const statusSnap = await fetchFinalDeliveryJobStatus(id, {
+        session_id: session.session_id,
+      });
       const segs = Array.isArray(statusSnap.streamed_segments)
         ? statusSnap.streamed_segments
         : [];
@@ -1284,6 +1328,7 @@ export async function resumeFinalDeliveryJobForSession(
 
   const polled = await pollFinalDeliveryJobUntilDone({
     job_id: id,
+    session_id: session.session_id,
     locale: sessionLang,
     original_question: originalQuestion,
     signal: opts?.signal,
@@ -1399,6 +1444,7 @@ export async function continueInterruptedFinalDeliveryForSession(
     "";
   const polled = await pollFinalDeliveryJobUntilDone({
     job_id: data.job_id,
+    session_id: session.session_id,
     locale: sessionLang,
     original_question,
     signal: opts?.signal,

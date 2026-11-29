@@ -200,7 +200,6 @@ export async function POST(req: Request) {
 
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
     const browser_task_credential = credentialFromFinalDeliveryRequest({
-      body,
       headers: req.headers,
     });
 

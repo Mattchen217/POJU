@@ -1,6 +1,7 @@
 /**
- * Unit B-R1 — browser task credential gate for legacy Phase-4 final-delivery
- * user-facing routes. Internal continue/task relays keep their own secrets.
+ * Unit B-R2 — browser task credential gate for legacy Phase-4 final-delivery
+ * user-facing routes. Credential is Header-only (never URL / query / path).
+ * Internal continue/task relays keep their own secrets.
  */
 
 import { NextResponse } from "next/server";
@@ -12,25 +13,31 @@ import {
   type TaskCredentialGateFailure,
 } from "@/lib/poju/decision-intake/browser-task-credential";
 
+/** Canonical user-API header. HTTP header names are case-insensitive. */
+export const FINAL_DELIVERY_TASK_CREDENTIAL_HEADER = "X-POJU-Task-Credential";
+
+/**
+ * Read browser task credential from request Header only.
+ * Ignores query string, path, and body — even if present (no URL/body fallback).
+ */
 export function credentialFromFinalDeliveryRequest(input: {
-  body?: Record<string, unknown> | null;
-  searchParams?: URLSearchParams | null;
   headers?: Headers | null;
+  /** @deprecated Ignored — query credentials are never accepted (Unit B-R2). */
+  searchParams?: URLSearchParams | null;
+  /** @deprecated Ignored — body credentials are never accepted (Unit B-R2). */
+  body?: Record<string, unknown> | null;
 }): string {
-  const fromBody =
-    typeof input.body?.browser_task_credential === "string"
-      ? input.body.browser_task_credential.trim()
-      : typeof input.body?.task_credential === "string"
-        ? input.body.task_credential.trim()
-        : "";
-  if (fromBody) return fromBody;
-  const fromQuery = input.searchParams?.get("browser_task_credential")?.trim() ?? "";
-  if (fromQuery) return fromQuery;
-  const fromHeader =
-    input.headers?.get("x-poju-browser-task-credential")?.trim() ||
-    input.headers?.get("x-browser-task-credential")?.trim() ||
+  void input.searchParams;
+  void input.body;
+  const header =
+    input.headers?.get(FINAL_DELIVERY_TASK_CREDENTIAL_HEADER)?.trim() ||
+    input.headers?.get("x-poju-task-credential")?.trim() ||
     "";
-  return fromHeader;
+  return header;
+}
+
+export function taskCredentialHeaders(credential: string): Record<string, string> {
+  return { [FINAL_DELIVERY_TASK_CREDENTIAL_HEADER]: credential.trim() };
 }
 
 export function taskCredentialGateJson(f: TaskCredentialGateFailure): NextResponse {

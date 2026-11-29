@@ -92,20 +92,22 @@ async function main() {
     assert.equal(missingBody.code, "TASK_CREDENTIAL_REQUIRED");
     assert.equal(missingBody.full_text, undefined);
 
-    const wrong = await statusGet(
-      new NextRequest(
-        `http://localhost/api/poju/final-delivery/status?job_id=${job.job_id}&browser_task_credential=${generateBrowserTaskCredential()}`,
-      ),
-    );
-    assert.equal(wrong.status, 403);
-    const wrongBody = (await wrong.json()) as { code?: string; full_text?: string };
-    assert.equal(wrongBody.code, "TASK_CREDENTIAL_MISMATCH");
-    assert.equal(wrongBody.full_text, undefined);
-
-    const ok = await statusGet(
+    // B-R2: query credential is ignored (treated as missing), not accepted.
+    const queryOnly = await statusGet(
       new NextRequest(
         `http://localhost/api/poju/final-delivery/status?job_id=${job.job_id}&browser_task_credential=${encodeURIComponent(cred)}`,
       ),
+    );
+    assert.equal(queryOnly.status, 401);
+    const queryBody = (await queryOnly.json()) as { code?: string; full_text?: string };
+    assert.equal(queryBody.code, "TASK_CREDENTIAL_REQUIRED");
+    assert.equal(queryBody.full_text, undefined);
+
+    const { taskCredentialHeaders } = await import("../lib/poju/final-delivery-task-access");
+    const ok = await statusGet(
+      new NextRequest(`http://localhost/api/poju/final-delivery/status?job_id=${job.job_id}`, {
+        headers: taskCredentialHeaders(cred),
+      }),
     );
     assert.ok(ok.status === 200 || ok.status === 404 || ok.status === 409 || ok.ok);
     const okBody = (await ok.json()) as { code?: string; job_id?: string };
@@ -128,14 +130,17 @@ async function main() {
     );
     assert.equal(denied.status, 401);
 
+    const { taskCredentialHeaders } = await import("../lib/poju/final-delivery-task-access");
     const allowed = await cancelPost(
       new Request("http://localhost/api/poju/final-delivery/cancel", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...taskCredentialHeaders(cred),
+        },
         body: JSON.stringify({
           job_id: job.job_id,
           session_id,
-          browser_task_credential: cred,
         }),
       }),
     );

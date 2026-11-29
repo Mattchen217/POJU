@@ -348,7 +348,6 @@ async function readFinalDeliveryStatus(req: NextRequest) {
     job_id,
     session_id: session_id || "",
     credential: credentialFromFinalDeliveryRequest({
-      searchParams: req.nextUrl.searchParams,
       headers: req.headers,
     }),
   });

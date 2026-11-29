@@ -27,11 +27,26 @@ export const FINAL_DELIVERY_POLL_MAX_MS = PRODUCTION_V3_POLL_MAX_MS;
  */
 export const FINAL_DELIVERY_AUTO_RESUME_MAX = 2;
 
-export async function resumeInterruptedFinalDeliveryJob(job_id: string): Promise<boolean> {
+export async function resumeInterruptedFinalDeliveryJob(
+  job_id: string,
+  opts?: { session_id?: string; browser_task_credential?: string },
+): Promise<boolean> {
   try {
+    const { taskCredentialHeaders } = await import("@/lib/poju/final-delivery-task-access");
+    let credential = opts?.browser_task_credential?.trim() || "";
+    if (!credential && opts?.session_id) {
+      const { loadReportTaskCredential } = await import(
+        "@/lib/poju/decision-intake/browser-task-credential-client"
+      );
+      credential = (await loadReportTaskCredential(opts.session_id, job_id)) ?? "";
+    }
+    if (!credential) return false;
     const res = await fetch("/api/poju/final-delivery", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...taskCredentialHeaders(credential),
+      },
       credentials: "same-origin",
       body: JSON.stringify({ continue_interrupted: true, job_id }),
     });
@@ -190,10 +205,29 @@ export function deliveryStreamHasMorePending(
   return !doneKeys.has(DELIVERY_CLOSING_SEGMENT) && !doneKeys.has("epilogue");
 }
 
-export async function fetchFinalDeliveryJobStatus(job_id: string): Promise<StatusPayload> {
+export async function fetchFinalDeliveryJobStatus(
+  job_id: string,
+  opts?: { session_id?: string; browser_task_credential?: string },
+): Promise<StatusPayload> {
+  const { taskCredentialHeaders } = await import("@/lib/poju/final-delivery-task-access");
+  let credential = opts?.browser_task_credential?.trim() || "";
+  if (!credential && opts?.session_id) {
+    const { loadReportTaskCredential } = await import(
+      "@/lib/poju/decision-intake/browser-task-credential-client"
+    );
+    credential = (await loadReportTaskCredential(opts.session_id, job_id)) ?? "";
+  }
+  if (!credential) {
+    throw new Error("final-delivery status requires browser task credential header");
+  }
   const res = await fetch(
     `/api/poju/final-delivery/status?job_id=${encodeURIComponent(job_id)}`,
-    { credentials: "same-origin" },
+    {
+      credentials: "same-origin",
+      headers: {
+        ...taskCredentialHeaders(credential),
+      },
+    },
   );
   // 404 = KV miss (TTL expired / never existed) — not a transient network blip.
   if (res.status === 404) {
@@ -208,10 +242,29 @@ export async function fetchFinalDeliveryJobStatus(job_id: string): Promise<Statu
 }
 
 /** Resume lookup — latest job for session (completed or in-flight). */
-export async function fetchLatestFinalDeliveryJob(session_id: string): Promise<StatusPayload | null> {
+export async function fetchLatestFinalDeliveryJob(
+  session_id: string,
+  opts?: { browser_task_credential?: string },
+): Promise<StatusPayload | null> {
+  const { taskCredentialHeaders } = await import("@/lib/poju/final-delivery-task-access");
+  let credential = opts?.browser_task_credential?.trim() || "";
+  if (!credential) {
+    // resume_latest may not know job_id yet — use pending credential if present.
+    const { loadReportTaskCredential, PENDING_REPORT_JOB_ID } = await import(
+      "@/lib/poju/decision-intake/browser-task-credential-client"
+    );
+    credential =
+      (await loadReportTaskCredential(session_id, PENDING_REPORT_JOB_ID)) ??
+      "";
+  }
+  // Without a credential header the server fail-closes; treat as no resumeable job.
+  if (!credential) return null;
   const res = await fetch("/api/poju/final-delivery", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...taskCredentialHeaders(credential),
+    },
     credentials: "same-origin",
     body: JSON.stringify({ session_id, resume_latest: true }),
   });
@@ -227,6 +280,8 @@ export async function fetchLatestFinalDeliveryJob(session_id: string): Promise<S
 
 export async function pollFinalDeliveryJobUntilDone(input: {
   job_id: string;
+  session_id?: string;
+  browser_task_credential?: string;
   signal?: AbortSignal;
   onProgress?: (
     status: PojuXhighJob["status"],
@@ -269,7 +324,10 @@ export async function pollFinalDeliveryJobUntilDone(input: {
 
     let data: StatusPayload;
     try {
-      data = await fetchFinalDeliveryJobStatus(input.job_id);
+      data = await fetchFinalDeliveryJobStatus(input.job_id, {
+        session_id: input.session_id,
+        browser_task_credential: input.browser_task_credential,
+      });
       consecutiveNetworkFails = 0;
       if (networkIssue) {
         networkIssue = false;
@@ -443,7 +501,10 @@ export async function pollFinalDeliveryJobUntilDone(input: {
           stage: data.current_stage,
           reason: failReason || null,
         });
-        const resumed = await resumeInterruptedFinalDeliveryJob(input.job_id);
+        const resumed = await resumeInterruptedFinalDeliveryJob(input.job_id, {
+          session_id: input.session_id,
+          browser_task_credential: input.browser_task_credential,
+        });
         if (resumed) {
           await new Promise((r) => setTimeout(r, XHIGH_JOB_POLL_INTERVAL_MS));
           continue;
