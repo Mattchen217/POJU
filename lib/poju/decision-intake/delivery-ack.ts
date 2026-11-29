@@ -2,17 +2,18 @@
  * Unit D — idempotent delivery ACK after local IndexedDB persistence succeeds.
  *
  * ACK requires browser task credential. Content purge reuses Unit C lifecycle.
+ * Purge results are truthful: purge_completed_at / purged:true only after confirmed deletes.
  */
 
-import { createHash } from "node:crypto";
-
 import { durableKv, KV_TTL } from "@/lib/kv/client";
+import { computeDeliveryContentIntegrity as computeDeliveryContentIntegrityDigest } from "./delivery-content-integrity";
 import { assertBrowserTaskCredential } from "./browser-task-credential";
 import { loadCompletedReport } from "./decision-report-store";
 import {
   loadReportLifecycle,
   markReportLifecycleAcked,
   purgeReportPersonalContent,
+  type PurgePersonalContentResult,
 } from "./report-data-lifecycle";
 
 export type DeliveryAckRecord = {
@@ -23,14 +24,17 @@ export type DeliveryAckRecord = {
   acked_at: string;
   purge_attempted_at: string | null;
   purge_completed_at: string | null;
+  /** acked but cloud purge still incomplete — retryable. */
+  purge_pending?: boolean;
 };
 
 export type DeliveryAckResult =
   | {
       ok: true;
-      outcome: "acked" | "already_acked";
+      outcome: "acked" | "already_acked" | "acked_purge_pending";
       acked_at: string;
       purged: boolean;
+      failed_keys?: string[];
     }
   | {
       ok: false;
@@ -38,6 +42,7 @@ export type DeliveryAckResult =
       code: string;
       error: string;
       retryable: boolean;
+      failed_keys?: string[];
     };
 
 function safe(s: string): string {
@@ -53,11 +58,7 @@ export function computeDeliveryContentIntegrity(input: {
   full_text: string;
   committed_at: string;
 }): string {
-  return createHash("sha256")
-    .update(
-      `poju-delivery-integrity|${input.report_job_id}|${input.committed_at}|${input.full_text}`,
-    )
-    .digest("hex");
+  return computeDeliveryContentIntegrityDigest(input);
 }
 
 export async function loadDeliveryAck(job_id: string): Promise<DeliveryAckRecord | null> {
@@ -66,9 +67,32 @@ export async function loadDeliveryAck(job_id: string): Promise<DeliveryAckRecord
   return got;
 }
 
+async function runAckPurge(input: {
+  job_id: string;
+  session_id: string;
+  analysis_idempotency_key?: string | null;
+  freeze_id?: string | null;
+  now: string;
+}): Promise<PurgePersonalContentResult> {
+  return purgeReportPersonalContent({
+    job_id: input.job_id,
+    session_id: input.session_id,
+    analysis_idempotency_key: input.analysis_idempotency_key,
+    freeze_id: input.freeze_id,
+    reason: "ack",
+    now: input.now,
+  });
+}
+
+async function writeAckRecord(record: DeliveryAckRecord): Promise<void> {
+  await durableKv().set(deliveryAckKey(record.job_id), record, {
+    ex: KV_TTL.REPORT_JOB_ABSOLUTE,
+  });
+}
+
 /**
  * Idempotent ACK: credential + completed report + client-asserted integrity.
- * Persists ACK first, then purges personal content (retry-safe).
+ * Persists ACK first, then purges personal content (retry-safe, fail-closed on purge).
  */
 export async function acknowledgeReportDelivery(input: {
   session_id: string;
@@ -123,22 +147,46 @@ export async function acknowledgeReportDelivery(input: {
         retryable: false,
       };
     }
-    // Idempotent success — ensure purge completed.
-    if (!prior.purge_completed_at) {
-      await purgeReportPersonalContent({
-        job_id: input.job_id,
-        session_id: input.session_id,
-        reason: "ack",
-      }).catch(() => undefined);
-      const refreshed: DeliveryAckRecord = {
-        ...prior,
-        purge_attempted_at: prior.purge_attempted_at ?? new Date().toISOString(),
-        purge_completed_at: new Date().toISOString(),
+    if (prior.purge_completed_at && !prior.purge_pending) {
+      return {
+        ok: true,
+        outcome: "already_acked",
+        acked_at: prior.acked_at,
+        purged: true,
       };
-      await durableKv().set(deliveryAckKey(input.job_id), refreshed, {
-        ex: KV_TTL.REPORT_JOB_ABSOLUTE,
-      });
     }
+    // ACK exists but purge incomplete — retry purge only; do not re-open report read.
+    const life = await loadReportLifecycle(input.job_id);
+    const completed = await loadCompletedReport(input.session_id, input.job_id).catch(() => null);
+    const now = new Date().toISOString();
+    const purge = await runAckPurge({
+      job_id: input.job_id,
+      session_id: input.session_id,
+      analysis_idempotency_key: completed?.analysis.idempotency_key ?? null,
+      freeze_id: completed?.freeze_id ?? life?.freeze_id ?? null,
+      now,
+    });
+    if (!purge.ok) {
+      await writeAckRecord({
+        ...prior,
+        purge_attempted_at: now,
+        purge_completed_at: null,
+        purge_pending: true,
+      });
+      return {
+        ok: true,
+        outcome: "acked_purge_pending",
+        acked_at: prior.acked_at,
+        purged: false,
+        failed_keys: purge.failed_keys,
+      };
+    }
+    await writeAckRecord({
+      ...prior,
+      purge_attempted_at: prior.purge_attempted_at ?? now,
+      purge_completed_at: now,
+      purge_pending: false,
+    });
     return {
       ok: true,
       outcome: "already_acked",
@@ -150,12 +198,22 @@ export async function acknowledgeReportDelivery(input: {
   const completed = await loadCompletedReport(input.session_id, input.job_id).catch(() => null);
   if (!completed) {
     const life = await loadReportLifecycle(input.job_id);
-    if (life?.state === "acked" || life?.state === "purged") {
+    if (life?.state === "purged") {
       return {
         ok: true,
         outcome: "already_acked",
         acked_at: life.acked_at ?? life.last_purge_at ?? new Date().toISOString(),
         purged: true,
+      };
+    }
+    if (life?.state === "acked") {
+      // Content may still exist — require a durable ACK record / purge retry path.
+      return {
+        ok: false,
+        status: 409,
+        code: "ACK_PURGE_INCOMPLETE",
+        error: "ACK tombstone missing while lifecycle is acked; retry after reclaim",
+        retryable: true,
       };
     }
     return {
@@ -191,6 +249,7 @@ export async function acknowledgeReportDelivery(input: {
     acked_at: now,
     purge_attempted_at: null,
     purge_completed_at: null,
+    purge_pending: true,
   };
   const set = await durableKv().set(deliveryAckKey(input.job_id), ack, {
     ex: KV_TTL.REPORT_JOB_ABSOLUTE,
@@ -217,22 +276,37 @@ export async function acknowledgeReportDelivery(input: {
   }
 
   await markReportLifecycleAcked({ job_id: input.job_id, now });
-  await purgeReportPersonalContent({
+  const purge = await runAckPurge({
     job_id: input.job_id,
     session_id: input.session_id,
     analysis_idempotency_key: completed.analysis.idempotency_key,
-    reason: "ack",
+    freeze_id: completed.freeze_id,
     now,
   });
+
+  if (!purge.ok) {
+    await writeAckRecord({
+      ...stored,
+      purge_attempted_at: now,
+      purge_completed_at: null,
+      purge_pending: true,
+    });
+    return {
+      ok: true,
+      outcome: "acked_purge_pending",
+      acked_at: stored.acked_at,
+      purged: false,
+      failed_keys: purge.failed_keys,
+    };
+  }
 
   const finalized: DeliveryAckRecord = {
     ...stored,
     purge_attempted_at: now,
     purge_completed_at: now,
+    purge_pending: false,
   };
-  await durableKv().set(deliveryAckKey(input.job_id), finalized, {
-    ex: KV_TTL.REPORT_JOB_ABSOLUTE,
-  });
+  await writeAckRecord(finalized);
 
   return {
     ok: true,

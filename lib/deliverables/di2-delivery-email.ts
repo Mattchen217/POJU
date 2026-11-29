@@ -111,6 +111,7 @@ export async function sendAuthorizedDi2DeliveryEmail(
       session_id: req.session_id,
       job_id: req.job_id,
       writer_token: req.writer_token,
+      browser_task_credential: req.browser_task_credential,
       locale: req.locale,
       title: req.title,
       expected_execution_generation: req.expected_execution_generation,

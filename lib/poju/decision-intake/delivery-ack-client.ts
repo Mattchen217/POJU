@@ -3,7 +3,7 @@
  */
 
 import { ensurePojuDbReady } from "@/lib/db/poju-db";
-import { computeDeliveryContentIntegrity } from "./delivery-ack";
+import { computeDeliveryContentIntegrity } from "./delivery-content-integrity";
 import { loadReportTaskCredential } from "./browser-task-credential-client";
 
 export type LocalDeliveryReportRow = {
@@ -76,15 +76,76 @@ export async function loadLocalDeliveryReport(
 }
 
 /**
+ * Local IndexedDB persist+verify → ACK. Does not ACK if local verification fails.
+ * Used by the production DI2 delivery path after Status returns a completed report.
+ */
+export async function persistAndAckCompletedReport(input: {
+  session_id: string;
+  job_id: string;
+  report_job_id: string;
+  committed_at: string;
+  full_text: string;
+  signal?: AbortSignal;
+}): Promise<
+  | { ok: true; content_integrity: string; ack_outcome: string; purged: boolean }
+  | { ok: false; code: string; error: string; status?: number; local_persisted?: boolean }
+> {
+  const credential = await loadReportTaskCredential(input.session_id, input.job_id);
+  if (!credential) {
+    return { ok: false, code: "TASK_CREDENTIAL_MISSING", error: "browser task credential missing locally" };
+  }
+
+  const persisted = await persistLocalDeliveryReport({
+    session_id: input.session_id,
+    job_id: input.job_id,
+    report_job_id: input.report_job_id,
+    committed_at: input.committed_at,
+    full_text: input.full_text,
+  });
+  if (!persisted.ok) return persisted;
+
+  const ackRes = await fetch("/api/poju/decision-report", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal: input.signal,
+    body: JSON.stringify({
+      action: "ack",
+      session_id: input.session_id,
+      job_id: input.job_id,
+      browser_task_credential: credential,
+      content_integrity: persisted.content_integrity,
+      local_persisted: true,
+    }),
+  });
+  const ackJson = (await ackRes.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!ackRes.ok || ackJson.ok !== true) {
+    return {
+      ok: false,
+      code: String(ackJson.code ?? "ACK_FAILED"),
+      error: String(ackJson.error ?? "ACK failed"),
+      status: ackRes.status,
+      local_persisted: true,
+    };
+  }
+  return {
+    ok: true,
+    content_integrity: persisted.content_integrity,
+    ack_outcome: String(ackJson.outcome ?? "acked"),
+    purged: ackJson.purged === true,
+  };
+}
+
+/**
  * Claim → local persist+verify → ACK. Does not ACK if local verification fails.
+ * Recovery path when Status did not carry committed_at / body.
  */
 export async function claimPersistAndAckReport(input: {
   session_id: string;
   job_id: string;
   signal?: AbortSignal;
 }): Promise<
-  | { ok: true; content_integrity: string; ack_outcome: string }
-  | { ok: false; code: string; error: string; status?: number }
+  | { ok: true; content_integrity: string; ack_outcome: string; purged: boolean }
+  | { ok: false; code: string; error: string; status?: number; local_persisted?: boolean }
 > {
   const credential = await loadReportTaskCredential(input.session_id, input.job_id);
   if (!credential) {
@@ -120,40 +181,12 @@ export async function claimPersistAndAckReport(input: {
     return { ok: false, code: "CLAIM_INCOMPLETE", error: "claim payload missing report body" };
   }
 
-  const persisted = await persistLocalDeliveryReport({
+  return persistAndAckCompletedReport({
     session_id: input.session_id,
     job_id: input.job_id,
     report_job_id,
     committed_at,
     full_text,
-  });
-  if (!persisted.ok) return persisted;
-
-  const ackRes = await fetch("/api/poju/decision-report", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
     signal: input.signal,
-    body: JSON.stringify({
-      action: "ack",
-      session_id: input.session_id,
-      job_id: input.job_id,
-      browser_task_credential: credential,
-      content_integrity: persisted.content_integrity,
-      local_persisted: true,
-    }),
   });
-  const ackJson = (await ackRes.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!ackRes.ok || ackJson.ok !== true) {
-    return {
-      ok: false,
-      code: String(ackJson.code ?? "ACK_FAILED"),
-      error: String(ackJson.error ?? "ACK failed"),
-      status: ackRes.status,
-    };
-  }
-  return {
-    ok: true,
-    content_integrity: persisted.content_integrity,
-    ack_outcome: String(ackJson.outcome ?? "acked"),
-  };
 }

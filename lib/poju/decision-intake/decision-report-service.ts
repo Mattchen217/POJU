@@ -772,6 +772,7 @@ function statusFromRecord(done: CompletedReportRecord): DecisionReportStatusPayl
     },
     pages: done.pages,
     result: done.result,
+    committed_at: done.committed_at,
     retryable: false,
     failure_reason: null,
     error: null,

@@ -452,7 +452,7 @@ export async function commitCompletedReport(
 
   const prior = await loadCompletedReport(candidate.session_id, candidate.job_id);
   if (prior) {
-    await confirmLifecycleAfterReportCommit(candidate.session_id, candidate.job_id);
+    await confirmLifecycleAfterReportCommit(candidate.session_id, candidate.job_id, candidate.freeze_id);
     return reuse(prior);
   }
 
@@ -462,19 +462,23 @@ export async function commitCompletedReport(
     throw new DecisionReportStoreError("REPORT_PERSIST_UNCONFIRMED", "report record not readable after write");
   }
   if (set !== "OK" || back.record_hash !== candidate.record_hash) {
-    await confirmLifecycleAfterReportCommit(candidate.session_id, candidate.job_id);
+    await confirmLifecycleAfterReportCommit(candidate.session_id, candidate.job_id, candidate.freeze_id);
     return reuse(back);
   }
   // Unit C-R1 — fail-closed lifecycle bookkeeping. Report body stays if this throws;
   // retry reuses the same job_id / credential and completes lifecycle without a new PASS.
-  await confirmLifecycleAfterReportCommit(candidate.session_id, candidate.job_id);
+  await confirmLifecycleAfterReportCommit(candidate.session_id, candidate.job_id, candidate.freeze_id);
   return { record: back, outcome: "written" };
 }
 
-async function confirmLifecycleAfterReportCommit(session_id: string, job_id: string): Promise<void> {
+async function confirmLifecycleAfterReportCommit(
+  session_id: string,
+  job_id: string,
+  freeze_id: string,
+): Promise<void> {
   try {
     const { confirmReportLifecycleCompleted } = await import("./report-data-lifecycle");
-    await confirmReportLifecycleCompleted({ job_id, session_id });
+    await confirmReportLifecycleCompleted({ job_id, session_id, freeze_id });
   } catch (e) {
     const detail = e instanceof Error ? e.message : String(e);
     throw new DecisionReportStoreError(

@@ -361,7 +361,7 @@ function nonDefaultEnumPrivate(session: POJUSessionState): boolean {
 }
 
 function privateContentKeyHasValue(session: POJUSessionState, key: string): boolean {
-  const value = (session as Record<string, unknown>)[key];
+  const value = (session as unknown as Record<string, unknown>)[key];
   if (key === "cycles") return cycleCarriesPrivateContent(session.cycles);
   if (key === "dc_ledger") return dcLedgerMirrorIsPrivate(session.dc_ledger);
   if (key === "messages") return Array.isArray(session.messages) && session.messages.length > 0;
@@ -394,7 +394,7 @@ export function sessionHasLocalPrivateContent(session: POJUSessionState | null |
   if (nonDefaultEnumPrivate(session)) return true;
 
   for (const key of PRIVATE_ASSOCIATION_KEYS) {
-    if (hasMeaningfulValue((session as Record<string, unknown>)[key])) return true;
+    if (hasMeaningfulValue((session as unknown as Record<string, unknown>)[key])) return true;
   }
 
   for (const key of PRIVATE_CONTENT_KEYS) {
@@ -409,7 +409,7 @@ export function sessionHasLocalPrivateContent(session: POJUSessionState | null |
     if ((PRIVATE_ASSOCIATION_KEYS as readonly string[]).includes(key)) continue;
     // Booleans already handled above when true; skip false/defaults.
     if (key === "has_profile" || key === "birth_submitted_in_session") continue;
-    const value = (session as Record<string, unknown>)[key];
+    const value = (session as unknown as Record<string, unknown>)[key];
     if (hasMeaningfulValue(value)) return true;
   }
 

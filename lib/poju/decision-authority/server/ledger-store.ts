@@ -330,3 +330,68 @@ export async function touchLedgerMeta(session_id: string): Promise<void> {
   await store.expire(k.meta(session_id), AUTHORITY_RETENTION_SECONDS);
   await store.expire(k.head(session_id), AUTHORITY_RETENTION_SECONDS);
 }
+
+export function dcLedgerIdempotencyKey(session_id: string, idempotency_key: string): string {
+  return k.idem(session_id, idempotency_key);
+}
+
+export function dcLedgerMetaKey(session_id: string): string {
+  return k.meta(session_id);
+}
+
+export type LedgerPurgeKeyOutcome = {
+  key: string;
+  status: "deleted" | "already_absent" | "failed";
+  error?: string;
+};
+
+/**
+ * Delete DC Ledger personal content for one session (entries, idempotency indexes, head, meta).
+ * Exact session_id only — no fuzzy scan. Caller must confirm no other active unacked jobs.
+ */
+export async function purgeDcLedgerPersonalContent(
+  session_id: string,
+): Promise<{ ok: boolean; outcomes: LedgerPurgeKeyOutcome[] }> {
+  assertSessionId(session_id);
+  const store = durableKv();
+  const outcomes: LedgerPurgeKeyOutcome[] = [];
+
+  const delConfirm = async (key: string): Promise<void> => {
+    try {
+      const prior = await store.get(key);
+      await store.del(key);
+      const still = await store.get(key);
+      if (still != null) {
+        outcomes.push({ key, status: "failed", error: "key still present after delete" });
+      } else {
+        outcomes.push({ key, status: prior == null ? "already_absent" : "deleted" });
+      }
+    } catch (e) {
+      outcomes.push({
+        key,
+        status: "failed",
+        error: e instanceof Error ? e.message : String(e),
+      });
+    }
+  };
+
+  const head = await readLedgerHead(session_id);
+  const max = head?.commit_version ?? 0;
+  for (let n = 1; n <= max; n += 1) {
+    const entry = await loadLedgerEntry(session_id, n).catch(() => null);
+    if (entry?.idempotency_key) {
+      await delConfirm(k.idem(session_id, entry.idempotency_key));
+    }
+    await delConfirm(k.entry(session_id, n));
+  }
+  // Probe a few slots past head in case hint lagged.
+  for (let n = max + 1; n <= max + 8; n += 1) {
+    const raw = await store.get(k.entry(session_id, n));
+    if (raw == null) break;
+    await delConfirm(k.entry(session_id, n));
+  }
+  await delConfirm(k.head(session_id));
+  await delConfirm(k.meta(session_id));
+
+  return { ok: outcomes.every((o) => o.status !== "failed"), outcomes };
+}

@@ -50,6 +50,34 @@ function freezeKey(session_id: string, freeze_id: string): string {
   return `poju-auth:freeze:${safe(session_id)}:${safe(freeze_id)}`;
 }
 
+/** Exported for ACK purge / audits — exact Freeze authority key. */
+export function freezeAuthorityKey(session_id: string, freeze_id: string): string {
+  return freezeKey(session_id, freeze_id);
+}
+
+/**
+ * Delete the Freeze authority record for this session+freeze.
+ * Confirms absence after delete. Idempotent when already missing.
+ */
+export async function purgeFreezeAuthorityRecord(
+  session_id: string,
+  freeze_id: string,
+): Promise<{ key: string; status: "deleted" | "already_absent" | "failed"; error?: string }> {
+  const key = freezeKey(session_id, freeze_id);
+  try {
+    const store = durableKv();
+    const prior = await store.get(key);
+    await store.del(key);
+    const still = await store.get(key);
+    if (still != null) {
+      return { key, status: "failed", error: "freeze record still present after delete" };
+    }
+    return { key, status: prior == null ? "already_absent" : "deleted" };
+  } catch (e) {
+    return { key, status: "failed", error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
 function asArray<T>(v: unknown): T[] {
   return Array.isArray(v) ? (normalizeJson(v) as T[]) : [];
 }

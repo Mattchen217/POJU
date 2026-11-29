@@ -4,9 +4,8 @@
  * verified report includes glossary content.
  */
 
-import { createHash } from "node:crypto";
-
 import { isFace07InsufficientInformation } from "@/lib/llm/pro/delivery/decision-report-v2/page07/report-inclusion";
+import { sha256Hex } from "@/lib/sha256";
 import type { DecisionPageId } from "@/lib/llm/pro/delivery/page-feed-matrix";
 import { fillDecisionReportHtml } from "@/lib/deliverables/fill-delivery";
 import { di2ReadingOrder } from "@/lib/poju/decision-intake/decision-report-render";
@@ -34,7 +33,7 @@ export type Di2HtmlPageAuthority = Pick<
 
 /** Content fingerprint for HTML cache / bag identity (not a second fact identity). */
 export function di2HtmlContentIdentity(fullText: string): string {
-  return createHash("sha256").update(fullText, "utf8").digest("hex").slice(0, 32);
+  return sha256Hex(new TextEncoder().encode(fullText)).slice(0, 32);
 }
 
 /**

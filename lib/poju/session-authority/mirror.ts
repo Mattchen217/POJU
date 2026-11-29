@@ -102,7 +102,7 @@ export function decideAuthoritativeMirror(input: {
   // conversation / DC content with an empty shell just because the shell is newer.
   const serverIsShell =
     server.content_local === true || isServerSessionContentShell(server.session);
-  if (serverIsShell && sessionHasLocalPrivateContent(local)) {
+  if (serverIsShell && local && sessionHasLocalPrivateContent(local)) {
     const merged: POJUSessionState = {
       ...local,
       session_id: server.session_id,

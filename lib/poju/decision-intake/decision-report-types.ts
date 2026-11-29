@@ -376,6 +376,8 @@ export type DecisionReportStatusPayload = {
   };
   pages: DecisionReportPageRecord[];
   result: DecisionReportJobResult | null;
+  /** Present when status is completed from a sealed CompletedReport (Unit D-R1 ACK integrity). */
+  committed_at?: string | null;
   retryable: boolean;
   failure_reason: string | null;
   error: string | null;

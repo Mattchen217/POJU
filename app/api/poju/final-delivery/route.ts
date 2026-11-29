@@ -882,6 +882,9 @@ export async function POST(req: Request) {
         }
         return getXhighJob(created.job_id);
       }, { deadlineMs: 275_000 });
+      if (done instanceof NextResponse) {
+        return done;
+      }
       if (
         done &&
         done.status === "completed" &&

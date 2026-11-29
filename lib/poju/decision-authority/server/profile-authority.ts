@@ -48,6 +48,34 @@ function profileKey(session_id: string, freeze_id: string): string {
   return `poju-auth:profile:${safe(session_id)}:${safe(freeze_id)}`;
 }
 
+/** Exported for ACK purge / audits — exact Profile authority key. */
+export function profileAuthorityKey(session_id: string, freeze_id: string): string {
+  return profileKey(session_id, freeze_id);
+}
+
+/**
+ * Delete the Profile authority record for this session+freeze.
+ * Confirms absence after delete. Idempotent when already missing.
+ */
+export async function purgeProfileAuthorityRecord(
+  session_id: string,
+  freeze_id: string,
+): Promise<{ key: string; status: "deleted" | "already_absent" | "failed"; error?: string }> {
+  const key = profileKey(session_id, freeze_id);
+  try {
+    const store = durableKv();
+    const prior = await store.get(key);
+    await store.del(key);
+    const still = await store.get(key);
+    if (still != null) {
+      return { key, status: "failed", error: "profile record still present after delete" };
+    }
+    return { key, status: prior == null ? "already_absent" : "deleted" };
+  } catch (e) {
+    return { key, status: "failed", error: e instanceof Error ? e.message : String(e) };
+  }
+}
+
 /** Hash of the coerced birth fields that drive the calculation (no raw storage). */
 export function birthInputHash(birth: BirthInfo): string {
   return canonicalHash({ schema: PROFILE_CALC_SCHEMA_VERSION, birth });

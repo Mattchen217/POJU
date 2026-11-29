@@ -474,6 +474,7 @@ async function commitCompletedReportToSession(
   freeze: FreezeRef,
   persist: (s: POJUSessionState) => Promise<void>,
   reload: (session_id: string) => Promise<POJUSessionState | null>,
+  signal?: AbortSignal,
 ): Promise<POJUSessionState> {
   verifyCompletedReport(payload, {
     session_id: session.session_id,
@@ -485,31 +486,79 @@ async function commitCompletedReportToSession(
   let next = await withCompletedReport(session, payload, locale, freeze);
   try {
     await persist(next);
-    return next;
   } catch (e) {
     if (!isStaleSessionWrite(e)) throw localSaveFailed(e);
+    // Another writer (tab, chat turn) moved the stored Session: re-apply onto the latest.
+    let latest: POJUSessionState | null;
+    try {
+      latest = await reload(session.session_id);
+    } catch (reloadErr) {
+      throw localSaveFailed(reloadErr);
+    }
+    if (!latest || currentDi2FreezeId(latest) !== freeze.freezeId) {
+      throw localSaveFailed(new Error("stored Session no longer holds this Freeze"));
+    }
+    const row = (latest.freeze_bound_report_jobs ?? []).find((j) => j.job_id === report_job_id);
+    if (!(row?.status === "completed" && latest.main_delivery_done && !latest.pending_decision_report_job_id)) {
+      next = await withCompletedReport(latest, payload, locale, freeze);
+      try {
+        await persist(next);
+      } catch (persistErr) {
+        throw localSaveFailed(persistErr);
+      }
+    } else {
+      next = latest;
+    }
   }
-  // Another writer (tab, chat turn) moved the stored Session: re-apply onto the latest.
-  let latest: POJUSessionState | null;
-  try {
-    latest = await reload(session.session_id);
-  } catch (e) {
-    throw localSaveFailed(e);
-  }
-  if (!latest || currentDi2FreezeId(latest) !== freeze.freezeId) {
-    throw localSaveFailed(new Error("stored Session no longer holds this Freeze"));
-  }
-  const row = (latest.freeze_bound_report_jobs ?? []).find((j) => j.job_id === report_job_id);
-  if (row?.status === "completed" && latest.main_delivery_done && !latest.pending_decision_report_job_id) {
-    return latest;
-  }
-  next = await withCompletedReport(latest, payload, locale, freeze);
-  try {
-    await persist(next);
-  } catch (e) {
-    throw localSaveFailed(e);
-  }
+  // Unit D-R1 — IndexedDB report persist + integrity verify + ACK (cloud purge).
+  // Session mirror above keeps display/archive; ACK is required for delivery closure.
+  await ackCompletedReportDelivery(session.session_id, polled_job_id, payload, signal);
   return next;
+}
+
+/**
+ * Persist sealed report into IndexedDB, verify integrity, then ACK.
+ * Local save failure → never ACK. ACK failure → local row kept for retry.
+ */
+async function ackCompletedReportDelivery(
+  session_id: string,
+  job_id: string,
+  payload: DecisionReportStatusPayload,
+  signal?: AbortSignal,
+): Promise<void> {
+  const result = payload.result;
+  if (!result?.full_text?.trim() || !result.report_job_id) {
+    throw new DecisionReportClientError(
+      "ACK_PAYLOAD_INCOMPLETE",
+      "completed status missing report body for local ACK",
+      { retryable: true },
+    );
+  }
+  const committed_at = typeof payload.committed_at === "string" ? payload.committed_at.trim() : "";
+  const { persistAndAckCompletedReport, claimPersistAndAckReport } = await import("./delivery-ack-client");
+  const ack = committed_at
+    ? await persistAndAckCompletedReport({
+        session_id,
+        job_id,
+        report_job_id: result.report_job_id,
+        committed_at,
+        full_text: result.full_text,
+        signal,
+      })
+    : await claimPersistAndAckReport({ session_id, job_id, signal });
+  if (ack.ok) return;
+  if (ack.local_persisted) {
+    throw new DecisionReportClientError(
+      "ACK_PENDING",
+      `Report saved locally; cloud ACK pending: ${ack.error}`,
+      { retryable: true, status: ack.status },
+    );
+  }
+  throw new DecisionReportClientError(
+    "LOCAL_SAVE_FAILED",
+    `Report is complete on the server but local delivery persist failed: ${ack.error}`,
+    { retryable: true, status: ack.status },
+  );
 }
 
 function isStaleSessionWrite(e: unknown): boolean {
@@ -873,7 +922,16 @@ async function pollUntilDone(
 
       const cls = classifyDecisionReportStatus(payload);
       if (cls === "completed") {
-        return await commitCompletedReportToSession(session, job_id, payload, locale, freeze, persist, opts.reload ?? defaultReload);
+        return await commitCompletedReportToSession(
+          session,
+          job_id,
+          payload,
+          locale,
+          freeze,
+          persist,
+          opts.reload ?? defaultReload,
+          opts.signal,
+        );
       }
 
       session = mirrorAnalysis(session, payload.analysis.record);
