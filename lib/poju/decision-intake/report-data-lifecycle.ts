@@ -212,10 +212,42 @@ function addSecondsIso(iso: string, seconds: number): string {
   return new Date(Date.parse(iso) + seconds * 1000).toISOString();
 }
 
+/**
+ * Unit D-R10 — three-way lifecycle probe.
+ *
+ * Distinguishes key absence from a present-but-untrusted record (wrong `v` /
+ * `job_id`, or non-object shape). Callers that must fail closed (register)
+ * must not collapse "corrupt" into "absent".
+ */
+export type ReportLifecycleInspection =
+  | { status: "absent" }
+  | { status: "ok"; record: ReportLifecycleRecord }
+  | {
+      status: "corrupt";
+      reason: "invalid_shape" | "version_mismatch" | "job_id_mismatch";
+    };
+
+export async function inspectReportLifecycle(
+  job_id: string,
+): Promise<ReportLifecycleInspection> {
+  const got = await durableKv().get<unknown>(reportLifecycleKey(job_id));
+  if (got == null) return { status: "absent" };
+  if (!got || typeof got !== "object") {
+    return { status: "corrupt", reason: "invalid_shape" };
+  }
+  const o = got as Record<string, unknown>;
+  if (o.v !== 1) {
+    return { status: "corrupt", reason: "version_mismatch" };
+  }
+  if (typeof o.job_id !== "string" || o.job_id !== job_id) {
+    return { status: "corrupt", reason: "job_id_mismatch" };
+  }
+  return { status: "ok", record: got as ReportLifecycleRecord };
+}
+
 export async function loadReportLifecycle(job_id: string): Promise<ReportLifecycleRecord | null> {
-  const got = await durableKv().get<ReportLifecycleRecord>(reportLifecycleKey(job_id));
-  if (!got || got.v !== 1 || got.job_id !== job_id) return null;
-  return got;
+  const got = await inspectReportLifecycle(job_id);
+  return got.status === "ok" ? got.record : null;
 }
 
 function normalizeAuthorityPurgeProgress(raw: unknown): AuthorityPurgeProgress {
@@ -984,8 +1016,18 @@ export async function registerAuthorityJobRefs(input: {
   session_id: string;
   freeze_id: string;
 }): Promise<void> {
+  // D-R10: distinguish absent vs ok vs corrupt outer lifecycle — never treat
+  // a present-but-untrusted record as "no marker" and skip the gate.
+  const lifeProbe = await inspectReportLifecycle(input.job_id);
+  if (lifeProbe.status === "corrupt") {
+    throw new AuthorityRefError(
+      "AUTH_REF_LIFECYCLE_CORRUPT",
+      `register refused: lifecycle record corrupt (${lifeProbe.reason}) for ${input.job_id}; raw record left untouched`,
+    );
+  }
+
   // D-R6–R9: any durable register-partial must be validated before new register proceeds.
-  const life = await loadReportLifecycle(input.job_id);
+  const life = lifeProbe.status === "ok" ? lifeProbe.record : null;
   if (life && "authority_register_partial" in life && life.authority_register_partial != null) {
     const partial = parseAuthorityRegisterPartial(life.authority_register_partial);
     if (partial === "corrupt") {
