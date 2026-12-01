@@ -69,18 +69,21 @@ export type PurgePersonalContentResult = {
 };
 
 /**
- * Unit D-R3 — Authority lease with drain fence.
+ * Unit D-R3/R4 — Authority lease with drain fence.
  *
- * Never delete the lease key on last holder exit. Transition to drain_pending with a
- * token; Authority content may be deleted only while that token still owns an empty
- * holders set. A concurrent register reclaims the lease (clears drain) so the old
- * drain cannot delete live inputs. Failed Authority deletes leave drain intact for ACK retry.
+ * Last holder exit keeps the lease and opens drain `pending` (reclaimable).
+ * Atomic CAS pending → `purging` is the irreversible delete fence: ordinary register
+ * must not reclaim, and the draining job may delete Authority only after that commit.
+ * Failed Authority deletes leave `purging` intact for ACK retry.
  */
+export type AuthorityDrainPhase = "pending" | "purging";
+
 export type AuthorityDrainState = {
   token: string;
   requested_by: string;
   requested_at: string;
-  content_purged: boolean;
+  /** pending = reclaimable; purging = delete in progress (not reclaimable). */
+  phase: AuthorityDrainPhase;
 };
 
 export type FreezeAuthorityLease = {
@@ -301,14 +304,27 @@ export class AuthorityRefError extends Error {
 }
 
 type AuthorityLifecycleHook = {
-  /** Fires after a freeze drain token is claimed and before Freeze/Profile delete. */
+  /** After last-holder drain token exists (still `pending`) and before pending→purging. */
   afterFreezeDrainClaimed?: (ctx: {
     session_id: string;
     freeze_id: string;
     drain_token: string;
   }) => Promise<void>;
-  /** Fires after a session drain token is claimed and before DC Ledger delete. */
   afterSessionDrainClaimed?: (ctx: {
+    session_id: string;
+    drain_token: string;
+  }) => Promise<void>;
+  /**
+   * D-R4 critical window: after pending→purging commit (ownership confirmed),
+   * before Freeze/Profile Authority delete.
+   */
+  beforeFreezeAuthorityDelete?: (ctx: {
+    session_id: string;
+    freeze_id: string;
+    drain_token: string;
+  }) => Promise<void>;
+  /** Same window for session drain → DC Ledger delete. */
+  beforeSessionAuthorityDelete?: (ctx: {
     session_id: string;
     drain_token: string;
   }) => Promise<void>;
@@ -316,13 +332,48 @@ type AuthorityLifecycleHook = {
 
 let __authorityLifecycleHookForTests: AuthorityLifecycleHook | null = null;
 
-/** @internal tests only — deterministic interleaving between drain claim and Authority delete. */
+/** @internal tests only — deterministic interleaving around drain / Authority delete. */
 export function __setAuthorityLifecycleHookForTests(hook: AuthorityLifecycleHook | null): void {
   __authorityLifecycleHookForTests = hook;
 }
 
 function newDrainToken(): string {
   return randomBytes(16).toString("hex");
+}
+
+/** Bounded wait when register hits an in-flight purging drain (avoids permanent deadlock). */
+const DRAIN_PURGING_REGISTER_ATTEMPTS = 8;
+const DRAIN_PURGING_REGISTER_DELAY_MS = 25;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizeDrainState(raw: unknown): AuthorityDrainState | "corrupt" | null {
+  if (raw == null) return null;
+  if (!raw || typeof raw !== "object") return "corrupt";
+  const d = raw as Record<string, unknown>;
+  if (
+    typeof d.token !== "string" ||
+    typeof d.requested_by !== "string" ||
+    typeof d.requested_at !== "string"
+  ) {
+    return "corrupt";
+  }
+  let phase: AuthorityDrainPhase | null = null;
+  if (d.phase === "pending" || d.phase === "purging") {
+    phase = d.phase;
+  } else if (typeof d.content_purged === "boolean") {
+    // D-R3 on-disk shape: content_purged false|true → pending|purging
+    phase = d.content_purged ? "purging" : "pending";
+  }
+  if (!phase) return "corrupt";
+  return {
+    token: d.token,
+    requested_by: d.requested_by,
+    requested_at: d.requested_at,
+    phase,
+  };
 }
 
 function normalizeFreezeLease(
@@ -342,25 +393,14 @@ function normalizeFreezeLease(
     ) {
       return "corrupt";
     }
-    const drain = o.drain;
-    if (drain != null) {
-      if (
-        !drain ||
-        typeof drain !== "object" ||
-        typeof (drain as AuthorityDrainState).token !== "string" ||
-        typeof (drain as AuthorityDrainState).requested_by !== "string" ||
-        typeof (drain as AuthorityDrainState).requested_at !== "string" ||
-        typeof (drain as AuthorityDrainState).content_purged !== "boolean"
-      ) {
-        return "corrupt";
-      }
-    }
+    const drainNorm = normalizeDrainState(o.drain);
+    if (drainNorm === "corrupt") return "corrupt";
     return {
       v: 2,
       session_id: o.session_id,
       freeze_id: o.freeze_id,
       holders: o.holders as string[],
-      drain: (drain as AuthorityDrainState | null) ?? null,
+      drain: drainNorm,
     };
   }
   if (o.v === 1) {
@@ -396,24 +436,13 @@ function normalizeSessionLease(raw: unknown, session_id: string): SessionAuthori
     ) {
       return "corrupt";
     }
-    const drain = o.drain;
-    if (drain != null) {
-      if (
-        !drain ||
-        typeof drain !== "object" ||
-        typeof (drain as AuthorityDrainState).token !== "string" ||
-        typeof (drain as AuthorityDrainState).requested_by !== "string" ||
-        typeof (drain as AuthorityDrainState).requested_at !== "string" ||
-        typeof (drain as AuthorityDrainState).content_purged !== "boolean"
-      ) {
-        return "corrupt";
-      }
-    }
+    const drainNorm = normalizeDrainState(o.drain);
+    if (drainNorm === "corrupt") return "corrupt";
     return {
       v: 2,
       session_id: o.session_id,
       holders: o.holders as string[],
-      drain: (drain as AuthorityDrainState | null) ?? null,
+      drain: drainNorm,
     };
   }
   if (o.v === 1) {
@@ -476,7 +505,11 @@ async function casDeleteExact(key: string, expectedJson: string): Promise<boolea
 
 /**
  * Register job against Freeze + session leases before the job is executable.
- * Reclaims an in-flight drain so a concurrent last-holder purge cannot delete live Authority.
+ *
+ * - drain `pending`: reclaim (clear drain, add holder) so a concurrent last-holder
+ *   cannot delete live Authority.
+ * - drain `purging`: must NOT reclaim. Wait briefly for lease completion, then create
+ *   a fresh lease; if still purging, throw AUTH_REF_DRAIN_PURGING (retryable — no deadlock).
  */
 export async function registerAuthorityJobRefs(input: {
   job_id: string;
@@ -485,11 +518,23 @@ export async function registerAuthorityJobRefs(input: {
 }): Promise<void> {
   const store = durableKv() as unknown as AuthRefCasStore;
   const fKey = freezeAuthRefKey(input.session_id, input.freeze_id);
-  for (let attempt = 0; attempt < 16; attempt += 1) {
+  let freezePurgingWaits = 0;
+  for (let attempt = 0; attempt < 24; attempt += 1) {
     const priorRaw = await store.get<unknown>(fKey);
     const prior = normalizeFreezeLease(priorRaw, input.session_id, input.freeze_id);
     if (prior === "corrupt") {
       throw new AuthorityRefError("AUTH_REF_CORRUPT", `corrupt freeze authority lease at ${fKey}`);
+    }
+    if (prior?.drain?.phase === "purging") {
+      freezePurgingWaits += 1;
+      if (freezePurgingWaits > DRAIN_PURGING_REGISTER_ATTEMPTS) {
+        throw new AuthorityRefError(
+          "AUTH_REF_DRAIN_PURGING",
+          `freeze authority lease is purging; register refused until drain completes (${fKey})`,
+        );
+      }
+      await sleepMs(DRAIN_PURGING_REGISTER_DELAY_MS);
+      continue;
     }
     if (prior?.holders.includes(input.job_id) && prior.drain == null) break;
     const next: FreezeAuthorityLease = {
@@ -499,24 +544,35 @@ export async function registerAuthorityJobRefs(input: {
       holders: prior?.holders.includes(input.job_id)
         ? [...prior.holders]
         : [...(prior?.holders ?? []), input.job_id],
-      // Reclaim: abort any outstanding drain so the old releaser cannot delete Authority.
+      // Reclaim only while pending (or no drain). Never clear a purging drain.
       drain: null,
     };
     const expected = priorRaw == null ? null : JSON.stringify(priorRaw);
-    // When normalizing v1→v2, CAS against the raw bytes actually stored.
     const ok = await casSetExact(fKey, expected, next);
     if (ok) break;
-    if (attempt === 15) {
+    if (attempt === 23) {
       throw new AuthorityRefError("AUTH_REF_REGISTER_CONFLICT", "freeze authority lease CAS exhausted");
     }
   }
 
   const sKey = sessionJobRefKey(input.session_id);
-  for (let attempt = 0; attempt < 16; attempt += 1) {
+  let sessionPurgingWaits = 0;
+  for (let attempt = 0; attempt < 24; attempt += 1) {
     const priorRaw = await store.get<unknown>(sKey);
     const prior = normalizeSessionLease(priorRaw, input.session_id);
     if (prior === "corrupt") {
       throw new AuthorityRefError("AUTH_REF_CORRUPT", `corrupt session authority lease at ${sKey}`);
+    }
+    if (prior?.drain?.phase === "purging") {
+      sessionPurgingWaits += 1;
+      if (sessionPurgingWaits > DRAIN_PURGING_REGISTER_ATTEMPTS) {
+        throw new AuthorityRefError(
+          "AUTH_REF_DRAIN_PURGING",
+          `session authority lease is purging; register refused until drain completes (${sKey})`,
+        );
+      }
+      await sleepMs(DRAIN_PURGING_REGISTER_DELAY_MS);
+      continue;
     }
     if (prior?.holders.includes(input.job_id) && prior.drain == null) return;
     const next: SessionAuthorityLease = {
@@ -530,7 +586,7 @@ export async function registerAuthorityJobRefs(input: {
     const expected = priorRaw == null ? null : JSON.stringify(priorRaw);
     const ok = await casSetExact(sKey, expected, next);
     if (ok) return;
-    if (attempt === 15) {
+    if (attempt === 23) {
       throw new AuthorityRefError("AUTH_REF_REGISTER_CONFLICT", "session authority lease CAS exhausted");
     }
   }
@@ -602,7 +658,7 @@ export async function releaseAuthorityJobRefs(input: {
     const nextHolders = prior.holders.filter((id) => id !== input.job_id);
     freeze_remaining = nextHolders.length;
 
-    // Already released: resume outstanding drain (pending delete OR content_purged awaiting lease clear).
+    // Already released: resume outstanding drain (pending or purging awaiting completion).
     if (nextHolders.length === prior.holders.length) {
       if (nextHolders.length === 0 && prior.drain) {
         freeze_drain_token = prior.drain.token;
@@ -622,7 +678,7 @@ export async function releaseAuthorityJobRefs(input: {
               token: newDrainToken(),
               requested_by: input.job_id,
               requested_at: now,
-              content_purged: false,
+              phase: "pending",
             }
           : null,
     };
@@ -716,7 +772,7 @@ export async function releaseAuthorityJobRefs(input: {
               token: newDrainToken(),
               requested_by: input.job_id,
               requested_at: now,
-              content_purged: false,
+              phase: "pending",
             }
           : null,
     };
@@ -754,7 +810,7 @@ export async function releaseAuthorityJobRefs(input: {
 
 /**
  * Re-check freeze lease ownership before Authority delete.
- * Returns false when a concurrent register reclaimed the lease.
+ * Requires empty holders + matching token in `purging` phase (post pending→purging CAS).
  */
 export async function freezeDrainStillOwned(input: {
   session_id: string;
@@ -767,7 +823,8 @@ export async function freezeDrainStillOwned(input: {
   return (
     lease.holders.length === 0 &&
     lease.drain != null &&
-    lease.drain.token === input.drain_token
+    lease.drain.token === input.drain_token &&
+    lease.drain.phase === "purging"
   );
 }
 
@@ -781,14 +838,15 @@ export async function sessionDrainStillOwned(input: {
   return (
     lease.holders.length === 0 &&
     lease.drain != null &&
-    lease.drain.token === input.drain_token
+    lease.drain.token === input.drain_token &&
+    lease.drain.phase === "purging"
   );
 }
 
 /**
- * CAS commit to purge: holders empty + matching drain token + content_purged false → true.
- * Register reclaim (holders non-empty / drain cleared) makes this fail — no Authority delete.
- * After commit, retries see content_purged true and may finish Authority delete + lease removal.
+ * Atomic CAS: drain pending → purging (irreversible delete fence).
+ * Register reclaim while still pending makes this return "reclaimed".
+ * Once purging, register cannot clear the drain; ACK retries see purging and finish delete.
  */
 export async function beginFreezeDrainPurge(input: {
   session_id: string;
@@ -803,10 +861,10 @@ export async function beginFreezeDrainPurge(input: {
     if (prior.holders.length > 0 || !prior.drain || prior.drain.token !== input.drain_token) {
       return "reclaimed";
     }
-    if (prior.drain.content_purged) return "committed";
+    if (prior.drain.phase === "purging") return "committed";
     const next: FreezeAuthorityLease = {
       ...prior,
-      drain: { ...prior.drain, content_purged: true },
+      drain: { ...prior.drain, phase: "purging" },
     };
     const ok = await casSetExact(fKey, JSON.stringify(priorRaw), next);
     if (ok) return "committed";
@@ -826,10 +884,10 @@ export async function beginSessionDrainPurge(input: {
     if (prior.holders.length > 0 || !prior.drain || prior.drain.token !== input.drain_token) {
       return "reclaimed";
     }
-    if (prior.drain.content_purged) return "committed";
+    if (prior.drain.phase === "purging") return "committed";
     const next: SessionAuthorityLease = {
       ...prior,
-      drain: { ...prior.drain, content_purged: true },
+      drain: { ...prior.drain, phase: "purging" },
     };
     const ok = await casSetExact(sKey, JSON.stringify(priorRaw), next);
     if (ok) return "committed";
@@ -852,7 +910,7 @@ export async function completeFreezeDrain(input: {
       prior.holders.length > 0 ||
       !prior.drain ||
       prior.drain.token !== input.drain_token ||
-      !prior.drain.content_purged
+      prior.drain.phase !== "purging"
     ) {
       return "reclaimed";
     }
@@ -875,7 +933,7 @@ export async function completeSessionDrain(input: {
       prior.holders.length > 0 ||
       !prior.drain ||
       prior.drain.token !== input.drain_token ||
-      !prior.drain.content_purged
+      prior.drain.phase !== "purging"
     ) {
       return "reclaimed";
     }
@@ -970,7 +1028,7 @@ export async function purgeReportPersonalContent(input: {
     shared_session_retained: false,
   };
 
-  // Unit D-R3 — content keys first; then lease release → drain fence → re-check → Authority delete.
+  // Unit D-R4 — content keys first; release → pending drain → CAS purging → Authority delete → complete.
   const content_failed = outcomes.some((o) => o.status === "failed");
   if (freeze_id && !content_failed) {
     const refs = await releaseAuthorityJobRefs({
@@ -1018,39 +1076,55 @@ export async function purgeReportPersonalContent(input: {
             drain_token: refs.freeze_drain_token,
           }))
         ) {
-          // Reclaimed after begin commit — do not delete Authority.
+          // Should be unreachable once purging CAS succeeded (register cannot reclaim).
           authority.shared_freeze_retained = true;
         } else {
-          const { purgeFreezeAuthorityRecord } = await import(
-            "@/lib/poju/decision-authority/server/freeze-authority"
-          );
-          const { purgeProfileAuthorityRecord } = await import(
-            "@/lib/poju/decision-authority/server/profile-authority"
-          );
-          const fz = await purgeFreezeAuthorityRecord(input.session_id, freeze_id);
-          outcomes.push(fz);
-          const pf = await purgeProfileAuthorityRecord(input.session_id, freeze_id);
-          outcomes.push(pf);
-          if (fz.status === "failed" || pf.status === "failed") {
-            authority.freeze_purged = fz.status !== "failed";
-            authority.profile_purged = pf.status !== "failed";
-            authority.shared_freeze_retained = true;
-            // content_purged may already be true; lease remains for ACK retry.
-          } else {
-            const done = await completeFreezeDrain({
+          await __authorityLifecycleHookForTests?.beforeFreezeAuthorityDelete?.({
+            session_id: input.session_id,
+            freeze_id,
+            drain_token: refs.freeze_drain_token,
+          });
+          // Re-confirm after the test hook / any await gap: purging fence still held.
+          if (
+            !(await freezeDrainStillOwned({
               session_id: input.session_id,
               freeze_id,
               drain_token: refs.freeze_drain_token,
-            });
-            authority.freeze_purged = done === "completed";
-            authority.profile_purged = authority.freeze_purged;
-            authority.shared_freeze_retained = done === "reclaimed";
-            if (done === "conflict") {
-              outcomes.push({
-                key: freezeAuthRefKey(input.session_id, freeze_id),
-                status: "failed",
-                error: "freeze drain completion CAS conflict",
+            }))
+          ) {
+            authority.shared_freeze_retained = true;
+          } else {
+            const { purgeFreezeAuthorityRecord } = await import(
+              "@/lib/poju/decision-authority/server/freeze-authority"
+            );
+            const { purgeProfileAuthorityRecord } = await import(
+              "@/lib/poju/decision-authority/server/profile-authority"
+            );
+            const fz = await purgeFreezeAuthorityRecord(input.session_id, freeze_id);
+            outcomes.push(fz);
+            const pf = await purgeProfileAuthorityRecord(input.session_id, freeze_id);
+            outcomes.push(pf);
+            if (fz.status === "failed" || pf.status === "failed") {
+              authority.freeze_purged = fz.status !== "failed";
+              authority.profile_purged = pf.status !== "failed";
+              authority.shared_freeze_retained = true;
+              // phase remains purging; lease stays for ACK retry (partial Freeze/Profile ok).
+            } else {
+              const done = await completeFreezeDrain({
+                session_id: input.session_id,
+                freeze_id,
+                drain_token: refs.freeze_drain_token,
               });
+              authority.freeze_purged = done === "completed";
+              authority.profile_purged = authority.freeze_purged;
+              authority.shared_freeze_retained = done === "reclaimed";
+              if (done === "conflict") {
+                outcomes.push({
+                  key: freezeAuthRefKey(input.session_id, freeze_id),
+                  status: "failed",
+                  error: "freeze drain completion CAS conflict",
+                });
+              }
             }
           }
         }
@@ -1082,27 +1156,40 @@ export async function purgeReportPersonalContent(input: {
         ) {
           authority.shared_session_retained = true;
         } else {
-          const { purgeDcLedgerPersonalContent } = await import(
-            "@/lib/poju/decision-authority/server/ledger-store"
-          );
-          const ledger = await purgeDcLedgerPersonalContent(input.session_id);
-          outcomes.push(...ledger.outcomes);
-          if (!ledger.ok) {
-            authority.ledger_purged = false;
-            authority.shared_session_retained = true;
-          } else {
-            const done = await completeSessionDrain({
+          await __authorityLifecycleHookForTests?.beforeSessionAuthorityDelete?.({
+            session_id: input.session_id,
+            drain_token: refs.session_drain_token,
+          });
+          if (
+            !(await sessionDrainStillOwned({
               session_id: input.session_id,
               drain_token: refs.session_drain_token,
-            });
-            authority.ledger_purged = done === "completed";
-            authority.shared_session_retained = done === "reclaimed";
-            if (done === "conflict") {
-              outcomes.push({
-                key: sessionJobRefKey(input.session_id),
-                status: "failed",
-                error: "session drain completion CAS conflict",
+            }))
+          ) {
+            authority.shared_session_retained = true;
+          } else {
+            const { purgeDcLedgerPersonalContent } = await import(
+              "@/lib/poju/decision-authority/server/ledger-store"
+            );
+            const ledger = await purgeDcLedgerPersonalContent(input.session_id);
+            outcomes.push(...ledger.outcomes);
+            if (!ledger.ok) {
+              authority.ledger_purged = false;
+              authority.shared_session_retained = true;
+            } else {
+              const done = await completeSessionDrain({
+                session_id: input.session_id,
+                drain_token: refs.session_drain_token,
               });
+              authority.ledger_purged = done === "completed";
+              authority.shared_session_retained = done === "reclaimed";
+              if (done === "conflict") {
+                outcomes.push({
+                  key: sessionJobRefKey(input.session_id),
+                  status: "failed",
+                  error: "session drain completion CAS conflict",
+                });
+              }
             }
           }
         }
