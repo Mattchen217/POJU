@@ -41,6 +41,14 @@ export type AuthorityPurgeProgress = {
   session: AuthorityLifecycleStage;
 };
 
+/** D-R6 — Freeze holder written but Session register / rollback not confirmed. */
+export type AuthorityRegisterPartial = {
+  job_id: string;
+  freeze_id: string;
+  at: string;
+  reason: string;
+};
+
 export type ReportLifecycleRecord = {
   v: 1;
   job_id: string;
@@ -57,6 +65,8 @@ export type ReportLifecycleRecord = {
   freeze_id?: string | null;
   /** D-R5 durable Freeze/Session purge stages for independent ACK resume. */
   authority_purge?: AuthorityPurgeProgress | null;
+  /** D-R6 durable half-register marker when Freeze rollback is unconfirmed. */
+  authority_register_partial?: AuthorityRegisterPartial | null;
 };
 
 export type PurgeKeyOutcome = {
@@ -174,24 +184,171 @@ function normalizeAuthorityPurgeProgress(raw: unknown): AuthorityPurgeProgress {
   return { freeze, session };
 }
 
-/** Persist Freeze/Session purge stages without clobbering unrelated lifecycle fields. */
+function authorityStageRank(stage: AuthorityLifecycleStage): number {
+  switch (stage) {
+    case "none":
+      return 0;
+    case "registered":
+      return 1;
+    case "released":
+      return 2;
+    case "purged":
+      return 3;
+    default:
+      return 0;
+  }
+}
+
+/** Stages only advance; concurrent patches must not regress the other axis. */
+function advanceAuthorityStage(
+  current: AuthorityLifecycleStage,
+  proposed: AuthorityLifecycleStage,
+): AuthorityLifecycleStage {
+  return authorityStageRank(proposed) >= authorityStageRank(current) ? proposed : current;
+}
+
+/**
+ * Unit D-R6 — atomic CAS patch of authority_purge with readback confirmation.
+ * Missing / corrupt lifecycle → fail closed (never pretend the stage was persisted).
+ */
 export async function patchLifecycleAuthorityPurge(
   job_id: string,
   patch: Partial<AuthorityPurgeProgress>,
 ): Promise<AuthorityPurgeProgress> {
-  const cur = await loadReportLifecycle(job_id);
-  const prev = normalizeAuthorityPurgeProgress(cur?.authority_purge);
-  const next: AuthorityPurgeProgress = {
-    freeze: patch.freeze ?? prev.freeze,
-    session: patch.session ?? prev.session,
-  };
-  if (!cur) return next;
-  await durableKv().set(
-    reportLifecycleKey(job_id),
-    { ...cur, authority_purge: next },
-    { ex: REPORT_JOB_ABSOLUTE_TTL_SECONDS },
+  const key = reportLifecycleKey(job_id);
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const curRaw = await durableKv().get<unknown>(key);
+    if (curRaw == null) {
+      throw new ReportLifecycleError(
+        "LIFECYCLE_MISSING",
+        `authority_purge patch refused: lifecycle record missing for ${job_id}`,
+      );
+    }
+    if (!curRaw || typeof curRaw !== "object") {
+      throw new ReportLifecycleError(
+        "LIFECYCLE_CORRUPT",
+        `authority_purge patch refused: lifecycle record corrupt for ${job_id}`,
+      );
+    }
+    const cur = curRaw as ReportLifecycleRecord;
+    if (cur.v !== 1 || cur.job_id !== job_id) {
+      throw new ReportLifecycleError(
+        "LIFECYCLE_CORRUPT",
+        `authority_purge patch refused: lifecycle identity mismatch for ${job_id}`,
+      );
+    }
+    const prev = normalizeAuthorityPurgeProgress(cur.authority_purge);
+    const next: AuthorityPurgeProgress = {
+      freeze:
+        patch.freeze !== undefined ? advanceAuthorityStage(prev.freeze, patch.freeze) : prev.freeze,
+      session:
+        patch.session !== undefined
+          ? advanceAuthorityStage(prev.session, patch.session)
+          : prev.session,
+    };
+    if (next.freeze === prev.freeze && next.session === prev.session) {
+      // Idempotent: confirm durable state already satisfies the requested advances.
+      if (
+        (patch.freeze !== undefined &&
+          authorityStageRank(prev.freeze) < authorityStageRank(patch.freeze)) ||
+        (patch.session !== undefined &&
+          authorityStageRank(prev.session) < authorityStageRank(patch.session))
+      ) {
+        throw new ReportLifecycleError(
+          "LIFECYCLE_PURGE_STAGE_UNCONFIRMED",
+          `authority_purge could not advance for ${job_id}`,
+        );
+      }
+      return prev;
+    }
+    const written: ReportLifecycleRecord = { ...cur, authority_purge: next };
+    const ok = await casSetExact(key, JSON.stringify(curRaw), written);
+    if (!ok) continue;
+
+    const back = await loadReportLifecycle(job_id);
+    if (!back) {
+      throw new ReportLifecycleError(
+        "LIFECYCLE_PURGE_STAGE_UNCONFIRMED",
+        `authority_purge write not readable for ${job_id}`,
+      );
+    }
+    const confirmed = normalizeAuthorityPurgeProgress(back.authority_purge);
+    if (
+      (patch.freeze !== undefined &&
+        authorityStageRank(confirmed.freeze) < authorityStageRank(patch.freeze)) ||
+      (patch.session !== undefined &&
+        authorityStageRank(confirmed.session) < authorityStageRank(patch.session))
+    ) {
+      throw new ReportLifecycleError(
+        "LIFECYCLE_PURGE_STAGE_UNCONFIRMED",
+        `authority_purge readback did not confirm patch for ${job_id}`,
+      );
+    }
+    return confirmed;
+  }
+  throw new ReportLifecycleError(
+    "LIFECYCLE_PURGE_STAGE_CONFLICT",
+    `authority_purge CAS exhausted for ${job_id}`,
   );
-  return next;
+}
+
+async function markAuthorityRegisterPartial(input: {
+  job_id: string;
+  freeze_id: string;
+  reason: string;
+}): Promise<void> {
+  const key = reportLifecycleKey(input.job_id);
+  const at = new Date().toISOString();
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const curRaw = await durableKv().get<unknown>(key);
+    if (curRaw == null || typeof curRaw !== "object") {
+      throw new AuthorityRefError(
+        "AUTH_REF_ROLLBACK_UNMARKED",
+        `cannot persist register-partial marker; lifecycle missing for ${input.job_id}`,
+      );
+    }
+    const cur = curRaw as ReportLifecycleRecord;
+    if (cur.v !== 1 || cur.job_id !== input.job_id) {
+      throw new AuthorityRefError(
+        "AUTH_REF_ROLLBACK_UNMARKED",
+        `cannot persist register-partial marker; lifecycle corrupt for ${input.job_id}`,
+      );
+    }
+    const partial: AuthorityRegisterPartial = {
+      job_id: input.job_id,
+      freeze_id: input.freeze_id,
+      at,
+      reason: input.reason,
+    };
+    const written: ReportLifecycleRecord = { ...cur, authority_register_partial: partial };
+    const ok = await casSetExact(key, JSON.stringify(curRaw), written);
+    if (!ok) continue;
+    const back = await loadReportLifecycle(input.job_id);
+    if (
+      back?.authority_register_partial?.job_id === input.job_id &&
+      back.authority_register_partial.freeze_id === input.freeze_id
+    ) {
+      return;
+    }
+  }
+  throw new AuthorityRefError(
+    "AUTH_REF_ROLLBACK_UNMARKED",
+    `register-partial marker CAS exhausted for ${input.job_id}`,
+  );
+}
+
+async function clearAuthorityRegisterPartial(job_id: string): Promise<void> {
+  const key = reportLifecycleKey(job_id);
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const curRaw = await durableKv().get<unknown>(key);
+    if (curRaw == null) return;
+    if (typeof curRaw !== "object") return;
+    const cur = curRaw as ReportLifecycleRecord;
+    if (!cur.authority_register_partial) return;
+    const written: ReportLifecycleRecord = { ...cur, authority_register_partial: null };
+    const ok = await casSetExact(key, JSON.stringify(curRaw), written);
+    if (ok) return;
+  }
 }
 
 export class ReportLifecycleError extends Error {
@@ -548,34 +705,60 @@ async function casDeleteExact(key: string, expectedJson: string): Promise<boolea
   );
 }
 
+export type FreezeRegisterRollbackResult =
+  | { ok: true; outcome: "restored" | "removed" | "already_clean" }
+  | {
+      ok: false;
+      code:
+        | "AUTH_REF_ROLLBACK_CONFLICT"
+        | "AUTH_REF_ROLLBACK_CORRUPT"
+        | "AUTH_REF_ROLLBACK_MISSING";
+      error: string;
+    };
+
 /**
- * Roll back a Freeze lease write after Session register fails (D-R5 integrity).
- * Restores the pre-register snapshot when CAS matches the written value; otherwise
- * removes this job_id from holders (and restores a pending drain if holders empty).
+ * Roll back a Freeze lease write after Session register fails (D-R5/R6 integrity).
+ * Always returns an explicit result — never silent success on conflict/corrupt.
  */
-async function rollbackFreezeRegister(input: {
+export async function rollbackFreezeRegister(input: {
   job_id: string;
   session_id: string;
   freeze_id: string;
   written: FreezeAuthorityLease;
   priorRaw: unknown;
   prior: FreezeAuthorityLease | null;
-}): Promise<void> {
+}): Promise<FreezeRegisterRollbackResult> {
   const fKey = freezeAuthRefKey(input.session_id, input.freeze_id);
   for (let attempt = 0; attempt < 16; attempt += 1) {
     const curRaw = await durableKv().get<unknown>(fKey);
     const cur = normalizeFreezeLease(curRaw, input.session_id, input.freeze_id);
-    if (cur === null || cur === "corrupt") return;
-    if (!cur.holders.includes(input.job_id)) return;
+    if (cur === "corrupt") {
+      return {
+        ok: false,
+        code: "AUTH_REF_ROLLBACK_CORRUPT",
+        error: `freeze lease corrupt during rollback at ${fKey}`,
+      };
+    }
+    if (cur === null) {
+      // Lease absent: cannot prove our write was rolled back vs lost — fail closed.
+      return {
+        ok: false,
+        code: "AUTH_REF_ROLLBACK_MISSING",
+        error: `freeze lease missing during rollback at ${fKey}; refuse to treat as clean`,
+      };
+    }
+    if (!cur.holders.includes(input.job_id)) {
+      return { ok: true, outcome: "already_clean" };
+    }
 
     // Prefer exact restore of pre-register snapshot when we still own the written shape.
     if (JSON.stringify(curRaw) === JSON.stringify(input.written)) {
       if (input.prior == null) {
         const ok = await casDeleteExact(fKey, JSON.stringify(curRaw));
-        if (ok) return;
+        if (ok) return { ok: true, outcome: "restored" };
       } else {
         const ok = await casSetExact(fKey, JSON.stringify(curRaw), input.prior);
-        if (ok) return;
+        if (ok) return { ok: true, outcome: "restored" };
       }
       continue;
     }
@@ -586,7 +769,6 @@ async function rollbackFreezeRegister(input: {
       if (input.prior?.drain?.phase === "pending") {
         drain = input.prior.drain;
       } else if (cur.drain?.phase === "purging") {
-        // Never clear an in-flight purging drain owned by another job.
         drain = cur.drain;
       } else {
         drain = {
@@ -605,8 +787,13 @@ async function rollbackFreezeRegister(input: {
       drain,
     };
     const ok = await casSetExact(fKey, JSON.stringify(curRaw), next);
-    if (ok) return;
+    if (ok) return { ok: true, outcome: "removed" };
   }
+  return {
+    ok: false,
+    code: "AUTH_REF_ROLLBACK_CONFLICT",
+    error: `freeze register rollback CAS exhausted at ${fKey}`,
+  };
 }
 
 /**
@@ -623,6 +810,43 @@ export async function registerAuthorityJobRefs(input: {
   session_id: string;
   freeze_id: string;
 }): Promise<void> {
+  // D-R6: if a prior half-register was durably marked, attempt cleanup before proceeding.
+  const life = await loadReportLifecycle(input.job_id);
+  const partial = life?.authority_register_partial;
+  if (
+    partial &&
+    partial.job_id === input.job_id &&
+    partial.freeze_id === input.freeze_id
+  ) {
+    const fKeyPartial = freezeAuthRefKey(input.session_id, input.freeze_id);
+    const raw = await durableKv().get<unknown>(fKeyPartial);
+    const lease = normalizeFreezeLease(raw, input.session_id, input.freeze_id);
+    if (lease === "corrupt") {
+      throw new AuthorityRefError(
+        "AUTH_REF_ROLLBACK_CORRUPT",
+        `prior register-partial recovery refused: corrupt freeze lease at ${fKeyPartial}`,
+      );
+    }
+    if (lease && lease.holders.includes(input.job_id)) {
+      const rb = await rollbackFreezeRegister({
+        job_id: input.job_id,
+        session_id: input.session_id,
+        freeze_id: input.freeze_id,
+        written: lease,
+        priorRaw: raw,
+        prior: null,
+      });
+      if (!rb.ok) {
+        throw new AuthorityRefError(
+          rb.code,
+          `prior register-partial recovery failed: ${rb.error}`,
+        );
+      }
+    }
+    // Lease absent or holder already gone → clear durable marker and continue.
+    await clearAuthorityRegisterPartial(input.job_id);
+  }
+
   const store = durableKv() as unknown as AuthRefCasStore;
   const fKey = freezeAuthRefKey(input.session_id, input.freeze_id);
 
@@ -717,7 +941,7 @@ export async function registerAuthorityJobRefs(input: {
     }
   } catch (e) {
     if (freezeMutated && freezeWritten) {
-      await rollbackFreezeRegister({
+      const rb = await rollbackFreezeRegister({
         job_id: input.job_id,
         session_id: input.session_id,
         freeze_id: input.freeze_id,
@@ -725,6 +949,26 @@ export async function registerAuthorityJobRefs(input: {
         priorRaw: freezePriorRaw,
         prior: freezePrior,
       });
+      if (rb.ok) {
+        throw e;
+      }
+      try {
+        await markAuthorityRegisterPartial({
+          job_id: input.job_id,
+          freeze_id: input.freeze_id,
+          reason: `${rb.code}: ${rb.error}`,
+        });
+      } catch (markErr) {
+        const markDetail = markErr instanceof Error ? markErr.message : String(markErr);
+        throw new AuthorityRefError(
+          "AUTH_REF_ROLLBACK_UNMARKED",
+          `session register failed; freeze rollback unconfirmed (${rb.code}); partial marker failed: ${markDetail}; cause: ${e instanceof Error ? e.message : String(e)}`,
+        );
+      }
+      throw new AuthorityRefError(
+        rb.code,
+        `session register failed and freeze rollback unconfirmed (${rb.error}); partial marker persisted; cause: ${e instanceof Error ? e.message : String(e)}`,
+      );
     }
     throw e;
   }
@@ -1258,27 +1502,39 @@ export async function purgeReportPersonalContent(input: {
       authority.shared_session_retained = true;
     } else {
       authority.freeze_released = true;
+      let stagesWritable = true;
       if (!refs.freeze_already_purged || !refs.session_already_purged) {
-        authorityPurge = await patchLifecycleAuthorityPurge(input.job_id, {
-          freeze: refs.freeze_already_purged ? "purged" : "released",
-          session: refs.session_already_purged ? "purged" : "released",
-        });
+        try {
+          authorityPurge = await patchLifecycleAuthorityPurge(input.job_id, {
+            freeze: refs.freeze_already_purged ? "purged" : "released",
+            session: refs.session_already_purged ? "purged" : "released",
+          });
+        } catch (e) {
+          stagesWritable = false;
+          outcomes.push({
+            key: reportLifecycleKey(input.job_id),
+            status: "failed",
+            error: e instanceof Error ? e.message : String(e),
+          });
+          authority.shared_freeze_retained = true;
+          authority.shared_session_retained = true;
+        }
       }
-      if (refs.freeze_already_purged) {
+      if (stagesWritable && refs.freeze_already_purged) {
         authority.shared_freeze_retained = false;
         authority.freeze_purged = true;
         authority.profile_purged = true;
-      } else {
+      } else if (stagesWritable) {
         authority.shared_freeze_retained = refs.freeze_remaining > 0 || !refs.freeze_drain_token;
       }
-      if (refs.session_already_purged) {
+      if (stagesWritable && refs.session_already_purged) {
         authority.shared_session_retained = false;
         authority.ledger_purged = true;
-      } else {
+      } else if (stagesWritable) {
         authority.shared_session_retained = refs.session_remaining > 0 || !refs.session_drain_token;
       }
 
-      if (refs.freeze_drain_token && !refs.freeze_already_purged) {
+      if (stagesWritable && refs.freeze_drain_token && !refs.freeze_already_purged) {
         await __authorityLifecycleHookForTests?.afterFreezeDrainClaimed?.({
           session_id: input.session_id,
           freeze_id,
@@ -1337,30 +1593,44 @@ export async function purgeReportPersonalContent(input: {
               authority.shared_freeze_retained = true;
             } else {
               // Persist Freeze purged BEFORE deleting the lease so ACK retry can resume Session alone.
-              authorityPurge = await patchLifecycleAuthorityPurge(input.job_id, { freeze: "purged" });
-              const done = await completeFreezeDrain({
-                session_id: input.session_id,
-                freeze_id,
-                drain_token: refs.freeze_drain_token,
-              });
-              authority.freeze_purged = done === "completed" || done === "reclaimed";
-              authority.profile_purged = authority.freeze_purged;
-              authority.shared_freeze_retained = false;
-              if (done === "conflict") {
-                authority.freeze_purged = true; // content gone; stage already purged
-                authority.profile_purged = true;
+              let freezeStagePersisted = false;
+              try {
+                authorityPurge = await patchLifecycleAuthorityPurge(input.job_id, { freeze: "purged" });
+                freezeStagePersisted = authorityPurge.freeze === "purged";
+              } catch (e) {
+                authority.shared_freeze_retained = true;
                 outcomes.push({
-                  key: freezeAuthRefKey(input.session_id, freeze_id),
+                  key: reportLifecycleKey(input.job_id),
                   status: "failed",
-                  error: "freeze drain completion CAS conflict",
+                  error: e instanceof Error ? e.message : String(e),
                 });
+                // Fail closed: do NOT completeFreezeDrain without durable purged stage.
+              }
+              if (freezeStagePersisted) {
+                const done = await completeFreezeDrain({
+                  session_id: input.session_id,
+                  freeze_id,
+                  drain_token: refs.freeze_drain_token,
+                });
+                authority.freeze_purged = done === "completed" || done === "reclaimed";
+                authority.profile_purged = authority.freeze_purged;
+                authority.shared_freeze_retained = false;
+                if (done === "conflict") {
+                  authority.freeze_purged = true; // content gone; stage already purged
+                  authority.profile_purged = true;
+                  outcomes.push({
+                    key: freezeAuthRefKey(input.session_id, freeze_id),
+                    status: "failed",
+                    error: "freeze drain completion CAS conflict",
+                  });
+                }
               }
             }
           }
         }
       }
 
-      if (refs.session_drain_token && !refs.session_already_purged) {
+      if (stagesWritable && refs.session_drain_token && !refs.session_already_purged) {
         await __authorityLifecycleHookForTests?.afterSessionDrainClaimed?.({
           session_id: input.session_id,
           drain_token: refs.session_drain_token,
@@ -1407,25 +1677,46 @@ export async function purgeReportPersonalContent(input: {
               authority.ledger_purged = false;
               authority.shared_session_retained = true;
               // Keep session stage at released so retry resumes; Freeze may already be purged.
-              authorityPurge = await patchLifecycleAuthorityPurge(input.job_id, {
-                freeze: authorityPurge.freeze === "purged" ? "purged" : authorityPurge.freeze,
-                session: "released",
-              });
-            } else {
-              authorityPurge = await patchLifecycleAuthorityPurge(input.job_id, { session: "purged" });
-              const done = await completeSessionDrain({
-                session_id: input.session_id,
-                drain_token: refs.session_drain_token,
-              });
-              authority.ledger_purged = done === "completed" || done === "reclaimed";
-              authority.shared_session_retained = false;
-              if (done === "conflict") {
-                authority.ledger_purged = true;
-                outcomes.push({
-                  key: sessionJobRefKey(input.session_id),
-                  status: "failed",
-                  error: "session drain completion CAS conflict",
+              try {
+                authorityPurge = await patchLifecycleAuthorityPurge(input.job_id, {
+                  freeze: authorityPurge.freeze === "purged" ? "purged" : authorityPurge.freeze,
+                  session: "released",
                 });
+              } catch (e) {
+                outcomes.push({
+                  key: reportLifecycleKey(input.job_id),
+                  status: "failed",
+                  error: e instanceof Error ? e.message : String(e),
+                });
+              }
+            } else {
+              let sessionStageOk = false;
+              try {
+                authorityPurge = await patchLifecycleAuthorityPurge(input.job_id, { session: "purged" });
+                sessionStageOk = authorityPurge.session === "purged";
+              } catch (e) {
+                outcomes.push({
+                  key: reportLifecycleKey(input.job_id),
+                  status: "failed",
+                  error: e instanceof Error ? e.message : String(e),
+                });
+                authority.shared_session_retained = true;
+              }
+              if (sessionStageOk) {
+                const done = await completeSessionDrain({
+                  session_id: input.session_id,
+                  drain_token: refs.session_drain_token,
+                });
+                authority.ledger_purged = done === "completed" || done === "reclaimed";
+                authority.shared_session_retained = false;
+                if (done === "conflict") {
+                  authority.ledger_purged = true;
+                  outcomes.push({
+                    key: sessionJobRefKey(input.session_id),
+                    status: "failed",
+                    error: "session drain completion CAS conflict",
+                  });
+                }
               }
             }
           }
