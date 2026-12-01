@@ -63,6 +63,38 @@ function sameAuthorityRegisterPartial(
   );
 }
 
+/**
+ * D-R9 — parse durable register-partial marker. Missing fields / missing token → corrupt.
+ * Callers must fail closed; never treat a present-but-invalid marker as absent.
+ */
+export function parseAuthorityRegisterPartial(
+  raw: unknown,
+): AuthorityRegisterPartial | "corrupt" | null {
+  if (raw == null) return null;
+  if (!raw || typeof raw !== "object") return "corrupt";
+  const o = raw as Record<string, unknown>;
+  if (
+    typeof o.job_id !== "string" ||
+    !o.job_id.trim() ||
+    typeof o.freeze_id !== "string" ||
+    !o.freeze_id.trim() ||
+    typeof o.at !== "string" ||
+    !o.at.trim() ||
+    typeof o.reason !== "string" ||
+    typeof o.token !== "string" ||
+    !o.token.trim()
+  ) {
+    return "corrupt";
+  }
+  return {
+    job_id: o.job_id,
+    freeze_id: o.freeze_id,
+    at: o.at,
+    reason: o.reason,
+    token: o.token,
+  };
+}
+
 export type ReportLifecycleRecord = {
   v: 1;
   job_id: string;
@@ -952,14 +984,22 @@ export async function registerAuthorityJobRefs(input: {
   session_id: string;
   freeze_id: string;
 }): Promise<void> {
-  // D-R6/R7: if a prior half-register was durably marked, remove only this job then clear marker.
+  // D-R6–R9: any durable register-partial must be validated before new register proceeds.
   const life = await loadReportLifecycle(input.job_id);
-  const partial = life?.authority_register_partial;
-  if (
-    partial &&
-    partial.job_id === input.job_id &&
-    partial.freeze_id === input.freeze_id
-  ) {
+  if (life && "authority_register_partial" in life && life.authority_register_partial != null) {
+    const partial = parseAuthorityRegisterPartial(life.authority_register_partial);
+    if (partial === "corrupt") {
+      throw new AuthorityRefError(
+        "AUTH_REF_PARTIAL_MARKER_CORRUPT",
+        `register refused: authority_register_partial is corrupt for ${input.job_id}`,
+      );
+    }
+    if (partial.job_id !== input.job_id || partial.freeze_id !== input.freeze_id) {
+      throw new AuthorityRefError(
+        "AUTH_REF_PARTIAL_MARKER_MISMATCH",
+        `register refused: outstanding partial marker job=${partial.job_id} freeze=${partial.freeze_id} does not match request job=${input.job_id} freeze=${input.freeze_id}`,
+      );
+    }
     const fKeyPartial = freezeAuthRefKey(input.session_id, input.freeze_id);
     const raw = await durableKv().get<unknown>(fKeyPartial);
     const lease = normalizeFreezeLease(raw, input.session_id, input.freeze_id);
