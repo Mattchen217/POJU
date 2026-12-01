@@ -94,7 +94,9 @@ async function main() {
     async () => {
       const session_id = "sess_d_r4_crit";
       const freeze_id = "fz_d_r4_crit";
-      await registerAuthorityJobRefs({ job_id: "job_a", session_id, freeze_id });
+      const job_a = "job_d_r4_crit_a";
+      const job_b = "job_d_r4_crit_b";
+      await registerAuthorityJobRefs({ job_id: job_a, session_id, freeze_id });
       await durableKv().set(
         freezeAuthorityKey(session_id, freeze_id),
         { freeze_id, secret: "MUST_NOT_DIE_UNDER_B" },
@@ -105,7 +107,7 @@ async function main() {
         { freeze_id, secret: "PF" },
         { ex: 3600 },
       );
-      await ensureReportLifecycleStarted({ job_id: "job_a", session_id });
+      await ensureReportLifecycleStarted({ job_id: job_a, session_id });
 
       let bRegisterError: unknown = null;
       let bBecameHolderDuringPurging = false;
@@ -113,11 +115,11 @@ async function main() {
         beforeFreezeAuthorityDelete: async () => {
           // Deterministic interleave in the D-R3 gap: after stillOwned, before Authority delete.
           try {
-            await registerAuthorityJobRefs({ job_id: "job_b", session_id, freeze_id });
+            await registerAuthorityJobRefs({ job_id: job_b, session_id, freeze_id });
             const lease = await durableKv().get<{ holders?: string[]; drain?: { phase?: string } }>(
               freezeAuthorityLeaseKey(session_id, freeze_id),
             );
-            if (lease?.holders?.includes("job_b") && lease.drain == null) {
+            if (lease?.holders?.includes(job_b) && lease.drain == null) {
               bBecameHolderDuringPurging = true;
             }
           } catch (e) {
@@ -128,7 +130,7 @@ async function main() {
 
       try {
         const purged = await purgeReportPersonalContent({
-          job_id: "job_a",
+          job_id: job_a,
           session_id,
           freeze_id,
           reason: "ack",
@@ -146,11 +148,11 @@ async function main() {
       }
 
       // After drain completes, B can register a fresh lease (re-establish path).
-      await registerAuthorityJobRefs({ job_id: "job_b", session_id, freeze_id });
+      await registerAuthorityJobRefs({ job_id: job_b, session_id, freeze_id });
       const lease = await durableKv().get<{ holders?: string[]; drain?: unknown }>(
         freezeAuthorityLeaseKey(session_id, freeze_id),
       );
-      assert.deepEqual(lease?.holders, ["job_b"]);
+      assert.deepEqual(lease?.holders, [job_b]);
       assert.equal(lease?.drain, null);
     },
   );
@@ -160,19 +162,20 @@ async function main() {
     async () => {
       const session_id = "sess_d_r4_ledger";
       const freeze_id = "fz_d_r4_ledger";
-      await registerAuthorityJobRefs({ job_id: "job_a", session_id, freeze_id });
+      const job_id = "job_d_r4_ledger_a";
+      await registerAuthorityJobRefs({ job_id, session_id, freeze_id });
       const ledgerHead = dcLedgerHeadKey(session_id);
       await durableKv().set(ledgerHead, { commit_version: 1 }, { ex: 3600 });
       await durableKv().set(freezeAuthorityKey(session_id, freeze_id), { x: 1 }, { ex: 3600 });
       await durableKv().set(profileAuthorityKey(session_id, freeze_id), { x: 1 }, { ex: 3600 });
-      await ensureReportLifecycleStarted({ job_id: "job_a", session_id });
+      await ensureReportLifecycleStarted({ job_id, session_id });
 
       let sessionRegisterCode: string | null = null;
       __setAuthorityLifecycleHookForTests({
         beforeSessionAuthorityDelete: async () => {
           // Different freeze so Freeze register can succeed; Session lease is shared and purging.
           try {
-            await registerAuthorityJobRefs({ job_id: "job_b", session_id, freeze_id: "fz_other" });
+            await registerAuthorityJobRefs({ job_id: "job_d_r4_ledger_b", session_id, freeze_id: "fz_other" });
           } catch (e) {
             if (e instanceof AuthorityRefError) sessionRegisterCode = e.code;
           }
@@ -181,7 +184,7 @@ async function main() {
 
       try {
         const purged = await purgeReportPersonalContent({
-          job_id: "job_a",
+          job_id,
           session_id,
           freeze_id,
           reason: "ack",
@@ -286,16 +289,18 @@ async function main() {
       try {
         const session_id = "sess_d_r4_lua";
         const freeze_id = "fz_d_r4_lua";
-        await registerAuthorityJobRefs({ job_id: "job_a", session_id, freeze_id });
+        const job_a = "job_d_r4_lua_a";
+        const job_b = "job_d_r4_lua_b";
+        await registerAuthorityJobRefs({ job_id: job_a, session_id, freeze_id });
         await durableKv().set(freezeAuthorityKey(session_id, freeze_id), { x: 1 }, { ex: 60 });
         await durableKv().set(profileAuthorityKey(session_id, freeze_id), { x: 1 }, { ex: 60 });
-        await ensureReportLifecycleStarted({ job_id: "job_a", session_id });
+        await ensureReportLifecycleStarted({ job_id: job_a, session_id });
 
         let code: string | null = null;
         __setAuthorityLifecycleHookForTests({
           beforeFreezeAuthorityDelete: async () => {
             try {
-              await registerAuthorityJobRefs({ job_id: "job_b", session_id, freeze_id });
+              await registerAuthorityJobRefs({ job_id: job_b, session_id, freeze_id });
             } catch (e) {
               if (e instanceof AuthorityRefError) code = e.code;
             }
@@ -303,7 +308,7 @@ async function main() {
         });
         try {
           const purged = await purgeReportPersonalContent({
-            job_id: "job_a",
+            job_id: job_a,
             session_id,
             freeze_id,
             reason: "ack",
