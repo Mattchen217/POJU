@@ -41,13 +41,27 @@ export type AuthorityPurgeProgress = {
   session: AuthorityLifecycleStage;
 };
 
-/** D-R6 — Freeze holder written but Session register / rollback not confirmed. */
+/** D-R6/R8 — Freeze holder written but Session register / rollback not confirmed. */
 export type AuthorityRegisterPartial = {
   job_id: string;
   freeze_id: string;
   at: string;
   reason: string;
+  /** D-R8 — unique identity so clear cannot wipe a superseding concurrent marker. */
+  token: string;
 };
+
+function sameAuthorityRegisterPartial(
+  a: AuthorityRegisterPartial,
+  b: AuthorityRegisterPartial,
+): boolean {
+  return (
+    a.job_id === b.job_id &&
+    a.freeze_id === b.freeze_id &&
+    a.at === b.at &&
+    a.token === b.token
+  );
+}
 
 export type ReportLifecycleRecord = {
   v: 1;
@@ -296,9 +310,17 @@ async function markAuthorityRegisterPartial(input: {
   job_id: string;
   freeze_id: string;
   reason: string;
-}): Promise<void> {
+}): Promise<AuthorityRegisterPartial> {
   const key = reportLifecycleKey(input.job_id);
   const at = new Date().toISOString();
+  const token = randomBytes(16).toString("hex");
+  const partial: AuthorityRegisterPartial = {
+    job_id: input.job_id,
+    freeze_id: input.freeze_id,
+    at,
+    reason: input.reason,
+    token,
+  };
   for (let attempt = 0; attempt < 12; attempt += 1) {
     const curRaw = await durableKv().get<unknown>(key);
     if (curRaw == null || typeof curRaw !== "object") {
@@ -314,21 +336,15 @@ async function markAuthorityRegisterPartial(input: {
         `cannot persist register-partial marker; lifecycle corrupt for ${input.job_id}`,
       );
     }
-    const partial: AuthorityRegisterPartial = {
-      job_id: input.job_id,
-      freeze_id: input.freeze_id,
-      at,
-      reason: input.reason,
-    };
     const written: ReportLifecycleRecord = { ...cur, authority_register_partial: partial };
     const ok = await casSetExact(key, JSON.stringify(curRaw), written);
     if (!ok) continue;
     const back = await loadReportLifecycle(input.job_id);
     if (
-      back?.authority_register_partial?.job_id === input.job_id &&
-      back.authority_register_partial.freeze_id === input.freeze_id
+      back?.authority_register_partial &&
+      sameAuthorityRegisterPartial(back.authority_register_partial, partial)
     ) {
-      return;
+      return partial;
     }
   }
   throw new AuthorityRefError(
@@ -338,10 +354,13 @@ async function markAuthorityRegisterPartial(input: {
 }
 
 /**
- * Unit D-R7 — CAS-clear register-partial marker with readback confirmation.
- * Missing/corrupt lifecycle or CAS exhaustion → fail closed (do not continue register).
+ * Unit D-R7/R8 — CAS-clear a specific register-partial marker with identity binding.
+ * Never clears a superseding concurrent marker. Missing/corrupt/superseded → fail closed.
  */
-export async function clearAuthorityRegisterPartial(job_id: string): Promise<void> {
+export async function clearAuthorityRegisterPartial(
+  job_id: string,
+  expected: AuthorityRegisterPartial,
+): Promise<void> {
   const key = reportLifecycleKey(job_id);
   for (let attempt = 0; attempt < 12; attempt += 1) {
     const curRaw = await durableKv().get<unknown>(key);
@@ -364,7 +383,17 @@ export async function clearAuthorityRegisterPartial(job_id: string): Promise<voi
         `cannot clear register-partial; lifecycle identity mismatch for ${job_id}`,
       );
     }
-    if (!cur.authority_register_partial) return;
+    const marker = cur.authority_register_partial;
+    if (!marker) {
+      // Expected marker already gone — treated as cleared by a legitimate recovery.
+      return;
+    }
+    if (!sameAuthorityRegisterPartial(marker, expected)) {
+      throw new AuthorityRefError(
+        "AUTH_REF_PARTIAL_CLEAR_SUPERSEDED",
+        `register-partial clear refused: marker superseded for ${job_id} (expected token ${expected.token})`,
+      );
+    }
     const written: ReportLifecycleRecord = { ...cur, authority_register_partial: null };
     const ok = await casSetExact(key, JSON.stringify(curRaw), written);
     if (!ok) continue;
@@ -376,6 +405,14 @@ export async function clearAuthorityRegisterPartial(job_id: string): Promise<voi
       );
     }
     if (back.authority_register_partial == null) return;
+    if (!sameAuthorityRegisterPartial(back.authority_register_partial, expected)) {
+      // A newer marker appeared after our clear attempt — do not wipe it; fail closed.
+      throw new AuthorityRefError(
+        "AUTH_REF_PARTIAL_CLEAR_SUPERSEDED",
+        `register-partial clear refused after readback: newer marker present for ${job_id}`,
+      );
+    }
+    // Same expected marker still present (lost race) — retry.
   }
   throw new AuthorityRefError(
     "AUTH_REF_PARTIAL_CLEAR_CONFLICT",
@@ -943,8 +980,8 @@ export async function registerAuthorityJobRefs(input: {
         `prior register-partial recovery failed: ${rb.error}`,
       );
     }
-    // Marker clear is mandatory and confirmed — failure stops register (D-R7).
-    await clearAuthorityRegisterPartial(input.job_id);
+    // Marker clear is identity-bound — never wipe a concurrent superseding marker (D-R8).
+    await clearAuthorityRegisterPartial(input.job_id, partial);
   }
 
   const store = durableKv() as unknown as AuthRefCasStore;

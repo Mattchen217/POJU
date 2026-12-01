@@ -61,16 +61,18 @@ async function main() {
       const lifeKey = reportLifecycleKey(job_b);
       const life = await loadReportLifecycle(job_b);
       assert.ok(life);
+      const markerA = {
+        job_id: job_b,
+        freeze_id,
+        at: new Date().toISOString(),
+        reason: "test-half-register",
+        token: "token-a-d-r7",
+      };
       await durableKv().set(
         lifeKey,
         {
           ...life!,
-          authority_register_partial: {
-            job_id: job_b,
-            freeze_id,
-            at: new Date().toISOString(),
-            reason: "test-half-register",
-          },
+          authority_register_partial: markerA,
         },
         { ex: 3600 },
       );
@@ -87,7 +89,7 @@ async function main() {
       assert.deepEqual(afterRecover!.holders, [job_a]);
       assert.equal(afterRecover!.drain, null);
 
-      await clearAuthorityRegisterPartial(job_b);
+      await clearAuthorityRegisterPartial(job_b, markerA);
       assert.equal((await loadReportLifecycle(job_b))?.authority_register_partial ?? null, null);
 
       // Re-plant half-register marker + holder, then exercise full registerAuthorityJobRefs path.
@@ -106,6 +108,7 @@ async function main() {
             freeze_id,
             at: new Date().toISOString(),
             reason: "test-half-register-2",
+            token: "token-b-d-r7",
           },
         },
         { ex: 3600 },
@@ -187,16 +190,18 @@ async function main() {
       await ensureReportLifecycleStarted({ job_id, session_id });
       const life = await loadReportLifecycle(job_id);
       assert.ok(life);
+      const expected = {
+        job_id,
+        freeze_id,
+        at: new Date().toISOString(),
+        reason: "force-clear-fail",
+        token: "token-clear-fail",
+      };
       await durableKv().set(
         reportLifecycleKey(job_id),
         {
           ...life!,
-          authority_register_partial: {
-            job_id,
-            freeze_id,
-            at: new Date().toISOString(),
-            reason: "force-clear-fail",
-          },
+          authority_register_partial: expected,
         },
         { ex: 3600 },
       );
@@ -211,7 +216,7 @@ async function main() {
       };
       try {
         await assert.rejects(
-          () => clearAuthorityRegisterPartial(job_id),
+          () => clearAuthorityRegisterPartial(job_id, expected),
           (e: unknown) =>
             e instanceof AuthorityRefError && e.code === "AUTH_REF_PARTIAL_CLEAR_CONFLICT",
         );
@@ -231,7 +236,14 @@ async function main() {
 
   await asyncTest("5. clearAuthorityRegisterPartial missing lifecycle fail-closes", async () => {
     await assert.rejects(
-      () => clearAuthorityRegisterPartial("job_d_r7_clear_missing"),
+      () =>
+        clearAuthorityRegisterPartial("job_d_r7_clear_missing", {
+          job_id: "job_d_r7_clear_missing",
+          freeze_id: "fz_x",
+          at: "2026-01-01T00:00:00.000Z",
+          reason: "x",
+          token: "t",
+        }),
       (e: unknown) =>
         e instanceof AuthorityRefError && e.code === "AUTH_REF_PARTIAL_CLEAR_MISSING",
     );
