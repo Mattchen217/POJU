@@ -214,71 +214,323 @@ export async function confirmReportLifecycleCompleted(input: {
   return markReportLifecycleCompleted({ job_id: input.job_id, now: input.now });
 }
 
-/** Track jobs that share a Freeze / session so ACK purge does not delete live inputs. */
+const AUTH_REF_CAS_LUA = `
+local cur = redis.call("GET", KEYS[1])
+local expected = ARGV[1]
+if expected == "__ABSENT__" then
+  if cur ~= false and cur ~= nil then return 0 end
+else
+  if cur == false or cur == nil then return 0 end
+  if cur ~= expected then return 0 end
+end
+redis.call("SET", KEYS[1], ARGV[2], "EX", tonumber(ARGV[3]))
+return 1
+`;
+
+const AUTH_REF_CAS_DEL_LUA = `
+local cur = redis.call("GET", KEYS[1])
+local expected = ARGV[1]
+if cur == false or cur == nil then return 1 end
+if cur ~= expected then return 0 end
+redis.call("DEL", KEYS[1])
+return 1
+`;
+
+type AuthRefCasStore = {
+  get: <T>(key: string) => Promise<T | null>;
+  set: (key: string, value: unknown, opts?: { ex?: number }) => Promise<unknown>;
+  del: (...keys: string[]) => Promise<number>;
+  compareAndSetExact?: (
+    key: string,
+    expectedJson: string | null,
+    next: unknown,
+    opts?: { ex?: number },
+  ) => Promise<boolean>;
+  compareAndDeleteExact?: (key: string, expectedJson: string) => Promise<boolean>;
+  eval?: (script: string, keys: string[], args: string[]) => Promise<unknown>;
+};
+
+export class AuthorityRefError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "AuthorityRefError";
+    this.code = code;
+  }
+}
+
+function isAuthorityJobRefRecord(v: unknown): v is AuthorityJobRefRecord {
+  if (!v || typeof v !== "object") return false;
+  const r = v as AuthorityJobRefRecord;
+  return r.v === 1 && typeof r.session_id === "string" && typeof r.freeze_id === "string" && Array.isArray(r.job_ids);
+}
+
+function isSessionJobRefRecord(v: unknown): v is SessionJobRefRecord {
+  if (!v || typeof v !== "object") return false;
+  const r = v as SessionJobRefRecord;
+  return r.v === 1 && typeof r.session_id === "string" && Array.isArray(r.job_ids);
+}
+
+async function casSetExact(
+  key: string,
+  expectedJson: string | null,
+  next: unknown,
+): Promise<boolean> {
+  const store = durableKv() as unknown as AuthRefCasStore;
+  const ex = REPORT_JOB_ABSOLUTE_TTL_SECONDS;
+  if (typeof store.compareAndSetExact === "function") {
+    return store.compareAndSetExact(key, expectedJson, next, { ex });
+  }
+  if (typeof store.eval === "function") {
+    const r = await store.eval(AUTH_REF_CAS_LUA, [key], [
+      expectedJson === null ? "__ABSENT__" : expectedJson,
+      JSON.stringify(next),
+      String(ex),
+    ]);
+    return r === 1 || r === true;
+  }
+  throw new AuthorityRefError(
+    "AUTH_REF_CAS_UNAVAILABLE",
+    "authority ref CAS unavailable (need compareAndSetExact or eval)",
+  );
+}
+
+async function casDeleteExact(key: string, expectedJson: string): Promise<boolean> {
+  const store = durableKv() as unknown as AuthRefCasStore;
+  if (typeof store.compareAndDeleteExact === "function") {
+    return store.compareAndDeleteExact(key, expectedJson);
+  }
+  if (typeof store.eval === "function") {
+    const r = await store.eval(AUTH_REF_CAS_DEL_LUA, [key], [expectedJson]);
+    return r === 1 || r === true;
+  }
+  throw new AuthorityRefError(
+    "AUTH_REF_CAS_UNAVAILABLE",
+    "authority ref CAS delete unavailable (need compareAndDeleteExact or eval)",
+  );
+}
+
+/**
+ * Atomically register job_id against Freeze + session authority refs.
+ * Must succeed before the report job is considered executable.
+ */
 export async function registerAuthorityJobRefs(input: {
   job_id: string;
   session_id: string;
   freeze_id: string;
 }): Promise<void> {
-  const store = durableKv();
+  const store = durableKv() as unknown as AuthRefCasStore;
   const fKey = freezeAuthRefKey(input.session_id, input.freeze_id);
-  const prior =
-    (await store.get<AuthorityJobRefRecord>(fKey)) ??
-    ({
-      v: 1 as const,
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const priorRaw = await store.get<unknown>(fKey);
+    if (priorRaw != null && !isAuthorityJobRefRecord(priorRaw)) {
+      throw new AuthorityRefError("AUTH_REF_CORRUPT", `corrupt freeze authority ref at ${fKey}`);
+    }
+    const prior = priorRaw as AuthorityJobRefRecord | null;
+    if (prior?.job_ids.includes(input.job_id)) break;
+    const next: AuthorityJobRefRecord = {
+      v: 1,
       session_id: input.session_id,
       freeze_id: input.freeze_id,
-      job_ids: [],
-    } satisfies AuthorityJobRefRecord);
-  if (!prior.job_ids.includes(input.job_id)) {
-    const next: AuthorityJobRefRecord = {
-      ...prior,
-      job_ids: [...prior.job_ids, input.job_id],
+      job_ids: [...(prior?.job_ids ?? []), input.job_id],
     };
-    await store.set(fKey, next, { ex: REPORT_JOB_ABSOLUTE_TTL_SECONDS });
+    const ok = await casSetExact(fKey, prior == null ? null : JSON.stringify(prior), next);
+    if (ok) break;
+    if (attempt === 11) {
+      throw new AuthorityRefError("AUTH_REF_REGISTER_CONFLICT", "freeze authority ref CAS exhausted");
+    }
   }
+
   const sKey = sessionJobRefKey(input.session_id);
-  const sPrior =
-    (await store.get<SessionJobRefRecord>(sKey)) ??
-    ({ v: 1 as const, session_id: input.session_id, job_ids: [] } satisfies SessionJobRefRecord);
-  if (!sPrior.job_ids.includes(input.job_id)) {
-    await store.set(
-      sKey,
-      { ...sPrior, job_ids: [...sPrior.job_ids, input.job_id] },
-      { ex: REPORT_JOB_ABSOLUTE_TTL_SECONDS },
-    );
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const priorRaw = await store.get<unknown>(sKey);
+    if (priorRaw != null && !isSessionJobRefRecord(priorRaw)) {
+      throw new AuthorityRefError("AUTH_REF_CORRUPT", `corrupt session authority ref at ${sKey}`);
+    }
+    const prior = priorRaw as SessionJobRefRecord | null;
+    if (prior?.job_ids.includes(input.job_id)) return;
+    const next: SessionJobRefRecord = {
+      v: 1,
+      session_id: input.session_id,
+      job_ids: [...(prior?.job_ids ?? []), input.job_id],
+    };
+    const ok = await casSetExact(sKey, prior == null ? null : JSON.stringify(prior), next);
+    if (ok) return;
+    if (attempt === 11) {
+      throw new AuthorityRefError("AUTH_REF_REGISTER_CONFLICT", "session authority ref CAS exhausted");
+    }
   }
 }
 
+export type AuthorityRefReleaseResult =
+  | {
+      ok: true;
+      freeze_remaining: number;
+      session_remaining: number;
+      freeze_record_present: true;
+      session_record_present: true;
+    }
+  | {
+      ok: false;
+      code: "AUTH_REF_MISSING" | "AUTH_REF_CORRUPT" | "AUTH_REF_CAS_UNAVAILABLE" | "AUTH_REF_RELEASE_CONFLICT";
+      error: string;
+      freeze_remaining: null;
+      session_remaining: null;
+    };
+
+/**
+ * Atomically release job_id from Freeze + session refs.
+ * Missing/corrupt records fail closed — never treat absence as empty.
+ */
 export async function releaseAuthorityJobRefs(input: {
   job_id: string;
   session_id: string;
   freeze_id: string;
-}): Promise<{ freeze_remaining: number; session_remaining: number }> {
-  const store = durableKv();
+}): Promise<AuthorityRefReleaseResult> {
+  const store = durableKv() as unknown as AuthRefCasStore;
   const fKey = freezeAuthRefKey(input.session_id, input.freeze_id);
-  const prior = await store.get<AuthorityJobRefRecord>(fKey);
-  const freeze_ids = (prior?.job_ids ?? []).filter((id) => id !== input.job_id);
-  if (freeze_ids.length === 0) await store.del(fKey);
-  else {
-    await store.set(
-      fKey,
-      { v: 1 as const, session_id: input.session_id, freeze_id: input.freeze_id, job_ids: freeze_ids },
-      { ex: REPORT_JOB_ABSOLUTE_TTL_SECONDS },
-    );
-  }
   const sKey = sessionJobRefKey(input.session_id);
-  const sPrior = await store.get<SessionJobRefRecord>(sKey);
-  const session_ids = (sPrior?.job_ids ?? []).filter((id) => id !== input.job_id);
-  if (session_ids.length === 0) await store.del(sKey);
-  else {
-    await store.set(
-      sKey,
-      { v: 1 as const, session_id: input.session_id, job_ids: session_ids },
-      { ex: REPORT_JOB_ABSOLUTE_TTL_SECONDS },
-    );
+
+  let freeze_remaining = 0;
+  let freezeDone = false;
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const priorRaw = await store.get<unknown>(fKey);
+    if (priorRaw == null) {
+      return {
+        ok: false,
+        code: "AUTH_REF_MISSING",
+        error: "freeze authority ref record missing; refuse to treat as empty",
+        freeze_remaining: null,
+        session_remaining: null,
+      };
+    }
+    if (!isAuthorityJobRefRecord(priorRaw)) {
+      return {
+        ok: false,
+        code: "AUTH_REF_CORRUPT",
+        error: "freeze authority ref record corrupt",
+        freeze_remaining: null,
+        session_remaining: null,
+      };
+    }
+    const prior = priorRaw;
+    const nextIds = prior.job_ids.filter((id) => id !== input.job_id);
+    freeze_remaining = nextIds.length;
+    if (nextIds.length === prior.job_ids.length) {
+      // Idempotent: job already absent.
+      freezeDone = true;
+      break;
+    }
+    const expected = JSON.stringify(prior);
+    if (nextIds.length === 0) {
+      const ok = await casDeleteExact(fKey, expected);
+      if (ok) {
+        freezeDone = true;
+        break;
+      }
+    } else {
+      const next: AuthorityJobRefRecord = { ...prior, job_ids: nextIds };
+      const ok = await casSetExact(fKey, expected, next);
+      if (ok) {
+        freezeDone = true;
+        break;
+      }
+    }
+    if (attempt === 11) {
+      return {
+        ok: false,
+        code: "AUTH_REF_RELEASE_CONFLICT",
+        error: "freeze authority ref release CAS exhausted",
+        freeze_remaining: null,
+        session_remaining: null,
+      };
+    }
   }
-  return { freeze_remaining: freeze_ids.length, session_remaining: session_ids.length };
+  if (!freezeDone) {
+    return {
+      ok: false,
+      code: "AUTH_REF_RELEASE_CONFLICT",
+      error: "freeze authority ref release incomplete",
+      freeze_remaining: null,
+      session_remaining: null,
+    };
+  }
+
+  let session_remaining = 0;
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const priorRaw = await store.get<unknown>(sKey);
+    if (priorRaw == null) {
+      return {
+        ok: false,
+        code: "AUTH_REF_MISSING",
+        error: "session authority ref record missing; refuse to treat as empty",
+        freeze_remaining: null,
+        session_remaining: null,
+      };
+    }
+    if (!isSessionJobRefRecord(priorRaw)) {
+      return {
+        ok: false,
+        code: "AUTH_REF_CORRUPT",
+        error: "session authority ref record corrupt",
+        freeze_remaining: null,
+        session_remaining: null,
+      };
+    }
+    const prior = priorRaw;
+    const nextIds = prior.job_ids.filter((id) => id !== input.job_id);
+    session_remaining = nextIds.length;
+    if (nextIds.length === prior.job_ids.length) {
+      return {
+        ok: true,
+        freeze_remaining,
+        session_remaining,
+        freeze_record_present: true,
+        session_record_present: true,
+      };
+    }
+    const expected = JSON.stringify(prior);
+    if (nextIds.length === 0) {
+      const ok = await casDeleteExact(sKey, expected);
+      if (ok) {
+        return {
+          ok: true,
+          freeze_remaining,
+          session_remaining: 0,
+          freeze_record_present: true,
+          session_record_present: true,
+        };
+      }
+    } else {
+      const next: SessionJobRefRecord = { ...prior, job_ids: nextIds };
+      const ok = await casSetExact(sKey, expected, next);
+      if (ok) {
+        return {
+          ok: true,
+          freeze_remaining,
+          session_remaining,
+          freeze_record_present: true,
+          session_record_present: true,
+        };
+      }
+    }
+    if (attempt === 11) {
+      return {
+        ok: false,
+        code: "AUTH_REF_RELEASE_CONFLICT",
+        error: "session authority ref release CAS exhausted",
+        freeze_remaining: null,
+        session_remaining: null,
+      };
+    }
+  }
+  return {
+    ok: false,
+    code: "AUTH_REF_RELEASE_CONFLICT",
+    error: "session authority ref release incomplete",
+    freeze_remaining: null,
+    session_remaining: null,
+  };
 }
 
 export async function markReportLifecycleAcked(input: {
@@ -366,39 +618,56 @@ export async function purgeReportPersonalContent(input: {
     shared_session_retained: false,
   };
 
-  if (freeze_id) {
+  // Unit D-R2 — never release Authority refs until job personal-content keys are confirmed gone.
+  // Early release would leave a retry unable to prove shared lifetime (AUTH_REF_MISSING).
+  const content_failed = outcomes.some((o) => o.status === "failed");
+  if (freeze_id && !content_failed) {
     const refs = await releaseAuthorityJobRefs({
       job_id: input.job_id,
       session_id: input.session_id,
       freeze_id,
     });
-    authority.freeze_released = true;
-    authority.shared_freeze_retained = refs.freeze_remaining > 0;
-    authority.shared_session_retained = refs.session_remaining > 0;
+    if (!refs.ok) {
+      outcomes.push({
+        key: freezeAuthRefKey(input.session_id, freeze_id),
+        status: "failed",
+        error: `${refs.code}: ${refs.error}`,
+      });
+      // Fail closed: keep Authority content when refs cannot be proven safe.
+      authority.shared_freeze_retained = true;
+      authority.shared_session_retained = true;
+    } else {
+      authority.freeze_released = true;
+      authority.shared_freeze_retained = refs.freeze_remaining > 0;
+      authority.shared_session_retained = refs.session_remaining > 0;
 
-    if (refs.freeze_remaining === 0) {
-      const { purgeFreezeAuthorityRecord } = await import(
-        "@/lib/poju/decision-authority/server/freeze-authority"
-      );
-      const { purgeProfileAuthorityRecord } = await import(
-        "@/lib/poju/decision-authority/server/profile-authority"
-      );
-      const fz = await purgeFreezeAuthorityRecord(input.session_id, freeze_id);
-      outcomes.push(fz);
-      authority.freeze_purged = fz.status !== "failed";
-      const pf = await purgeProfileAuthorityRecord(input.session_id, freeze_id);
-      outcomes.push(pf);
-      authority.profile_purged = pf.status !== "failed";
-    }
+      if (refs.freeze_remaining === 0) {
+        const { purgeFreezeAuthorityRecord } = await import(
+          "@/lib/poju/decision-authority/server/freeze-authority"
+        );
+        const { purgeProfileAuthorityRecord } = await import(
+          "@/lib/poju/decision-authority/server/profile-authority"
+        );
+        const fz = await purgeFreezeAuthorityRecord(input.session_id, freeze_id);
+        outcomes.push(fz);
+        authority.freeze_purged = fz.status !== "failed";
+        const pf = await purgeProfileAuthorityRecord(input.session_id, freeze_id);
+        outcomes.push(pf);
+        authority.profile_purged = pf.status !== "failed";
+      }
 
-    if (refs.session_remaining === 0) {
-      const { purgeDcLedgerPersonalContent } = await import(
-        "@/lib/poju/decision-authority/server/ledger-store"
-      );
-      const ledger = await purgeDcLedgerPersonalContent(input.session_id);
-      outcomes.push(...ledger.outcomes);
-      authority.ledger_purged = ledger.ok;
+      if (refs.session_remaining === 0) {
+        const { purgeDcLedgerPersonalContent } = await import(
+          "@/lib/poju/decision-authority/server/ledger-store"
+        );
+        const ledger = await purgeDcLedgerPersonalContent(input.session_id);
+        outcomes.push(...ledger.outcomes);
+        authority.ledger_purged = ledger.ok;
+      }
     }
+  } else if (freeze_id && content_failed) {
+    authority.shared_freeze_retained = true;
+    authority.shared_session_retained = true;
   }
 
   const purged_keys = outcomes.filter((o) => o.status === "deleted").map((o) => o.key);

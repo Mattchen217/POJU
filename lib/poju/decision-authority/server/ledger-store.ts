@@ -375,19 +375,31 @@ export async function purgeDcLedgerPersonalContent(
     }
   };
 
-  const head = await readLedgerHead(session_id);
-  const max = head?.commit_version ?? 0;
-  for (let n = 1; n <= max; n += 1) {
-    const entry = await loadLedgerEntry(session_id, n).catch(() => null);
-    if (entry?.idempotency_key) {
-      await delConfirm(k.idem(session_id, entry.idempotency_key));
-    }
-    await delConfirm(k.entry(session_id, n));
-  }
-  // Probe a few slots past head in case hint lagged.
-  for (let n = max + 1; n <= max + 8; n += 1) {
-    const raw = await store.get(k.entry(session_id, n));
+  // Prefer head hint; corrupt/incomplete entries must not block purge (still delete keys).
+  const hint = await store.get<{ commit_version?: number }>(k.head(session_id)).catch(() => null);
+  let max =
+    hint && typeof hint.commit_version === "number" && Number.isSafeInteger(hint.commit_version)
+      ? hint.commit_version
+      : 0;
+  // Probe forward for a few slots beyond the hint.
+  for (let n = Math.max(1, max + 1); n <= max + 32; n += 1) {
+    const raw = await store.get(k.entry(session_id, n)).catch(() => null);
     if (raw == null) break;
+    max = n;
+  }
+  if (max === 0) {
+    // No hint: still try early slots so planted test / partial ledgers clear.
+    for (let n = 1; n <= 8; n += 1) {
+      const raw = await store.get(k.entry(session_id, n)).catch(() => null);
+      if (raw == null) break;
+      max = n;
+    }
+  }
+  for (let n = 1; n <= max; n += 1) {
+    const raw = await store.get<{ idempotency_key?: unknown }>(k.entry(session_id, n)).catch(() => null);
+    if (raw && typeof raw.idempotency_key === "string" && raw.idempotency_key.trim()) {
+      await delConfirm(k.idem(session_id, raw.idempotency_key));
+    }
     await delConfirm(k.entry(session_id, n));
   }
   await delConfirm(k.head(session_id));

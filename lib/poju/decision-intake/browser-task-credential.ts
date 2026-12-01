@@ -34,7 +34,8 @@ export type TaskCredentialGateFailure = {
     | "TASK_CREDENTIAL_MISMATCH"
     | "TASK_CREDENTIAL_MISSING_BINDING"
     | "TASK_CREDENTIAL_JOB_MISMATCH"
-    | "TASK_LIFECYCLE_UNCONFIRMED";
+    | "TASK_LIFECYCLE_UNCONFIRMED"
+    | "TASK_AUTH_REF_UNCONFIRMED";
   error: string;
 };
 
@@ -115,6 +116,8 @@ export async function bindBrowserTaskCredential(input: {
   session_id: string;
   credential: string;
   now?: string;
+  /** When known at bind time, register shared Authority refs before the job is executable. */
+  freeze_id?: string | null;
 }): Promise<
   | { ok: true; record: BrowserTaskCredentialRecord; outcome: "bound" | "existing" }
   | TaskCredentialGateFailure
@@ -165,7 +168,12 @@ export async function bindBrowserTaskCredential(input: {
         error: "browser_task_credential does not match this job",
       };
     }
-    const lifeOk = await confirmLifecycleStartedForBind(job_id, session_id, input.now);
+    const lifeOk = await confirmLifecycleStartedForBind(
+      job_id,
+      session_id,
+      input.now,
+      input.freeze_id,
+    );
     if (!lifeOk.ok) return lifeOk;
     return { ok: true, record: existing, outcome: "existing" };
   }
@@ -211,32 +219,43 @@ export async function bindBrowserTaskCredential(input: {
         error: "browser_task_credential does not match this job",
       };
     }
-    const lifeOk = await confirmLifecycleStartedForBind(job_id, session_id, now);
+    const lifeOk = await confirmLifecycleStartedForBind(job_id, session_id, now, input.freeze_id);
     if (!lifeOk.ok) return lifeOk;
     return { ok: true, record: back, outcome: "existing" };
   }
-  const lifeOk = await confirmLifecycleStartedForBind(job_id, session_id, now);
+  const lifeOk = await confirmLifecycleStartedForBind(job_id, session_id, now, input.freeze_id);
   if (!lifeOk.ok) return lifeOk;
   return { ok: true, record: back, outcome: "bound" };
 }
 
-/** Fail-closed: bind is not successful until lifecycle start is written and read back. */
+/** Fail-closed: bind is not successful until lifecycle start (+ auth refs when freeze known) is confirmed. */
 async function confirmLifecycleStartedForBind(
   job_id: string,
   session_id: string,
   now?: string,
+  freeze_id?: string | null,
 ): Promise<{ ok: true } | TaskCredentialGateFailure> {
   try {
-    const { ensureReportLifecycleStarted } = await import("./report-data-lifecycle");
+    const { ensureReportLifecycleStarted, registerAuthorityJobRefs } = await import(
+      "./report-data-lifecycle"
+    );
     await ensureReportLifecycleStarted({ job_id, session_id, now });
+    const fid = typeof freeze_id === "string" ? freeze_id.trim() : "";
+    if (fid) {
+      await registerAuthorityJobRefs({ job_id, session_id, freeze_id: fid });
+    }
     return { ok: true };
   } catch (e) {
     const detail = e instanceof Error ? e.message : String(e);
+    const code =
+      e && typeof e === "object" && "code" in e && String((e as { code: string }).code).startsWith("AUTH_REF_")
+        ? "TASK_AUTH_REF_UNCONFIRMED"
+        : "TASK_LIFECYCLE_UNCONFIRMED";
     return {
       ok: false,
       status: 503,
-      code: "TASK_LIFECYCLE_UNCONFIRMED",
-      error: `report lifecycle start unconfirmed: ${detail}`,
+      code,
+      error: `report lifecycle/auth-ref unconfirmed: ${detail}`,
     };
   }
 }

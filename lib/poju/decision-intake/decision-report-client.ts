@@ -484,6 +484,9 @@ async function commitCompletedReportToSession(
   });
   const report_job_id = payload.result!.report_job_id;
   let next = await withCompletedReport(session, payload, locale, freeze);
+  // Unit D-R2 — keep pending job_id until cloud purge is confirmed so reopen can retry ACK
+  // without a new PASS / regenerate. Display/archive still get the completed Session mirror.
+  next = { ...next, pending_decision_report_job_id: polled_job_id };
   try {
     await persist(next);
   } catch (e) {
@@ -499,20 +502,32 @@ async function commitCompletedReportToSession(
       throw localSaveFailed(new Error("stored Session no longer holds this Freeze"));
     }
     const row = (latest.freeze_bound_report_jobs ?? []).find((j) => j.job_id === report_job_id);
-    if (!(row?.status === "completed" && latest.main_delivery_done && !latest.pending_decision_report_job_id)) {
-      next = await withCompletedReport(latest, payload, locale, freeze);
+    if (!(row?.status === "completed" && latest.main_delivery_done)) {
+      next = {
+        ...(await withCompletedReport(latest, payload, locale, freeze)),
+        pending_decision_report_job_id: polled_job_id,
+      };
       try {
         await persist(next);
       } catch (persistErr) {
         throw localSaveFailed(persistErr);
       }
     } else {
-      next = latest;
+      next = { ...latest, pending_decision_report_job_id: polled_job_id };
     }
   }
-  // Unit D-R1 — IndexedDB report persist + integrity verify + ACK (cloud purge).
-  // Session mirror above keeps display/archive; ACK is required for delivery closure.
+  // Unit D-R1/R2 — IndexedDB report persist + integrity verify + ACK (cloud purge).
+  // Session mirror above keeps display/archive; purged:true is required for delivery closure.
   await ackCompletedReportDelivery(session.session_id, polled_job_id, payload, signal);
+  next = { ...next, pending_decision_report_job_id: null };
+  try {
+    await persist(next);
+  } catch (e) {
+    // Report + ACK already succeeded; pending clear is best-effort for UX.
+    if (!isStaleSessionWrite(e)) {
+      console.warn("[poju] post-ACK pending clear failed", e);
+    }
+  }
   return next;
 }
 
@@ -546,19 +561,28 @@ async function ackCompletedReportDelivery(
         signal,
       })
     : await claimPersistAndAckReport({ session_id, job_id, signal });
-  if (ack.ok) return;
-  if (ack.local_persisted) {
+  if (!ack.ok) {
+    if (ack.local_persisted) {
+      throw new DecisionReportClientError(
+        "ACK_PENDING",
+        `Report saved locally; cloud ACK pending: ${ack.error}`,
+        { retryable: true, status: ack.status },
+      );
+    }
     throw new DecisionReportClientError(
-      "ACK_PENDING",
-      `Report saved locally; cloud ACK pending: ${ack.error}`,
+      "LOCAL_SAVE_FAILED",
+      `Report is complete on the server but local delivery persist failed: ${ack.error}`,
       { retryable: true, status: ack.status },
     );
   }
-  throw new DecisionReportClientError(
-    "LOCAL_SAVE_FAILED",
-    `Report is complete on the server but local delivery persist failed: ${ack.error}`,
-    { retryable: true, status: ack.status },
-  );
+  // Unit D-R2 — ACK accepted is not the same as cloud purge completed.
+  if (ack.purged !== true) {
+    throw new DecisionReportClientError(
+      "ACK_PURGE_PENDING",
+      `Report ACK accepted; cloud personal-content purge still pending (outcome=${ack.ack_outcome})`,
+      { retryable: true },
+    );
+  }
 }
 
 function isStaleSessionWrite(e: unknown): boolean {

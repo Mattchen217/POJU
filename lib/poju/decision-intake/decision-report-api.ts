@@ -497,6 +497,7 @@ async function observeStart(
       job_id: job.job_id,
       session_id: plan.session_id,
       credential: String(credentialFromBody(body) ?? ""),
+      freeze_id: plan.identity.freeze_id,
     });
     if (!bound.ok) return credentialGateReply(bound);
     return awaitingCharge(job, true);
@@ -515,6 +516,7 @@ async function followStart(
     job_id: job.job_id,
     session_id: plan.session_id,
     credential: String(credentialFromBody(body) ?? ""),
+    freeze_id: plan.identity.freeze_id,
   });
   if (!bound.ok) return credentialGateReply(bound);
 
@@ -595,11 +597,12 @@ async function lockedStart(
   }
   const job = prepared.job;
 
-  // Unit B — bind originating-browser task credential before any further access.
+  // Unit B/D-R2 — bind credential + Authority refs before the job is executable.
   const bound = await bindBrowserTaskCredential({
     job_id: job.job_id,
     session_id,
     credential: String(credentialFromBody(body) ?? ""),
+    freeze_id: plan.identity.freeze_id,
   });
   if (!bound.ok) {
     await release();
