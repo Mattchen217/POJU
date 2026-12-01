@@ -337,18 +337,50 @@ async function markAuthorityRegisterPartial(input: {
   );
 }
 
-async function clearAuthorityRegisterPartial(job_id: string): Promise<void> {
+/**
+ * Unit D-R7 — CAS-clear register-partial marker with readback confirmation.
+ * Missing/corrupt lifecycle or CAS exhaustion → fail closed (do not continue register).
+ */
+export async function clearAuthorityRegisterPartial(job_id: string): Promise<void> {
   const key = reportLifecycleKey(job_id);
   for (let attempt = 0; attempt < 12; attempt += 1) {
     const curRaw = await durableKv().get<unknown>(key);
-    if (curRaw == null) return;
-    if (typeof curRaw !== "object") return;
+    if (curRaw == null) {
+      throw new AuthorityRefError(
+        "AUTH_REF_PARTIAL_CLEAR_MISSING",
+        `cannot clear register-partial; lifecycle missing for ${job_id}`,
+      );
+    }
+    if (typeof curRaw !== "object") {
+      throw new AuthorityRefError(
+        "AUTH_REF_PARTIAL_CLEAR_CORRUPT",
+        `cannot clear register-partial; lifecycle corrupt for ${job_id}`,
+      );
+    }
     const cur = curRaw as ReportLifecycleRecord;
+    if (cur.v !== 1 || cur.job_id !== job_id) {
+      throw new AuthorityRefError(
+        "AUTH_REF_PARTIAL_CLEAR_CORRUPT",
+        `cannot clear register-partial; lifecycle identity mismatch for ${job_id}`,
+      );
+    }
     if (!cur.authority_register_partial) return;
     const written: ReportLifecycleRecord = { ...cur, authority_register_partial: null };
     const ok = await casSetExact(key, JSON.stringify(curRaw), written);
-    if (ok) return;
+    if (!ok) continue;
+    const back = await loadReportLifecycle(job_id);
+    if (!back) {
+      throw new AuthorityRefError(
+        "AUTH_REF_PARTIAL_CLEAR_UNCONFIRMED",
+        `register-partial clear not readable for ${job_id}`,
+      );
+    }
+    if (back.authority_register_partial == null) return;
   }
+  throw new AuthorityRefError(
+    "AUTH_REF_PARTIAL_CLEAR_CONFLICT",
+    `register-partial clear CAS exhausted for ${job_id}`,
+  );
 }
 
 export class ReportLifecycleError extends Error {
@@ -717,8 +749,11 @@ export type FreezeRegisterRollbackResult =
     };
 
 /**
- * Roll back a Freeze lease write after Session register fails (D-R5/R6 integrity).
+ * Roll back a Freeze lease write after Session register fails (D-R5/R6/R7 integrity).
  * Always returns an explicit result — never silent success on conflict/corrupt.
+ *
+ * D-R7: when `prior === null`, delete the lease only if this job is the sole holder.
+ * Shared leases must never be wholesale-deleted during rollback/recovery.
  */
 export async function rollbackFreezeRegister(input: {
   job_id: string;
@@ -754,13 +789,20 @@ export async function rollbackFreezeRegister(input: {
     // Prefer exact restore of pre-register snapshot when we still own the written shape.
     if (JSON.stringify(curRaw) === JSON.stringify(input.written)) {
       if (input.prior == null) {
-        const ok = await casDeleteExact(fKey, JSON.stringify(curRaw));
-        if (ok) return { ok: true, outcome: "restored" };
+        // Sole-holder create-from-absent only. Never delete a shared lease.
+        const soleSelf =
+          cur.holders.length === 1 && cur.holders[0] === input.job_id;
+        if (soleSelf) {
+          const ok = await casDeleteExact(fKey, JSON.stringify(curRaw));
+          if (ok) return { ok: true, outcome: "restored" };
+          continue;
+        }
+        // Shared lease matched "written" (e.g. unsafe recovery snapshot) → remove only this job.
       } else {
         const ok = await casSetExact(fKey, JSON.stringify(curRaw), input.prior);
         if (ok) return { ok: true, outcome: "restored" };
+        continue;
       }
-      continue;
     }
 
     const nextHolders = cur.holders.filter((id) => id !== input.job_id);
@@ -797,6 +839,69 @@ export async function rollbackFreezeRegister(input: {
 }
 
 /**
+ * D-R7 — recover a register-partial by removing only `job_id` from the Freeze lease.
+ * Never deletes a lease that still has other holders.
+ */
+export async function recoverFreezeRegisterPartialHolders(input: {
+  job_id: string;
+  session_id: string;
+  freeze_id: string;
+}): Promise<FreezeRegisterRollbackResult> {
+  const fKey = freezeAuthRefKey(input.session_id, input.freeze_id);
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const curRaw = await durableKv().get<unknown>(fKey);
+    const cur = normalizeFreezeLease(curRaw, input.session_id, input.freeze_id);
+    if (cur === "corrupt") {
+      return {
+        ok: false,
+        code: "AUTH_REF_ROLLBACK_CORRUPT",
+        error: `freeze lease corrupt during partial recovery at ${fKey}`,
+      };
+    }
+    if (cur === null) {
+      // No lease ⇒ this job cannot be a holder; treat as already clean for recovery.
+      return { ok: true, outcome: "already_clean" };
+    }
+    if (!cur.holders.includes(input.job_id)) {
+      return { ok: true, outcome: "already_clean" };
+    }
+    const nextHolders = cur.holders.filter((id) => id !== input.job_id);
+    let drain: AuthorityDrainState | null = cur.drain;
+    if (nextHolders.length === 0) {
+      if (cur.drain?.phase === "purging") {
+        drain = cur.drain;
+      } else if (cur.drain?.phase === "pending") {
+        drain = cur.drain;
+      } else {
+        drain = {
+          token: newDrainToken(),
+          requested_by: input.job_id,
+          requested_at: new Date().toISOString(),
+          phase: "pending",
+        };
+      }
+    } else {
+      // Other holders remain — keep drain cleared (active shared use).
+      drain = null;
+    }
+    const next: FreezeAuthorityLease = {
+      v: 2,
+      session_id: input.session_id,
+      freeze_id: input.freeze_id,
+      holders: nextHolders,
+      drain,
+    };
+    const ok = await casSetExact(fKey, JSON.stringify(curRaw), next);
+    if (ok) return { ok: true, outcome: "removed" };
+  }
+  return {
+    ok: false,
+    code: "AUTH_REF_ROLLBACK_CONFLICT",
+    error: `partial recovery CAS exhausted at ${fKey}`,
+  };
+}
+
+/**
  * Register job against Freeze + session leases before the job is executable.
  *
  * - drain `pending`: reclaim (clear drain, add holder) so a concurrent last-holder
@@ -810,7 +915,7 @@ export async function registerAuthorityJobRefs(input: {
   session_id: string;
   freeze_id: string;
 }): Promise<void> {
-  // D-R6: if a prior half-register was durably marked, attempt cleanup before proceeding.
+  // D-R6/R7: if a prior half-register was durably marked, remove only this job then clear marker.
   const life = await loadReportLifecycle(input.job_id);
   const partial = life?.authority_register_partial;
   if (
@@ -827,23 +932,18 @@ export async function registerAuthorityJobRefs(input: {
         `prior register-partial recovery refused: corrupt freeze lease at ${fKeyPartial}`,
       );
     }
-    if (lease && lease.holders.includes(input.job_id)) {
-      const rb = await rollbackFreezeRegister({
-        job_id: input.job_id,
-        session_id: input.session_id,
-        freeze_id: input.freeze_id,
-        written: lease,
-        priorRaw: raw,
-        prior: null,
-      });
-      if (!rb.ok) {
-        throw new AuthorityRefError(
-          rb.code,
-          `prior register-partial recovery failed: ${rb.error}`,
-        );
-      }
+    const rb = await recoverFreezeRegisterPartialHolders({
+      job_id: input.job_id,
+      session_id: input.session_id,
+      freeze_id: input.freeze_id,
+    });
+    if (!rb.ok) {
+      throw new AuthorityRefError(
+        rb.code,
+        `prior register-partial recovery failed: ${rb.error}`,
+      );
     }
-    // Lease absent or holder already gone → clear durable marker and continue.
+    // Marker clear is mandatory and confirmed — failure stops register (D-R7).
     await clearAuthorityRegisterPartial(input.job_id);
   }
 
