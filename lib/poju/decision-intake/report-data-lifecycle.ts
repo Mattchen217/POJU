@@ -64,23 +64,69 @@ function sameAuthorityRegisterPartial(
 }
 
 /**
- * D-R9 — parse durable register-partial marker. Missing fields / missing token → corrupt.
- * Callers must fail closed; never treat a present-but-invalid marker as absent.
+ * D-R12 — lifecycle / marker timestamps.
+ * Writers use `Date#toISOString()` (UTC, optional fractional seconds, trailing Z) or
+ * RFC3339 numeric offsets. Rejects non-ISO strings and calendar overflow (e.g. Feb 31).
+ */
+const LIFECYCLE_ISO_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+
+export function isLifecycleIsoTimestamp(v: unknown): v is string {
+  if (typeof v !== "string" || !LIFECYCLE_ISO_RE.test(v)) return false;
+  const ms = Date.parse(v);
+  if (!Number.isFinite(ms)) return false;
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/.exec(v);
+  if (!m) return false;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const day = Number(m[3]);
+  const h = Number(m[4]);
+  const mi = Number(m[5]);
+  const sec = Number(m[6]);
+  if (
+    mo < 1 ||
+    mo > 12 ||
+    day < 1 ||
+    day > 31 ||
+    h > 23 ||
+    mi > 59 ||
+    sec > 59
+  ) {
+    return false;
+  }
+  const probe = new Date(Date.UTC(y, mo - 1, day, h, mi, sec));
+  return (
+    probe.getUTCFullYear() === y &&
+    probe.getUTCMonth() === mo - 1 &&
+    probe.getUTCDate() === day &&
+    probe.getUTCHours() === h &&
+    probe.getUTCMinutes() === mi &&
+    probe.getUTCSeconds() === sec
+  );
+}
+
+function isNullableLifecycleTimestamp(v: unknown): v is string | null {
+  return v === null || isLifecycleIsoTimestamp(v);
+}
+
+/**
+ * D-R9/R12 — parse durable register-partial marker. Missing fields / missing token /
+ * invalid `at` / empty reason → corrupt. Callers must fail closed.
  */
 export function parseAuthorityRegisterPartial(
   raw: unknown,
 ): AuthorityRegisterPartial | "corrupt" | null {
   if (raw == null) return null;
-  if (!raw || typeof raw !== "object") return "corrupt";
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "corrupt";
   const o = raw as Record<string, unknown>;
   if (
     typeof o.job_id !== "string" ||
     !o.job_id.trim() ||
     typeof o.freeze_id !== "string" ||
     !o.freeze_id.trim() ||
-    typeof o.at !== "string" ||
-    !o.at.trim() ||
+    !isLifecycleIsoTimestamp(o.at) ||
     typeof o.reason !== "string" ||
+    !o.reason.trim() ||
     typeof o.token !== "string" ||
     !o.token.trim()
   ) {
@@ -212,12 +258,21 @@ function addSecondsIso(iso: string, seconds: number): string {
   return new Date(Date.parse(iso) + seconds * 1000).toISOString();
 }
 
+export class ReportLifecycleError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "ReportLifecycleError";
+    this.code = code;
+  }
+}
+
 /**
- * Unit D-R10/R11 — three-way lifecycle probe.
+ * Unit D-R10–R12 — three-way lifecycle probe.
  *
- * Distinguishes key absence from a present-but-untrusted record (wrong `v` /
- * `job_id`, incomplete required fields, or non-object / explicit-null value).
- * Callers that must fail closed (register) must not collapse "corrupt" into "absent".
+ * Distinguishes key absence from a present-but-untrusted record. Callers that
+ * must fail closed (register) must not collapse "corrupt" into "absent".
+ * Known fields are fully validated; unknown fields are preserved on the raw object.
  */
 export type ReportLifecycleInspection =
   | { status: "absent" }
@@ -235,12 +290,15 @@ const REPORT_LIFECYCLE_STATES: ReadonlySet<string> = new Set([
   "purged",
 ]);
 
+const AUTHORITY_PURGE_STAGES: ReadonlySet<string> = new Set([
+  "none",
+  "registered",
+  "released",
+  "purged",
+]);
+
 function isNonEmptyString(v: unknown): v is string {
   return typeof v === "string" && v.trim().length > 0;
-}
-
-function isNullableString(v: unknown): v is string | null {
-  return v === null || isNonEmptyString(v);
 }
 
 function parseReportLifecycleRecord(
@@ -254,7 +312,7 @@ function parseReportLifecycleRecord(
   if (o.v !== 1) {
     return { status: "corrupt", reason: "version_mismatch" };
   }
-  if (typeof o.job_id !== "string" || o.job_id !== expectedJobId) {
+  if (typeof o.job_id !== "string" || !o.job_id.trim() || o.job_id !== expectedJobId) {
     return { status: "corrupt", reason: "job_id_mismatch" };
   }
   if (!isNonEmptyString(o.session_id)) {
@@ -263,78 +321,54 @@ function parseReportLifecycleRecord(
   if (typeof o.state !== "string" || !REPORT_LIFECYCLE_STATES.has(o.state)) {
     return { status: "corrupt", reason: "invalid_shape" };
   }
-  if (!isNonEmptyString(o.created_at) || !isNonEmptyString(o.absolute_expires_at)) {
+  if (!isLifecycleIsoTimestamp(o.created_at) || !isLifecycleIsoTimestamp(o.absolute_expires_at)) {
     return { status: "corrupt", reason: "invalid_shape" };
   }
   if (
-    !isNullableString(o.completed_at) ||
-    !isNullableString(o.acked_at) ||
-    !isNullableString(o.content_expires_at) ||
-    !isNullableString(o.last_purge_at) ||
-    !isNullableString(o.pass_charge_ref)
+    !isNullableLifecycleTimestamp(o.completed_at) ||
+    !isNullableLifecycleTimestamp(o.acked_at) ||
+    !isNullableLifecycleTimestamp(o.content_expires_at) ||
+    !isNullableLifecycleTimestamp(o.last_purge_at)
   ) {
     return { status: "corrupt", reason: "invalid_shape" };
   }
-  // Optional fields: if present, must be typed correctly (do not invent defaults).
-  if ("freeze_id" in o && o.freeze_id !== undefined && !isNullableString(o.freeze_id)) {
+  // pass_charge_ref: null or non-empty string (empty string is corrupt).
+  if (!(o.pass_charge_ref === null || isNonEmptyString(o.pass_charge_ref))) {
     return { status: "corrupt", reason: "invalid_shape" };
   }
-  if ("authority_purge" in o && o.authority_purge != null) {
-    if (typeof o.authority_purge !== "object" || Array.isArray(o.authority_purge)) {
-      return { status: "corrupt", reason: "invalid_shape" };
-    }
-    const ap = o.authority_purge as Record<string, unknown>;
-    const stages = new Set(["none", "registered", "released", "purged"]);
-    if (
-      typeof ap.freeze !== "string" ||
-      !stages.has(ap.freeze) ||
-      typeof ap.session !== "string" ||
-      !stages.has(ap.session)
-    ) {
+  // Optional fields: absent/undefined OK; if present must be typed (no defaults).
+  if ("freeze_id" in o && o.freeze_id !== undefined) {
+    if (!(o.freeze_id === null || isNonEmptyString(o.freeze_id))) {
       return { status: "corrupt", reason: "invalid_shape" };
     }
   }
-  if (
-    "authority_register_partial" in o &&
-    o.authority_register_partial != null &&
-    (typeof o.authority_register_partial !== "object" ||
-      Array.isArray(o.authority_register_partial))
-  ) {
-    return { status: "corrupt", reason: "invalid_shape" };
+  if ("authority_purge" in o && o.authority_purge !== undefined) {
+    if (o.authority_purge != null) {
+      if (typeof o.authority_purge !== "object" || Array.isArray(o.authority_purge)) {
+        return { status: "corrupt", reason: "invalid_shape" };
+      }
+      const ap = o.authority_purge as Record<string, unknown>;
+      if (
+        !("freeze" in ap) ||
+        !("session" in ap) ||
+        typeof ap.freeze !== "string" ||
+        !AUTHORITY_PURGE_STAGES.has(ap.freeze) ||
+        typeof ap.session !== "string" ||
+        !AUTHORITY_PURGE_STAGES.has(ap.session)
+      ) {
+        return { status: "corrupt", reason: "invalid_shape" };
+      }
+    }
+  }
+  if ("authority_register_partial" in o && o.authority_register_partial !== undefined) {
+    const partial = parseAuthorityRegisterPartial(o.authority_register_partial);
+    if (partial === "corrupt") {
+      return { status: "corrupt", reason: "invalid_shape" };
+    }
   }
 
-  const record: ReportLifecycleRecord = {
-    v: 1,
-    job_id: o.job_id,
-    session_id: o.session_id,
-    state: o.state as ReportLifecycleState,
-    created_at: o.created_at,
-    completed_at: o.completed_at,
-    acked_at: o.acked_at,
-    absolute_expires_at: o.absolute_expires_at,
-    content_expires_at: o.content_expires_at,
-    last_purge_at: o.last_purge_at,
-    pass_charge_ref: o.pass_charge_ref,
-  };
-  if ("freeze_id" in o && o.freeze_id !== undefined) {
-    record.freeze_id = o.freeze_id as string | null;
-  }
-  if ("authority_purge" in o) {
-    record.authority_purge =
-      o.authority_purge == null
-        ? null
-        : {
-            freeze: (o.authority_purge as AuthorityPurgeProgress).freeze,
-            session: (o.authority_purge as AuthorityPurgeProgress).session,
-          };
-  }
-  if ("authority_register_partial" in o) {
-    record.authority_register_partial =
-      o.authority_register_partial == null
-        ? null
-        : (o.authority_register_partial as AuthorityRegisterPartial);
-  }
-  return { status: "ok", record };
+  // Preserve unknown fields: return the validated raw object, do not rebuild.
+  return { status: "ok", record: o as ReportLifecycleRecord };
 }
 
 /** True when the durable KV key is present (Redis EXISTS / MemoryKv.exists). */
@@ -346,7 +380,16 @@ async function durableKvKeyExists(key: string): Promise<boolean> {
       "durable KV backend lacks exists(); cannot distinguish absent vs null lifecycle",
     );
   }
-  const n = await store.exists(key);
+  let n: number;
+  try {
+    n = await store.exists(key);
+  } catch (e) {
+    const detail = e instanceof Error ? e.message : String(e);
+    throw new ReportLifecycleError(
+      "LIFECYCLE_KV_EXISTS_UNAVAILABLE",
+      `durable KV exists() failed for ${key}: ${detail}`,
+    );
+  }
   return n > 0;
 }
 
@@ -354,11 +397,21 @@ export async function inspectReportLifecycle(
   job_id: string,
 ): Promise<ReportLifecycleInspection> {
   const key = reportLifecycleKey(job_id);
-  // D-R11: key missing ≠ key present with JSON null (get collapses both).
+  // D-R11/R12: key missing ≠ key present with JSON null (get collapses both).
   if (!(await durableKvKeyExists(key))) {
     return { status: "absent" };
   }
-  const got = await durableKv().get<unknown>(key);
+  let got: unknown;
+  try {
+    got = await durableKv().get<unknown>(key);
+  } catch (e) {
+    const detail = e instanceof Error ? e.message : String(e);
+    throw new ReportLifecycleError(
+      "LIFECYCLE_KV_READ_FAILED",
+      `durable KV get() failed for ${key}: ${detail}`,
+    );
+  }
+  // EXISTS confirmed presence: never collapse a subsequent unreadable/null into absent.
   return parseReportLifecycleRecord(got, job_id);
 }
 
@@ -599,15 +652,6 @@ export async function clearAuthorityRegisterPartial(
     "AUTH_REF_PARTIAL_CLEAR_CONFLICT",
     `register-partial clear CAS exhausted for ${job_id}`,
   );
-}
-
-export class ReportLifecycleError extends Error {
-  readonly code: string;
-  constructor(code: string, message: string) {
-    super(message);
-    this.name = "ReportLifecycleError";
-    this.code = code;
-  }
 }
 
 export async function ensureReportLifecycleStarted(input: {
@@ -1133,9 +1177,20 @@ export async function registerAuthorityJobRefs(input: {
   session_id: string;
   freeze_id: string;
 }): Promise<void> {
-  // D-R10: distinguish absent vs ok vs corrupt outer lifecycle — never treat
-  // a present-but-untrusted record as "no marker" and skip the gate.
-  const lifeProbe = await inspectReportLifecycle(input.job_id);
+  // D-R12 gate order: exists → full parse → corrupt reject → session → bound freeze
+  // → partial marker → recovery → only then mutate Authority leases.
+  let lifeProbe: ReportLifecycleInspection;
+  try {
+    lifeProbe = await inspectReportLifecycle(input.job_id);
+  } catch (e) {
+    const detail = e instanceof Error ? e.message : String(e);
+    const nested =
+      e instanceof ReportLifecycleError ? e.code : "LIFECYCLE_KV_PROBE_FAILED";
+    throw new AuthorityRefError(
+      "AUTH_REF_LIFECYCLE_KV_UNAVAILABLE",
+      `register refused: lifecycle KV probe failed (${nested}): ${detail}`,
+    );
+  }
   if (lifeProbe.status === "corrupt") {
     throw new AuthorityRefError(
       "AUTH_REF_LIFECYCLE_CORRUPT",
@@ -1143,11 +1198,31 @@ export async function registerAuthorityJobRefs(input: {
     );
   }
 
-  // D-R6–R9: any durable register-partial must be validated before new register proceeds.
   const life = lifeProbe.status === "ok" ? lifeProbe.record : null;
+  if (life) {
+    if (life.session_id !== input.session_id) {
+      throw new AuthorityRefError(
+        "AUTH_REF_LIFECYCLE_SESSION_MISMATCH",
+        `register refused: lifecycle session_id=${life.session_id} does not match request session_id=${input.session_id}`,
+      );
+    }
+    if (
+      life.freeze_id != null &&
+      life.freeze_id !== "" &&
+      life.freeze_id !== input.freeze_id
+    ) {
+      throw new AuthorityRefError(
+        "AUTH_REF_LIFECYCLE_FREEZE_MISMATCH",
+        `register refused: lifecycle freeze_id=${life.freeze_id} does not match request freeze_id=${input.freeze_id}`,
+      );
+    }
+  }
+
+  // D-R6–R9: any durable register-partial must be validated before new register proceeds.
+  // Nested partial shape is already schema-validated on inspect; re-parse for typed recovery.
   if (life && "authority_register_partial" in life && life.authority_register_partial != null) {
     const partial = parseAuthorityRegisterPartial(life.authority_register_partial);
-    if (partial === "corrupt") {
+    if (partial === "corrupt" || partial == null) {
       throw new AuthorityRefError(
         "AUTH_REF_PARTIAL_MARKER_CORRUPT",
         `register refused: authority_register_partial is corrupt for ${input.job_id}`,

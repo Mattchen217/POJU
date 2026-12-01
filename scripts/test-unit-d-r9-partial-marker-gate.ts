@@ -116,13 +116,17 @@ async function main() {
       { ex: 3600 },
     );
 
+    // D-R12: nested partial is part of outer schema — corrupt marker ⇒ lifecycle corrupt.
     await assert.rejects(
       () => registerAuthorityJobRefs({ job_id, session_id, freeze_id }),
       (e: unknown) =>
-        e instanceof AuthorityRefError && e.code === "AUTH_REF_PARTIAL_MARKER_CORRUPT",
+        e instanceof AuthorityRefError && e.code === "AUTH_REF_LIFECYCLE_CORRUPT",
     );
-    const after = await loadReportLifecycle(job_id);
-    assert.equal((after?.authority_register_partial as { reason?: string } | null)?.reason, "no-token");
+    assert.equal(await loadReportLifecycle(job_id), null);
+    const raw = (await durableKv().get(reportLifecycleKey(job_id))) as {
+      authority_register_partial?: { reason?: string };
+    };
+    assert.equal(raw?.authority_register_partial?.reason, "no-token");
   });
 
   await asyncTest(
