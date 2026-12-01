@@ -39,6 +39,25 @@ export class MemoryKv {
     return (this.read(key) as T | null) ?? null;
   }
 
+  /**
+   * Redis-compatible EXISTS — counts keys that are present and unexpired.
+   * Distinguishes a missing key from a key whose stored value is JSON `null`
+   * (unlike `get()`, which collapses both to `null`).
+   */
+  async exists(...keys: string[]): Promise<number> {
+    let n = 0;
+    for (const key of keys) {
+      const hit = this.store.get(key);
+      if (!hit) continue;
+      if (hit.expiresAt != null && hit.expiresAt <= now()) {
+        this.store.delete(key);
+        continue;
+      }
+      n += 1;
+    }
+    return n;
+  }
+
   async set(
     key: string,
     value: unknown,

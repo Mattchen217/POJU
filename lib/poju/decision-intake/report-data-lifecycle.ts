@@ -213,11 +213,11 @@ function addSecondsIso(iso: string, seconds: number): string {
 }
 
 /**
- * Unit D-R10 — three-way lifecycle probe.
+ * Unit D-R10/R11 — three-way lifecycle probe.
  *
  * Distinguishes key absence from a present-but-untrusted record (wrong `v` /
- * `job_id`, or non-object shape). Callers that must fail closed (register)
- * must not collapse "corrupt" into "absent".
+ * `job_id`, incomplete required fields, or non-object / explicit-null value).
+ * Callers that must fail closed (register) must not collapse "corrupt" into "absent".
  */
 export type ReportLifecycleInspection =
   | { status: "absent" }
@@ -227,22 +227,139 @@ export type ReportLifecycleInspection =
       reason: "invalid_shape" | "version_mismatch" | "job_id_mismatch";
     };
 
-export async function inspectReportLifecycle(
-  job_id: string,
-): Promise<ReportLifecycleInspection> {
-  const got = await durableKv().get<unknown>(reportLifecycleKey(job_id));
-  if (got == null) return { status: "absent" };
-  if (!got || typeof got !== "object") {
+const REPORT_LIFECYCLE_STATES: ReadonlySet<string> = new Set([
+  "running",
+  "completed_unacked",
+  "acked",
+  "expired",
+  "purged",
+]);
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === "string" && v.trim().length > 0;
+}
+
+function isNullableString(v: unknown): v is string | null {
+  return v === null || isNonEmptyString(v);
+}
+
+function parseReportLifecycleRecord(
+  raw: unknown,
+  expectedJobId: string,
+): ReportLifecycleInspection {
+  if (raw == null || typeof raw !== "object" || Array.isArray(raw)) {
     return { status: "corrupt", reason: "invalid_shape" };
   }
-  const o = got as Record<string, unknown>;
+  const o = raw as Record<string, unknown>;
   if (o.v !== 1) {
     return { status: "corrupt", reason: "version_mismatch" };
   }
-  if (typeof o.job_id !== "string" || o.job_id !== job_id) {
+  if (typeof o.job_id !== "string" || o.job_id !== expectedJobId) {
     return { status: "corrupt", reason: "job_id_mismatch" };
   }
-  return { status: "ok", record: got as ReportLifecycleRecord };
+  if (!isNonEmptyString(o.session_id)) {
+    return { status: "corrupt", reason: "invalid_shape" };
+  }
+  if (typeof o.state !== "string" || !REPORT_LIFECYCLE_STATES.has(o.state)) {
+    return { status: "corrupt", reason: "invalid_shape" };
+  }
+  if (!isNonEmptyString(o.created_at) || !isNonEmptyString(o.absolute_expires_at)) {
+    return { status: "corrupt", reason: "invalid_shape" };
+  }
+  if (
+    !isNullableString(o.completed_at) ||
+    !isNullableString(o.acked_at) ||
+    !isNullableString(o.content_expires_at) ||
+    !isNullableString(o.last_purge_at) ||
+    !isNullableString(o.pass_charge_ref)
+  ) {
+    return { status: "corrupt", reason: "invalid_shape" };
+  }
+  // Optional fields: if present, must be typed correctly (do not invent defaults).
+  if ("freeze_id" in o && o.freeze_id !== undefined && !isNullableString(o.freeze_id)) {
+    return { status: "corrupt", reason: "invalid_shape" };
+  }
+  if ("authority_purge" in o && o.authority_purge != null) {
+    if (typeof o.authority_purge !== "object" || Array.isArray(o.authority_purge)) {
+      return { status: "corrupt", reason: "invalid_shape" };
+    }
+    const ap = o.authority_purge as Record<string, unknown>;
+    const stages = new Set(["none", "registered", "released", "purged"]);
+    if (
+      typeof ap.freeze !== "string" ||
+      !stages.has(ap.freeze) ||
+      typeof ap.session !== "string" ||
+      !stages.has(ap.session)
+    ) {
+      return { status: "corrupt", reason: "invalid_shape" };
+    }
+  }
+  if (
+    "authority_register_partial" in o &&
+    o.authority_register_partial != null &&
+    (typeof o.authority_register_partial !== "object" ||
+      Array.isArray(o.authority_register_partial))
+  ) {
+    return { status: "corrupt", reason: "invalid_shape" };
+  }
+
+  const record: ReportLifecycleRecord = {
+    v: 1,
+    job_id: o.job_id,
+    session_id: o.session_id,
+    state: o.state as ReportLifecycleState,
+    created_at: o.created_at,
+    completed_at: o.completed_at,
+    acked_at: o.acked_at,
+    absolute_expires_at: o.absolute_expires_at,
+    content_expires_at: o.content_expires_at,
+    last_purge_at: o.last_purge_at,
+    pass_charge_ref: o.pass_charge_ref,
+  };
+  if ("freeze_id" in o && o.freeze_id !== undefined) {
+    record.freeze_id = o.freeze_id as string | null;
+  }
+  if ("authority_purge" in o) {
+    record.authority_purge =
+      o.authority_purge == null
+        ? null
+        : {
+            freeze: (o.authority_purge as AuthorityPurgeProgress).freeze,
+            session: (o.authority_purge as AuthorityPurgeProgress).session,
+          };
+  }
+  if ("authority_register_partial" in o) {
+    record.authority_register_partial =
+      o.authority_register_partial == null
+        ? null
+        : (o.authority_register_partial as AuthorityRegisterPartial);
+  }
+  return { status: "ok", record };
+}
+
+/** True when the durable KV key is present (Redis EXISTS / MemoryKv.exists). */
+async function durableKvKeyExists(key: string): Promise<boolean> {
+  const store = durableKv() as { exists?: (...keys: string[]) => Promise<number> };
+  if (typeof store.exists !== "function") {
+    throw new ReportLifecycleError(
+      "LIFECYCLE_KV_EXISTS_UNAVAILABLE",
+      "durable KV backend lacks exists(); cannot distinguish absent vs null lifecycle",
+    );
+  }
+  const n = await store.exists(key);
+  return n > 0;
+}
+
+export async function inspectReportLifecycle(
+  job_id: string,
+): Promise<ReportLifecycleInspection> {
+  const key = reportLifecycleKey(job_id);
+  // D-R11: key missing ≠ key present with JSON null (get collapses both).
+  if (!(await durableKvKeyExists(key))) {
+    return { status: "absent" };
+  }
+  const got = await durableKv().get<unknown>(key);
+  return parseReportLifecycleRecord(got, job_id);
 }
 
 export async function loadReportLifecycle(job_id: string): Promise<ReportLifecycleRecord | null> {
