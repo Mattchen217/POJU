@@ -17,7 +17,7 @@ import {
   FINAL_DELIVERY_TASK_CREDENTIAL_HEADER,
   credentialFromFinalDeliveryRequest,
   taskCredentialHeaders,
-} from "../lib/poju/final-delivery-task-access";
+} from "../lib/poju/final-delivery-task-credential-header";
 import { GET as statusGet } from "../app/api/poju/final-delivery/status/route";
 import { POST as cancelPost } from "../app/api/poju/final-delivery/cancel/route";
 import { createXhighJob } from "../lib/poju/xhigh-job-store";

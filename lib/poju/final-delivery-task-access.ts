@@ -2,7 +2,12 @@
  * Unit B-R2 — browser task credential gate for legacy Phase-4 final-delivery
  * user-facing routes. Credential is Header-only (never URL / query / path).
  * Internal continue/task relays keep their own secrets.
+ *
+ * Server-only: do not import from client components / browser bundles.
+ * Header helpers for the browser live in `final-delivery-task-credential-header.ts`.
  */
+
+import "server-only";
 
 import { NextResponse } from "next/server";
 
@@ -12,33 +17,17 @@ import {
   isBrowserTaskCredentialFormat,
   type TaskCredentialGateFailure,
 } from "@/lib/poju/decision-intake/browser-task-credential";
+import {
+  FINAL_DELIVERY_TASK_CREDENTIAL_HEADER,
+  credentialFromFinalDeliveryRequest,
+  taskCredentialHeaders,
+} from "@/lib/poju/final-delivery-task-credential-header";
 
-/** Canonical user-API header. HTTP header names are case-insensitive. */
-export const FINAL_DELIVERY_TASK_CREDENTIAL_HEADER = "X-POJU-Task-Credential";
-
-/**
- * Read browser task credential from request Header only.
- * Ignores query string, path, and body — even if present (no URL/body fallback).
- */
-export function credentialFromFinalDeliveryRequest(input: {
-  headers?: Headers | null;
-  /** @deprecated Ignored — query credentials are never accepted (Unit B-R2). */
-  searchParams?: URLSearchParams | null;
-  /** @deprecated Ignored — body credentials are never accepted (Unit B-R2). */
-  body?: Record<string, unknown> | null;
-}): string {
-  void input.searchParams;
-  void input.body;
-  const header =
-    input.headers?.get(FINAL_DELIVERY_TASK_CREDENTIAL_HEADER)?.trim() ||
-    input.headers?.get("x-poju-task-credential")?.trim() ||
-    "";
-  return header;
-}
-
-export function taskCredentialHeaders(credential: string): Record<string, string> {
-  return { [FINAL_DELIVERY_TASK_CREDENTIAL_HEADER]: credential.trim() };
-}
+export {
+  FINAL_DELIVERY_TASK_CREDENTIAL_HEADER,
+  credentialFromFinalDeliveryRequest,
+  taskCredentialHeaders,
+};
 
 export function taskCredentialGateJson(f: TaskCredentialGateFailure): NextResponse {
   return NextResponse.json(

@@ -32,7 +32,7 @@ export async function resumeInterruptedFinalDeliveryJob(
   opts?: { session_id?: string; browser_task_credential?: string },
 ): Promise<boolean> {
   try {
-    const { taskCredentialHeaders } = await import("@/lib/poju/final-delivery-task-access");
+    const { taskCredentialHeaders } = await import("@/lib/poju/final-delivery-task-credential-header");
     let credential = opts?.browser_task_credential?.trim() || "";
     if (!credential && opts?.session_id) {
       const { loadReportTaskCredential } = await import(
@@ -209,7 +209,7 @@ export async function fetchFinalDeliveryJobStatus(
   job_id: string,
   opts?: { session_id?: string; browser_task_credential?: string },
 ): Promise<StatusPayload> {
-  const { taskCredentialHeaders } = await import("@/lib/poju/final-delivery-task-access");
+  const { taskCredentialHeaders } = await import("@/lib/poju/final-delivery-task-credential-header");
   let credential = opts?.browser_task_credential?.trim() || "";
   if (!credential && opts?.session_id) {
     const { loadReportTaskCredential } = await import(
@@ -246,7 +246,7 @@ export async function fetchLatestFinalDeliveryJob(
   session_id: string,
   opts?: { browser_task_credential?: string },
 ): Promise<StatusPayload | null> {
-  const { taskCredentialHeaders } = await import("@/lib/poju/final-delivery-task-access");
+  const { taskCredentialHeaders } = await import("@/lib/poju/final-delivery-task-credential-header");
   let credential = opts?.browser_task_credential?.trim() || "";
   if (!credential) {
     // resume_latest may not know job_id yet — use pending credential if present.

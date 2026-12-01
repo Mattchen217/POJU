@@ -4,7 +4,11 @@
  * Original credential stays on the originating browser (IndexedDB).
  * Server stores only HMAC verifier material bound to job_id.
  * Account login / session_id / writer_token alone never authorize task access.
+ *
+ * Server-only — browser mint/persist uses `browser-task-credential-client.ts`.
  */
+
+import "server-only";
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 

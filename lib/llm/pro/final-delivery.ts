@@ -670,13 +670,19 @@ export async function createFinalDeliveryJobFromApi(input: {
   result?: FinalDeliveryResult;
 }> {
   if (typeof window === "undefined") throw new Error("createFinalDeliveryJobFromApi is browser-only");
+  const session_id = typeof input.session_id === "string" ? input.session_id.trim() : "";
+  if (!session_id) {
+    throw new Error("final-delivery requires session_id for browser task credential");
+  }
 
   const { resolveCredentialForReportStart, persistCredentialAfterStart } = await import(
     "@/lib/poju/decision-intake/browser-task-credential-client"
   );
-  const { taskCredentialHeaders } = await import("@/lib/poju/final-delivery-task-access");
+  const { taskCredentialHeaders } = await import(
+    "@/lib/poju/final-delivery-task-credential-header"
+  );
   const browser_task_credential = await resolveCredentialForReportStart({
-    session_id: input.session_id,
+    session_id,
   });
 
   const res = await fetch("/api/poju/final-delivery", {
@@ -708,7 +714,7 @@ export async function createFinalDeliveryJobFromApi(input: {
     throw new Error(data.error || "final-delivery missing job_id");
   }
   await persistCredentialAfterStart({
-    session_id: input.session_id,
+    session_id,
     job_id: data.job_id,
     credential: browser_task_credential,
   });
@@ -753,7 +759,9 @@ export async function cancelFinalDeliveryJob(input: {
     return { ok: true, stopped: false };
   }
   try {
-    const { taskCredentialHeaders } = await import("@/lib/poju/final-delivery-task-access");
+    const { taskCredentialHeaders } = await import(
+      "@/lib/poju/final-delivery-task-credential-header"
+    );
     const { loadReportTaskCredential } = await import(
       "@/lib/poju/decision-intake/browser-task-credential-client"
     );
