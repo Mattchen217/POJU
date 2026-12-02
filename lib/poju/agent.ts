@@ -1676,12 +1676,13 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       const { classifyCollectionMode } = await import(
         "@/lib/poju/decision-intake/budget-ledger"
       );
-      // Bundled dynamic import (CAS ALS no longer top-level node:async_hooks).
-      // Never use webpackIgnore + @/ alias — Node on Vercel cannot resolve @/.
-      const {
-        reserveClarificationClaimCas,
-        releaseClarificationClaimCas,
-      } = await import("@/lib/poju/decision-intake/clarification-claim-cas");
+      // Bound by authoritative chat (server). Avoid import("@/lib/.../clarification-claim-cas")
+      // here — client webpack would follow it into lifecycle → node:crypto.
+      const { getClarificationCasApi } = await import(
+        "@/lib/poju/decision-intake/clarification-cas-bridge"
+      );
+      const { reserveClarificationClaimCas, releaseClarificationClaimCas } =
+        getClarificationCasApi();
       const plan = m1CollectingTurn.plan;
       let sessionForGuard = sessionOut;
       let clarificationReservation: { plan_id: string; claimed_at: string } | null =
@@ -2251,10 +2252,11 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     const { classifyCollectionMode } = await import(
       "@/lib/poju/decision-intake/budget-ledger"
     );
-    const {
-      reserveClarificationClaimCas,
-      releaseClarificationClaimCas,
-    } = await import("@/lib/poju/decision-intake/clarification-claim-cas");
+    const { getClarificationCasApi } = await import(
+      "@/lib/poju/decision-intake/clarification-cas-bridge"
+    );
+    const { reserveClarificationClaimCas, releaseClarificationClaimCas } =
+      getClarificationCasApi();
     const matched = assertQuestionMatchesPlan(finalContent, m1CollectingTurn.plan);
     finalContent = matched.text;
     const lastUser = [...messagesWithUser]

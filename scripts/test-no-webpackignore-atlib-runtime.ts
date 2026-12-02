@@ -31,22 +31,27 @@ function assertNoWebpackIgnoreAtLib(rel: string): void {
 
 assertNoWebpackIgnoreAtLib("lib/poju/session-authority/chat.ts");
 assertNoWebpackIgnoreAtLib("lib/llm/poju-llm.ts");
-assertNoWebpackIgnoreAtLib("lib/poju/session-manager.ts");
 assertNoWebpackIgnoreAtLib("lib/poju/decision-intake/clarification-claim-cas.ts");
 
-// agent may still webpackIgnore attestation (try/catch soft-fail), but must
-// not webpackIgnore clarification CAS anymore.
+// session-manager intentionally webpackIgnores lifecycle for client pages
+// (archive → session-manager must not pull node:crypto). That Node create
+// branch is tests/SSR-only; browsers use /api/poju/session.
+{
+  const src = read("lib/poju/session-manager.ts");
+  assert.match(src, /webpackIgnore:\s*true/);
+  assert.match(src, /session-authority\/lifecycle/);
+}
+
+// agent must not import clarification-claim-cas (use bridge); may still
+// webpackIgnore attestation (try/catch soft-fail).
 {
   const src = read("lib/poju/agent.ts");
   assert.equal(
-    /webpackIgnore:\s*true[\s\S]{0,160}?clarification-claim-cas/.test(src),
+    /import\([^\)]*clarification-claim-cas/.test(src),
     false,
-    "agent must not webpackIgnore clarification-claim-cas",
+    "agent must not dynamic-import clarification-claim-cas",
   );
-  assert.equal(
-    /webpackIgnore:\s*true[\s\S]{0,160}?intake-guard/.test(src),
-    false,
-  );
+  assert.match(src, /clarification-cas-bridge/);
 }
 
 const chatSrc = read("lib/poju/session-authority/chat.ts");

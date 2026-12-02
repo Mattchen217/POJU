@@ -215,9 +215,13 @@ export async function createPOJUSession(input: {
   const isNodeRuntime = typeof process !== "undefined" && Boolean(process.versions?.node);
   const isBrowserDocument = typeof document !== "undefined";
   if (isNodeRuntime && !isBrowserDocument) {
-    // Normal dynamic import so webpack rewrites `@/`. webpackIgnore + `@/`
-    // breaks on Vercel Node (Cannot find package '@/lib').
+    // Client pages import this module; webpackIgnore keeps lifecycle →
+    // ledger-store → node:crypto out of the browser graph. Production browser
+    // create uses the branch below (HTTP /api/poju/session). Node/tests use
+    // this in-process path; do not remove webpackIgnore without a server-only
+    // split or the marketing archive page build pulls node:crypto.
     const { initializeAuthoritativeSession, toAuthoritativeEnvelope } = await import(
+      /* webpackIgnore: true */
       "@/lib/poju/session-authority/lifecycle"
     );
     const record = await initializeAuthoritativeSession({

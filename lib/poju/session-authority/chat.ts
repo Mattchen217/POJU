@@ -230,18 +230,24 @@ async function executeAuthoritativeChatTurnInner(
       null,
   });
 
-  // Dynamic import WITHOUT webpackIgnore — webpack must rewrite `@/` into a
-  // chunk id. (webpackIgnore + `@/` becomes native `import("@/lib/...")` and
-  // dies on Vercel Node.) CAS no longer top-level-imports node:async_hooks, so
-  // this stays bundleable without pulling the whole CAS graph into the parent
-  // chunk at compile time (helps Vercel OOM).
+  // Server-only route: normal dynamic `@/` import (webpack rewrites). Bind the
+  // reserve/release API for agent so it does not re-import CAS (client graphs
+  // cannot safely follow CAS → lifecycle → node:crypto).
   const {
     runWithClarificationClaimRequestScope,
     clearClarificationClaimsReservedThisRequest,
     listClarificationClaimReservationsThisRequest,
     releaseClarificationClaimCas,
     isDefiniteClarificationReleaseFailure,
+    reserveClarificationClaimCas,
   } = await import("@/lib/poju/decision-intake/clarification-claim-cas");
+  const { bindClarificationCasApi } = await import(
+    "@/lib/poju/decision-intake/clarification-cas-bridge"
+  );
+  bindClarificationCasApi({
+    reserveClarificationClaimCas,
+    releaseClarificationClaimCas,
+  });
 
   const releaseReservedClaimsIfDefinite = async (
     working: POJUSessionState | undefined,

@@ -18,6 +18,17 @@ import type {
 import type { HandleInput } from "../../lib/poju/agent";
 import type { ModelAnswerDraft } from "../../lib/poju/decision-intake/types";
 import type { POJUSessionState } from "../../lib/poju/types";
+import { bindClarificationCasApi } from "../../lib/poju/decision-intake/clarification-cas-bridge";
+import {
+  releaseClarificationClaimCas,
+  reserveClarificationClaimCas,
+} from "../../lib/poju/decision-intake/clarification-claim-cas";
+
+// handleUserMessage tests skip executeAuthoritativeChatTurn — bind CAS here.
+bindClarificationCasApi({
+  reserveClarificationClaimCas,
+  releaseClarificationClaimCas,
+});
 
 /** Quote the deterministic clause when it locates in the answer, else the whole answer. */
 function completeClauseQuote(statement: string, candidate: string): string {
