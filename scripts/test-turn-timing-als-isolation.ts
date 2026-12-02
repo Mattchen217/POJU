@@ -243,6 +243,53 @@ async function main() {
     assert.equal(summary!.spans.understanding_luna_attempts, 2);
   });
 
+  await check("production log serialization keeps attempts keys (no _ms suffix)", () => {
+    const logged: unknown[] = [];
+    const originalInfo = console.info;
+    console.info = (...args: unknown[]) => {
+      logged.push(args[0]);
+    };
+    try {
+      runWithTurnTiming(() => {
+        beginTurnTiming();
+        beginTurnSpan("understanding_luna");
+        bumpTurnSpanCount("understanding_luna_attempts");
+        noteTurnSpanFirst("understanding_luna_ttfe_ms", 41);
+        noteTurnSpanFirst("understanding_luna_ttft_ms", 52);
+        endTurnSpan("understanding_luna");
+        beginTurnSpan("answer_interpretation_luna");
+        bumpTurnSpanCount("answer_interpretation_luna_attempts");
+        noteTurnSpanFirst("answer_interpretation_luna_ttfe_ms", 61);
+        noteTurnSpanFirst("answer_interpretation_luna_ttft_ms", 72);
+        endTurnSpan("answer_interpretation_luna");
+        finishTurnTiming({ log: true });
+      });
+    } finally {
+      console.info = originalInfo;
+    }
+
+    assert.equal(logged.length, 1);
+    const payload = JSON.parse(String(logged[0])) as {
+      event: string;
+      spans: Record<string, number>;
+    };
+    assert.equal(payload.event, "poju_turn_timing");
+    const spans = payload.spans;
+    assert.equal(spans.understanding_luna_ttfe_ms, 41);
+    assert.equal(spans.understanding_luna_ttft_ms, 52);
+    assert.equal(spans.understanding_luna_attempts, 1);
+    assert.equal(spans.answer_interpretation_luna_ttfe_ms, 61);
+    assert.equal(spans.answer_interpretation_luna_ttft_ms, 72);
+    assert.equal(spans.answer_interpretation_luna_attempts, 1);
+    assert.equal(spans.understanding_luna_attempts_ms, undefined);
+    assert.equal(spans.answer_interpretation_luna_attempts_ms, undefined);
+    assert.equal(spans.luna_pro_ttfe_ms, undefined);
+    assert.equal(spans.luna_pro_ttft_ms, undefined);
+    // Duration spans still get `_ms` when internal key lacked it.
+    assert.ok(spans.understanding_luna_ms != null);
+    assert.ok(spans.answer_interpretation_luna_ms != null);
+  });
+
   await check("lifecycle: handle throw still finishes cleanly", () => {
     let summary = null as ReturnType<typeof finishTurnTiming>;
     try {

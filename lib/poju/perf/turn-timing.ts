@@ -246,12 +246,19 @@ export function bumpTurnSpanCount(name: string, by = 1): void {
   frame.spans[key] = Math.max(0, Math.round((frame.spans[key] ?? 0) + by));
 }
 
-/** Map internal span keys → log keys with `_ms`. Omit unmeasured. */
+/**
+ * Map internal span keys → production log keys.
+ * - Already `*_ms` → keep
+ * - `*_attempts` counters → keep (never append `_ms`)
+ * - other duration spans → append `_ms`
+ * Omit non-finite values.
+ */
 function spansForLog(spans: Record<string, number>): Record<string, number> {
   const out: Record<string, number> = {};
   for (const [key, value] of Object.entries(spans)) {
     if (!Number.isFinite(value)) continue;
-    const logKey = key.endsWith("_ms") ? key : `${key}_ms`;
+    const logKey =
+      key.endsWith("_ms") || key.endsWith("_attempts") ? key : `${key}_ms`;
     out[logKey] = value;
   }
   return out;
