@@ -47,9 +47,10 @@ assertNoWebpackIgnoreAtLib("lib/poju/decision-intake/clarification-claim-cas.ts"
 {
   const src = read("lib/poju/agent.ts");
   assert.equal(
-    /import\([^\)]*clarification-claim-cas/.test(src),
+    /from ["']@\/lib\/poju\/decision-intake\/clarification-claim-cas["']/.test(src) ||
+      /import\(\s*["']@\/lib\/poju\/decision-intake\/clarification-claim-cas["']\s*\)/.test(src),
     false,
-    "agent must not dynamic-import clarification-claim-cas",
+    "agent must not import clarification-claim-cas module",
   );
   assert.match(src, /clarification-cas-bridge/);
 }

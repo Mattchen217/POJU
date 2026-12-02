@@ -1676,7 +1676,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       const { classifyCollectionMode } = await import(
         "@/lib/poju/decision-intake/budget-ledger"
       );
-      // Bound by authoritative chat (server). Avoid import("@/lib/.../clarification-claim-cas")
+      // Bound by authoritative chat (server). Do not import the CAS server module
       // here — client webpack would follow it into lifecycle → node:crypto.
       const { getClarificationCasApi } = await import(
         "@/lib/poju/decision-intake/clarification-cas-bridge"
