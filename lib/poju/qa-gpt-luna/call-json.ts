@@ -1,16 +1,21 @@
 /**
- * Production Q&A JSON call via OpenRouter Responses API (GPT-6 Luna only).
- * No model-level fallback. Provider fallbacks stay within the three Q&A slugs.
+ * Production Q&A JSON call via OpenRouter Responses API (GPT-6 Luna Pro).
+ * No model-level fallback. Providers: Azure → OpenAI only.
  */
 
 import { buildLlmDebug } from "@/lib/llm/llm-debug";
 import { openRouterResponsesCompletionStream } from "@/lib/llm/openrouter-responses";
 import type { OpenRouterChatMessage } from "@/lib/llm/openrouter-shared";
 import {
-  POJU_QA_REASONING_EFFORT,
-  POJU_QA_REASONING_SUMMARY,
-  resolvePojuQaGptLunaModel,
-} from "@/lib/poju/qa-gpt-luna/config";
+  buildLunaProCallMetrics,
+  logLunaProCallMetrics,
+} from "@/lib/llm/poju-luna-pro/metrics";
+import {
+  getPojuReasoningPolicy,
+  type PojuReasoningMode,
+  type PojuReasoningProfile,
+} from "@/lib/llm/poju-luna-pro/reasoning-policy";
+import { resolvePojuQaGptLunaModel } from "@/lib/poju/qa-gpt-luna/config";
 import { openRouterQaProviderExtras } from "@/lib/poju/qa-gpt-luna/provider-routing";
 import {
   emitQaReasoningSummaryDelta,
@@ -33,6 +38,10 @@ export type QaGptLunaJsonCallInput = {
   timeout_ms?: number;
   /** When true (default), emit ALS summary events for the chat SSE. */
   emit_summary?: boolean;
+  /** Reasoning profile (default general_interview). */
+  profile?: PojuReasoningProfile;
+  /** production=high · comparison=xhigh when profile allows. */
+  mode?: PojuReasoningMode;
 };
 
 export type QaGptLunaJsonCallResult = PhaseTransportResult & {
@@ -47,15 +56,29 @@ function newCallId(): string {
   }
 }
 
+function inferProfile(phase_name: string | undefined): PojuReasoningProfile {
+  const p = (phase_name ?? "").toLowerCase();
+  if (p.includes("understanding")) return "understanding_synthesis";
+  if (p.includes("answer interpretation") || p.includes("interpretation")) {
+    return "fact_conflict";
+  }
+  if (p.includes("chart") || p.includes("profile")) {
+    return "complex_chart_interpretation";
+  }
+  return "general_interview";
+}
+
 /**
- * Fixed-model Responses JSON call for production Q&A.
- * Caller must only invoke this on the production chat ALS path (or tests).
+ * Fixed-model Responses JSON call for production Q&A / shared Luna Pro callers.
  */
 export async function callQaGptLunaJson(
   input: QaGptLunaJsonCallInput,
 ): Promise<QaGptLunaJsonCallResult> {
   const model = resolvePojuQaGptLunaModel();
   const phase_name = input.phase_name?.trim() || "qa";
+  const profile = input.profile ?? inferProfile(phase_name);
+  const mode = input.mode ?? "production";
+  const policy = getPojuReasoningPolicy(profile, mode);
   const call_id = newCallId();
   const emit = input.emit_summary !== false && isQaGptLunaTurnActive();
 
@@ -68,66 +91,118 @@ export async function callQaGptLunaJson(
   });
 
   const startTime = Date.now();
-  const out = await openRouterResponsesCompletionStream({
-    model,
-    messages: input.messages,
-    max_output_tokens: input.max_output_tokens ?? 8192,
-    temperature: input.temperature,
-    json_mode: true,
-    reasoning: {
-      effort: POJU_QA_REASONING_EFFORT,
-      summary: POJU_QA_REASONING_SUMMARY,
-    },
-    provider,
-    session_id: input.session_id,
-    call_type: input.call_type,
-    phase_name,
-    timeout_ms: input.timeout_ms,
-    signal: input.signal,
-    store: false,
-    stream_hooks: emit
-      ? {
-          onReasoningSummaryDelta: (delta) => {
-            emitQaReasoningSummaryDelta({ call_id, phase_name, delta });
-          },
-          onReasoningSummaryDone: () => {
-            emitQaReasoningSummaryDone({ call_id, phase_name });
-          },
-        }
-      : undefined,
-  });
+  let resultStatus: "success" | "failed" | "cancelled" | "timeout" | "incomplete" =
+    "success";
+  try {
+    const out = await openRouterResponsesCompletionStream({
+      model: policy.model,
+      messages: input.messages,
+      max_output_tokens: input.max_output_tokens ?? 8192,
+      temperature: input.temperature,
+      json_mode: true,
+      reasoning: {
+        effort: policy.effort,
+        summary: policy.summary,
+      },
+      provider,
+      session_id: input.session_id,
+      call_type: input.call_type,
+      phase_name,
+      timeout_ms: input.timeout_ms,
+      signal: input.signal,
+      store: false,
+      stream_hooks: emit
+        ? {
+            onReasoningSummaryDelta: (delta) => {
+              emitQaReasoningSummaryDelta({ call_id, phase_name, delta });
+            },
+            onReasoningSummaryDone: () => {
+              emitQaReasoningSummaryDone({ call_id, phase_name });
+            },
+          }
+        : undefined,
+    });
 
-  const latency_ms = Date.now() - startTime;
-  const llm_debug = buildLlmDebug({
-    phase: phase_name,
-    requested_effort: POJU_QA_REASONING_EFFORT,
-    max_tokens: input.max_output_tokens ?? 8192,
-    model: out.model || model,
-    served_provider: out.provider,
-    finish_reason: out.finish_reason,
-    prompt_tokens: out.prompt_tokens,
-    cached_tokens: out.cached_tokens,
-    completion_tokens: out.completion_tokens,
-    reasoning_tokens: out.reasoning_tokens,
-    latency_ms,
-    generation_time_ms: out.generation_time_ms,
-    generation_id: out.generation_id,
-    attempt: 1,
-    retried: false,
-    fell_back: false,
-  });
+    if (out.status === "incomplete") resultStatus = "incomplete";
 
-  return {
-    content: out.text,
-    model: out.model || model,
-    tokens_used: out.tokens_used,
-    // Do NOT put reasoning_summary into `reasoning` — that field historically
-    // fed DeepSeek raw CoT into UI / salvage. Summary is display-only via ALS.
-    finish_reason: out.finish_reason,
-    provider: out.provider,
-    llm_debug,
-    reasoning_summary: out.reasoning_summary || undefined,
-  };
+    const latency_ms = Date.now() - startTime;
+    logLunaProCallMetrics(
+      buildLunaProCallMetrics({
+        model_id: out.model || model,
+        served_provider: out.provider,
+        effort: policy.effort,
+        profile,
+        mode,
+        time_to_first_event_ms: out.time_to_first_event_ms,
+        time_to_first_text_ms: out.time_to_first_text_ms,
+        total_latency_ms: latency_ms,
+        input_tokens: out.prompt_tokens,
+        output_tokens: out.completion_tokens,
+        reasoning_tokens: out.reasoning_tokens,
+        total_tokens: out.tokens_used,
+        retry_count: 0,
+        result_status: resultStatus,
+        phase_name,
+        call_type: input.call_type ?? null,
+      }),
+    );
+
+    const llm_debug = buildLlmDebug({
+      phase: phase_name,
+      requested_effort: policy.effort,
+      max_tokens: input.max_output_tokens ?? 8192,
+      model: out.model || model,
+      served_provider: out.provider,
+      finish_reason: out.finish_reason,
+      prompt_tokens: out.prompt_tokens,
+      cached_tokens: out.cached_tokens,
+      completion_tokens: out.completion_tokens,
+      reasoning_tokens: out.reasoning_tokens,
+      latency_ms,
+      generation_time_ms: out.generation_time_ms,
+      generation_id: out.generation_id,
+      attempt: 1,
+      retried: false,
+      fell_back: false,
+    });
+
+    return {
+      content: out.text,
+      model: out.model || model,
+      tokens_used: out.tokens_used,
+      // Do NOT put reasoning_summary into `reasoning` — display-only via ALS.
+      finish_reason: out.finish_reason,
+      provider: out.provider,
+      llm_debug,
+      reasoning_summary: out.reasoning_summary || undefined,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/abort/i.test(msg)) resultStatus = "cancelled";
+    else if (/timeout/i.test(msg)) resultStatus = "timeout";
+    else resultStatus = "failed";
+    logLunaProCallMetrics(
+      buildLunaProCallMetrics({
+        model_id: model,
+        served_provider: null,
+        effort: policy.effort,
+        profile,
+        mode,
+        time_to_first_event_ms: null,
+        time_to_first_text_ms: null,
+        total_latency_ms: Date.now() - startTime,
+        input_tokens: 0,
+        output_tokens: 0,
+        reasoning_tokens: 0,
+        total_tokens: 0,
+        retry_count: 0,
+        result_status: resultStatus,
+        phase_name,
+        call_type: input.call_type ?? null,
+      }),
+    );
+    throw err;
+  }
 }
 
 /** Map Chat Completions-style max_tokens onto Responses max_output_tokens. */
@@ -135,6 +210,5 @@ export function mapQaMaxOutputTokens(maxTokens: number | undefined, fallback = 4
   if (typeof maxTokens !== "number" || !Number.isFinite(maxTokens) || maxTokens <= 0) {
     return fallback;
   }
-  // High reasoning consumes output budget; keep a floor so JSON still fits.
   return Math.max(maxTokens, 1024);
 }

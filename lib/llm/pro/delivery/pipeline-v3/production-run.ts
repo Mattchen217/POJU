@@ -51,6 +51,7 @@ import {
   POLISH_ACCEPTANCE_CONTINUE_RULE,
 } from "@/lib/llm/pro/delivery/pipeline-v3/acceptance-retry";
 import { productionV3LabId } from "@/lib/llm/pro/delivery/pipeline-v3/wall-tail";
+import { runWithLunaProDeliveryTransport } from "@/lib/llm/poju-luna-pro/delivery-als";
 
 export { productionV3LabId };
 import type { FinalDeliveryJobInput } from "@/lib/poju/xhigh-job-types";
@@ -351,7 +352,9 @@ async function advanceToNextLlm(
       }
     }
     if (!def.uses_llm) {
-      const run = await runLabStepV3(lab, def.step_key, { polish_locale });
+      const run = await runWithLunaProDeliveryTransport(() =>
+        runLabStepV3(lab, def.step_key, { polish_locale }),
+      );
       if (!run.ok) {
         const rule = run.attempt?.gate_verdict.failed_rule ?? run.reason;
         return { kind: "fail", reason: `v3_step_failed:${def.step_key}:${rule}`, lab: run.lab };
@@ -405,7 +408,11 @@ export async function runProductionV3Task(input: {
   }
 
   await setXhighJobContent(job_id, `v3_step:${drained.step_key}:${Date.now()}`).catch(() => undefined);
-  const run = await runLabStepV3(lab, drained.step_key, { polish_locale });
+  // Production final-delivery only — opts into Luna Pro Responses (Azure→OpenAI).
+  // Ops LAB runLabStepV3 callers do not wrap this ALS and keep Chat Completions.
+  const run = await runWithLunaProDeliveryTransport(() =>
+    runLabStepV3(lab, drained.step_key, { polish_locale }),
+  );
   const rule = run.attempt?.gate_verdict.failed_rule ?? (run.ok ? "" : run.reason);
   if (isV3DispatchContinue(rule)) {
     logDeliveryStep({

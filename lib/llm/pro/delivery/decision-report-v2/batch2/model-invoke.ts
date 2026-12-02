@@ -3,6 +3,11 @@ import {
   DELIVERY_SINGLE_CALL_TIMEOUT_MS,
   PAGE_SCHEMA_FILL_MAX_TOKENS,
 } from "@/lib/llm/pro/delivery/delivery-tasks";
+import { isLunaProDeliveryTransportActive } from "@/lib/llm/poju-luna-pro/delivery-als";
+import {
+  assertReportPageAllowsModel,
+  reasoningProfileForReportPage,
+} from "@/lib/llm/poju-luna-pro/reasoning-policy";
 
 export type Batch2ModelInvoke = (input: {
   page_id: string;
@@ -37,6 +42,10 @@ export async function defaultBatch2ModelInvoke(
   if (testInvoke) {
     return testInvoke(input);
   }
+  assertReportPageAllowsModel(input.page_id);
+  const lunaProfile = isLunaProDeliveryTransportActive()
+    ? reasoningProfileForReportPage(input.page_id)
+    : undefined;
   const result = await callLLM({
     call_type: "main_delivery",
     system: input.system,
@@ -47,6 +56,7 @@ export async function defaultBatch2ModelInvoke(
     response_format: "json",
     temperature: 0.4,
     phase_name: phaseName(input.page_id, input.call_kind),
+    luna_pro_profile: lunaProfile,
   });
   const model_call_id =
     result.meta.generation_id?.trim() ||

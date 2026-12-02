@@ -11,9 +11,26 @@ import {
   type OpenRouterRoutePath,
 } from "@/lib/llm/openrouter-shared";
 import { openRouterChatCompletionStream } from "@/lib/llm/openrouter-stream";
+import { openRouterResponsesCompletionStream } from "@/lib/llm/openrouter-responses";
 import type { AgentPhase } from "@/lib/poju/agent-state";
 import { buildLlmDebug } from "@/lib/llm/llm-debug";
 import type { LLMCallDebug } from "@/lib/llm/llm-debug";
+import { resolvePojuLunaProModel } from "@/lib/llm/poju-luna-pro/config";
+import {
+  getLunaProDeliveryMode,
+  isLunaProDeliveryTransportActive,
+} from "@/lib/llm/poju-luna-pro/delivery-als";
+import {
+  buildLunaProCallMetrics,
+  logLunaProCallMetrics,
+} from "@/lib/llm/poju-luna-pro/metrics";
+import { openRouterLunaProProviderExtras } from "@/lib/llm/poju-luna-pro/provider-routing";
+import {
+  getPojuReasoningPolicy,
+  reasoningProfileFromDeliveryPhase,
+  type PojuReasoningMode,
+  type PojuReasoningProfile,
+} from "@/lib/llm/poju-luna-pro/reasoning-policy";
 
 export type LLMCallType =
   | "chat_flash"
@@ -68,9 +85,17 @@ export interface CallLLMInput {
   /**
    * Explicit OpenRouter `provider` body override (e.g. dispatch attempt-2 escape).
    * When set, wins over locked_provider / default ORDER.
+   * Ignored when Luna Pro Responses transport is active (Azure/OpenAI lock).
    */
   provider?: Record<string, unknown>;
   signal?: AbortSignal;
+  /**
+   * Opt into openai/gpt-6-luna-pro Responses API for this call.
+   * Production delivery ALS also activates this without setting the field.
+   * Ops LAB leaves both unset → Chat Completions unchanged.
+   */
+  luna_pro_profile?: PojuReasoningProfile;
+  luna_pro_mode?: PojuReasoningMode;
 }
 
 export interface CallLLMResult {
@@ -214,7 +239,6 @@ export async function callLLM(input: CallLLMInput): Promise<CallLLMResult> {
 
   const thinkingEnabled = effort !== "off";
   const max_tokens = defaultMaxTokens(thinkingEnabled, input.max_tokens);
-  const model = getOpenRouterDefaultModel();
 
   const msgs: OpenRouterChatMessage[] = [
     { role: "system", content: input.system },
@@ -222,13 +246,117 @@ export async function callLLM(input: CallLLMInput): Promise<CallLLMResult> {
   ];
 
   const startTime = Date.now();
-  console.log(
-    `[llm/router] ${input.call_type} → ${normalizedType} (thinking: ${thinkingEnabled ? effort : "off"}, max_tokens: ${max_tokens})`,
-  );
-
   // Default ~285s (under Vercel 300). Explicit input.timeout_ms still wins
   // (delivery / segment2 / synthesis already pass their own ceilings).
   const timeout_ms = input.timeout_ms ?? OPENROUTER_DEFAULT_TIMEOUT_MS;
+
+  const deliveryLuna = isLunaProDeliveryTransportActive();
+  const lunaProfile =
+    input.luna_pro_profile ??
+    (deliveryLuna ? reasoningProfileFromDeliveryPhase(input.phase_name) : null);
+
+  if (lunaProfile) {
+    if (
+      input.phase_name &&
+      /face03|page03|page_03/i.test(input.phase_name)
+    ) {
+      throw new Error("luna_pro_policy_forbidden: report page 03 must not call the model");
+    }
+    const mode = input.luna_pro_mode ?? getLunaProDeliveryMode();
+    const policy = getPojuReasoningPolicy(lunaProfile, mode);
+    const model = resolvePojuLunaProModel();
+    console.log(
+      `[llm/router] ${input.call_type} → luna-pro responses (${policy.effort}, profile=${lunaProfile}, max_tokens: ${max_tokens})`,
+    );
+    const provider = openRouterLunaProProviderExtras({
+      preferredProvider: input.locked_provider,
+    });
+    const out = await openRouterResponsesCompletionStream({
+      model: policy.model,
+      messages: msgs,
+      max_output_tokens: max_tokens,
+      temperature: input.temperature ?? 0.55,
+      json_mode: input.response_format === "json",
+      reasoning: { effort: policy.effort, summary: policy.summary },
+      provider,
+      session_id: input.session_id,
+      call_type: input.call_type,
+      phase_name: input.phase_name,
+      timeout_ms,
+      signal: input.signal,
+      store: false,
+    });
+    const latency_ms = Date.now() - startTime;
+    logLunaProCallMetrics(
+      buildLunaProCallMetrics({
+        model_id: out.model || model,
+        served_provider: out.provider,
+        effort: policy.effort,
+        profile: lunaProfile,
+        mode,
+        time_to_first_event_ms: out.time_to_first_event_ms,
+        time_to_first_text_ms: out.time_to_first_text_ms,
+        total_latency_ms: latency_ms,
+        input_tokens: out.prompt_tokens,
+        output_tokens: out.completion_tokens,
+        reasoning_tokens: out.reasoning_tokens,
+        total_tokens: out.tokens_used,
+        retry_count: 0,
+        result_status: out.status === "completed" ? "success" : out.status,
+        phase_name: input.phase_name ?? null,
+        call_type: input.call_type,
+      }),
+    );
+    const llm_debug = buildLlmDebug({
+      phase: input.phase_name ?? input.call_type,
+      requested_effort: policy.effort,
+      max_tokens,
+      model: out.model || model,
+      served_provider: out.provider,
+      finish_reason: out.finish_reason,
+      prompt_tokens: out.prompt_tokens,
+      cached_tokens: out.cached_tokens,
+      completion_tokens: out.completion_tokens,
+      reasoning_tokens: out.reasoning_tokens,
+      latency_ms,
+      generation_time_ms: out.generation_time_ms,
+      generation_id: out.generation_id,
+      attempt: 1,
+      retried: false,
+      fell_back: false,
+    });
+    return {
+      content: out.text,
+      actual_model: out.model || model,
+      llm_debug,
+      meta: {
+        call_type: input.call_type,
+        tokens_used: out.tokens_used,
+        latency_ms,
+        cost_usd: estimateCostUsd(
+          out.prompt_tokens,
+          out.completion_tokens,
+          out.cached_tokens,
+        ),
+        cached_tokens: out.cached_tokens,
+        thinking_enabled: true,
+        thinking_effort: policy.effort,
+        finish_reason: out.finish_reason,
+        completion_tokens: out.completion_tokens,
+        provider: out.provider,
+        prompt_tokens: out.prompt_tokens,
+        reasoning_tokens: out.reasoning_tokens,
+        generation_id: out.generation_id,
+        generation_time_ms: out.generation_time_ms,
+        usage_written: out.tokens_used > 0,
+      },
+    };
+  }
+
+  const model = getOpenRouterDefaultModel();
+  console.log(
+    `[llm/router] ${input.call_type} → ${normalizedType} (thinking: ${thinkingEnabled ? effort : "off"}, max_tokens: ${max_tokens})`,
+  );
 
   const locked = input.locked_provider?.trim();
   const provider =

@@ -1261,6 +1261,15 @@ export async function runContentBodyGenerate(input: {
       if (contentBodyTestInvoke) {
         return contentBodyTestInvoke(sys, usr);
       }
+      const { isLunaProDeliveryTransportActive } = await import(
+        "@/lib/llm/poju-luna-pro/delivery-als"
+      );
+      const { reasoningProfileFromDeliveryPhase, reasoningProfileFromDeliverySegmentKey } =
+        await import("@/lib/llm/poju-luna-pro/reasoning-policy");
+      const lunaProfile = isLunaProDeliveryTransportActive()
+        ? reasoningProfileFromDeliveryPhase(phaseName) ??
+          reasoningProfileFromDeliverySegmentKey(input.key)
+        : undefined;
       return callLLM({
         call_type: "main_delivery",
         system: sys,
@@ -1275,6 +1284,7 @@ export async function runContentBodyGenerate(input: {
         signal: input.signal,
         provider,
         phase_name: phaseName,
+        luna_pro_profile: lunaProfile ?? undefined,
       });
     };
 

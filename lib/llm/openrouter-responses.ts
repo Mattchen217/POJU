@@ -1,7 +1,7 @@
 /**
- * OpenRouter Responses API (streaming) — production Q&A path only.
- * Emits reasoning_summary_text deltas; never surfaces raw reasoning_text /
- * encrypted_content to callers' UI hooks.
+ * OpenRouter Responses API (streaming) — production Luna Pro path
+ * (Q&A + report pages when opted in). Emits reasoning_summary_text deltas;
+ * never surfaces raw reasoning_text / encrypted_content to UI hooks.
  */
 
 import {
@@ -21,7 +21,7 @@ import { isProviderEscapeHttpStatus } from "@/lib/llm/openrouter-provider-routin
 const OPENROUTER_RESPONSES_URL = "https://openrouter.ai/api/v1/responses";
 
 export type OpenRouterResponsesReasoning = {
-  effort: "high" | "medium" | "low" | "minimal" | "none";
+  effort: "high" | "xhigh" | "medium" | "low" | "minimal" | "none";
   summary?: "auto" | "concise" | "detailed" | null;
 };
 
@@ -64,6 +64,8 @@ export type OpenRouterResponsesResult = {
   /** Accumulated reasoning summary (for observability — not for model history). */
   reasoning_summary: string;
   status: "completed" | "failed" | "incomplete";
+  time_to_first_event_ms: number | null;
+  time_to_first_text_ms: number | null;
 };
 
 type SseFrame = { event: string | null; data: string };
@@ -203,7 +205,7 @@ function usageFromResponse(response: Record<string, unknown> | undefined): {
 
 /**
  * Stream one OpenRouter Responses API call. Model is fixed by the caller
- * (Q&A must pass openai/gpt-6-luna — no model-level fallback here).
+ * (must pass openai/gpt-6-luna-pro — no model-level fallback here).
  */
 export async function openRouterResponsesCompletionStream(
   options: OpenRouterResponsesOptions,
@@ -337,6 +339,9 @@ export async function openRouterResponsesCompletionStream(
   let generation_time_ms: number | null = null;
   let finalResponse: Record<string, unknown> | undefined;
   let failedMessage: string | null = null;
+  const wallStarted = Date.now();
+  let time_to_first_event_ms: number | null = null;
+  let time_to_first_text_ms: number | null = null;
 
   try {
     while (true) {
@@ -353,6 +358,9 @@ export async function openRouterResponsesCompletionStream(
           payload = JSON.parse(frame.data) as Record<string, unknown>;
         } catch {
           continue;
+        }
+        if (time_to_first_event_ms == null) {
+          time_to_first_event_ms = Date.now() - wallStarted;
         }
         const type =
           (typeof payload.type === "string" ? payload.type : null) ||
@@ -400,7 +408,12 @@ export async function openRouterResponsesCompletionStream(
               : typeof (payload as { text?: unknown }).text === "string"
                 ? String((payload as { text: string }).text)
                 : "";
-          if (delta) outputText += delta;
+          if (delta) {
+            if (time_to_first_text_ms == null) {
+              time_to_first_text_ms = Date.now() - wallStarted;
+            }
+            outputText += delta;
+          }
           continue;
         }
 
@@ -529,6 +542,8 @@ export async function openRouterResponsesCompletionStream(
     generation_time_ms,
     reasoning_summary: reasoningSummary,
     status: status === "completed" ? "completed" : status,
+    time_to_first_event_ms,
+    time_to_first_text_ms,
   };
 }
 

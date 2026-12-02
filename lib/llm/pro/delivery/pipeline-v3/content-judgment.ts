@@ -551,6 +551,15 @@ export async function runContentJudgmentGenerate(input: {
     const provider = deliveryDispatchProviderBody(
       Math.max(1, input.dispatch_attempt ?? 1),
     );
+    const { isLunaProDeliveryTransportActive } = await import(
+      "@/lib/llm/poju-luna-pro/delivery-als"
+    );
+    const { reasoningProfileFromDeliverySegmentKey } = await import(
+      "@/lib/llm/poju-luna-pro/reasoning-policy"
+    );
+    const lunaProfile = isLunaProDeliveryTransportActive()
+      ? reasoningProfileFromDeliverySegmentKey(input.key)
+      : undefined;
     const result = await callLLM({
       call_type: "main_delivery",
       system: JUDGMENT_SYSTEM,
@@ -568,6 +577,7 @@ export async function runContentJudgmentGenerate(input: {
       signal: input.signal,
       provider,
       phase_name: "content_judgment_v3",
+      luna_pro_profile: lunaProfile ?? undefined,
     });
     tokens_used += result.meta.tokens_used;
     const finish = result.meta.finish_reason ?? null;

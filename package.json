@@ -228,6 +228,7 @@
     "test:di2-understanding-adaptive-engine-alignment": "tsx scripts/test-di2-understanding-adaptive-engine-alignment.ts",
     "test:di2-understanding-answer-interpretation-context": "tsx scripts/test-di2-understanding-answer-interpretation-context.ts",
     "test:qa-gpt-luna-responses-stream": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-qa-gpt-luna-responses-stream.ts",
+    "benchmark:luna-pro-high-xhigh": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/benchmark-luna-pro-high-xhigh.ts",
     "test:di2-browser-authoritative-chat-integration": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-di2-browser-authoritative-chat-integration.ts",
     "test:di2-step2-p0-session-revision-consistency": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-di2-step2-p0-session-revision-consistency.ts",
     "test:di2-step2-p1b-clarification-claim-lifecycle": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-di2-step2-p1b-clarification-claim-lifecycle.ts",
