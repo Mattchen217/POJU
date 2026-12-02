@@ -46,6 +46,8 @@ async function main() {
     beginTurnSpan,
     endTurnSpan,
     noteTurnSpan,
+    noteTurnSpanFirst,
+    bumpTurnSpanCount,
     finishTurnTiming,
     getTurnTimingBackendKind,
   } = await import("@/lib/poju/perf/turn-timing");
@@ -187,9 +189,10 @@ async function main() {
       markTurnTiming("authority_session_loaded");
 
       beginTurnSpan("handle_user_message");
+      bumpTurnSpanCount("understanding_luna_attempts");
       beginTurnSpan("understanding_luna");
-      noteTurnSpan("luna_pro_ttfe_ms", 40);
-      noteTurnSpan("luna_pro_ttft_ms", 55);
+      noteTurnSpanFirst("understanding_luna_ttfe_ms", 40);
+      noteTurnSpanFirst("understanding_luna_ttft_ms", 55);
       endTurnSpan("understanding_luna");
       endTurnSpan("handle_user_message");
 
@@ -204,12 +207,40 @@ async function main() {
     assert.ok(summary!.spans.handle_user_message != null);
     assert.ok(summary!.spans.understanding_luna != null);
     assert.ok(summary!.spans.authoritative_session_cas != null);
-    assert.equal(summary!.spans.luna_pro_ttfe_ms, 40);
-    assert.equal(summary!.spans.luna_pro_ttft_ms, 55);
+    assert.equal(summary!.spans.understanding_luna_ttfe_ms, 40);
+    assert.equal(summary!.spans.understanding_luna_ttft_ms, 55);
+    assert.equal(summary!.spans.understanding_luna_attempts, 1);
     // Unmeasured metrics must be absent (not zero-filled).
     assert.equal(summary!.spans.answer_interpretation_luna, undefined);
+    assert.equal(summary!.spans.luna_pro_ttfe_ms, undefined);
     assert.equal(summary!.spans.bazi_local_rebuild, undefined);
     assert.equal(summary!.spans.ziwei_fact_pack, undefined);
+  });
+
+  await check("phase TTFE/TTFT: first-wins within phase; phases do not overwrite", () => {
+    const summary = runWithTurnTiming(() => {
+      beginTurnTiming();
+      // Answer interpretation first attempt
+      bumpTurnSpanCount("answer_interpretation_luna_attempts");
+      noteTurnSpanFirst("answer_interpretation_luna_ttfe_ms", 100);
+      noteTurnSpanFirst("answer_interpretation_luna_ttft_ms", 120);
+      // Understanding first attempt
+      bumpTurnSpanCount("understanding_luna_attempts");
+      noteTurnSpanFirst("understanding_luna_ttfe_ms", 200);
+      noteTurnSpanFirst("understanding_luna_ttft_ms", 220);
+      // Understanding JSON retry — must keep first TTFE/TTFT, bump attempts
+      bumpTurnSpanCount("understanding_luna_attempts");
+      noteTurnSpanFirst("understanding_luna_ttfe_ms", 999);
+      noteTurnSpanFirst("understanding_luna_ttft_ms", 999);
+      return finishTurnTiming({ log: false });
+    });
+    assert.ok(summary);
+    assert.equal(summary!.spans.answer_interpretation_luna_ttfe_ms, 100);
+    assert.equal(summary!.spans.answer_interpretation_luna_ttft_ms, 120);
+    assert.equal(summary!.spans.answer_interpretation_luna_attempts, 1);
+    assert.equal(summary!.spans.understanding_luna_ttfe_ms, 200);
+    assert.equal(summary!.spans.understanding_luna_ttft_ms, 220);
+    assert.equal(summary!.spans.understanding_luna_attempts, 2);
   });
 
   await check("lifecycle: handle throw still finishes cleanly", () => {

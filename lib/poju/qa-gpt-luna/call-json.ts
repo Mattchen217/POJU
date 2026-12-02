@@ -125,9 +125,13 @@ export async function callQaGptLunaJson(
   let resultStatus: "success" | "failed" | "cancelled" | "timeout" | "incomplete" =
     "success";
   try {
-    const { beginTurnSpan, endTurnSpan, markTurnTiming, noteTurnSpan } = await import(
-      "@/lib/poju/perf/turn-timing"
-    );
+    const {
+      beginTurnSpan,
+      endTurnSpan,
+      markTurnTiming,
+      noteTurnSpanFirst,
+      bumpTurnSpanCount,
+    } = await import("@/lib/poju/perf/turn-timing");
     const callType = (input.call_type ?? "").toLowerCase();
     const lunaSpan =
       callType.includes("answer_interpretation") || callType.includes("interpretation")
@@ -135,6 +139,8 @@ export async function callQaGptLunaJson(
         : callType.includes("understanding")
           ? "understanding_luna"
           : "luna_pro_request";
+    // Phase-scoped attempt counter — JSON regenerate must not erase first TTFE/TTFT.
+    bumpTurnSpanCount(`${lunaSpan}_attempts`);
     beginTurnSpan(lunaSpan);
     markTurnTiming(`${lunaSpan}_start`);
     let out: Awaited<ReturnType<typeof openRouterResponsesCompletionStream>>;
@@ -171,11 +177,12 @@ export async function callQaGptLunaJson(
       markTurnTiming(`${lunaSpan}_done`);
       endTurnSpan(lunaSpan);
     }
+    // Per-phase TTFE/TTFT (first attempt wins within the phase — no cross-phase overwrite).
     if (typeof out.time_to_first_event_ms === "number") {
-      noteTurnSpan("luna_pro_ttfe_ms", out.time_to_first_event_ms);
+      noteTurnSpanFirst(`${lunaSpan}_ttfe_ms`, out.time_to_first_event_ms);
     }
     if (typeof out.time_to_first_text_ms === "number") {
-      noteTurnSpan("luna_pro_ttft_ms", out.time_to_first_text_ms);
+      noteTurnSpanFirst(`${lunaSpan}_ttft_ms`, out.time_to_first_text_ms);
     }
 
     if (out.status === "incomplete") resultStatus = "incomplete";

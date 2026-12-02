@@ -216,12 +216,34 @@ export function endTurnSpan(name: string): void {
   frame.spans[key] = (frame.spans[key] ?? 0) + ms;
 }
 
-/** Record an already-measured duration (e.g. provider TTFE). */
+/** Record an already-measured duration (e.g. provider TTFE). Overwrites. */
 export function noteTurnSpan(name: string, ms: number): void {
   const frame = getFrame();
   if (!frame) return;
   if (!Number.isFinite(ms) || ms < 0) return;
   frame.spans[name.slice(0, 80)] = Math.max(0, Math.round(ms));
+}
+
+/**
+ * Record duration only if absent — keeps first-attempt TTFE/TTFT when a phase
+ * retries (e.g. understanding JSON regenerate). Later attempts do not overwrite.
+ */
+export function noteTurnSpanFirst(name: string, ms: number): void {
+  const frame = getFrame();
+  if (!frame) return;
+  if (!Number.isFinite(ms) || ms < 0) return;
+  const key = name.slice(0, 80);
+  if (frame.spans[key] != null) return;
+  frame.spans[key] = Math.max(0, Math.round(ms));
+}
+
+/** Increment a counter span (e.g. per-phase Luna attempt count). */
+export function bumpTurnSpanCount(name: string, by = 1): void {
+  const frame = getFrame();
+  if (!frame) return;
+  if (!Number.isFinite(by) || by === 0) return;
+  const key = name.slice(0, 80);
+  frame.spans[key] = Math.max(0, Math.round((frame.spans[key] ?? 0) + by));
 }
 
 /** Map internal span keys → log keys with `_ms`. Omit unmeasured. */
