@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useLocale } from "next-intl";
 import { useParams } from "next/navigation";
 import { getPojuDb } from "@/lib/db/poju-db";
-import { loadPOJUSession, restoreAuthoritativePOJUSession, savePOJUSession } from "@/lib/poju/session-manager";
+import { loadPOJUSession, restoreAuthoritativePOJUSession, savePOJUSessionLocalMirror } from "@/lib/poju/session-manager";
 import { setPOJUV4SessionStatus } from "@/lib/poju/v4-lifecycle";
 import { isUnlockReportReturnRoute } from "@/lib/poju/unlock-report-gate";
 import { PojuSessionChatShell } from "@/components/poju/PojuSessionChatShell";
@@ -88,7 +88,7 @@ export default function PojuSessionDeepLinkPage() {
     const backfilled = backfillSessionProfileBinding(local);
     if (backfilled !== local) {
       local = backfilled;
-      await savePOJUSession(local);
+      await savePOJUSessionLocalMirror(local);
     }
 
     if (!resolveSessionHasProfile(local)) {
@@ -101,7 +101,7 @@ export default function PojuSessionDeepLinkPage() {
         original_question: local.original_question,
         selected_profile_id: local.selected_stored_profile_id,
       });
-      await savePOJUSession(local);
+      await savePOJUSessionLocalMirror(local);
     }
 
     if (
@@ -113,7 +113,7 @@ export default function PojuSessionDeepLinkPage() {
       try {
         const { bindPreviewProfileToSession } = await import("@/lib/poju/preview-unlock");
         local = await bindPreviewProfileToSession(local, local.selected_stored_profile_id, locale);
-        await savePOJUSession(local);
+        await savePOJUSessionLocalMirror(local);
       } catch (e) {
         console.warn("[poju/session] matrix payload bootstrap failed:", e);
       }
@@ -128,7 +128,7 @@ export default function PojuSessionDeepLinkPage() {
       }
       if (deduped !== local) {
         local = deduped;
-        await savePOJUSession(local);
+        await savePOJUSessionLocalMirror(local);
       }
     }
 

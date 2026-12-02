@@ -34,6 +34,35 @@ export function preserveClientUnlockStatus(
   };
 }
 
+/**
+ * Resync a chat turn after `session_revision_conflict`.
+ *
+ * Unit A stores only a privacy shell on the server (`selected_stored_profile_id`
+ * is null). Replacing the in-memory turn with that shell drops the profile
+ * binding while the retry still sends the profile payload, and the server
+ * rejects the turn before the model runs. Keep the in-memory session and
+ * adopt only the server revision (and expiry).
+ */
+export function adoptServerRevisionForChatRetry(
+  inMemory: POJUSessionState,
+  serverRevision: number,
+  restoredExpiresAt?: string | null,
+): POJUSessionState {
+  const revision =
+    typeof serverRevision === "number" && Number.isFinite(serverRevision) && serverRevision >= 0
+      ? serverRevision
+      : 0;
+  const expires =
+    typeof restoredExpiresAt === "string" && restoredExpiresAt.trim().length > 0
+      ? restoredExpiresAt
+      : inMemory.expires_at;
+  return {
+    ...inMemory,
+    session_revision: revision,
+    expires_at: expires,
+  };
+}
+
 /** Ensure the in-flight user bubble stays visible while authority retries. */
 export function withOptimisticUserTurn(
   session: POJUSessionState,

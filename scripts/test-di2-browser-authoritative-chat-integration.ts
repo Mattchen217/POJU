@@ -39,7 +39,9 @@ import {
   createPOJUSession,
   loadPOJUSession,
   mirrorAuthoritativeSessionLocally,
+  savePOJUSession,
 } from "../lib/poju/session-manager";
+import { adoptServerRevisionForChatRetry } from "../lib/poju/preview-unlock";
 import {
   DEFAULT_NEW_SESSION_TITLE,
   topicFromFirstUserMessage,
@@ -214,6 +216,105 @@ async function main() {
         const serverAfter = await requireAuthoritativeSession(sid);
         assert.equal(serverAfter.revision, result.session_revision);
         assert.ok(serverAfter.session_snapshot.decision_blueprint);
+      });
+    });
+
+    await check("A2. stale local revision keeps profile binding and still reaches the model", async () => {
+      await withAuthStore(async () => {
+        const profileId = "12121212-1212-4121-8121-121212121212";
+        const profile = fixtureUserProfile(profileId);
+        const sid = await createPOJUSession({
+          payment_id: "pay_di2_browser_auth_a2",
+          original_question: "要不要换工作？",
+          selected_stored_profile_id: profileId,
+        });
+        const before = (await loadPOJUSession(sid))!;
+        await savePOJUSession({ ...before, question_briefing_dismissed: true });
+        const bumped = (await loadPOJUSession(sid))!;
+        const server = await requireAuthoritativeSession(sid);
+        assert.ok((bumped.session_revision ?? 0) > server.revision);
+        assert.equal(server.session_snapshot.selected_stored_profile_id, null);
+
+        const msg = "我在考虑要不要换工作。";
+        const staleTurn = "turn_a2_stale";
+        const withUser: POJUSessionState = {
+          ...bumped,
+          messages: [
+            ...bumped.messages,
+            { role: "user", content: msg, timestamp: new Date().toISOString(), client_id: staleTurn },
+          ],
+        };
+        let rejected: unknown = null;
+        try {
+          await submitAuthoritativeChatTurn({
+            session: withUser,
+            user_message: msg,
+            client_turn_id: staleTurn,
+            expected_revision: bumped.session_revision ?? 0,
+            locale: "zh",
+            profile,
+            base_analysis: { content: "fixture" },
+            claimed_stored_profile_id: profileId,
+          });
+        } catch (e) {
+          rejected = e;
+        }
+        assert.ok(rejected instanceof ClientSessionAuthorityError);
+        assert.equal(
+          (rejected as ClientSessionAuthorityError).body.code,
+          "session_revision_conflict",
+        );
+
+        const serverRev =
+          (rejected as ClientSessionAuthorityError).body.current_revision ?? server.revision;
+        const shell = server.session_snapshot;
+        let shellRejected: unknown = null;
+        try {
+          await submitAuthoritativeChatTurn({
+            session: {
+              ...shell,
+              session_revision: serverRev,
+              messages: [
+                { role: "user", content: msg, timestamp: new Date().toISOString(), client_id: "turn_a2_shell" },
+              ],
+            },
+            user_message: msg,
+            client_turn_id: "turn_a2_shell",
+            expected_revision: serverRev,
+            locale: "zh",
+            profile,
+            base_analysis: { content: "fixture" },
+            claimed_stored_profile_id: profileId,
+          });
+        } catch (e) {
+          shellRejected = e;
+        }
+        assert.ok(shellRejected instanceof ClientSessionAuthorityError);
+        assert.match(
+          (shellRejected as ClientSessionAuthorityError).message,
+          /profile inputs require an authoritative Session profile binding/,
+        );
+
+        const retrySession = adoptServerRevisionForChatRetry(withUser, serverRev, null);
+        assert.equal(retrySession.selected_stored_profile_id, profileId);
+        assert.equal(retrySession.session_revision, serverRev);
+        const capture: { current?: AuthoritativeModelInputCapture } = {};
+        const retried = await runWithAuthoritativeModelInputCapture(capture, () =>
+          submitAuthoritativeChatTurn({
+            session: retrySession,
+            user_message: msg,
+            client_turn_id: "turn_a2_retry",
+            expected_revision: serverRev,
+            locale: "zh",
+            profile,
+            base_analysis: { content: "fixture" },
+            claimed_stored_profile_id: profileId,
+          }),
+        );
+        assert.equal(retried.ok, true);
+        assert.equal(capture.current?.profile?.id, profileId);
+        assert.equal(capture.current?.claimed_stored_profile_id, profileId);
+        assert.ok(retried.session_revision > serverRev);
       });
     });
 

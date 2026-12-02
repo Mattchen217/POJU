@@ -681,7 +681,9 @@ export async function restoreAuthoritativePOJUSession(
   return restoreAuthoritativeSessionFromClient({
     sessionId,
     loadLocal: loadPOJUSession,
-    saveLocal: savePOJUSession,
+    // Exact server revision. savePOJUSession would CAS-bump the local mirror
+    // (client N, server 0) and the next chat turn 409s before the model runs.
+    saveLocal: savePOJUSessionLocalMirror,
   });
 }
 

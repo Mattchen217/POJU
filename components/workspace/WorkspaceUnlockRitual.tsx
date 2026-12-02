@@ -15,7 +15,7 @@ import {
   PREVIEW_MATRIX_MIN_PREP_MS,
   waitRemainingMinSpline,
 } from "@/lib/poju/preparing-spline-timing";
-import { savePOJUSession } from "@/lib/poju/session-manager";
+import { savePOJUSessionLocalMirror } from "@/lib/poju/session-manager";
 import type { POJUSessionState } from "@/lib/poju/types";
 import {
   getStoredProfile,
@@ -116,7 +116,7 @@ export function WorkspaceUnlockRitual() {
         startedAt={startedAt}
         onSessionUpdate={(next) => {
           setSession(next);
-          void savePOJUSession(next);
+          void savePOJUSessionLocalMirror(next);
         }}
         onComplete={(text) => completeUnlockRitual(text)}
         onError={(msg) => failUnlockRitual(msg)}
@@ -145,7 +145,7 @@ function UnlockBaziCachedWork({
       try {
         const finalSession = finalizeUnlockBaziSession(session, "", profileId);
         onSessionUpdate(finalSession);
-        await savePOJUSession(finalSession);
+        await savePOJUSessionLocalMirror(finalSession);
         onDone("");
       } catch (e) {
         onError(e instanceof Error ? e.message : String(e));
@@ -265,7 +265,7 @@ function WorkspaceUnlockRitualInner({
             onComplete={async () => {
               const finalSession = finalizeUnlockBaziSession(session, "", profileId);
               onSessionUpdate(finalSession);
-              await savePOJUSession(finalSession);
+              await savePOJUSessionLocalMirror(finalSession);
               setReportText("");
               setStreamDone(true);
             }}

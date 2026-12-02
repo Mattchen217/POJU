@@ -19,7 +19,7 @@ import {
   PREVIEW_MATRIX_MIN_PREP_MS,
   waitRemainingMinSpline,
 } from "@/lib/poju/preparing-spline-timing";
-import { savePOJUSession } from "@/lib/poju/session-manager";
+import { savePOJUSessionLocalMirror } from "@/lib/poju/session-manager";
 import type { POJUSessionState } from "@/lib/poju/types";
 import {
   getStoredProfile,
@@ -135,7 +135,7 @@ export function WorkspaceRailBaseAnalysis() {
         startedAt={startedAt}
         onSessionUpdate={(next) => {
           setSession(next);
-          void savePOJUSession(next);
+          void savePOJUSessionLocalMirror(next);
         }}
         onComplete={(text) => completeUnlockRitual(text)}
         onFatalError={(msg) => failUnlockRitual(msg)}

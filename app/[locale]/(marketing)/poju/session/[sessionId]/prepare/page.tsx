@@ -5,7 +5,7 @@ import { useLocale, useTranslations } from "next-intl";
 import { useParams } from "next/navigation";
 import { useRouter } from "@/i18n/navigation";
 import { SessionPreparation } from "@/components/poju/SessionPreparation";
-import { loadPOJUSession, savePOJUSession } from "@/lib/poju/session-manager";
+import { loadPOJUSession, savePOJUSessionLocalMirror } from "@/lib/poju/session-manager";
 import { bindPreviewProfileToSession } from "@/lib/poju/preview-unlock";
 import { sessionMatrixReadyForChat } from "@/lib/poju/matrix-narrative-ready";
 import {
@@ -78,7 +78,7 @@ export default function PreparePage() {
         return;
       }
       const bound = await bindPreviewProfileToSession(sessionData, profileId, locale);
-      await savePOJUSession(bound);
+      await savePOJUSessionLocalMirror(bound);
       await recordProfileUsage(profileId, "poju");
       router.replace(
         `/poju/session/${sessionId}/preparing?profile=${encodeURIComponent(profileId)}`,

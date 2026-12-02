@@ -10,7 +10,7 @@ import {
   clearExpiryReminderSnooze,
   setExpiryReminderSnoozed,
 } from "@/lib/poju/expiry-reminder";
-import { createPOJUSession, extendPOJUV4Session, loadPOJUSession, savePOJUSession } from "@/lib/poju/session-manager";
+import { createPOJUSession, extendPOJUV4Session, loadPOJUSession, savePOJUSessionLocalMirror } from "@/lib/poju/session-manager";
 import { clearPendingStoredProfileId, readPendingStoredProfileId } from "@/lib/poju/pending-stored-profile";
 import {
   clearPojuPendingPaymentStorage,
@@ -98,7 +98,7 @@ function PojuPaymentSuccessInner() {
           const loaded = await loadPOJUSession(sessionId);
           if (loaded) {
             const pendingQ = pendingFromStorage || loaded.pending_question?.trim();
-            await savePOJUSession({
+            await savePOJUSessionLocalMirror({
               ...loaded,
               unlock_status: "unlocked",
               unlock_via: "payment",
@@ -168,7 +168,7 @@ function PojuPaymentSuccessInner() {
           const local = await loadPOJUSession(sessionId);
           if (local) {
             const bound = await bindPreviewProfileToSession(local, pendingProfile.trim(), locale);
-            await savePOJUSession(bound);
+            await savePOJUSessionLocalMirror(bound);
           }
           router.replace(
             `/poju/session/${sessionId}/preparing?profile=${encodeURIComponent(pendingProfile.trim())}`,

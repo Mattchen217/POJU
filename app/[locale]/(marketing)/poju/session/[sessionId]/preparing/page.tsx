@@ -24,7 +24,7 @@ import {
   recordProfileUsage,
 } from "@/lib/profile/stored-profiles-service";
 import { bindPreviewProfileToSession, needsUnlockBaziPreparation } from "@/lib/poju/preview-unlock";
-import { loadPOJUSession, savePOJUSession } from "@/lib/poju/session-manager";
+import { loadPOJUSession, savePOJUSessionLocalMirror } from "@/lib/poju/session-manager";
 import {
   PREPARING_MIN_SPLINE_CACHE_MS,
   waitRemainingMinSpline,
@@ -84,7 +84,7 @@ function PreparingInner() {
         { selected_stored_profile_id: pid },
       );
 
-      await savePOJUSession(updated);
+      await savePOJUSessionLocalMirror(updated);
       await recordProfileUsage(pid, "poju");
     },
     [sessionId],
@@ -152,7 +152,7 @@ function PreparingInner() {
               unlock_status: "unlocked",
               original_question: pendingQ || loaded.original_question,
             };
-            await savePOJUSession(loaded);
+            await savePOJUSessionLocalMirror(loaded);
           }
           await recordProfileUsage(pid, "poju");
           setSession(loaded);
@@ -164,7 +164,7 @@ function PreparingInner() {
         if (needsPreviewMatrixPreparation(loaded)) {
           if (!loaded.matrix_payload) {
             loaded = await bindPreviewProfileToSession(loaded, pid, locale);
-            await savePOJUSession(loaded);
+            await savePOJUSessionLocalMirror(loaded);
           }
           await recordProfileUsage(pid, "poju");
           setSession(loaded);

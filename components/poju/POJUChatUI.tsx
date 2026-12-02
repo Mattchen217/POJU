@@ -237,6 +237,7 @@ import {
   hasPreviewMatrixMessage,
   isEnergyMatrixMessage,
   isPreviewSession,
+  adoptServerRevisionForChatRetry,
   markReleasePendingQuestion,
   POJU_RELEASE_PENDING_QUESTION_FLAG,
   preserveClientUnlockStatus,
@@ -1528,27 +1529,30 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
             Number.isFinite(authErr.body.current_revision)
               ? authErr.body.current_revision
               : null;
+          // Load the in-memory turn, not IndexedDB. A privacy shell (or an
+          // older local row) has no profile binding; the payload was loaded
+          // from this turn and must be retried with that same binding.
           const restored = await restoreAuthoritativeSessionFromClient({
             sessionId: baseSession.session_id,
-            loadLocal: loadPOJUSession,
+            loadLocal: async () => baseSession,
             saveLocal: async (s) => {
               await mirrorAuthoritativeSessionLocally(s);
             },
           });
-          const serverSession = restored.session;
-          if (!serverSession) throw authErr;
-          const retryRevision =
-            serverRevHint ??
-            (typeof serverSession.session_revision === "number"
-              ? serverSession.session_revision
-              : typeof restored.revision === "number"
-                ? restored.revision
-                : 0);
+          const restoredRevision =
+            typeof restored.revision === "number" && Number.isFinite(restored.revision)
+              ? restored.revision
+              : null;
+          const retryRevision = serverRevHint ?? restoredRevision ?? 0;
           const retrySession = withOptimisticUserTurn(
-            preserveClientUnlockStatus(baseSession, {
-              ...serverSession,
-              session_revision: retryRevision,
-            }),
+            preserveClientUnlockStatus(
+              baseSession,
+              adoptServerRevisionForChatRetry(
+                baseSession,
+                retryRevision,
+                restored.session?.expires_at ?? restored.expires_at,
+              ),
+            ),
             userMessage,
             clientTurnId,
           );

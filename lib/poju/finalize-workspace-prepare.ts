@@ -12,7 +12,7 @@ import {
   dedupePreviewMatrixMessages,
 } from "@/lib/poju/preview-unlock";
 import { resolveProfileMatrixPayload } from "@/lib/poju/resolve-matrix-preview";
-import { createPOJUSession, loadPOJUSession, savePOJUSession } from "@/lib/poju/session-manager";
+import { createPOJUSession, loadPOJUSession, savePOJUSessionLocalMirror } from "@/lib/poju/session-manager";
 import type { POJUSessionState } from "@/lib/poju/types";
 import { getStoredProfile, recordProfileUsage } from "@/lib/profile/stored-profiles-service";
 
@@ -77,7 +77,7 @@ export async function finalizeWorkspacePrepare(
   // HTML-first: fill baseline template into session bag before save.
   session = ensureBaselineFilledHtml(session, matrixPayload, locale).session;
 
-  await savePOJUSession(session);
+  await savePOJUSessionLocalMirror(session);
 
   return { session, matrixPayload, fromStorage };
 }
