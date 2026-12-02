@@ -529,6 +529,11 @@ async function main() {
         assert.equal(profilePrompt.personal_analysis_ready, false);
         assert.equal(profilePrompt.structured, null);
         assert.equal(profilePrompt.ziwei_closed_set, null);
+        assert.equal(
+          Object.prototype.hasOwnProperty.call(profilePrompt, "profile_id"),
+          false,
+          "incomplete prompt must not include profile_id",
+        );
         assert.match(
           `${instructions}\n${userContent}`,
           /personal analysis not ready|personalization_gate:\s*incomplete/i,

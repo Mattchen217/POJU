@@ -141,7 +141,56 @@ async function executeAuthoritativeChatTurnInner(
   }
 
   const sessionId = body.session.session_id;
-  const record = await requireAuthoritativeSession(sessionId);
+  const {
+    runWithTurnTiming,
+    beginTurnTiming,
+    markTurnTiming,
+    beginTurnSpan,
+    endTurnSpan,
+    finishTurnTiming,
+  } = await import("@/lib/poju/perf/turn-timing");
+
+  return runWithTurnTiming(async () => {
+    beginTurnTiming();
+    try {
+      return await executeAuthoritativeChatTurnTimed(body, opts, {
+        sessionId,
+        markTurnTiming,
+        beginTurnSpan,
+        endTurnSpan,
+      });
+    } finally {
+      // Always close this request's frame (success / abort / throw / idempotent).
+      // Timing failures must not alter business results.
+      try {
+        finishTurnTiming({ log: true });
+      } catch {
+        /* timing best-effort */
+      }
+    }
+  });
+}
+
+async function executeAuthoritativeChatTurnTimed(
+  body: AuthoritativeChatBody,
+  opts: { signal?: AbortSignal } | undefined,
+  timing: {
+    sessionId: string;
+    markTurnTiming: (name: string) => void;
+    beginTurnSpan: (name: string) => void;
+    endTurnSpan: (name: string) => void;
+  },
+): Promise<AuthoritativeChatSuccess | AuthoritativeChatAbort> {
+  const { sessionId, markTurnTiming, beginTurnSpan, endTurnSpan } = timing;
+
+  beginTurnSpan("authoritative_session_load");
+  let record: Awaited<ReturnType<typeof requireAuthoritativeSession>>;
+  try {
+    record = await requireAuthoritativeSession(sessionId);
+  } finally {
+    endTurnSpan("authoritative_session_load");
+  }
+  markTurnTiming("authority_session_loaded");
 
   // Unit A: durable server snapshot is a privacy shell. Idempotency is keyed by
   // last_committed_turn_id; private content for the response comes from the client.
@@ -152,9 +201,10 @@ async function executeAuthoritativeChatTurnInner(
   if (
     explicitTurnId &&
     record.last_committed_turn_id === explicitTurnId &&
-    sessionHasLocalPrivateContent(body.session)
+    sessionHasLocalPrivateContent(body.session!)
   ) {
-    const idempotentSession = applyServerOwnedSessionFields(body.session, record);
+    const idempotentSession = applyServerOwnedSessionFields(body.session!, record);
+    markTurnTiming("idempotent_return");
     return {
       ok: true,
       idempotent: true,
@@ -175,9 +225,10 @@ async function executeAuthoritativeChatTurnInner(
     client_turn_id: body.client_turn_id,
   });
   if (incoming != null && "idempotent" in incoming && incoming.idempotent) {
-    const idempotentSession = sessionHasLocalPrivateContent(body.session)
-      ? applyServerOwnedSessionFields(body.session, record)
+    const idempotentSession = sessionHasLocalPrivateContent(body.session!)
+      ? applyServerOwnedSessionFields(body.session!, record)
       : record.session_snapshot;
+    markTurnTiming("idempotent_return");
     return {
       ok: true,
       idempotent: true,
@@ -203,15 +254,15 @@ async function executeAuthoritativeChatTurnInner(
   // turn. Adopt the durable head into the working snapshot before binding.
   // Unit A: when the server shell has no private DC, catch-up is a no-op until
   // report-start seals the first ledger entry.
-  const contentBase = sessionHasLocalPrivateContent(body.session)
-    ? applyServerOwnedSessionFields(body.session, record)
+  const contentBase = sessionHasLocalPrivateContent(body.session!)
+    ? applyServerOwnedSessionFields(body.session!, record)
     : record.session_snapshot;
   const catchup = await adoptLedgerHeadIntoSessionIfAhead(contentBase);
   const serverSnapshotForTurn = catchup.session;
   const boundSession = bindAuthoritativeChatSession(
     { ...record, session_snapshot: serverSnapshotForTurn },
     incoming,
-    body.session,
+    body.session!,
   );
   const profileInputs = resolveAuthoritativeChatProfileInputs({
     serverSnapshot: serverSnapshotForTurn,
@@ -288,50 +339,44 @@ async function executeAuthoritativeChatTurnInner(
     // Captured before leaving the ALS frame — memory bumps must not become CAS expected.
     let authoritativeExpectedRevision = record.revision;
     try {
-      const { beginTurnTiming, markTurnTiming, finishTurnTiming } = await import(
-        "@/lib/poju/perf/turn-timing"
-      );
-      beginTurnTiming(explicitTurnId ?? sessionId);
-      markTurnTiming("authority_session_loaded");
       // Anchor starts at the turn-start Authority revision. Memory persist may
       // bump working session_revision; only a real server CAS (e.g. clarification
       // reserve) advances this anchor via noteAuthoritativeSessionCasRevision.
-      sessionOut = await runWithAuthoritativeRevisionAnchor(record.revision, async () => {
-        markTurnTiming("handle_user_message_start");
-        const out = await runWithInProcessDecisionAuthority(() =>
-          runWithMemorySessionPersist(boundSession, () =>
-            runWithLlmCapture(capture, () =>
-              handleUserMessage({
-                session: boundSession,
-                userMessage: incoming.content,
-                locale: String(body.locale ?? "en"),
-                userAlreadyAppended: true,
-                signal: opts?.signal,
-                attachment: body.attachment ?? null,
-                server_invoke: {
-                  base_analysis: profileInputs.base_analysis,
-                  profile: profileInputs.profile,
-                },
-                __testOnlyM1Hooks: getAuthoritativeChatTestHooks(),
-              }),
-            ),
-          ),
-        );
-        markTurnTiming("handle_user_message_done");
-        authoritativeExpectedRevision =
-          getAuthoritativeRevisionAnchor() ?? record.revision;
-        return out;
-      });
-      finishTurnTiming({ log: true });
-    } catch (error) {
+      beginTurnSpan("handle_user_message");
+      markTurnTiming("handle_user_message_start");
       try {
-        const { finishTurnTiming } = await import("@/lib/poju/perf/turn-timing");
-        finishTurnTiming({ log: true });
-      } catch {
-        /* timing best-effort */
+        sessionOut = await runWithAuthoritativeRevisionAnchor(record.revision, async () => {
+          const out = await runWithInProcessDecisionAuthority(() =>
+            runWithMemorySessionPersist(boundSession, () =>
+              runWithLlmCapture(capture, () =>
+                handleUserMessage({
+                  session: boundSession,
+                  userMessage: incoming.content,
+                  locale: String(body.locale ?? "en"),
+                  userAlreadyAppended: true,
+                  signal: opts?.signal,
+                  attachment: body.attachment ?? null,
+                  server_invoke: {
+                    base_analysis: profileInputs.base_analysis,
+                    profile: profileInputs.profile,
+                  },
+                  __testOnlyM1Hooks: getAuthoritativeChatTestHooks(),
+                }),
+              ),
+            ),
+          );
+          authoritativeExpectedRevision =
+            getAuthoritativeRevisionAnchor() ?? record.revision;
+          return out;
+        });
+      } finally {
+        endTurnSpan("handle_user_message");
+        markTurnTiming("handle_user_message_done");
       }
+    } catch (error) {
       if (isAbortError(error) || opts?.signal?.aborted) {
         await releaseReservedClaimsIfDefinite(sessionOut, "aborted");
+        markTurnTiming("aborted_after_handle");
         return { ok: false, aborted: true, reason: "aborted" };
       }
       if (isDefiniteClarificationReleaseFailure(error)) {
@@ -342,8 +387,9 @@ async function executeAuthoritativeChatTurnInner(
 
     try {
       throwIfAborted(opts?.signal);
-    } catch (error) {
+    } catch {
       await releaseReservedClaimsIfDefinite(sessionOut, "aborted");
+      markTurnTiming("aborted_before_cas");
       return { ok: false, aborted: true, reason: "aborted" };
     }
 
@@ -363,59 +409,68 @@ async function executeAuthoritativeChatTurnInner(
     let committed: Awaited<ReturnType<typeof commitAuthoritativeSessionUpdate>> | null =
       null;
     let lastCommitError: unknown = null;
-    for (let attempt = 1; attempt <= COMMIT_ATTEMPTS; attempt += 1) {
-      try {
-        throwIfAborted(opts?.signal);
-      } catch {
-        await releaseReservedClaimsIfDefinite(sessionOut, "aborted");
-        return { ok: false, aborted: true, reason: "aborted" };
-      }
-      const expectedRevision = commitExpectedRevision();
-      try {
-        const { finalizeClarificationClaimsForDurableCommit } = await import(
-          "@/lib/poju/decision-intake/adaptive-turn"
-        );
-        sessionOut = finalizeClarificationClaimsForDurableCommit(
-          sessionOut,
-          new Date().toISOString(),
-        );
-        const commitHook = getAuthoritativeCommitTestHook();
-        if (commitHook) {
-          await commitHook({
-            sessionId,
-            expectedRevision,
-            session: sessionOut,
-          });
-        }
-        throwIfAborted(opts?.signal);
-        committed = await commitAuthoritativeSessionUpdate({
-          sessionId,
-          expectedRevision,
-          expectedGeneration: record.session_generation,
-          snapshot: sessionOut,
-          last_committed_turn_id: incoming.client_turn_id,
-        });
-        lastCommitError = null;
-        break;
-      } catch (error) {
-        lastCommitError = error;
-        if (isAbortError(error) || opts?.signal?.aborted) {
+    beginTurnSpan("authoritative_session_cas");
+    markTurnTiming("authoritative_session_cas_start");
+    try {
+      for (let attempt = 1; attempt <= COMMIT_ATTEMPTS; attempt += 1) {
+        try {
+          throwIfAborted(opts?.signal);
+        } catch {
           await releaseReservedClaimsIfDefinite(sessionOut, "aborted");
+          markTurnTiming("aborted_during_cas");
           return { ok: false, aborted: true, reason: "aborted" };
         }
-        const timedOut =
-          error instanceof SessionAuthorityError &&
-          error.code === "server_persistence_unavailable" &&
-          /timed out|BUSY|SCRIPT/i.test(error.message);
-        if (!timedOut || attempt >= COMMIT_ATTEMPTS) {
+        const expectedRevision = commitExpectedRevision();
+        try {
+          const { finalizeClarificationClaimsForDurableCommit } = await import(
+            "@/lib/poju/decision-intake/adaptive-turn"
+          );
+          sessionOut = finalizeClarificationClaimsForDurableCommit(
+            sessionOut,
+            new Date().toISOString(),
+          );
+          const commitHook = getAuthoritativeCommitTestHook();
+          if (commitHook) {
+            await commitHook({
+              sessionId,
+              expectedRevision,
+              session: sessionOut,
+            });
+          }
+          throwIfAborted(opts?.signal);
+          committed = await commitAuthoritativeSessionUpdate({
+            sessionId,
+            expectedRevision,
+            expectedGeneration: record.session_generation,
+            snapshot: sessionOut,
+            last_committed_turn_id: incoming.client_turn_id,
+          });
+          lastCommitError = null;
           break;
+        } catch (error) {
+          lastCommitError = error;
+          if (isAbortError(error) || opts?.signal?.aborted) {
+            await releaseReservedClaimsIfDefinite(sessionOut, "aborted");
+            markTurnTiming("aborted_during_cas");
+            return { ok: false, aborted: true, reason: "aborted" };
+          }
+          const timedOut =
+            error instanceof SessionAuthorityError &&
+            error.code === "server_persistence_unavailable" &&
+            /timed out|BUSY|SCRIPT/i.test(error.message);
+          if (!timedOut || attempt >= COMMIT_ATTEMPTS) {
+            break;
+          }
+          console.warn(
+            `[poju/chat] session CAS timed out after model success — commit-only retry ${attempt}/${COMMIT_ATTEMPTS}`,
+            { sessionId, revision: expectedRevision },
+          );
+          await new Promise<void>((resolve) => setTimeout(resolve, 80 * attempt));
         }
-        console.warn(
-          `[poju/chat] session CAS timed out after model success — commit-only retry ${attempt}/${COMMIT_ATTEMPTS}`,
-          { sessionId, revision: expectedRevision },
-        );
-        await new Promise<void>((resolve) => setTimeout(resolve, 80 * attempt));
       }
+    } finally {
+      endTurnSpan("authoritative_session_cas");
+      markTurnTiming("authoritative_session_cas_done");
     }
     if (!committed) {
       const err =
@@ -430,6 +485,7 @@ async function executeAuthoritativeChatTurnInner(
       if (isDefiniteClarificationReleaseFailure(err)) {
         await releaseReservedClaimsIfDefinite(sessionOut, err);
       }
+      markTurnTiming("cas_failed");
       throw err;
     }
 
@@ -438,6 +494,7 @@ async function executeAuthoritativeChatTurnInner(
     // the redacted shell inside `committed`.
     const authoritativeSession = applyServerOwnedSessionFields(sessionOut, committed);
     const llm = capture.current ?? llmFromCommittedSession(authoritativeSession);
+    markTurnTiming("turn_committed");
     return {
       ok: true,
       idempotent: false,

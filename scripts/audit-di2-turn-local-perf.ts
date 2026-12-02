@@ -88,7 +88,9 @@ async function main() {
 
   const { buildPersonalProfileContext, ensureMatrixPayloadOnSession, personalProfileContextForPrompt } =
     await import("@/lib/poju/decision-intake/personal-profile-context");
-  const { beginTurnTiming, finishTurnTiming } = await import("@/lib/poju/perf/turn-timing");
+  const { runWithTurnTiming, beginTurnTiming, finishTurnTiming } = await import(
+    "@/lib/poju/perf/turn-timing"
+  );
 
   const incompleteSession = {
     session_id: "perf_incomplete",
@@ -104,25 +106,29 @@ async function main() {
 
   // Incomplete: birth flag only, no matrix — profile context should stay cheap.
   const incomplete = ms(() => {
-    beginTurnTiming("perf_incomplete");
-    buildPersonalProfileContext(incompleteSession, new Date().toISOString());
-    finishTurnTiming({ log: false });
+    runWithTurnTiming(() => {
+      beginTurnTiming();
+      buildPersonalProfileContext(incompleteSession, new Date().toISOString());
+      finishTurnTiming({ log: false });
+    });
   }, 8);
 
   // Ensure matrix rebuild from birth (BaZi local) — hot path when matrix missing.
   const ensureMatrix = ms(() => {
-    beginTurnTiming("perf_ensure_matrix");
-    ensureMatrixPayloadOnSession(
-      {
-        session_id: "perf_matrix",
-        locked_output_locale: "zh",
-        messages: [],
-        matrix_payload: null,
-      } as never,
-      userProfile as never,
-      "zh",
-    );
-    finishTurnTiming({ log: false });
+    runWithTurnTiming(() => {
+      beginTurnTiming();
+      ensureMatrixPayloadOnSession(
+        {
+          session_id: "perf_matrix",
+          locked_output_locale: "zh",
+          messages: [],
+          matrix_payload: null,
+        } as never,
+        userProfile as never,
+        "zh",
+      );
+      finishTurnTiming({ log: false });
+    });
   }, 5);
 
   // After matrix exists: buildPersonalProfileContext may still compute Ziwei closed set.
@@ -141,14 +147,18 @@ async function main() {
   assert.ok(matrixReady, "matrix rebuild failed — audit fixture profile incomplete");
 
   const readyCtx = ms(() => {
-    beginTurnTiming("perf_ready_ctx");
-    buildPersonalProfileContext(withMatrix as never, new Date().toISOString());
-    finishTurnTiming({ log: false });
+    runWithTurnTiming(() => {
+      beginTurnTiming();
+      buildPersonalProfileContext(withMatrix as never, new Date().toISOString());
+      finishTurnTiming({ log: false });
+    });
   }, 5);
   const readyCtxSecond = ms(() => {
-    beginTurnTiming("perf_ready_ctx_2");
-    buildPersonalProfileContext(withMatrix as never, new Date().toISOString());
-    finishTurnTiming({ log: false });
+    runWithTurnTiming(() => {
+      beginTurnTiming();
+      buildPersonalProfileContext(withMatrix as never, new Date().toISOString());
+      finishTurnTiming({ log: false });
+    });
   }, 5);
 
   // After bind result is written onto session, Ziwei should not recompute.
@@ -158,9 +168,11 @@ async function main() {
   const boundOnce = bindPersonalAnalysisProfile(withMatrix as never, new Date().toISOString());
   assert.ok(boundOnce.personal_analysis_profile?.ziwei_closed_set?.trim());
   const readyCtxBoundPersisted = ms(() => {
-    beginTurnTiming("perf_ready_ctx_bound");
-    buildPersonalProfileContext(boundOnce as never, new Date().toISOString());
-    finishTurnTiming({ log: false });
+    runWithTurnTiming(() => {
+      beginTurnTiming();
+      buildPersonalProfileContext(boundOnce as never, new Date().toISOString());
+      finishTurnTiming({ log: false });
+    });
   }, 5);
 
   const ctx = buildPersonalProfileContext(withMatrix as never, new Date().toISOString());

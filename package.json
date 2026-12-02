@@ -231,6 +231,7 @@
     "test:qa-gpt-luna-production-repair": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-qa-gpt-luna-production-repair.ts",
     "test:di2-luna-pro-runtime-call-chain": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-di2-luna-pro-runtime-call-chain.ts",
     "audit:di2-turn-local-perf": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/audit-di2-turn-local-perf.ts",
+    "test:turn-timing-als-isolation": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-turn-timing-als-isolation.ts",
     "test:luna-pro-routing-2-fail-closed-cost": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-luna-pro-routing-2-fail-closed-cost.ts",
     "benchmark:luna-pro-high-xhigh": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/benchmark-luna-pro-high-xhigh.ts",
     "test:di2-browser-authoritative-chat-integration": "tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-di2-browser-authoritative-chat-integration.ts",

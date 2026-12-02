@@ -1,8 +1,9 @@
 # DI2 — 命盘未就绪隔离 + 本地性能审计
 
 Date: 2026-12-02  
-Parent of this commit: `83856b16c1b20248d6371dd99eb9c227a782aa02`  
-Scope: Part A prompt isolation + Part B timing/audit only. No DI2/report architecture rewrite. `public/sw.js` untouched.
+Follow-up timing fix parent: `1b221b722a9b73c9103afb2fd8180cdb0c831b95`  
+Original Part A/B parent: `83856b16c1b20248d6371dd99eb9c227a782aa02`  
+Scope: Part A prompt isolation + Part B timing/audit + ALS timing reliability fix. No DI2/report architecture rewrite. `public/sw.js` untouched.
 
 ## Part A — 命盘未就绪时隔离模型输入
 

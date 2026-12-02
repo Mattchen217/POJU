@@ -125,42 +125,52 @@ export async function callQaGptLunaJson(
   let resultStatus: "success" | "failed" | "cancelled" | "timeout" | "incomplete" =
     "success";
   try {
-    const { beginTurnSpan, endTurnSpan, markTurnTiming } = await import(
+    const { beginTurnSpan, endTurnSpan, markTurnTiming, noteTurnSpan } = await import(
       "@/lib/poju/perf/turn-timing"
     );
-    beginTurnSpan("luna_pro_request");
-    markTurnTiming("luna_pro_request_start");
-    const out = await openRouterResponsesCompletionStream({
-      model: policy.model,
-      messages: input.messages,
-      max_output_tokens: input.max_output_tokens ?? 8192,
-      temperature: input.temperature,
-      json_mode: true,
-      reasoning: {
-        effort: policy.effort,
-        summary: policy.summary,
-      },
-      provider,
-      session_id: input.session_id,
-      call_type: input.call_type,
-      phase_name,
-      timeout_ms: input.timeout_ms,
-      signal: input.signal,
-      store: false,
-      stream_hooks: emit
-        ? {
-            onReasoningSummaryDelta: (delta) => {
-              emitQaReasoningSummaryDelta({ call_id, phase_name, delta });
-            },
-            onReasoningSummaryDone: () => {
-              emitQaReasoningSummaryDone({ call_id, phase_name });
-            },
-          }
-        : undefined,
-    });
-    markTurnTiming("luna_pro_request_done");
-    endTurnSpan("luna_pro_request");
-    const { noteTurnSpan } = await import("@/lib/poju/perf/turn-timing");
+    const callType = (input.call_type ?? "").toLowerCase();
+    const lunaSpan =
+      callType.includes("answer_interpretation") || callType.includes("interpretation")
+        ? "answer_interpretation_luna"
+        : callType.includes("understanding")
+          ? "understanding_luna"
+          : "luna_pro_request";
+    beginTurnSpan(lunaSpan);
+    markTurnTiming(`${lunaSpan}_start`);
+    let out: Awaited<ReturnType<typeof openRouterResponsesCompletionStream>>;
+    try {
+      out = await openRouterResponsesCompletionStream({
+        model: policy.model,
+        messages: input.messages,
+        max_output_tokens: input.max_output_tokens ?? 8192,
+        temperature: input.temperature,
+        json_mode: true,
+        reasoning: {
+          effort: policy.effort,
+          summary: policy.summary,
+        },
+        provider,
+        session_id: input.session_id,
+        call_type: input.call_type,
+        phase_name,
+        timeout_ms: input.timeout_ms,
+        signal: input.signal,
+        store: false,
+        stream_hooks: emit
+          ? {
+              onReasoningSummaryDelta: (delta) => {
+                emitQaReasoningSummaryDelta({ call_id, phase_name, delta });
+              },
+              onReasoningSummaryDone: () => {
+                emitQaReasoningSummaryDone({ call_id, phase_name });
+              },
+            }
+          : undefined,
+      });
+    } finally {
+      markTurnTiming(`${lunaSpan}_done`);
+      endTurnSpan(lunaSpan);
+    }
     if (typeof out.time_to_first_event_ms === "number") {
       noteTurnSpan("luna_pro_ttfe_ms", out.time_to_first_event_ms);
     }

@@ -281,15 +281,12 @@ export function buildPersonalProfileContext(
 export function personalProfileContextForPrompt(ctx: PersonalProfileContext): Record<string, unknown> {
   if (ctx.personalization_incomplete) {
     return {
-      profile_id: ctx.profile_id,
-      profile_hash: null,
-      calculated_at: null,
+      // Least privilege: no profile_id / hash / calculated_at / chart bodies.
       personalization_incomplete: true,
       birth_submitted: true,
       personal_analysis_ready: false,
       data_availability: ctx.data_availability,
       field_coverage: ctx.field_coverage,
-      // Explicitly omit structured / ziwei_closed_set — incomplete charts must not enter prompts.
       structured: null,
       ziwei_closed_set: null,
       gate_note:
