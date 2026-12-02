@@ -75,10 +75,20 @@ export async function callQaGptLunaJson(
   input: QaGptLunaJsonCallInput,
 ): Promise<QaGptLunaJsonCallResult> {
   const model = resolvePojuQaGptLunaModel();
+  if (model !== "openai/gpt-6-luna-pro") {
+    throw new Error(
+      `qa_luna_model_blocked: refused to send model=${model}; required openai/gpt-6-luna-pro`,
+    );
+  }
   const phase_name = input.phase_name?.trim() || "qa";
   const profile = input.profile ?? inferProfile(phase_name);
   const mode = input.mode ?? "production";
   const policy = getPojuReasoningPolicy(profile, mode);
+  if (policy.model !== "openai/gpt-6-luna-pro") {
+    throw new Error(
+      `qa_luna_policy_model_blocked: refused policy.model=${policy.model}`,
+    );
+  }
   const call_id = newCallId();
   const emit = input.emit_summary !== false && isQaGptLunaTurnActive();
 
@@ -89,6 +99,27 @@ export async function callQaGptLunaJson(
   const provider = openRouterQaProviderExtras({
     preferredProvider: input.preferred_provider,
   });
+
+  // Low-sensitivity route identity (no prompts / PII / keys).
+  console.info(
+    JSON.stringify({
+      event: "qa_luna_route_decision",
+      request_id: call_id,
+      task_id: input.call_type ?? null,
+      phase_name,
+      profile,
+      mode,
+      execution_environment:
+        process.env.VERCEL_ENV ?? process.env.NODE_ENV ?? "unknown",
+      selected_model: policy.model,
+      provider_order: provider?.order ?? null,
+      allow_fallbacks: provider?.allow_fallbacks ?? null,
+      api_endpoint_type: "openrouter_responses",
+      route_decision: "luna_pro_responses",
+      luna_turn_active: isQaGptLunaTurnActive(),
+      emit_summary: emit,
+    }),
+  );
 
   const startTime = Date.now();
   let resultStatus: "success" | "failed" | "cancelled" | "timeout" | "incomplete" =

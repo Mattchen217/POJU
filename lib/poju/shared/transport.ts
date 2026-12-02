@@ -26,7 +26,11 @@ import {
   callQaGptLunaJson,
   mapQaMaxOutputTokens,
 } from "@/lib/poju/qa-gpt-luna/call-json";
-import { isQaGptLunaTurnActive } from "@/lib/poju/qa-gpt-luna/reasoning-summary-als";
+import {
+  isQaGptLunaTurnActive,
+  requireQaGptLunaTurnActive,
+  shouldFailClosedWithoutLuna,
+} from "@/lib/poju/qa-gpt-luna/reasoning-summary-als";
 import {
   extractJson,
   getPhaseEmptyGenerationFallback,
@@ -162,7 +166,7 @@ export async function callPhaseJsonTransport(
         mergedIgnore.length > 0 ? [...new Set(mergedIgnore)] : undefined;
       const startTime = Date.now();
 
-      // Production Q&A ALS: GPT-6 Luna Responses API (no model fallback).
+      // Production Q&A ALS: GPT-6 Luna Responses API (no DeepSeek fallback).
       if (isQaGptLunaTurnActive()) {
         const luna = await callQaGptLunaJson({
           messages: chatMessages,
@@ -185,6 +189,12 @@ export async function callPhaseJsonTransport(
           };
         }
         return luna;
+      }
+
+      if (shouldFailClosedWithoutLuna()) {
+        requireQaGptLunaTurnActive(
+          options?.phase_name?.trim() || call_type || "poju_shared_transport",
+        );
       }
 
       const out = await openRouterChatCompletion({

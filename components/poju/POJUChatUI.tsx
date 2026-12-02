@@ -20,6 +20,7 @@ import { PassPurchaseModal } from "@/components/account/PassPurchaseModal";
 import {
   PivotFirstPassGateModal,
   passGateMinSpinMs,
+  passGateSuccessHoldMs,
   type PivotFirstPassGatePhase,
 } from "@/components/poju/PivotFirstPassGateModal";
 import {
@@ -2363,18 +2364,25 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           // Soft unlock (enforce off / no admin) must not pretend a Pass was spent.
           const softUnlock =
             spend.reason === "enforce_off" || spend.reason === "admin_unconfigured";
-          if (!spend.already_entitled && !softUnlock) {
+          const realSpend =
+            !spend.already_entitled && !softUnlock;
+          if (realSpend) {
             dispatchPassSpendToast({ amount: 1, locale: processLocale(withPending) });
           }
-          // Paint avatar + spinner immediately — never wait for success-hold / unlock effect.
+          // Real spend: hold success copy long enough to read. Soft/already-entitled: no fake deduct.
           flushSync(() => {
-            if (!spend.already_entitled) setPassGatePhase("success");
+            if (realSpend) setPassGatePhase("success");
             setSlotActivity(resolveActivityForSend(withPending));
             setSlotActivityFading(false);
             setThinkingLiveLine(null);
             setPendingActivityPlacement("trailing");
           });
           await yieldToBrowserPaint();
+          if (realSpend) {
+            await new Promise<void>((r) =>
+              window.setTimeout(r, passGateSuccessHoldMs()),
+            );
+          }
           setPassGateOpen(false);
           await applyPreviewUnlock("payment", withPending);
           return;

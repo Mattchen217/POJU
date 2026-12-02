@@ -42,22 +42,57 @@ function userFacingText(value: string | null | undefined): string {
   return (value ?? "").replace(/\s+/g, " ").trim();
 }
 
+const INTERNAL_ROLE_TOKEN_RE =
+  /\b(option|stakes|unacceptable|constraint|constraints|status_quo|hard_constraint|soft_constraint|risk_tolerance|past_attempt|decision_question|ddr|dir|p0|p1|p2)\b/gi;
+
 /** Strip internal role/DIR debug prefixes from user-facing need labels. */
 function sanitizeNeedLabel(value: string | null | undefined): string {
   let text = userFacingText(value);
   if (!text) return "";
+  // Prefer human need after missing_roles:role1,role2; <need>
+  const afterRoles = /^missing_roles:[^;]*;\s*(.+)$/i.exec(text);
+  if (afterRoles?.[1]) text = afterRoles[1];
   text = text
     .replace(/^missing_roles:\s*/i, "")
     .replace(/\bDIR_[A-Z0-9_]+\b/g, "")
     .replace(/\bDIR-[A-Z0-9-]+\b/g, "")
     .replace(/\bDDR_[A-Z0-9_]+\b/g, "")
+    .replace(/\bDDR-[A-Z0-9-]+\b/g, "")
+    .replace(/\bneed:dc:[A-Za-z0-9_-]+\b/gi, "")
     .replace(/\b[a-z]+_[a-z_]+\b/g, "")
+    .replace(INTERNAL_ROLE_TOKEN_RE, "")
     .replace(/\s*;\s*/g, " · ")
     .replace(/\s*·\s*·+/g, " · ")
     .replace(/^\s*·\s*|\s*·\s*$/g, "")
     .replace(/\s+/g, " ")
     .trim();
   return text;
+}
+
+/** Decision intent from definition / original question — user-asserted, not verified fact. */
+function projectDecisionIntentItems(
+  session: POJUSessionState,
+): AlreadyUnderstoodItem[] {
+  const raw = userFacingText(
+    session.decision_context?.definition?.decision_question ??
+      session.original_question ??
+      "",
+  );
+  if (!raw) return [];
+  const isZh = (session.locked_output_locale ?? "zh").toLowerCase().startsWith("zh");
+  // Prefer discrete opening claim labels when bootstrap already extracted them.
+  const openIntent = (session.decision_context?.reality_facts ?? []).find(
+    (f) =>
+      f.fact_id.startsWith("fact_open_considering_") &&
+      f.verification_level === "user_asserted",
+  );
+  if (openIntent?.statement?.trim()) {
+    return [{ label: userFacingText(openIntent.statement), status: "asserted" }];
+  }
+  const label = isZh
+    ? `你正在判断：${raw.length > 80 ? `${raw.slice(0, 80)}…` : raw}`
+    : `You are deciding: ${raw.length > 80 ? `${raw.slice(0, 80)}…` : raw}`;
+  return [{ label, status: "asserted" }];
 }
 
 function projectAlreadyUnderstoodItems(
@@ -151,19 +186,54 @@ export function projectAdaptiveQuestionForUi(
     d.dir_ids.map((id) => [id, { priority: d.priority, direction_id: d.direction_id }] as const),
   ));
   const understoodItems = mergeUnderstood(
-    projectAlreadyUnderstoodItems(u?.understood.items),
+    mergeUnderstood(
+      projectDecisionIntentItems(session),
+      projectAlreadyUnderstoodItems(u?.understood.items),
+    ),
     projectUserAssertedFacts(session),
   );
+  const needDetailsRaw = (u?.need_to_understand.items ?? [])
+    .map((i) => {
+      const dirNeed =
+        i.kind === "dir_based"
+          ? (dc?.dirs ?? []).find((d) => d.dir_id === i.dir_id)?.need
+          : null;
+      const label = sanitizeNeedLabel(
+        dirNeed ||
+          (i.kind === "dir_based" ? i.missing_content : i.why) ||
+          "",
+      );
+      return {
+        label,
+        priority: i.priority,
+        direction_id: i.kind === "dir_based" ? i.direction_id : null,
+        gap_type: i.gap_type,
+        dir_id: i.kind === "dir_based" ? i.dir_id : null,
+        need_id: "need_id" in i && typeof i.need_id === "string" ? i.need_id : null,
+      };
+    })
+    .filter((i) => Boolean(i.label));
+  // Stable ID dedupe — same DIR / need_id must not appear twice with different wording.
+  const seenNeedKeys = new Set<string>();
+  const needDetails = needDetailsRaw.filter((item) => {
+    const key =
+      item.need_id ||
+      item.dir_id ||
+      `${item.direction_id ?? ""}::${item.label.toLowerCase()}`;
+    if (seenNeedKeys.has(key)) return false;
+    seenNeedKeys.add(key);
+    return true;
+  });
+  const priorityRank = (p: string) => (p === "P0" ? 0 : p === "P1" ? 1 : 2);
+  needDetails.sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority));
   return {
     current_question:
       u?.last_sent_question?.question_text ?? plan?.question_text ?? null,
-    understanding_summary: u?.current_understanding.summary ?? null,
+    understanding_summary: u?.current_understanding?.summary ?? null,
     understood_labels: understoodItems.map((item) => item.label),
-    need_labels: (u?.need_to_understand.items ?? [])
-      .map((i) => sanitizeNeedLabel(i.kind === "dir_based" ? i.missing_content : i.why))
-      .filter(Boolean),
-    personal_pattern_status: u?.personal_pattern_insight.status ?? null,
-    readiness_verdict: u?.readiness.verdict ?? null,
+    need_labels: needDetails.map((i) => i.label),
+    personal_pattern_status: u?.personal_pattern_insight?.status ?? null,
+    readiness_verdict: u?.readiness?.verdict ?? null,
     budget_asked: u?.budget.session_asked_count ?? null,
     budget_hard: u?.budget.hard_budget_limit ?? null,
     plan_direction_id: plan?.direction_id ?? null,
@@ -181,14 +251,12 @@ export function projectAdaptiveQuestionForUi(
     readiness_reasons: u?.readiness.reasons ?? [],
     readiness_can_ask: u?.readiness.can_ask ?? null,
     budget_remaining: u?.budget.remaining_hard_budget ?? null,
-    need_details: (u?.need_to_understand.items ?? [])
-      .map((i) => ({
-        label: sanitizeNeedLabel(i.kind === "dir_based" ? i.missing_content : i.why),
-        priority: i.priority,
-        direction_id: i.kind === "dir_based" ? i.direction_id : null,
-        gap_type: i.gap_type,
-      }))
-      .filter((i) => Boolean(i.label)),
+    need_details: needDetails.map(({ label, priority, direction_id, gap_type }) => ({
+      label,
+      priority,
+      direction_id,
+      gap_type,
+    })),
     personal_pattern_insights: u?.personal_pattern_insight.insights ?? [],
     readiness_progress_percent: u?.readiness_progress?.percent ?? null,
     readiness_progress_complete: u?.readiness_progress?.complete ?? null,
@@ -224,18 +292,32 @@ export function projectDecisionUnderstandingBox(
   const complete = ui.readiness_progress_complete === true;
   let percent = ui.readiness_progress_percent;
   const already = mergeUnderstood(
-    projectAlreadyUnderstoodItems(session.decision_understanding?.understood.items),
+    mergeUnderstood(
+      projectDecisionIntentItems(session),
+      projectAlreadyUnderstoodItems(session.decision_understanding?.understood.items),
+    ),
     projectUserAssertedFacts(session),
   );
-  const investigationStarted =
-    already.length > 0 ||
+  const substantiveCoverageStarted =
     (session.decision_context?.dirs ?? []).some(
       (d) => d.current_state === "known" || d.current_state === "n_a",
-    );
+    ) ||
+    (session.decision_context?.reality_facts ?? []).some((f) => {
+      if ((f.fact_roles ?? []).includes("decision_question")) return false;
+      if (f.fact_id.startsWith("fact_dq_")) return false;
+      if (f.fact_id.startsWith("fact_open_considering_")) return false;
+      if (f.fact_id.startsWith("fact_open_subjective_")) return false;
+      return (
+        f.user_confirmed === true ||
+        (f.verification_level === "user_asserted" &&
+          f.status !== "declined" &&
+          f.status !== "unknown")
+      );
+    });
   if (percent != null && Number.isFinite(percent)) {
     percent = complete ? 100 : Math.min(99, Math.max(0, Math.round(percent)));
-    // Misleading Fresh 0% with no asserted/known content → hide.
-    if (!investigationStarted && percent === 0) percent = null;
+    // No substantive investigation yet → hide percent (avoid fake 0%/18%).
+    if (!substantiveCoverageStarted && !complete) percent = null;
   } else {
     percent = null;
   }
@@ -244,9 +326,10 @@ export function projectDecisionUnderstandingBox(
   );
   // Drop need labels that duplicate already-understood wording.
   const understoodSet = new Set(already.map((i) => i.label.toLowerCase()));
-  const stillNeedFiltered = stillNeed.filter(
-    (label) => !understoodSet.has(label.toLowerCase()),
-  );
+  const stillNeedFiltered = stillNeed
+    .filter((label) => !understoodSet.has(label.toLowerCase()))
+    // Cap inventory dump — prioritize earlier (already P0/P1 sorted) items.
+    .slice(0, 8);
   const conflicts = ui.open_conflicts
     .map((c) => userFacingText(c.statements.filter(Boolean).join(" \u2194 ")))
     .filter((text) => text && !stillNeedFiltered.includes(text));

@@ -15,7 +15,10 @@ import {
   callQaGptLunaJson,
   mapQaMaxOutputTokens,
 } from "@/lib/poju/qa-gpt-luna/call-json";
-import { isQaGptLunaTurnActive } from "@/lib/poju/qa-gpt-luna/reasoning-summary-als";
+import {
+  isQaGptLunaTurnActive,
+  requireQaGptLunaTurnActive,
+} from "@/lib/poju/qa-gpt-luna/reasoning-summary-als";
 import type { POJUSessionState } from "@/lib/poju/types";
 import { activeTargets, correctablePriorAnswers } from "./answer-interpretation";
 import type { AnswerClass, ModelAnswerDraft, UnderstandingState } from "./types";
@@ -629,6 +632,7 @@ export async function callAnswerInterpretationModel(input: {
     },
   ];
 
+  requireQaGptLunaTurnActive("decision_intake_answer_interpretation");
   if (isQaGptLunaTurnActive()) {
     const luna = await callQaGptLunaJson({
       messages,

@@ -155,15 +155,28 @@ export function computeReadinessProgress(input: {
     ? dc.constraints.filter((c) => c.status === "confirmed").length / dc.constraints.length
     : null;
   const openConflicts = (dc.conflicts ?? []).filter((c) => c.state !== "clarified" && c.state !== "unresolved_in_final");
+  /** Decision-question / opening intent seeds are not substantive investigation coverage. */
+  const isSubstantiveFact = (f: {
+    fact_id: string;
+    fact_roles?: string[] | null;
+    user_confirmed?: boolean;
+    verification_level?: string;
+    status?: string;
+  }): boolean => {
+    if ((f.fact_roles ?? []).includes("decision_question")) return false;
+    if (f.fact_id.startsWith("fact_dq_")) return false;
+    if (f.fact_id.startsWith("fact_open_considering_")) return false;
+    if (f.fact_id.startsWith("fact_open_subjective_")) return false;
+    return (
+      f.user_confirmed === true ||
+      (f.verification_level === "user_asserted" &&
+        f.status !== "declined" &&
+        f.status !== "unknown")
+    );
+  };
   const investigationStarted =
     activeDirs.some((d) => roleScore(d.current_state) > 0) ||
-    (dc.reality_facts ?? []).some(
-      (f) =>
-        f.user_confirmed === true ||
-        (f.verification_level === "user_asserted" &&
-          f.status !== "declined" &&
-          f.status !== "unknown"),
-    );
+    (dc.reality_facts ?? []).some(isSubstantiveFact);
   // No open conflicts only counts after investigation has started; otherwise Fresh = absent.
   const conflictsScore: number | null =
     openConflicts.length > 0 ? 0 : investigationStarted ? 1 : null;
@@ -171,6 +184,22 @@ export function computeReadinessProgress(input: {
     sufficiency.verdict === "sufficient" ? 1 : sufficiency.verdict === "sufficient_with_boundaries" ? 0.85 : 0;
   const p0 = scoredOrNull("P0");
   const p1 = scoredOrNull("P1");
+  // Before any substantive coverage, do not invent a non-zero weighted percent.
+  if (!investigationStarted) {
+    return {
+      percent: 0,
+      complete: false,
+      basis: "ddr_dir_gate",
+      components: {
+        ddr: 0,
+        p0_dir: 0,
+        p1_dir: 0,
+        constraints: 0,
+        conflicts: 0,
+        sufficiency: 0,
+      },
+    };
+  }
   const parts: Array<{ w: number; v: number }> = [];
   if (ddr != null) parts.push({ w: 3, v: ddr });
   if (p0 != null) parts.push({ w: 3, v: p0 });

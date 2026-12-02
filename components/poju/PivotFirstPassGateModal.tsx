@@ -153,5 +153,5 @@ export function passGateMinSpinMs(): number {
 }
 
 export function passGateSuccessHoldMs(): number {
-  return 1100;
+  return 1500;
 }

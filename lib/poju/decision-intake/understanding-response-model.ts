@@ -13,7 +13,10 @@ import {
   callQaGptLunaJson,
   mapQaMaxOutputTokens,
 } from "@/lib/poju/qa-gpt-luna/call-json";
-import { isQaGptLunaTurnActive } from "@/lib/poju/qa-gpt-luna/reasoning-summary-als";
+import {
+  isQaGptLunaTurnActive,
+  requireQaGptLunaTurnActive,
+} from "@/lib/poju/qa-gpt-luna/reasoning-summary-als";
 import type { POJUSessionState } from "@/lib/poju/types";
 import type { AdaptiveQuestionPlan, IntakeLayerFocus, UnderstandingState } from "./types";
 import {
@@ -152,8 +155,10 @@ const SYSTEM_PROMPT = [
   "- 没有足够 Profile 字段支撑时，personal_pattern_insight.status 必须为 none；禁止为了显示而编造行为比较结论。",
   "- Current Understanding 必须是综合理解，禁止只重复用户原话，禁止输出 Decision:/Open needs: 统计摘要。",
   "- understood_labels 必须从用户已给出的明确现实信息提取，并尽量引用 DC 已有 fact_ids；有有效事实时不得无理由返回空数组。",
-  "- 聊天气泡用 response_text：先回应本轮处境与判断，再自然衔接下一个问题；不要把信息框整段粘进聊天；不要输出内部推理过程。",
-  "- suggested_replies 必须恰好 3 个，彼此有实质区别，可点击当作用户回答。",
+  "- 聊天气泡用 response_text：只做简短承接、准确反映用户已表达内容，并在需要时说明为何下一步要了解某事；禁止在 response_text 里写出完整正式问题；不要把信息框整段粘进聊天；不要输出内部推理过程。",
+  "- 正式问题只放 next_question.question_text；一轮只允许一个正式问题。response_text 不得重复该问题全文。",
+  "- 禁止把用户的不确定/迷茫自动升格成“当前工作已经出问题”等未证实现实判断。",
+  "- suggested_replies 必须恰好 3 个，彼此有实质区别，直接对应当前正式问题；禁止空洞的“还行”之类无信息量选项。",
   "- 用户可见正文零命理专名（十神/干支报幕/用喜忌/合冲刑害/神煞宫星原名）；传统依据只放 traditional_basis。",
   "- Page 03 是代码生成的末尾术语附录，不属于用户问答采集任务；Page 07 仅在适用时追问。",
   "",
@@ -170,7 +175,7 @@ const SYSTEM_PROMPT = [
   '  "current_intake_layer": "problem_understanding|desired_outcome|report_details|final_understanding_review",',
   '  "next_question": {"selected_candidate_id":"候选id或null","question_text":"下一题或null","rationale":"简短结论性理由（非推理过程）"},',
   '  "suggested_replies": [{"label":"短标签","value":"完整可发送回答"}, {"label":"…","value":"…"}, {"label":"…","value":"…"}],',
-  '  "response_text": "给用户看的自然语言回应（含衔接下题）"',
+  '  "response_text": "给用户看的自然语言承接（不含完整正式问题）"',
   "}",
   "若本轮已达充分性、不应再问：next_question.question_text=null 且 selected_candidate_id=null，response_text 做理解确认。",
 ].join("\n");
@@ -295,7 +300,7 @@ function validateOutput(
     return { ok: false, reason: "stats_summary_forbidden" };
   }
 
-  const response_text = asString(raw.response_text, 4000);
+  let response_text = asString(raw.response_text, 4000);
   if (response_text.length < 8) {
     return { ok: false, reason: "empty_response_text" };
   }
@@ -340,6 +345,20 @@ function validateOutput(
   } else {
     selected = null;
     question_text = null;
+  }
+
+  // One formal question only — strip accidental full-question echo from response_text.
+  if (question_text && question_text.length >= 8 && response_text.includes(question_text)) {
+    response_text = response_text
+      .split(question_text)
+      .join("")
+      .replace(/\n{3,}/g, "\n\n")
+      .replace(/[ \t]{2,}/g, " ")
+      .trim();
+    if (response_text.length < 8) {
+      response_text = asString(raw.response_text, 4000);
+      // Keep original if stripping would empty the bubble; UI still shows question once.
+    }
   }
 
   const understood_labels = Array.isArray(raw.understood_labels)
@@ -771,6 +790,8 @@ export async function generateDecisionUnderstandingTurn(input: {
 
   for (let attempt = 1; attempt <= maxModelAttempts; attempt++) {
     try {
+      // Production: ALS must be active → Luna Pro. Inactive + fail-closed → throw (no DeepSeek).
+      requireQaGptLunaTurnActive("decision_intake_understanding_response");
       const useLuna = isQaGptLunaTurnActive();
       const maxTokens = attempt === 1 ? 3200 : 6000;
       const lunaOrChat = useLuna

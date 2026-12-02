@@ -20,6 +20,28 @@ export type OpeningClaimSpec = {
 /** Category-level extractors — not case-specific Lab sentence patches. */
 export const OPENING_CLAIM_SPECS: readonly OpeningClaimSpec[] = [
   {
+    claim_key: "considering_job_change",
+    label_zh: "正在判断现在是否应该换工作",
+    label_en: "Considering whether to change jobs now",
+    test: (t) =>
+      /换工作|跳槽|要不要换(?:工作|岗)|是否(?:应该|该|要)换(?:工作|岗)|change jobs?|switch jobs?|quit (?:my )?job|leave (?:my )?job/i.test(
+        t,
+      ),
+    fact_roles: ["decision_question"],
+    related_dir_ids: ["DIR-DEF-QUESTION"],
+  },
+  {
+    claim_key: "subjective_confusion",
+    label_zh: "最近感到迷茫",
+    label_en: "Recently feeling confused or stuck",
+    test: (t) =>
+      /迷茫|犹豫不决|很纠结|不确定要不要|feeling (?:lost|stuck|confused)|not sure (?:what|whether)/i.test(
+        t,
+      ),
+    fact_roles: ["status_quo"],
+    related_dir_ids: ["DIR-STATUS-QUO"],
+  },
+  {
     claim_key: "past_venture_failure",
     label_zh: "过去有创业失败经历",
     label_en: "Has a past entrepreneurial failure",
