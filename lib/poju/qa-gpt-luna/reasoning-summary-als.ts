@@ -98,6 +98,14 @@ function loadAsyncLocalStorageCtor(): AlsCtor | null {
   }
 }
 
+function isPromiseLike(value: unknown): value is Promise<unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
+
 /** Dev/test only — keeps frame until Promise settles; not concurrent-safe. */
 function createAsyncSafeFallbackStore(): FrameStore {
   let current: Frame | undefined;
@@ -108,11 +116,8 @@ function createAsyncSafeFallbackStore(): FrameStore {
       current = frame;
       try {
         const result = fn();
-        if (
-          result != null &&
-          typeof (result as { then?: unknown }).then === "function"
-        ) {
-          return (result as unknown as Promise<unknown>).finally(() => {
+        if (isPromiseLike(result)) {
+          return result.finally(() => {
             current = prev;
           }) as ReturnType<typeof fn>;
         }
