@@ -94,7 +94,7 @@ async function main() {
   }
 
   console.log(
-    "\nNOTE: Without OpenRouter usage.cost, actual/estimated cost stay null (unavailable). Do not auto-promote xhigh. This fixture is NOT a full 8-page report comparison.",
+    "\nNOTE: POJU does not ledger call costs (OpenRouter dashboard is billing SSOT). Do not auto-promote xhigh. This fixture is NOT a full 8-page report comparison.",
   );
 }
 

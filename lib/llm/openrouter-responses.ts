@@ -68,7 +68,11 @@ export type OpenRouterResponsesResult = {
   time_to_first_text_ms: number | null;
   /** True only when the response included a real usage object with token fields. */
   usage_written: boolean;
-  /** OpenRouter-reported cost when present; never a local placeholder estimate. */
+  /**
+   * Always null. POJU does not ledger OpenRouter bills here —
+   * upstream_inference_cost / top-level cost are never treated as user spend.
+   * Operational billing = OpenRouter dashboard only.
+   */
   usage_cost_usd: number | null;
 };
 
@@ -174,10 +178,6 @@ function usageFromResponse(response: Record<string, unknown> | undefined): {
 } {
   const u = response?.usage;
   if (!u || typeof u !== "object") {
-    const topCost =
-      typeof response?.cost === "number" && Number.isFinite(response.cost)
-        ? (response.cost as number)
-        : null;
     return {
       prompt_tokens: 0,
       completion_tokens: 0,
@@ -185,7 +185,8 @@ function usageFromResponse(response: Record<string, unknown> | undefined): {
       reasoning_tokens: 0,
       tokens_used: 0,
       usage_written: false,
-      usage_cost_usd: topCost,
+      // Never promote response.cost / upstream_inference_cost into a POJU ledger.
+      usage_cost_usd: null,
     };
   }
   const usage = u as Record<string, unknown>;
@@ -216,22 +217,12 @@ function usageFromResponse(response: Record<string, unknown> | undefined): {
     typeof usage.total_tokens === "number"
       ? usage.total_tokens
       : prompt_tokens + completion_tokens;
-  let usage_cost_usd: number | null = null;
-  if (typeof usage.cost === "number" && Number.isFinite(usage.cost)) {
-    usage_cost_usd = usage.cost;
-  } else if (
-    usage.cost_details &&
-    typeof usage.cost_details === "object" &&
-    !Array.isArray(usage.cost_details)
-  ) {
-    const upstream = (usage.cost_details as Record<string, unknown>)
-      .upstream_inference_cost;
-    if (typeof upstream === "number" && Number.isFinite(upstream)) {
-      usage_cost_usd = upstream;
-    }
-  } else if (typeof response?.cost === "number" && Number.isFinite(response.cost)) {
-    usage_cost_usd = response.cost as number;
-  }
+  // Billing SSOT = OpenRouter dashboard. Do not map usage.cost,
+  // cost_details.upstream_inference_cost, or top-level response.cost
+  // into usage_cost_usd (would mislabel upstream vs account spend).
+  void usage.cost;
+  void usage.cost_details;
+  void response?.cost;
   return {
     prompt_tokens,
     completion_tokens,
@@ -239,7 +230,7 @@ function usageFromResponse(response: Record<string, unknown> | undefined): {
     reasoning_tokens,
     tokens_used,
     usage_written: hasInput || hasOutput || typeof usage.total_tokens === "number",
-    usage_cost_usd,
+    usage_cost_usd: null,
   };
 }
 

@@ -28,12 +28,17 @@ async function check(label: string, fn: () => void | Promise<void>) {
 const root = process.cwd();
 
 function responsesSse(opts?: {
-  cost?: number;
+  /** usage.cost — must NOT become POJU usage_cost_usd */
+  usageCost?: number;
+  /** cost_details.upstream_inference_cost — must NOT become usage_cost_usd */
+  upstreamCost?: number;
+  /** response top-level cost — must NOT become usage_cost_usd */
+  topLevelCost?: number;
   includeUsage?: boolean;
   text?: string;
 }): string {
   const text = opts?.text ?? '{"ok":true}';
-  const usage =
+  const usage: Record<string, unknown> | undefined =
     opts?.includeUsage === false
       ? undefined
       : {
@@ -41,7 +46,10 @@ function responsesSse(opts?: {
           output_tokens: 5,
           total_tokens: 15,
           output_tokens_details: { reasoning_tokens: 2 },
-          ...(typeof opts?.cost === "number" ? { cost: opts.cost } : {}),
+          ...(typeof opts?.usageCost === "number" ? { cost: opts.usageCost } : {}),
+          ...(typeof opts?.upstreamCost === "number"
+            ? { cost_details: { upstream_inference_cost: opts.upstreamCost } }
+            : {}),
         };
   const response: Record<string, unknown> = {
     id: "r-test",
@@ -55,6 +63,9 @@ function responsesSse(opts?: {
       },
     ],
   };
+  if (typeof opts?.topLevelCost === "number") {
+    response.cost = opts.topLevelCost;
+  }
   if (usage) response.usage = usage;
   return `data: ${JSON.stringify({ type: "response.completed", response })}\n\n`;
 }
@@ -216,10 +227,11 @@ async function main() {
     assert.equal(m.usage_written, true);
   });
 
-  await check("C2: real usage cost → usage_cost; zeros alone do not forge usage", async () => {
+  await check("C2: metrics ignore injected cost; zeros alone do not forge usage", async () => {
     const { buildLunaProCallMetrics } = await import(
       "@/lib/llm/poju-luna-pro/metrics"
     );
+    // Even if a caller passes a number, POJU does not ledger it (OpenRouter dashboard SSOT).
     const withCost = buildLunaProCallMetrics({
       model_id: "openai/gpt-6-luna-pro",
       served_provider: "OpenAI",
@@ -238,10 +250,10 @@ async function main() {
       retry_count: 0,
       result_status: "success",
     });
-    assert.equal(withCost.cost_source, "usage_cost");
-    assert.equal(withCost.actual_cost_usd, 0.0123);
+    assert.equal(withCost.cost_source, "unavailable");
+    assert.equal(withCost.actual_cost_usd, null);
     assert.equal(withCost.estimated_cost_usd, null);
-    assert.equal(withCost.pricing_source, "openrouter_response_usage");
+    assert.equal(withCost.pricing_source, null);
 
     const noUsage = buildLunaProCallMetrics({
       model_id: "openai/gpt-6-luna-pro",
@@ -264,28 +276,96 @@ async function main() {
     assert.equal(noUsage.actual_cost_usd, null);
   });
 
-  await check("C3: Responses parse — cost from usage; no cost stays null", async () => {
+  await check("C3: Responses never ledger usage.cost / upstream / top-level cost", async () => {
     const { openRouterResponsesCompletionStream } = await import(
       "@/lib/llm/openrouter-responses"
     );
+    const { buildLunaProCallMetrics } = await import(
+      "@/lib/llm/poju-luna-pro/metrics"
+    );
     const originalFetch = globalThis.fetch;
     try {
+      // A: usage.cost present → still null (not POJU billing)
       globalThis.fetch = (async () =>
-        new Response(responsesSse({ cost: 0.42 }), {
+        new Response(responsesSse({ usageCost: 0.0123 }), {
           status: 200,
           headers: { "Content-Type": "text/event-stream" },
         })) as typeof fetch;
-      const withCost = await openRouterResponsesCompletionStream({
+      const withUsageCost = await openRouterResponsesCompletionStream({
         model: "openai/gpt-6-luna-pro",
         messages: [{ role: "user", content: "x" }],
         reasoning: { effort: "high", summary: "auto" },
       });
-      assert.equal(withCost.usage_written, true);
-      assert.equal(withCost.usage_cost_usd, 0.42);
-      // output_tokens from usage; reasoning_tokens separate — not double-added to completion
-      assert.equal(withCost.completion_tokens, 5);
-      assert.equal(withCost.reasoning_tokens, 2);
+      assert.equal(withUsageCost.usage_written, true);
+      assert.equal(withUsageCost.usage_cost_usd, null);
+      assert.equal(withUsageCost.completion_tokens, 5);
+      assert.equal(withUsageCost.reasoning_tokens, 2);
+      const mA = buildLunaProCallMetrics({
+        model_id: "openai/gpt-6-luna-pro",
+        served_provider: withUsageCost.provider,
+        effort: "high",
+        time_to_first_event_ms: null,
+        time_to_first_text_ms: null,
+        total_latency_ms: 1,
+        input_tokens: withUsageCost.prompt_tokens,
+        output_tokens: withUsageCost.completion_tokens,
+        reasoning_tokens: withUsageCost.reasoning_tokens,
+        total_tokens: withUsageCost.tokens_used,
+        usage_written: withUsageCost.usage_written,
+        usage_cost_usd: withUsageCost.usage_cost_usd,
+        retry_count: 0,
+        result_status: "success",
+      });
+      assert.equal(mA.actual_cost_usd, null);
+      assert.equal(mA.cost_source, "unavailable");
 
+      // B: only upstream_inference_cost → must not become actual
+      globalThis.fetch = (async () =>
+        new Response(responsesSse({ upstreamCost: 0.009 }), {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        })) as typeof fetch;
+      const upstreamOnly = await openRouterResponsesCompletionStream({
+        model: "openai/gpt-6-luna-pro",
+        messages: [{ role: "user", content: "x" }],
+        reasoning: { effort: "high", summary: "auto" },
+      });
+      assert.equal(upstreamOnly.usage_cost_usd, null);
+      const mB = buildLunaProCallMetrics({
+        model_id: "openai/gpt-6-luna-pro",
+        served_provider: upstreamOnly.provider,
+        effort: "high",
+        time_to_first_event_ms: null,
+        time_to_first_text_ms: null,
+        total_latency_ms: 1,
+        input_tokens: upstreamOnly.prompt_tokens,
+        output_tokens: upstreamOnly.completion_tokens,
+        reasoning_tokens: upstreamOnly.reasoning_tokens,
+        total_tokens: upstreamOnly.tokens_used,
+        usage_written: upstreamOnly.usage_written,
+        usage_cost_usd: upstreamOnly.usage_cost_usd,
+        retry_count: 0,
+        result_status: "success",
+      });
+      assert.equal(mB.actual_cost_usd, null);
+      assert.equal(mB.estimated_cost_usd, null);
+      assert.equal(mB.cost_source, "unavailable");
+
+      // C: only top-level response.cost → must not become actual
+      globalThis.fetch = (async () =>
+        new Response(responsesSse({ includeUsage: false, topLevelCost: 0.55 }), {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        })) as typeof fetch;
+      const topOnly = await openRouterResponsesCompletionStream({
+        model: "openai/gpt-6-luna-pro",
+        messages: [{ role: "user", content: "x" }],
+        reasoning: { effort: "high", summary: "auto" },
+      });
+      assert.equal(topOnly.usage_written, false);
+      assert.equal(topOnly.usage_cost_usd, null);
+
+      // D: no cost fields
       globalThis.fetch = (async () =>
         new Response(responsesSse({}), {
           status: 200,
@@ -298,31 +378,24 @@ async function main() {
       });
       assert.equal(noCost.usage_written, true);
       assert.equal(noCost.usage_cost_usd, null);
-
-      globalThis.fetch = (async () =>
-        new Response(responsesSse({ includeUsage: false }), {
-          status: 200,
-          headers: { "Content-Type": "text/event-stream" },
-        })) as typeof fetch;
-      const bare = await openRouterResponsesCompletionStream({
-        model: "openai/gpt-6-luna-pro",
-        messages: [{ role: "user", content: "x" }],
-        reasoning: { effort: "high", summary: "auto" },
-      });
-      assert.equal(bare.usage_written, false);
-      assert.equal(bare.usage_cost_usd, null);
     } finally {
       globalThis.fetch = originalFetch;
     }
   });
 
-  await check("C4: metrics.ts has no invented 2.5/15 rates", async () => {
+  await check("C4: metrics.ts has no invented rates; costs stay unavailable", async () => {
     const src = readFileSync(join(root, "lib/llm/poju-luna-pro/metrics.ts"), "utf8");
     assert.ok(!src.includes("* 2.5"));
     assert.ok(!src.includes("* 15"));
     assert.ok(!/\binputCost\b/.test(src));
     assert.ok(!/\boutputCost\b/.test(src));
-    assert.ok(src.includes('cost_source: actual != null ? "usage_cost" : "unavailable"'));
+    assert.ok(src.includes('cost_source: "unavailable"'));
+    assert.ok(src.includes("actual_cost_usd: null"));
+    const responsesSrc = readFileSync(join(root, "lib/llm/openrouter-responses.ts"), "utf8");
+    assert.ok(!responsesSrc.includes("usage_cost_usd = upstream"));
+    assert.ok(!responsesSrc.includes("usage_cost_usd = usage.cost"));
+    assert.ok(!responsesSrc.includes("usage_cost_usd = topCost"));
+    assert.ok(responsesSrc.includes("usage_cost_usd: null"));
   });
 
   // ── callLLM fail-closed / path selection ──────────────────────────────
@@ -336,7 +409,7 @@ async function main() {
     globalThis.fetch = (async (input) => {
       hitUrl = String(input);
       assert.ok(hitUrl.includes("/api/v1/responses"), `expected Responses URL, got ${hitUrl}`);
-      return new Response(responsesSse({ cost: 0.01 }), {
+      return new Response(responsesSse({ usageCost: 0.01 }), {
         status: 200,
         headers: { "Content-Type": "text/event-stream" },
       });
@@ -355,7 +428,8 @@ async function main() {
         }),
       );
       assert.equal(result.actual_model, "openai/gpt-6-luna-pro");
-      assert.equal(result.meta.cost_usd, 0.01);
+      // Even with usage.cost in the mock response, Luna meta.cost_usd stays null.
+      assert.equal(result.meta.cost_usd, null);
       assert.ok(hitUrl.includes("/responses"));
     } finally {
       globalThis.fetch = originalFetch;

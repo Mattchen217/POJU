@@ -1,10 +1,11 @@
 /**
  * Structured call metrics for Luna Pro (no prompt / user PII).
  *
- * Cost contract:
- * - usage_cost: only when OpenRouter returns a numeric cost field.
- * - unavailable: no verified price table yet — leave costs null (never invent rates).
- * - token_estimate: reserved for a future verified price book (not used today).
+ * Cost contract (ROUTING-2.1):
+ * - POJU does not maintain a billing ledger or price book.
+ * - actual_cost_usd / estimated_cost_usd stay null; cost_source is always
+ *   "unavailable". Operational spend is read from the OpenRouter dashboard.
+ * - Never promote OpenRouter response cost fields into a POJU ledger.
  */
 
 import { resolveLunaProProviderActual } from "@/lib/llm/poju-luna-pro/provider-routing";
@@ -52,8 +53,8 @@ export function logLunaProCallMetrics(meta: LunaProCallMetrics): void {
 }
 
 /**
- * Build metrics. Without a verified OpenRouter cost field, costs stay null
- * and cost_source is "unavailable" — never invent rates labeled as estimates.
+ * Build ops metrics (model / provider / latency / tokens / status).
+ * Cost fields are always null — OpenRouter dashboard is the billing SSOT.
  */
 export function buildLunaProCallMetrics(input: {
   model_id: string;
@@ -69,16 +70,14 @@ export function buildLunaProCallMetrics(input: {
   reasoning_tokens: number;
   total_tokens: number;
   usage_written: boolean;
+  /** Ignored — retained for call-site compatibility; never becomes actual_cost. */
   usage_cost_usd?: number | null;
   retry_count: number;
   result_status: LunaProCallMetrics["result_status"];
   phase_name?: string | null;
   call_type?: string | null;
 }): LunaProCallMetrics {
-  const actual =
-    typeof input.usage_cost_usd === "number" && Number.isFinite(input.usage_cost_usd)
-      ? input.usage_cost_usd
-      : null;
+  void input.usage_cost_usd;
   return {
     model_id: input.model_id,
     provider_actual: resolveLunaProProviderActual(input.served_provider),
@@ -95,9 +94,9 @@ export function buildLunaProCallMetrics(input: {
     total_tokens: input.total_tokens,
     usage_written: input.usage_written === true,
     estimated_cost_usd: null,
-    cost_source: actual != null ? "usage_cost" : "unavailable",
-    actual_cost_usd: actual,
-    pricing_source: actual != null ? "openrouter_response_usage" : null,
+    cost_source: "unavailable",
+    actual_cost_usd: null,
+    pricing_source: null,
     pricing_version: null,
     pricing_checked_at: null,
     retry_count: input.retry_count,
