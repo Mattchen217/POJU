@@ -1,0 +1,32 @@
+{
+  "measured_at": "2026-12-02T16:59:16.292Z",
+  "unit": "ms",
+  "matrix_rebuild_succeeded": true,
+  "scenarios": {
+    "incomplete_birth_flag_only_buildPersonalProfileContext": {
+      "avg": 0.3,
+      "min": 0.2,
+      "max": 0.4
+    },
+    "ensureMatrixPayloadOnSession_from_birth": {
+      "avg": 8.4,
+      "min": 7.5,
+      "max": 10.6
+    },
+    "buildPersonalProfileContext_with_matrix_first": {
+      "avg": 98.6,
+      "min": 90.3,
+      "max": 113.1
+    },
+    "buildPersonalProfileContext_with_matrix_repeat_unbound": {
+      "avg": 90.5,
+      "min": 88.4,
+      "max": 91.7
+    },
+    "buildPersonalProfileContext_after_binding_persisted": {
+      "avg": 0.9,
+      "min": 0.8,
+      "max": 0.9
+    }
+  }
+}

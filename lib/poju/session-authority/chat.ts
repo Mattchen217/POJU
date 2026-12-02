@@ -288,10 +288,16 @@ async function executeAuthoritativeChatTurnInner(
     // Captured before leaving the ALS frame — memory bumps must not become CAS expected.
     let authoritativeExpectedRevision = record.revision;
     try {
+      const { beginTurnTiming, markTurnTiming, finishTurnTiming } = await import(
+        "@/lib/poju/perf/turn-timing"
+      );
+      beginTurnTiming(explicitTurnId ?? sessionId);
+      markTurnTiming("authority_session_loaded");
       // Anchor starts at the turn-start Authority revision. Memory persist may
       // bump working session_revision; only a real server CAS (e.g. clarification
       // reserve) advances this anchor via noteAuthoritativeSessionCasRevision.
       sessionOut = await runWithAuthoritativeRevisionAnchor(record.revision, async () => {
+        markTurnTiming("handle_user_message_start");
         const out = await runWithInProcessDecisionAuthority(() =>
           runWithMemorySessionPersist(boundSession, () =>
             runWithLlmCapture(capture, () =>
@@ -311,11 +317,19 @@ async function executeAuthoritativeChatTurnInner(
             ),
           ),
         );
+        markTurnTiming("handle_user_message_done");
         authoritativeExpectedRevision =
           getAuthoritativeRevisionAnchor() ?? record.revision;
         return out;
       });
+      finishTurnTiming({ log: true });
     } catch (error) {
+      try {
+        const { finishTurnTiming } = await import("@/lib/poju/perf/turn-timing");
+        finishTurnTiming({ log: true });
+      } catch {
+        /* timing best-effort */
+      }
       if (isAbortError(error) || opts?.signal?.aborted) {
         await releaseReservedClaimsIfDefinite(sessionOut, "aborted");
         return { ok: false, aborted: true, reason: "aborted" };

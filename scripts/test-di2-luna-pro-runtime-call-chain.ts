@@ -509,6 +509,34 @@ async function main() {
           assert.equal(result.output.personal_pattern_insight.status, "none");
           assert.equal(result.output.personal_pattern_insight.insights.length, 0);
         }
+        const instructions = String(captured[0].body.instructions ?? "");
+        const inputItems = Array.isArray(captured[0].body.input)
+          ? (captured[0].body.input as Array<{ role?: string; content?: string }>)
+          : [];
+        const userContent = inputItems
+          .filter((m) => m?.role === "user")
+          .map((m) => String(m.content ?? ""))
+          .join("\n");
+        const profileMarker = "personal_profile (本地真算，禁止改写/补算):\n";
+        const profileIdx = userContent.indexOf(profileMarker);
+        assert.ok(profileIdx >= 0, "personal_profile block missing from user payload");
+        const afterProfile = userContent.slice(profileIdx + profileMarker.length);
+        const gateIdx = afterProfile.indexOf("\n\npersonalization_gate:");
+        const profileJsonText =
+          gateIdx >= 0 ? afterProfile.slice(0, gateIdx) : afterProfile.split("\n\n")[0] ?? "";
+        const profilePrompt = JSON.parse(profileJsonText) as Record<string, unknown>;
+        assert.equal(profilePrompt.personalization_incomplete, true);
+        assert.equal(profilePrompt.personal_analysis_ready, false);
+        assert.equal(profilePrompt.structured, null);
+        assert.equal(profilePrompt.ziwei_closed_set, null);
+        assert.match(
+          `${instructions}\n${userContent}`,
+          /personal analysis not ready|personalization_gate:\s*incomplete/i,
+        );
+        // No chart object / day_master value should leak into the prompt payload.
+        assert.doesNotMatch(userContent, /"structured"\s*:\s*\{/);
+        assert.doesNotMatch(userContent, /"day_master"\s*:\s*"[A-Za-z\u4e00-\u9fff]+"/);
+        assert.doesNotMatch(userContent, /"ziwei_closed_set"\s*:\s*"[^"]+/);
       },
     );
   });

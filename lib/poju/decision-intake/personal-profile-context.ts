@@ -138,34 +138,43 @@ export function ensureMatrixPayloadOnSession(
   profile: UserProfile | null,
   locale?: string,
 ): POJUSessionState {
-  if (session.matrix_payload?.structured?.day_master?.trim()) {
-    return session;
-  }
-  const profileId =
-    session.selected_stored_profile_id?.trim() ||
-    session.agent_v2?.selected_profile_id?.trim() ||
-    session.matrix_payload?.profile_id?.trim() ||
-    profile?.id?.trim() ||
-    null;
-  const userProfile = profile ?? session.matrix_payload?.user_profile ?? null;
-  if (!profileId || !userProfile?.birth) {
-    return session;
-  }
+  const { beginTurnSpan, endTurnSpan } = require("@/lib/poju/perf/turn-timing") as typeof import("@/lib/poju/perf/turn-timing");
+  beginTurnSpan("ensure_matrix_payload");
   try {
-    const { buildMatrixPayloadFromProfile } =
-      require("@/lib/poju/build-matrix-payload") as typeof import("@/lib/poju/build-matrix-payload");
-    const payload = buildMatrixPayloadFromProfile(profileId, userProfile, {
-      locale: locale ?? session.locked_output_locale ?? "zh",
-      display_name: session.matrix_payload?.display_name,
-    });
-    return {
-      ...session,
-      matrix_payload: payload,
-      selected_stored_profile_id:
-        session.selected_stored_profile_id?.trim() || profileId,
-    };
-  } catch {
-    return session;
+    if (session.matrix_payload?.structured?.day_master?.trim()) {
+      return session;
+    }
+    const profileId =
+      session.selected_stored_profile_id?.trim() ||
+      session.agent_v2?.selected_profile_id?.trim() ||
+      session.matrix_payload?.profile_id?.trim() ||
+      profile?.id?.trim() ||
+      null;
+    const userProfile = profile ?? session.matrix_payload?.user_profile ?? null;
+    if (!profileId || !userProfile?.birth) {
+      return session;
+    }
+    try {
+      const { buildMatrixPayloadFromProfile } =
+        require("@/lib/poju/build-matrix-payload") as typeof import("@/lib/poju/build-matrix-payload");
+      beginTurnSpan("bazi_local_rebuild");
+      const payload = buildMatrixPayloadFromProfile(profileId, userProfile, {
+        locale: locale ?? session.locked_output_locale ?? "zh",
+        display_name: session.matrix_payload?.display_name,
+      });
+      endTurnSpan("bazi_local_rebuild");
+      return {
+        ...session,
+        matrix_payload: payload,
+        selected_stored_profile_id:
+          session.selected_stored_profile_id?.trim() || profileId,
+      };
+    } catch {
+      endTurnSpan("bazi_local_rebuild");
+      return session;
+    }
+  } finally {
+    endTurnSpan("ensure_matrix_payload");
   }
 }
 
@@ -177,10 +186,15 @@ export function buildPersonalProfileContext(
   session: POJUSessionState,
   nowIso: string,
 ): PersonalProfileContext {
+  const { beginTurnSpan, endTurnSpan } = require("@/lib/poju/perf/turn-timing") as typeof import("@/lib/poju/perf/turn-timing");
+  beginTurnSpan("build_personal_profile_context");
+  try {
   const bound = bindPersonalAnalysisProfile(session, nowIso);
   const qa = bound.personal_analysis_profile!;
   const matrix = session.matrix_payload;
+  beginTurnSpan("resolve_structured_from_session");
   const resolved = resolveStructuredFromSession(session);
+  endTurnSpan("resolve_structured_from_session");
   const structured = resolved.structured;
   const profileId =
     qa.profile_id ??
@@ -193,14 +207,17 @@ export function buildPersonalProfileContext(
   let ziweiStatus = qa.data_availability.ziwei;
   if (!ziweiClosed && matrix?.user_profile?.birth) {
     try {
+      beginTurnSpan("ziwei_fact_pack");
       const { buildZiweiFactPack } = require("@/lib/ziwei/fact-pack") as typeof import("@/lib/ziwei/fact-pack");
       const { formatZiweiClosedSetForPrompt } = require("@/lib/ziwei/lab-ziwei") as typeof import("@/lib/ziwei/lab-ziwei");
       const block = formatZiweiClosedSetForPrompt(
         buildZiweiFactPack(matrix.user_profile.birth, { asOf: nowIso }),
       );
+      endTurnSpan("ziwei_fact_pack");
       ziweiClosed = block.trim() ? block : null;
       ziweiStatus = ziweiClosed ? "available" : "incomplete";
     } catch {
+      endTurnSpan("ziwei_fact_pack");
       ziweiStatus = "failed";
     }
   }
@@ -252,17 +269,41 @@ export function buildPersonalProfileContext(
     personalization_incomplete,
     qa_binding: qa,
   };
+  } finally {
+    endTurnSpan("build_personal_profile_context");
+  }
 }
 
-/** Compact JSON for model prompts — full structured fields, no invention. */
+/**
+ * Compact JSON for model prompts.
+ * When personalization is incomplete, never ship partial chart fields — only readiness metadata.
+ */
 export function personalProfileContextForPrompt(ctx: PersonalProfileContext): Record<string, unknown> {
+  if (ctx.personalization_incomplete) {
+    return {
+      profile_id: ctx.profile_id,
+      profile_hash: null,
+      calculated_at: null,
+      personalization_incomplete: true,
+      birth_submitted: true,
+      personal_analysis_ready: false,
+      data_availability: ctx.data_availability,
+      field_coverage: ctx.field_coverage,
+      // Explicitly omit structured / ziwei_closed_set — incomplete charts must not enter prompts.
+      structured: null,
+      ziwei_closed_set: null,
+      gate_note:
+        "personal analysis not ready; do not use chart conclusions this turn",
+    };
+  }
   return {
     profile_id: ctx.profile_id,
     profile_hash: ctx.profile_hash,
     calculated_at: ctx.calculated_at,
     data_availability: ctx.data_availability,
     field_coverage: ctx.field_coverage,
-    personalization_incomplete: ctx.personalization_incomplete,
+    personalization_incomplete: false,
+    personal_analysis_ready: true,
     structured: ctx.structured,
     ziwei_closed_set: ctx.ziwei_closed_set,
   };

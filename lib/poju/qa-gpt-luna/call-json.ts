@@ -125,6 +125,11 @@ export async function callQaGptLunaJson(
   let resultStatus: "success" | "failed" | "cancelled" | "timeout" | "incomplete" =
     "success";
   try {
+    const { beginTurnSpan, endTurnSpan, markTurnTiming } = await import(
+      "@/lib/poju/perf/turn-timing"
+    );
+    beginTurnSpan("luna_pro_request");
+    markTurnTiming("luna_pro_request_start");
     const out = await openRouterResponsesCompletionStream({
       model: policy.model,
       messages: input.messages,
@@ -153,6 +158,15 @@ export async function callQaGptLunaJson(
           }
         : undefined,
     });
+    markTurnTiming("luna_pro_request_done");
+    endTurnSpan("luna_pro_request");
+    const { noteTurnSpan } = await import("@/lib/poju/perf/turn-timing");
+    if (typeof out.time_to_first_event_ms === "number") {
+      noteTurnSpan("luna_pro_ttfe_ms", out.time_to_first_event_ms);
+    }
+    if (typeof out.time_to_first_text_ms === "number") {
+      noteTurnSpan("luna_pro_ttft_ms", out.time_to_first_text_ms);
+    }
 
     if (out.status === "incomplete") resultStatus = "incomplete";
 
