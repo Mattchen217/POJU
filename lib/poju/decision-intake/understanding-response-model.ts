@@ -625,7 +625,26 @@ function buildUserPayload(input: {
     "",
     "personal_profile (本地真算，禁止改写/补算):",
     JSON.stringify(personalProfileContextForPrompt(input.profile)),
+    input.profile.personalization_incomplete
+      ? [
+          "",
+          "personalization_gate: incomplete — 出生信息已提交但本地命盘字段未就绪。",
+          "禁止补算/编造干支、十神、星曜或个性化行为比较；personal_pattern_insight.status 必须为 none。",
+          "本轮仍须正常完成理解更新、选题与 response_text。",
+        ].join("\n")
+      : "",
   ].join("\n");
+}
+
+function stripPersonalPatternWhenIncomplete(
+  output: DecisionUnderstandingModelOutput,
+  incomplete: boolean,
+): DecisionUnderstandingModelOutput {
+  if (!incomplete) return output;
+  return {
+    ...output,
+    personal_pattern_insight: { status: "none", insights: [] },
+  };
 }
 
 export async function generateDecisionUnderstandingTurn(input: {
@@ -679,19 +698,13 @@ export async function generateDecisionUnderstandingTurn(input: {
     };
   }
 
+  // Birth present but chart not ready: do NOT block the intake turn.
+  // Continue Luna call; forbid inventing chart conclusions; force PPI off below.
   if (profile.personalization_incomplete) {
-    return {
-      ok: false,
-      reason: "profile_incomplete",
-      detail: JSON.stringify(profile.field_coverage),
-      profile,
-      call_meta: {
-        source: input.testHook ? "test_hook" : "openrouter",
-        provider: null,
-        model: null,
-        latency_ms: Date.now() - startedAt,
-      },
-    };
+    console.warn(
+      "[di2-understanding] personalization_incomplete; continuing without personalized PPI",
+      profile.field_coverage,
+    );
   }
 
   if (input.testHook) {
@@ -740,7 +753,15 @@ export async function generateDecisionUnderstandingTurn(input: {
       if (!validated.ok) {
         return { ok: false, reason: validated.reason, detail: validated.detail, profile, call_meta };
       }
-      return { ok: true, output: validated.output, profile, call_meta };
+      return {
+        ok: true,
+        output: stripPersonalPatternWhenIncomplete(
+          validated.output,
+          profile.personalization_incomplete,
+        ),
+        profile,
+        call_meta,
+      };
     } catch (e) {
       return {
         ok: false,
@@ -852,7 +873,10 @@ export async function generateDecisionUnderstandingTurn(input: {
       }
       return {
         ok: true,
-        output: validated.output,
+        output: stripPersonalPatternWhenIncomplete(
+          validated.output,
+          profile.personalization_incomplete,
+        ),
         profile,
         call_meta: {
           ...call_meta,

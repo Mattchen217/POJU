@@ -460,37 +460,57 @@ async function main() {
     );
   });
 
-  await check("diagnostic: personalization_incomplete returns before any OpenRouter fetch", async () => {
+  await check("personalization_incomplete still calls Luna; PPI forced none", async () => {
     const { generateDecisionUnderstandingTurn } = await import(
       "@/lib/poju/decision-intake/understanding-response-model"
     );
-    let fetchHits = 0;
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async () => {
-      fetchHits += 1;
-      return new Response("should_not_run", { status: 500 });
-    }) as typeof fetch;
-    try {
-      const session = {
-        ...bareSession(),
-        birth_submitted_in_session: true,
-        // Birth present without usable structured chart → personalization_incomplete.
-      };
-      const result = await generateDecisionUnderstandingTurn({
-        session: session as never,
-        understanding: bareUnderstanding() as never,
-        plan: null,
-        legal_candidate_ids: [candidateId],
-        legal_candidates: legal,
-        locale: "zh",
-        user_statement: "换工作吗",
-      });
-      assert.equal(result.ok, false);
-      assert.equal(result.reason, "profile_incomplete");
-      assert.equal(fetchHits, 0);
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
+    // Birth present without usable structured chart → personalization_incomplete,
+    // but intake must still reach Responses (not hard-fail before OpenRouter).
+    const session = {
+      ...bareSession(),
+      birth_submitted_in_session: true,
+    };
+    const ppiAvailableJson = JSON.parse(validUnderstandingJson(candidateId)) as Record<
+      string,
+      unknown
+    >;
+    ppiAvailableJson.personal_pattern_insight = {
+      status: "available",
+      insights: [
+        {
+          text: "should be stripped",
+          traditional_basis: "invented",
+          source_fields: ["day_master"],
+        },
+      ],
+    };
+    await withMockedFetch(
+      async () =>
+        new Response(responsesSse(JSON.stringify(ppiAvailableJson)), {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+      async (captured) => {
+        const result = await generateDecisionUnderstandingTurn({
+          session: session as never,
+          understanding: bareUnderstanding() as never,
+          plan: null,
+          legal_candidate_ids: [candidateId],
+          legal_candidates: legal,
+          locale: "zh",
+          user_statement: "换工作吗",
+        });
+        assert.equal(result.ok, true, `expected ok, got ${JSON.stringify(result)}`);
+        assert.equal(captured.length, 1);
+        assert.equal(captured[0].url, OPENROUTER_RESPONSES_URL);
+        assertLunaResponsesBody(captured[0].body);
+        assert.equal(result.profile.personalization_incomplete, true);
+        if (result.ok) {
+          assert.equal(result.output.personal_pattern_insight.status, "none");
+          assert.equal(result.output.personal_pattern_insight.insights.length, 0);
+        }
+      },
+    );
   });
 
   await check("progress: intent/subjective opening only → 0; empty conflicts no credit", async () => {
