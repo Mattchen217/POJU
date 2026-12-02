@@ -5,20 +5,15 @@
  * ModelAnswerDraft. Formal AnswerEvent construction, DIR/DDR/role
  * authorization, DC writes, and confirmation stay in deterministic code.
  *
- * Timeout is 60s: openRouterChatCompletion refuses walls shorter than
- * OPENROUTER_RETRY_MIN_REMAINING_MS (45s) on the first attempt, and 60s
+ * Timeout is 60s: Luna Pro / OpenRouter walls shorter than
+ * OPENROUTER_RETRY_MIN_REMAINING_MS (45s) are refused on the first attempt, and 60s
  * stays far below the Agent default 285s wait.
  */
 
-import { openRouterChatCompletion } from "@/lib/llm/openrouter-shared";
 import {
   callQaGptLunaJson,
   mapQaMaxOutputTokens,
 } from "@/lib/poju/qa-gpt-luna/call-json";
-import {
-  isQaGptLunaTurnActive,
-  requireQaGptLunaTurnActive,
-} from "@/lib/poju/qa-gpt-luna/reasoning-summary-als";
 import type { POJUSessionState } from "@/lib/poju/types";
 import { activeTargets, correctablePriorAnswers } from "./answer-interpretation";
 import type { AnswerClass, ModelAnswerDraft, UnderstandingState } from "./types";
@@ -632,47 +627,23 @@ export async function callAnswerInterpretationModel(input: {
     },
   ];
 
-  requireQaGptLunaTurnActive("decision_intake_answer_interpretation");
-  if (isQaGptLunaTurnActive()) {
-    const luna = await callQaGptLunaJson({
-      messages,
-      max_output_tokens: mapQaMaxOutputTokens(1600, 2048),
-      temperature: 0.1,
-      session_id: input.session_id,
-      preferred_provider: input.locked_provider,
-      timeout_ms: ANSWER_INTERPRETATION_MODEL_TIMEOUT_MS,
-      signal: input.signal,
-      call_type: "decision_intake_answer_interpretation",
-      phase_name: "Decision Intake Answer Interpretation",
-    });
-    return {
-      text: luna.content ?? "",
-      provider: luna.provider ?? null,
-      model: luna.model ?? null,
-      finish_reason: luna.finish_reason ?? null,
-    };
-  }
-
-  const result = await openRouterChatCompletion({
+  // Always GPT-6 Luna Pro on server — never DeepSeek Chat Completions fallback.
+  const luna = await callQaGptLunaJson({
     messages,
-    json_mode: true,
-    route_path: "chat",
-    session_id: input.session_id,
-    locked_provider: input.locked_provider,
-    max_tokens: 1600,
+    max_output_tokens: mapQaMaxOutputTokens(1600, 2048),
     temperature: 0.1,
+    session_id: input.session_id,
+    preferred_provider: input.locked_provider,
     timeout_ms: ANSWER_INTERPRETATION_MODEL_TIMEOUT_MS,
-    max_attempts: 1,
-    reasoning_effort: "off",
     signal: input.signal,
     call_type: "decision_intake_answer_interpretation",
     phase_name: "Decision Intake Answer Interpretation",
   });
   return {
-    text: result.text ?? "",
-    provider: result.provider ?? null,
-    model: result.model ?? null,
-    finish_reason: result.finish_reason ?? null,
+    text: luna.content ?? "",
+    provider: luna.provider ?? null,
+    model: luna.model ?? null,
+    finish_reason: luna.finish_reason ?? null,
   };
 }
 

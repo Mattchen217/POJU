@@ -7,16 +7,11 @@
  * Model chooses among legal candidates — code rank is a non-authoritative hint.
  */
 
-import { openRouterChatCompletion } from "@/lib/llm/openrouter-shared";
 import { buildUserFacingExpressionContractBlock } from "@/lib/llm/prompts/user-facing-expression-contract";
 import {
   callQaGptLunaJson,
   mapQaMaxOutputTokens,
 } from "@/lib/poju/qa-gpt-luna/call-json";
-import {
-  isQaGptLunaTurnActive,
-  requireQaGptLunaTurnActive,
-} from "@/lib/poju/qa-gpt-luna/reasoning-summary-als";
 import type { POJUSessionState } from "@/lib/poju/types";
 import type { AdaptiveQuestionPlan, IntakeLayerFocus, UnderstandingState } from "./types";
 import {
@@ -790,42 +785,24 @@ export async function generateDecisionUnderstandingTurn(input: {
 
   for (let attempt = 1; attempt <= maxModelAttempts; attempt++) {
     try {
-      // Production: ALS must be active → Luna Pro. Inactive + fail-closed → throw (no DeepSeek).
-      requireQaGptLunaTurnActive("decision_intake_understanding_response");
-      const useLuna = isQaGptLunaTurnActive();
+      // DI2 understanding always uses GPT-6 Luna Pro Responses API on the server.
+      // Never DeepSeek / OPENROUTER_MODEL Chat Completions — ALS only gates summary SSE.
       const maxTokens = attempt === 1 ? 3200 : 6000;
-      const lunaOrChat = useLuna
-        ? await callQaGptLunaJson({
-            messages,
-            max_output_tokens: mapQaMaxOutputTokens(maxTokens, 4096),
-            temperature: 0.3,
-            session_id: input.session.session_id,
-            preferred_provider: input.session.locked_provider ?? null,
-            timeout_ms: UNDERSTANDING_RESPONSE_TIMEOUT_MS,
-            signal: input.signal,
-            call_type: "decision_intake_understanding_response",
-            phase_name: "Decision Intake Understanding Response",
-          }).then((r) => ({
-            text: r.content,
-            provider: r.provider ?? null,
-            model: r.model ?? null,
-          }))
-        : await openRouterChatCompletion({
-            messages,
-            json_mode: true,
-            route_path: "chat",
-            session_id: input.session.session_id,
-            locked_provider: input.session.locked_provider ?? null,
-            max_tokens: maxTokens,
-            temperature: 0.3,
-            timeout_ms: UNDERSTANDING_RESPONSE_TIMEOUT_MS,
-            max_attempts: 1,
-            reasoning_effort: attempt === 1 ? "medium" : "low",
-            signal: input.signal,
-            call_type: "decision_intake_understanding_response",
-            phase_name: "Decision Intake Understanding Response",
-          });
-      const result = lunaOrChat;
+      const result = await callQaGptLunaJson({
+        messages,
+        max_output_tokens: mapQaMaxOutputTokens(maxTokens, 4096),
+        temperature: 0.3,
+        session_id: input.session.session_id,
+        preferred_provider: input.session.locked_provider ?? null,
+        timeout_ms: UNDERSTANDING_RESPONSE_TIMEOUT_MS,
+        signal: input.signal,
+        call_type: "decision_intake_understanding_response",
+        phase_name: "Decision Intake Understanding Response",
+      }).then((r) => ({
+        text: r.content,
+        provider: r.provider ?? null,
+        model: r.model ?? null,
+      }));
       const call_meta: UnderstandingModelCallMeta = {
         source: "openrouter",
         provider: result.provider ?? null,

@@ -192,7 +192,9 @@ export function runWithQaReasoningSummarySink<T>(
   fn: () => T | Promise<T>,
 ): Promise<T> {
   const store = getSharedStore();
-  return Promise.resolve(store.run({ sink, active: true }, fn));
+  // Enter ALS with an explicit Promise so async continuations keep the frame
+  // (summary sink). Model routing for DI2 no longer depends on this flag.
+  return store.run({ sink, active: true }, () => Promise.resolve().then(() => fn()));
 }
 
 export function isQaGptLunaTurnActive(): boolean {

@@ -22,6 +22,7 @@ import {
  * M9: both this entry and the stream entry load the server-authoritative Session,
  * run handleUserMessage(), and confirm the turn only after CAS persistence succeeds.
  */
+export const runtime = "nodejs";
 export const maxDuration = 300;
 
 export async function POST(req: Request) {

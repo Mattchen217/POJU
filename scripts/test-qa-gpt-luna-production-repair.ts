@@ -272,14 +272,84 @@ async function main() {
     assert.match(src, /qa_luna_route_decision/);
   });
 
-  await check("understanding / answer / transport fail-closed before DeepSeek", async () => {
+  await check("understanding / answer always Luna; transport fail-closed before DeepSeek", async () => {
     const understanding = read("lib/poju/decision-intake/understanding-response-model.ts");
     const answer = read("lib/poju/decision-intake/answer-interpretation-model.ts");
     const transport = read("lib/poju/shared/transport.ts");
-    assert.match(understanding, /requireQaGptLunaTurnActive/);
-    assert.match(answer, /requireQaGptLunaTurnActive/);
+    assert.match(understanding, /callQaGptLunaJson/);
+    assert.doesNotMatch(understanding, /openRouterChatCompletion/);
+    assert.match(answer, /callQaGptLunaJson/);
+    assert.doesNotMatch(answer, /openRouterChatCompletion/);
     assert.match(transport, /shouldFailClosedWithoutLuna/);
     assert.match(transport, /requireQaGptLunaTurnActive/);
+  });
+
+  await check("conflictsScore does not inflate percent with empty conflict list", async () => {
+    const { computeReadinessProgress } = await import(
+      "@/lib/poju/decision-intake/understanding-state"
+    );
+    const progress = computeReadinessProgress({
+      dc: {
+        context_id: "c2",
+        version: 1,
+        status: "draft",
+        content_hash: "h",
+        updated_at: new Date().toISOString(),
+        definition: { decision_question: "要不要换工作" },
+        dirs: [
+          {
+            dir_id: "DIR-STATUS-QUO",
+            need: "当前工作与生活基线",
+            why: "x",
+            required_fact_roles: ["status_quo"],
+            current_state: "unknown",
+            partial_satisfaction: false,
+            agenda_item_ids: [],
+            id_lifecycle: "active",
+          },
+        ],
+        reality_facts: [
+          {
+            fact_id: "fact_u1",
+            statement: "每天都像在消耗自己",
+            status: "unverified",
+            verification_level: "user_asserted",
+            source_stage: "collecting",
+            source_turn_id: "t2",
+            fact_roles: ["status_quo"],
+            related_dir_ids: ["DIR-STATUS-QUO"],
+            updated_at: new Date().toISOString(),
+          },
+        ],
+        constraints: [],
+        conflicts: [],
+        hypotheses: [],
+      } as never,
+      blueprint: {
+        blueprint_version: 1,
+        decision_question: "要不要换工作",
+        dir_ids: ["DIR-STATUS-QUO"],
+        directions: [
+          {
+            direction_id: "d1",
+            label: "status",
+            priority: "P0",
+            dir_ids: ["DIR-STATUS-QUO"],
+            needed_info: "baseline",
+          },
+        ],
+      } as never,
+      sufficiency: {
+        verdict: "insufficient",
+        canStop: false,
+        reasons: [],
+      } as never,
+    });
+    // Must not award fake conflict credit → classic false ~18%.
+    assert.ok(
+      progress.percent < 10,
+      `expected low percent without conflict credit, got ${progress.percent}`,
+    );
   });
 
   await check("ALS has no sync finally fallback that clears before await", async () => {

@@ -177,9 +177,16 @@ export function computeReadinessProgress(input: {
   const investigationStarted =
     activeDirs.some((d) => roleScore(d.current_state) > 0) ||
     (dc.reality_facts ?? []).some(isSubstantiveFact);
-  // No open conflicts only counts after investigation has started; otherwise Fresh = absent.
+  // Empty conflict list ≠ conflict work done. Only score when conflicts exist or were resolved.
+  const resolvedConflicts = (dc.conflicts ?? []).filter(
+    (c) => c.state === "clarified" || c.state === "unresolved_in_final",
+  );
   const conflictsScore: number | null =
-    openConflicts.length > 0 ? 0 : investigationStarted ? 1 : null;
+    openConflicts.length > 0
+      ? 0
+      : resolvedConflicts.length > 0
+        ? 1
+        : null;
   const sufficiencyScore =
     sufficiency.verdict === "sufficient" ? 1 : sufficiency.verdict === "sufficient_with_boundaries" ? 0.85 : 0;
   const p0 = scoredOrNull("P0");
