@@ -52,11 +52,12 @@ assertNoWebpackIgnoreAtLib("lib/poju/decision-intake/clarification-claim-cas.ts"
 const chatSrc = read("lib/poju/session-authority/chat.ts");
 assert.match(
   chatSrc,
-  /from ["']@\/lib\/poju\/decision-intake\/clarification-claim-cas["']/,
-);
-assert.doesNotMatch(
-  chatSrc,
   /await import\(["']@\/lib\/poju\/decision-intake\/clarification-claim-cas["']\)/,
+);
+assert.equal(
+  /webpackIgnore:\s*true[\s\S]{0,160}?clarification-claim-cas/.test(chatSrc),
+  false,
+  "chat must not webpackIgnore clarification-claim-cas",
 );
 
 const llmSrc = read("lib/llm/poju-llm.ts");

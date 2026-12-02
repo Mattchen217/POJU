@@ -50,10 +50,12 @@ const nextConfig = {
   /**
    * 自定义 `webpack` 会关掉 Next 默认的 build worker，整次编译挤在主进程里，
    * Vercel 构建容器会被 OOM SIGKILL（随后报 NEXT_NO_ROUTES_MANIFEST）。显式开回 worker 并压峰值。
+   * Vercel 默认 ~8GB RAM：降并行，避免 worker 与主进程叠满被 SIGKILL。
    */
   experimental: {
     webpackBuildWorker: true,
     webpackMemoryOptimizations: true,
+    ...(process.env.VERCEL ? { cpus: 1 } : {}),
   },
   /**
    * Windows：终端 cwd 与编辑器打开路径大小写不一致（如 pojulife vs POJULIFE）时，

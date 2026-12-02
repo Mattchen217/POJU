@@ -47,13 +47,6 @@ import {
   runWithQaReasoningSummarySink,
   type QaReasoningSummarySink,
 } from "@/lib/poju/qa-gpt-luna/reasoning-summary-als";
-import {
-  runWithClarificationClaimRequestScope,
-  clearClarificationClaimsReservedThisRequest,
-  listClarificationClaimReservationsThisRequest,
-  releaseClarificationClaimCas,
-  isDefiniteClarificationReleaseFailure,
-} from "@/lib/poju/decision-intake/clarification-claim-cas";
 
 export type AuthoritativeChatBody = {
   locale?: string;
@@ -236,6 +229,19 @@ async function executeAuthoritativeChatTurnInner(
       serverSnapshotForTurn.agent_v2?.selected_profile_id?.trim() ||
       null,
   });
+
+  // Dynamic import WITHOUT webpackIgnore — webpack must rewrite `@/` into a
+  // chunk id. (webpackIgnore + `@/` becomes native `import("@/lib/...")` and
+  // dies on Vercel Node.) CAS no longer top-level-imports node:async_hooks, so
+  // this stays bundleable without pulling the whole CAS graph into the parent
+  // chunk at compile time (helps Vercel OOM).
+  const {
+    runWithClarificationClaimRequestScope,
+    clearClarificationClaimsReservedThisRequest,
+    listClarificationClaimReservationsThisRequest,
+    releaseClarificationClaimCas,
+    isDefiniteClarificationReleaseFailure,
+  } = await import("@/lib/poju/decision-intake/clarification-claim-cas");
 
   const releaseReservedClaimsIfDefinite = async (
     working: POJUSessionState | undefined,

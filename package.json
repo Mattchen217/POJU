@@ -21,7 +21,7 @@
     "predev": "node scripts/build-v2-landing-assets.mjs",
     "dev": "next dev --webpack",
     "prebuild": "node scripts/build-v2-landing-assets.mjs",
-    "build": "next build --webpack",
+    "build": "node --max-old-space-size=6144 ./node_modules/next/dist/bin/next build --webpack",
     "postbuild": "node scripts/assert-next-routes-manifest.mjs",
     "start": "next start",
     "start:public": "next start -H 0.0.0.0 -p 3000",
