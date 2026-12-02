@@ -31,14 +31,18 @@ function sseEncode(encoder: TextEncoder, payload: Record<string, unknown>): Uint
   return encoder.encode(`data: ${JSON.stringify(payload)}\n\n`);
 }
 
-/** SSE stream for POJU chat — reasoning ticker + partial response + final JSON payload. */
+/** SSE stream for POJU chat — live GPT-6 Luna reasoning summary + final authoritative payload. */
 export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSignal): Response {
   const encoder = new TextEncoder();
 
   const stream = new ReadableStream({
     async start(controller) {
       const send = (payload: Record<string, unknown>) => {
-        controller.enqueue(sseEncode(encoder, payload));
+        try {
+          controller.enqueue(sseEncode(encoder, payload));
+        } catch {
+          /* client gone */
+        }
       };
 
       if (!body.session || typeof body.session.session_id !== "string") {
@@ -53,7 +57,33 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
           body.session,
           String(body.locale ?? "en"),
         );
-        const turn = await executeAuthoritativeChatTurn(body, { signal: reqSignal });
+        const turn = await executeAuthoritativeChatTurn(body, {
+          signal: reqSignal,
+          reasoning_summary: {
+            onDelta: (event) => {
+              send({
+                type: "reasoning_summary_delta",
+                call_id: event.call_id,
+                phase_name: event.phase_name,
+                delta: event.delta,
+              });
+            },
+            onDone: (event) => {
+              send({
+                type: "reasoning_summary_done",
+                call_id: event.call_id,
+                phase_name: event.phase_name,
+              });
+            },
+            onReset: (event) => {
+              send({
+                type: "reasoning_summary_reset",
+                call_id: event.call_id,
+                phase_name: event.phase_name,
+              });
+            },
+          },
+        });
         if (!turn.ok) {
           send({ type: "aborted" });
           return;

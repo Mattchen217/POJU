@@ -335,6 +335,15 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   const [slotActivity, setSlotActivity] = useState<PojuActivity | null>(null);
   const [slotActivityFading, setSlotActivityFading] = useState(false);
   const [thinkingLiveLine, setThinkingLiveLine] = useState<string | null>(null);
+  /** Live GPT-6 Luna reasoning_summary_text (not delivery progress copy). */
+  const [liveReasoningSummary, setLiveReasoningSummary] = useState<string | null>(null);
+  /** Completed summary keyed by assistant message id (browser-only display). */
+  const [messageReasoningSummaries, setMessageReasoningSummaries] = useState<
+    Record<string, string>
+  >({});
+  const reasoningSummaryBuffersRef = useRef<Map<string, string>>(new Map());
+  const reasoningSummaryOrderRef = useRef<string[]>([]);
+  const lastTurnReasoningSummaryRef = useRef<string>("");
   /** Stages 1?3: typewriter the latest assistant bubble after wait dismisses. */
   const [typewritingMessageId, setTypewritingMessageId] = useState<string | null>(null);
   /** Segment-2 Call B: trailing spinner so Call A report stays visible. */
@@ -962,11 +971,89 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     revealReplyFromActivity(slotActivity);
   }, [revealReplyFromActivity, slotActivity]);
 
-  /** Stage captions (understanding/collecting/…) ride on activity lines + avatar. */
+  /**
+   * Q&A wait: spinner only (no fake “正在分析…” captions).
+   * Delivery / deep_reckoning keep rotating activity lines.
+   */
   const pendingActivityLines = useMemo(() => {
     if (!slotActivity) return null;
+    if (
+      slotActivity === "understanding" ||
+      slotActivity === "collecting" ||
+      slotActivity === "summarizing" ||
+      slotActivity === "tracking"
+    ) {
+      return [];
+    }
     return getActivityLines(slotActivity);
   }, [slotActivity, getActivityLines]);
+
+  const syncLiveReasoningSummary = useCallback(() => {
+    const text = reasoningSummaryOrderRef.current
+      .map((id) => reasoningSummaryBuffersRef.current.get(id) ?? "")
+      .filter((s) => s.trim().length > 0)
+      .join("\n\n");
+    setLiveReasoningSummary(text || null);
+    lastTurnReasoningSummaryRef.current = text;
+  }, []);
+
+  const resetReasoningSummaryStream = useCallback(() => {
+    reasoningSummaryBuffersRef.current = new Map();
+    reasoningSummaryOrderRef.current = [];
+    lastTurnReasoningSummaryRef.current = "";
+    setLiveReasoningSummary(null);
+  }, []);
+
+  const reasoningSummaryStreamHandlers = useMemo(
+    () => ({
+      onReasoningSummaryDelta: (event: {
+        call_id: string;
+        phase_name: string;
+        delta: string;
+      }) => {
+        const id = event.call_id || event.phase_name || "call";
+        if (!reasoningSummaryBuffersRef.current.has(id)) {
+          reasoningSummaryOrderRef.current = [
+            ...reasoningSummaryOrderRef.current.filter((x) => x !== id),
+            id,
+          ];
+        }
+        reasoningSummaryBuffersRef.current.set(
+          id,
+          (reasoningSummaryBuffersRef.current.get(id) ?? "") + event.delta,
+        );
+        syncLiveReasoningSummary();
+      },
+      onReasoningSummaryDone: (_event: { call_id: string; phase_name: string }) => {
+        syncLiveReasoningSummary();
+      },
+      onReasoningSummaryReset: (event: { call_id: string; phase_name: string }) => {
+        const id = event.call_id || event.phase_name || "call";
+        reasoningSummaryBuffersRef.current.delete(id);
+        reasoningSummaryOrderRef.current = reasoningSummaryOrderRef.current.filter(
+          (x) => x !== id,
+        );
+        syncLiveReasoningSummary();
+      },
+    }),
+    [syncLiveReasoningSummary],
+  );
+
+  const attachCompletedReasoningSummary = useCallback(
+    (assistantMessageId: string | undefined) => {
+      const text = lastTurnReasoningSummaryRef.current.trim();
+      if (!assistantMessageId || !text) {
+        resetReasoningSummaryStream();
+        return;
+      }
+      setMessageReasoningSummaries((prev) => ({
+        ...prev,
+        [assistantMessageId]: text,
+      }));
+      resetReasoningSummaryStream();
+    },
+    [resetReasoningSummaryStream],
+  );
 
   const scrollChatToBottom = useCallback((_behavior: ScrollBehavior = "smooth") => {
     /* PojuChat scrolls internally */
@@ -1488,7 +1575,9 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         profile: profileBundle.profile,
         base_analysis: profileBundle.base_analysis,
         claimed_stored_profile_id: profileBundle.resolved_profile_id,
+        ...reasoningSummaryStreamHandlers,
       } as const;
+      resetReasoningSummaryStream();
       let authoritative;
       try {
         authoritative = await submitAuthoritativeChatTurn({
@@ -1515,6 +1604,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           // Redis Lua script timeout — same revision, do not wipe the transcript.
           await sleep(150);
           if (ac.signal.aborted || gen !== sendGenerationRef.current) return;
+          resetReasoningSummaryStream();
           authoritative = await submitAuthoritativeChatTurn({
             session: baseSession,
             expected_revision: expectedRevision,
@@ -1558,14 +1648,14 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           );
           onSessionUpdate(retrySession);
           await savePOJUSessionLocalMirror(retrySession).catch(() => undefined);
+          resetReasoningSummaryStream();
           authoritative = await submitAuthoritativeChatTurn({
             session: retrySession,
             expected_revision: retryRevision,
             ...chatTurnInput,
           });
         }
-      }
-      if (ac.signal.aborted || gen !== sendGenerationRef.current) return;
+      }      if (ac.signal.aborted || gen !== sendGenerationRef.current) return;
 
       // Mirror only the CAS-committed snapshot — never mutate fields locally first.
       // Keep Pass unlock if the server snapshot still says preview.
@@ -1637,6 +1727,9 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
       const lastAssistant = [...toPersist.messages]
         .reverse()
         .find((m) => m.role === "assistant" && !m.is_rejected);
+      attachCompletedReasoningSummary(
+        lastAssistant?.client_id ?? lastAssistant?.timestamp,
+      );
       if (lastAssistant?.meta?.should_show_new_session_button) {
         setShowOffTopicAction(true);
         setDriftReason(lastAssistant.meta.drift_reason ?? "");
@@ -1644,7 +1737,6 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         setShowOffTopicAction(false);
         setDriftReason("");
       }
-
       if (runDegraded) {
         setPipelineBusy(true);
         setSlotActivity("degraded_delivering");
@@ -4518,6 +4610,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     };
     onSessionUpdate(withUser);
     const profileBundle = await loadSessionProfileBundle(withUser);
+    resetReasoningSummaryStream();
     const continued = await submitAuthoritativeChatTurn({
       session: withUser,
       user_message: content,
@@ -4527,8 +4620,15 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
       profile: profileBundle.profile,
       base_analysis: profileBundle.base_analysis,
       claimed_stored_profile_id: profileBundle.resolved_profile_id,
+      ...reasoningSummaryStreamHandlers,
     });
     const mirrored = await mirrorAuthoritativeSessionLocally(continued.session);
+    const lastAssistant = [...mirrored.messages]
+      .reverse()
+      .find((m) => m.role === "assistant" && !m.is_rejected);
+    attachCompletedReasoningSummary(
+      lastAssistant?.client_id ?? lastAssistant?.timestamp,
+    );
     onSessionUpdate(mirrored);
   }
 
@@ -4812,6 +4912,8 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         pendingActivityFading={slotActivityFading}
         pendingActivityPlacement={pendingActivityPlacement}
         thinkingLiveLine={thinkingLiveLine}
+        liveReasoningSummary={liveReasoningSummary}
+        messageReasoningSummaries={messageReasoningSummaries}
         thinkingLocale={locale}
         typewritingMessageId={typewritingMessageId}
         onTypewriterDone={() => setTypewritingMessageId(null)}

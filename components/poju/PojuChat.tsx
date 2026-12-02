@@ -25,6 +25,7 @@ import { AtmosThinkingAvatar } from "@/components/poju/AtmosThinkingAvatar";
 // Legacy glyph avatar preserved: @/components/poju/PojuAiAvatar.legacy.tsx (+ assets/icons/P.png)
 // import { PojuAiAvatar } from "@/components/poju/PojuAiAvatar";
 import { PojuActivityIndicator } from "@/components/poju/PojuActivityIndicator";
+import { ReasoningSummaryPanel } from "@/components/poju/ReasoningSummaryPanel";
 import { TypewriterRichReadingText } from "@/components/poju/TypewriterRichReadingText";
 import { PojuReplyOptions } from "@/components/poju/PojuReplyOptions";
 import { EditMessageDialog } from "@/components/poju/EditMessageDialog";
@@ -82,6 +83,13 @@ export interface PojuChatProps {
   pendingActivityPlacement?: "overlay" | "trailing";
   /** Live status / progress next to the activity spinner. */
   thinkingLiveLine?: string | null;
+  /**
+   * Live GPT-6 Luna reasoning_summary_text (display only).
+   * Distinct from delivery progress `thinkingLiveLine`.
+   */
+  liveReasoningSummary?: string | null;
+  /** Completed per-assistant-message reasoning summaries (collapsible). */
+  messageReasoningSummaries?: Record<string, string> | null;
   thinkingLocale?: string;
   /** Assistant message id currently typewriting (stages 1–3). */
   typewritingMessageId?: string | null;
@@ -255,7 +263,8 @@ function AiThinkingShell({ children }: { children: ReactNode }) {
 export default function PojuChat(props: PojuChatProps) {
   const {
     sessions, currentSessionId, messages,
-    isStreaming, pendingActivityLines, pendingActivityFading, thinkingLiveLine, thinkingLocale,
+    isStreaming, pendingActivityLines, pendingActivityFading, thinkingLiveLine,
+    liveReasoningSummary, messageReasoningSummaries, thinkingLocale,
     pendingActivityPlacement = "trailing",
     typewritingMessageId, onTypewriterDone,
     onSend,
@@ -704,10 +713,18 @@ export default function PojuChat(props: PojuChatProps) {
     if (bareMessageSlotIds?.has(m.id) && messageSlots?.[m.id]) {
       return messageSlots[m.id];
     }
+    const doneSummary = messageReasoningSummaries?.[m.id]?.trim() || "";
     return (
       <div className="pchat__ai-row">
         <AtmosThinkingAvatar />
         <div className="pchat__ai-col">
+          {doneSummary ? (
+            <ReasoningSummaryPanel
+              text={doneSummary}
+              mode="completed"
+              locale={thinkingLocale}
+            />
+          ) : null}
           <div className="pchat__ai">{renderAssistantBody(m)}</div>
           {messageFooters?.[m.id] ? (
             <div className="pchat__msg-meta">{messageFooters[m.id]}</div>
@@ -1145,6 +1162,11 @@ export default function PojuChat(props: PojuChatProps) {
                       lines={pendingActivityLines ?? []}
                       thinkingLine={thinkingLiveLine}
                     />
+                    <ReasoningSummaryPanel
+                      text={liveReasoningSummary}
+                      mode="live"
+                      locale={thinkingLocale}
+                    />
                   </AiThinkingShell>
                 </div>
               ) : null}
@@ -1243,6 +1265,11 @@ export default function PojuChat(props: PojuChatProps) {
                     <PojuActivityIndicator
                       lines={pendingActivityLines ?? []}
                       thinkingLine={thinkingLiveLine}
+                    />
+                    <ReasoningSummaryPanel
+                      text={liveReasoningSummary}
+                      mode="live"
+                      locale={thinkingLocale}
                     />
                   </AiThinkingShell>
                 </div>

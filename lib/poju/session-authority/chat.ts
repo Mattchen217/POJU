@@ -43,6 +43,10 @@ import {
   sessionHasLocalPrivateContent,
 } from "@/lib/poju/session-authority/privacy-boundary";
 import type { AuthoritativeSessionEnvelope } from "@/lib/poju/session-authority/types";
+import {
+  runWithQaReasoningSummarySink,
+  type QaReasoningSummarySink,
+} from "@/lib/poju/qa-gpt-luna/reasoning-summary-als";
 
 export type AuthoritativeChatBody = {
   locale?: string;
@@ -108,8 +112,30 @@ function isAbortError(error: unknown): boolean {
  */
 export async function executeAuthoritativeChatTurn(
   body: AuthoritativeChatBody,
+  opts?: {
+    signal?: AbortSignal;
+    /** SSE sink for GPT-6 Luna reasoning_summary_text deltas (production stream only). */
+    reasoning_summary?: QaReasoningSummarySink;
+  },
+): Promise<AuthoritativeChatSuccess | AuthoritativeChatAbort> {
+  if (!body.session || typeof body.session !== "object" || typeof body.session.session_id !== "string") {
+    throw new SessionAuthorityError("invalid_session_request", "v4 session required: send { session: POJUSessionState }");
+  }
+
+  // Production Q&A always runs under GPT-6 Luna ALS (model + optional summary sink).
+  const sink: QaReasoningSummarySink = opts?.reasoning_summary ?? {
+    onDelta: () => undefined,
+  };
+  return runWithQaReasoningSummarySink(sink, () =>
+    executeAuthoritativeChatTurnInner(body, { signal: opts?.signal }),
+  );
+}
+
+async function executeAuthoritativeChatTurnInner(
+  body: AuthoritativeChatBody,
   opts?: { signal?: AbortSignal },
 ): Promise<AuthoritativeChatSuccess | AuthoritativeChatAbort> {
+  // session already validated by outer wrapper
   if (!body.session || typeof body.session !== "object" || typeof body.session.session_id !== "string") {
     throw new SessionAuthorityError("invalid_session_request", "v4 session required: send { session: POJUSessionState }");
   }

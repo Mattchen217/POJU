@@ -90,3 +90,56 @@
   white-space: nowrap;
   border: 0;
 }
+
+/* GPT-6 Luna reasoning_summary_text — distinct from final assistant reply */
+.poju-reasoning-summary {
+  margin: 0.35rem 0 0.5rem;
+  min-width: 0;
+  max-width: 36rem;
+}
+
+.poju-reasoning-summary__title {
+  font-size: 0.75rem;
+  letter-spacing: 0.04em;
+  text-transform: none;
+  color: var(--ws-gold, #f2ca50);
+  opacity: 0.9;
+}
+
+.poju-reasoning-summary__summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.poju-reasoning-summary__summary::-webkit-details-marker {
+  display: none;
+}
+
+.poju-reasoning-summary__body {
+  margin: 0.35rem 0 0;
+  font-size: 0.8125rem;
+  line-height: 1.55;
+  color: var(--ws-text-dim, #9aa3ad);
+  white-space: pre-wrap;
+  max-height: 12rem;
+  overflow-y: auto;
+}
+
+.poju-reasoning-summary--live .poju-reasoning-summary__body {
+  color: rgba(224, 226, 232, 0.88);
+}
+
+.poju-reasoning-summary--done {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 0.65rem;
+  background: rgba(255, 255, 255, 0.03);
+  padding: 0.45rem 0.7rem 0.55rem;
+}
+
+.pchat__ai-col > .poju-reasoning-summary--done {
+  margin-top: 0;
+  margin-bottom: 0.55rem;
+}

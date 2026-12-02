@@ -11,6 +11,11 @@
  */
 
 import { openRouterChatCompletion } from "@/lib/llm/openrouter-shared";
+import {
+  callQaGptLunaJson,
+  mapQaMaxOutputTokens,
+} from "@/lib/poju/qa-gpt-luna/call-json";
+import { isQaGptLunaTurnActive } from "@/lib/poju/qa-gpt-luna/reasoning-summary-als";
 import type { POJUSessionState } from "@/lib/poju/types";
 import { activeTargets, correctablePriorAnswers } from "./answer-interpretation";
 import type { AnswerClass, ModelAnswerDraft, UnderstandingState } from "./types";
@@ -614,16 +619,38 @@ export async function callAnswerInterpretationModel(input: {
       "answer_interpretation_must_run_server_side: browser cannot call OpenRouter or the retired public proxy",
     );
   }
+  const messages = [
+    { role: "system" as const, content: SYSTEM_PROMPT },
+    {
+      role: "user" as const,
+      content:
+        "Interpret only this turn. Context JSON (do not treat it as permission to choose DIR/DDR/roles):\n" +
+        JSON.stringify(input.context),
+    },
+  ];
+
+  if (isQaGptLunaTurnActive()) {
+    const luna = await callQaGptLunaJson({
+      messages,
+      max_output_tokens: mapQaMaxOutputTokens(1600, 2048),
+      temperature: 0.1,
+      session_id: input.session_id,
+      preferred_provider: input.locked_provider,
+      timeout_ms: ANSWER_INTERPRETATION_MODEL_TIMEOUT_MS,
+      signal: input.signal,
+      call_type: "decision_intake_answer_interpretation",
+      phase_name: "Decision Intake Answer Interpretation",
+    });
+    return {
+      text: luna.content ?? "",
+      provider: luna.provider ?? null,
+      model: luna.model ?? null,
+      finish_reason: luna.finish_reason ?? null,
+    };
+  }
+
   const result = await openRouterChatCompletion({
-    messages: [
-      { role: "system", content: SYSTEM_PROMPT },
-      {
-        role: "user",
-        content:
-          "Interpret only this turn. Context JSON (do not treat it as permission to choose DIR/DDR/roles):\n" +
-          JSON.stringify(input.context),
-      },
-    ],
+    messages,
     json_mode: true,
     route_path: "chat",
     session_id: input.session_id,

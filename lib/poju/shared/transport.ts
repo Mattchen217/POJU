@@ -23,6 +23,11 @@ import {
   type OpenRouterRoutePath,
 } from "@/lib/llm/openrouter-shared";
 import {
+  callQaGptLunaJson,
+  mapQaMaxOutputTokens,
+} from "@/lib/poju/qa-gpt-luna/call-json";
+import { isQaGptLunaTurnActive } from "@/lib/poju/qa-gpt-luna/reasoning-summary-als";
+import {
   extractJson,
   getPhaseEmptyGenerationFallback,
   getPhaseResponseFallback,
@@ -156,6 +161,32 @@ export async function callPhaseJsonTransport(
       const uniqueIgnore =
         mergedIgnore.length > 0 ? [...new Set(mergedIgnore)] : undefined;
       const startTime = Date.now();
+
+      // Production Q&A ALS: GPT-6 Luna Responses API (no model fallback).
+      if (isQaGptLunaTurnActive()) {
+        const luna = await callQaGptLunaJson({
+          messages: chatMessages,
+          max_output_tokens: mapQaMaxOutputTokens(max_tokens, 4096),
+          temperature,
+          session_id: options?.session_id,
+          preferred_provider: locked ?? null,
+          call_type,
+          phase_name: options?.phase_name,
+          signal: options?.signal,
+        });
+        if (luna.llm_debug && retry) {
+          return {
+            ...luna,
+            llm_debug: {
+              ...luna.llm_debug,
+              retried: true,
+              latency_ms: Date.now() - startTime,
+            },
+          };
+        }
+        return luna;
+      }
+
       const out = await openRouterChatCompletion({
         messages: chatMessages,
         max_tokens,

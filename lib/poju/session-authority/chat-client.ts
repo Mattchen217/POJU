@@ -1,6 +1,9 @@
 /**
  * Browser transport for the server-authoritative DI2 chat path.
  * The UI must not run Answer Interpretation / adaptive planning locally.
+ *
+ * Production path uses `/api/poju/chat?stream=1` so GPT-6 Luna
+ * reasoning_summary_text deltas can paint beside the avatar in real time.
  */
 
 import type { POJUActionRecommendationsData } from "@/lib/archive/archive-service";
@@ -15,6 +18,7 @@ import type {
 import { ClientSessionAuthorityError } from "@/lib/poju/session-authority/client";
 
 export const AUTHORITATIVE_CHAT_ROUTE = "/api/poju/chat";
+export const AUTHORITATIVE_CHAT_STREAM_ROUTE = "/api/poju/chat?stream=1";
 
 export type AuthoritativeChatClientInput = {
   session: POJUSessionState;
@@ -35,6 +39,14 @@ export type AuthoritativeChatClientInput = {
   tool_injection_context?: string | null;
   attachment?: PojuChatAttachment | null;
   signal?: AbortSignal;
+  /** Live GPT-6 Luna reasoning summary (display only — never model history). */
+  onReasoningSummaryDelta?: (event: {
+    call_id: string;
+    phase_name: string;
+    delta: string;
+  }) => void;
+  onReasoningSummaryDone?: (event: { call_id: string; phase_name: string }) => void;
+  onReasoningSummaryReset?: (event: { call_id: string; phase_name: string }) => void;
 };
 
 export type AuthoritativeChatClientSuccess = {
@@ -58,15 +70,8 @@ function isAuthoritativeEnvelope(value: unknown): value is AuthoritativeSessionE
   );
 }
 
-/**
- * Submit one user turn to `/api/poju/chat`. The server loads its own Session
- * snapshot, runs `executeAuthoritativeChatTurn`, CAS-commits, then returns the
- * committed envelope. Client session state never replaces server authority.
- */
-export async function submitAuthoritativeChatTurn(
-  input: AuthoritativeChatClientInput,
-): Promise<AuthoritativeChatClientSuccess> {
-  const body = {
+function buildRequestBody(input: AuthoritativeChatClientInput): Record<string, unknown> {
+  return {
     // Client snapshot is only for turn identity / revision hint. The server
     // loads its own stored Session and binds the turn onto that snapshot.
     session: {
@@ -85,53 +90,45 @@ export async function submitAuthoritativeChatTurn(
     tool_injection_context: input.tool_injection_context ?? null,
     attachment: input.attachment ?? null,
   };
+}
 
-  const response = await fetch(AUTHORITATIVE_CHAT_ROUTE, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "same-origin",
-    body: JSON.stringify(body),
-    signal: input.signal,
-  });
-
-  const raw = (await response.json().catch(() => ({}))) as Record<string, unknown>;
-  const data = raw as {
-    authoritative_session?: POJUSessionState;
-    session_authority?: AuthoritativeSessionEnvelope;
-    session_revision?: number;
-    turn_idempotent?: boolean;
-    response?: string;
-    reply?: string;
-    error?: string;
-    message?: string;
-    code?: string;
-  };
-
-  const errorCode = typeof raw.error === "string" ? raw.error : undefined;
+function throwFromErrorPayload(
+  data: Record<string, unknown>,
+  httpStatus: number,
+): never {
+  const errorCode = typeof data.error === "string" ? data.error : undefined;
 
   if (
     errorCode === "openrouter_provider_queue" ||
-    (!response.ok && response.status === 503 && errorCode !== "session_authority")
+    errorCode === "provider_queue" ||
+    (httpStatus === 503 && errorCode !== "session_authority")
   ) {
     const err = new Error("openrouter_provider_queue");
     err.name = "OpenRouterProviderQueueError";
     throw err;
   }
 
-  if (!response.ok) {
-    if (errorCode === "session_authority") {
-      throw new ClientSessionAuthorityError(data as SessionAuthorityConflictBody);
-    }
-    const err = new Error(
-      data.message || errorCode || `/api/poju/chat returned HTTP ${response.status}`,
-    );
-    if (typeof data.code === "string") {
-      (err as Error & { code?: string }).code = data.code;
-      err.name = "SessionAuthorityError";
-    }
-    throw err;
+  if (errorCode === "session_authority") {
+    throw new ClientSessionAuthorityError(data as SessionAuthorityConflictBody);
   }
 
+  const err = new Error(
+    (typeof data.message === "string" && data.message) ||
+      errorCode ||
+      `/api/poju/chat returned HTTP ${httpStatus}`,
+  );
+  if (typeof data.code === "string") {
+    (err as Error & { code?: string }).code = data.code;
+    err.name = "SessionAuthorityError";
+  }
+  throw err;
+}
+
+function successFromCompletePayload(
+  data: Record<string, unknown>,
+  sessionId: string,
+): AuthoritativeChatClientSuccess {
+  const errorCode = typeof data.error === "string" ? data.error : undefined;
   if (errorCode && errorCode !== "session_authority") {
     throw new Error(errorCode);
   }
@@ -143,7 +140,7 @@ export async function submitAuthoritativeChatTurn(
       "authoritative chat response missing authoritative_session / session_authority",
     );
   }
-  if (envelope.session_id !== input.session.session_id) {
+  if (envelope.session_id !== sessionId) {
     throw new Error("authoritative chat response session_id mismatch");
   }
   if (typeof data.session_revision !== "number" || !Number.isFinite(data.session_revision)) {
@@ -160,7 +157,7 @@ export async function submitAuthoritativeChatTurn(
   return {
     ok: true,
     session: {
-      ...authoritative,
+      ...(authoritative as POJUSessionState),
       session_revision: data.session_revision,
     },
     envelope,
@@ -168,6 +165,138 @@ export async function submitAuthoritativeChatTurn(
     turn_idempotent: data.turn_idempotent === true,
     response: text,
   };
+}
+
+async function readSseAuthoritativeChat(
+  response: Response,
+  input: AuthoritativeChatClientInput,
+): Promise<AuthoritativeChatClientSuccess> {
+  if (!response.body) {
+    throw new Error("authoritative chat stream missing body");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let completePayload: Record<string, unknown> | null = null;
+  let aborted = false;
+  let streamError: Record<string, unknown> | null = null;
+
+  const handleEvent = (payload: Record<string, unknown>) => {
+    const type = typeof payload.type === "string" ? payload.type : "";
+    if (type === "reasoning_summary_delta") {
+      const call_id = typeof payload.call_id === "string" ? payload.call_id : "";
+      const phase_name = typeof payload.phase_name === "string" ? payload.phase_name : "";
+      const delta = typeof payload.delta === "string" ? payload.delta : "";
+      if (delta) {
+        input.onReasoningSummaryDelta?.({ call_id, phase_name, delta });
+      }
+      return;
+    }
+    if (type === "reasoning_summary_done") {
+      input.onReasoningSummaryDone?.({
+        call_id: typeof payload.call_id === "string" ? payload.call_id : "",
+        phase_name: typeof payload.phase_name === "string" ? payload.phase_name : "",
+      });
+      return;
+    }
+    if (type === "reasoning_summary_reset") {
+      input.onReasoningSummaryReset?.({
+        call_id: typeof payload.call_id === "string" ? payload.call_id : "",
+        phase_name: typeof payload.phase_name === "string" ? payload.phase_name : "",
+      });
+      return;
+    }
+    if (type === "complete") {
+      completePayload = payload;
+      return;
+    }
+    if (type === "aborted") {
+      aborted = true;
+      return;
+    }
+    if (type === "error") {
+      streamError = payload;
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+    while (true) {
+      const sep = buffer.indexOf("\n\n");
+      if (sep < 0) break;
+      const block = buffer.slice(0, sep);
+      buffer = buffer.slice(sep + 2);
+      if (!block.trim() || block.startsWith(":")) continue;
+      const dataLines: string[] = [];
+      for (const line of block.split("\n")) {
+        if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+      }
+      if (dataLines.length === 0) continue;
+      try {
+        handleEvent(JSON.parse(dataLines.join("\n")) as Record<string, unknown>);
+      } catch {
+        /* ignore malformed frame */
+      }
+    }
+  }
+
+  if (aborted || input.signal?.aborted) {
+    const err = new Error("aborted");
+    err.name = "AbortError";
+    throw err;
+  }
+  if (streamError) {
+    throwFromErrorPayload(streamError, response.status || 500);
+  }
+  if (!completePayload) {
+    throw new Error("authoritative chat stream ended without complete event");
+  }
+  return successFromCompletePayload(completePayload, input.session.session_id);
+}
+
+/**
+ * Submit one user turn to `/api/poju/chat?stream=1`. The server loads its own
+ * Session snapshot, runs `executeAuthoritativeChatTurn`, CAS-commits, then
+ * returns the committed envelope. Client session state never replaces server
+ * authority. Reasoning summary deltas are display-only.
+ */
+export async function submitAuthoritativeChatTurn(
+  input: AuthoritativeChatClientInput,
+): Promise<AuthoritativeChatClientSuccess> {
+  const body = buildRequestBody(input);
+
+  const response = await fetch(AUTHORITATIVE_CHAT_STREAM_ROUTE, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    },
+    credentials: "same-origin",
+    body: JSON.stringify(body),
+    signal: input.signal,
+  });
+
+  const contentType = response.headers.get("content-type") || "";
+  const isSse = contentType.includes("text/event-stream");
+
+  if (!response.ok && !isSse) {
+    const raw = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+    throwFromErrorPayload(raw, response.status);
+  }
+
+  if (isSse) {
+    return readSseAuthoritativeChat(response, input);
+  }
+
+  // Fallback: non-stream JSON (should not happen for production stream route).
+  const raw = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!response.ok) {
+    throwFromErrorPayload(raw, response.status);
+  }
+  return successFromCompletePayload(raw, input.session.session_id);
 }
 
 export function isRecoverableSessionAuthorityCode(
