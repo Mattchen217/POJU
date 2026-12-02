@@ -6,7 +6,7 @@ import {
 import { isLunaProDeliveryTransportActive } from "@/lib/llm/poju-luna-pro/delivery-als";
 import {
   assertReportPageAllowsModel,
-  reasoningProfileForReportPage,
+  requireLunaProDeliveryProfile,
 } from "@/lib/llm/poju-luna-pro/reasoning-policy";
 
 export type Batch2ModelInvoke = (input: {
@@ -43,8 +43,12 @@ export async function defaultBatch2ModelInvoke(
     return testInvoke(input);
   }
   assertReportPageAllowsModel(input.page_id);
+  const phase = phaseName(input.page_id, input.call_kind);
   const lunaProfile = isLunaProDeliveryTransportActive()
-    ? reasoningProfileForReportPage(input.page_id)
+    ? requireLunaProDeliveryProfile({
+        phase_name: phase,
+        page_id: input.page_id,
+      })
     : undefined;
   const result = await callLLM({
     call_type: "main_delivery",
@@ -55,7 +59,7 @@ export async function defaultBatch2ModelInvoke(
     timeout_ms: DELIVERY_SINGLE_CALL_TIMEOUT_MS,
     response_format: "json",
     temperature: 0.4,
-    phase_name: phaseName(input.page_id, input.call_kind),
+    phase_name: phase,
     luna_pro_profile: lunaProfile,
   });
   const model_call_id =

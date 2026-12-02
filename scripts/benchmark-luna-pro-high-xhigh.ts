@@ -69,6 +69,8 @@ async function main() {
         output_tokens: out.completion_tokens,
         reasoning_tokens: out.reasoning_tokens,
         total_tokens: out.tokens_used,
+        usage_written: out.usage_written,
+        usage_cost_usd: out.usage_cost_usd,
         retry_count: 0,
         result_status: out.status === "completed" ? "success" : out.status,
         phase_name: `benchmark_${profile}_${mode}`,
@@ -81,6 +83,7 @@ async function main() {
         total_latency_ms: metrics.total_latency_ms,
         total_tokens: metrics.total_tokens,
         cost_source: metrics.cost_source,
+        actual_cost_usd: metrics.actual_cost_usd,
         estimated_cost_usd: metrics.estimated_cost_usd,
         has_summary: Boolean(out.reasoning_summary?.trim()),
       });
@@ -91,7 +94,7 @@ async function main() {
   }
 
   console.log(
-    "\nNOTE: estimated_cost_usd is not an OpenRouter bill. Compare quality manually; do not auto-promote xhigh.",
+    "\nNOTE: Without OpenRouter usage.cost, actual/estimated cost stay null (unavailable). Do not auto-promote xhigh. This fixture is NOT a full 8-page report comparison.",
   );
 }
 

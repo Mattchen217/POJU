@@ -45,9 +45,15 @@ export function reasoningBudget(max_tokens: number, effort: ReasoningEffort): nu
 
 export function parseReasoningTokens(usage: Record<string, unknown> | undefined): number {
   if (!usage) return 0;
-  const details = usage.completion_tokens_details;
-  if (details && typeof details === "object" && !Array.isArray(details)) {
-    const reasoning = (details as Record<string, unknown>).reasoning_tokens;
+  const completionDetails = usage.completion_tokens_details;
+  if (completionDetails && typeof completionDetails === "object" && !Array.isArray(completionDetails)) {
+    const reasoning = (completionDetails as Record<string, unknown>).reasoning_tokens;
+    if (typeof reasoning === "number") return reasoning;
+  }
+  // OpenRouter Responses API often nests under output_tokens_details.
+  const outputDetails = usage.output_tokens_details;
+  if (outputDetails && typeof outputDetails === "object" && !Array.isArray(outputDetails)) {
+    const reasoning = (outputDetails as Record<string, unknown>).reasoning_tokens;
     if (typeof reasoning === "number") return reasoning;
   }
   if (typeof usage.native_tokens_reasoning === "number") return usage.native_tokens_reasoning;

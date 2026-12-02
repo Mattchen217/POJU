@@ -206,6 +206,8 @@ async function main() {
     assert.ok(src.includes("openRouterResponsesCompletionStream"));
     assert.ok(src.includes("isLunaProDeliveryTransportActive"));
     assert.ok(src.includes("luna_pro_profile"));
+    assert.ok(src.includes("requireLunaProDeliveryProfile"));
+    assert.ok(src.includes("metrics.actual_cost_usd"));
   });
 
   await check("E1: UI reasoning summary panel present", async () => {

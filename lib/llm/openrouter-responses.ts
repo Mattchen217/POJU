@@ -66,6 +66,10 @@ export type OpenRouterResponsesResult = {
   status: "completed" | "failed" | "incomplete";
   time_to_first_event_ms: number | null;
   time_to_first_text_ms: number | null;
+  /** True only when the response included a real usage object with token fields. */
+  usage_written: boolean;
+  /** OpenRouter-reported cost when present; never a local placeholder estimate. */
+  usage_cost_usd: number | null;
 };
 
 type SseFrame = { event: string | null; data: string };
@@ -165,18 +169,30 @@ function usageFromResponse(response: Record<string, unknown> | undefined): {
   cached_tokens: number;
   reasoning_tokens: number;
   tokens_used: number;
+  usage_written: boolean;
+  usage_cost_usd: number | null;
 } {
   const u = response?.usage;
   if (!u || typeof u !== "object") {
+    const topCost =
+      typeof response?.cost === "number" && Number.isFinite(response.cost)
+        ? (response.cost as number)
+        : null;
     return {
       prompt_tokens: 0,
       completion_tokens: 0,
       cached_tokens: 0,
       reasoning_tokens: 0,
       tokens_used: 0,
+      usage_written: false,
+      usage_cost_usd: topCost,
     };
   }
   const usage = u as Record<string, unknown>;
+  const hasInput =
+    typeof usage.input_tokens === "number" || typeof usage.prompt_tokens === "number";
+  const hasOutput =
+    typeof usage.output_tokens === "number" || typeof usage.completion_tokens === "number";
   const prompt_tokens =
     typeof usage.input_tokens === "number"
       ? usage.input_tokens
@@ -200,7 +216,31 @@ function usageFromResponse(response: Record<string, unknown> | undefined): {
     typeof usage.total_tokens === "number"
       ? usage.total_tokens
       : prompt_tokens + completion_tokens;
-  return { prompt_tokens, completion_tokens, cached_tokens, reasoning_tokens, tokens_used };
+  let usage_cost_usd: number | null = null;
+  if (typeof usage.cost === "number" && Number.isFinite(usage.cost)) {
+    usage_cost_usd = usage.cost;
+  } else if (
+    usage.cost_details &&
+    typeof usage.cost_details === "object" &&
+    !Array.isArray(usage.cost_details)
+  ) {
+    const upstream = (usage.cost_details as Record<string, unknown>)
+      .upstream_inference_cost;
+    if (typeof upstream === "number" && Number.isFinite(upstream)) {
+      usage_cost_usd = upstream;
+    }
+  } else if (typeof response?.cost === "number" && Number.isFinite(response.cost)) {
+    usage_cost_usd = response.cost as number;
+  }
+  return {
+    prompt_tokens,
+    completion_tokens,
+    cached_tokens,
+    reasoning_tokens,
+    tokens_used,
+    usage_written: hasInput || hasOutput || typeof usage.total_tokens === "number",
+    usage_cost_usd,
+  };
 }
 
 /**
@@ -335,6 +375,8 @@ export async function openRouterResponsesCompletionStream(
     cached_tokens: 0,
     reasoning_tokens: 0,
     tokens_used: 0,
+    usage_written: false,
+    usage_cost_usd: null as number | null,
   };
   let generation_time_ms: number | null = null;
   let finalResponse: Record<string, unknown> | undefined;
@@ -544,6 +586,8 @@ export async function openRouterResponsesCompletionStream(
     status: status === "completed" ? "completed" : status,
     time_to_first_event_ms,
     time_to_first_text_ms,
+    usage_written: usage.usage_written,
+    usage_cost_usd: usage.usage_cost_usd,
   };
 }
 

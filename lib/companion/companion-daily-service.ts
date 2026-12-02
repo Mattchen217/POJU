@@ -291,7 +291,7 @@ export async function generateCompanionDayPairCards(input: {
     pairDays = out.value.days.map((d) => sanitizePairDay(d, locale));
     model = out.result.actual_model;
     tokens_used = out.result.meta.tokens_used;
-    cost_usd = out.result.meta.cost_usd;
+    cost_usd = out.result.meta.cost_usd ?? 0;
     latency_ms = out.result.meta.latency_ms;
     lastResult = out.result;
     lastParsed = out.parsed;

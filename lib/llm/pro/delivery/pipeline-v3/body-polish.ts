@@ -1268,6 +1268,18 @@ export async function runBodyPolishGenerate(input: {
     const provider = deliveryDispatchProviderBody(
       Math.max(1, input.dispatch_attempt ?? 1),
     );
+    const { isLunaProDeliveryTransportActive } = await import(
+      "@/lib/llm/poju-luna-pro/delivery-als"
+    );
+    const { requireLunaProDeliveryProfile } = await import(
+      "@/lib/llm/poju-luna-pro/reasoning-policy"
+    );
+    const lunaProfile = isLunaProDeliveryTransportActive()
+      ? requireLunaProDeliveryProfile({
+          phase_name: "content_body_polish_v3",
+          segment_key: input.key,
+        })
+      : undefined;
     const result = await callLLM({
       call_type: "main_delivery",
       system,
@@ -1282,6 +1294,7 @@ export async function runBodyPolishGenerate(input: {
       signal: input.signal,
       provider,
       phase_name: "content_body_polish_v3",
+      luna_pro_profile: lunaProfile,
     });
     tokens_used += result.meta.tokens_used;
     const finish = result.meta.finish_reason ?? null;

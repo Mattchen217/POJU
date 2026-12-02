@@ -27,7 +27,7 @@ import {
 import { openRouterLunaProProviderExtras } from "@/lib/llm/poju-luna-pro/provider-routing";
 import {
   getPojuReasoningPolicy,
-  reasoningProfileFromDeliveryPhase,
+  requireLunaProDeliveryProfile,
   type PojuReasoningMode,
   type PojuReasoningProfile,
 } from "@/lib/llm/poju-luna-pro/reasoning-policy";
@@ -107,7 +107,11 @@ export interface CallLLMResult {
     call_type: LLMCallType;
     tokens_used: number;
     latency_ms: number;
-    cost_usd: number;
+    /**
+     * USD cost when known. Luna Pro sets null unless OpenRouter returned a
+     * numeric usage cost — never a legacy DeepSeek placeholder estimate.
+     */
+    cost_usd: number | null;
     cached_tokens: number;
     thinking_enabled: boolean;
     thinking_effort: ReasoningEffort;
@@ -251,17 +255,16 @@ export async function callLLM(input: CallLLMInput): Promise<CallLLMResult> {
   const timeout_ms = input.timeout_ms ?? OPENROUTER_DEFAULT_TIMEOUT_MS;
 
   const deliveryLuna = isLunaProDeliveryTransportActive();
-  const lunaProfile =
-    input.luna_pro_profile ??
-    (deliveryLuna ? reasoningProfileFromDeliveryPhase(input.phase_name) : null);
-
-  if (lunaProfile) {
-    if (
-      input.phase_name &&
-      /face03|page03|page_03/i.test(input.phase_name)
-    ) {
-      throw new Error("luna_pro_policy_forbidden: report page 03 must not call the model");
-    }
+  /**
+   * Production Delivery ALS: every model call MUST resolve a Luna Pro profile
+   * and use Responses API. Missing/unknown mapping → throw (never Chat Completions).
+   * Ops LAB (ALS off) keeps the Chat Completions path below.
+   */
+  if (deliveryLuna || input.luna_pro_profile) {
+    const lunaProfile = requireLunaProDeliveryProfile({
+      explicit: input.luna_pro_profile,
+      phase_name: input.phase_name,
+    });
     const mode = input.luna_pro_mode ?? getLunaProDeliveryMode();
     const policy = getPojuReasoningPolicy(lunaProfile, mode);
     const model = resolvePojuLunaProModel();
@@ -287,26 +290,27 @@ export async function callLLM(input: CallLLMInput): Promise<CallLLMResult> {
       store: false,
     });
     const latency_ms = Date.now() - startTime;
-    logLunaProCallMetrics(
-      buildLunaProCallMetrics({
-        model_id: out.model || model,
-        served_provider: out.provider,
-        effort: policy.effort,
-        profile: lunaProfile,
-        mode,
-        time_to_first_event_ms: out.time_to_first_event_ms,
-        time_to_first_text_ms: out.time_to_first_text_ms,
-        total_latency_ms: latency_ms,
-        input_tokens: out.prompt_tokens,
-        output_tokens: out.completion_tokens,
-        reasoning_tokens: out.reasoning_tokens,
-        total_tokens: out.tokens_used,
-        retry_count: 0,
-        result_status: out.status === "completed" ? "success" : out.status,
-        phase_name: input.phase_name ?? null,
-        call_type: input.call_type,
-      }),
-    );
+    const metrics = buildLunaProCallMetrics({
+      model_id: out.model || model,
+      served_provider: out.provider,
+      effort: policy.effort,
+      profile: lunaProfile,
+      mode,
+      time_to_first_event_ms: out.time_to_first_event_ms,
+      time_to_first_text_ms: out.time_to_first_text_ms,
+      total_latency_ms: latency_ms,
+      input_tokens: out.prompt_tokens,
+      output_tokens: out.completion_tokens,
+      reasoning_tokens: out.reasoning_tokens,
+      total_tokens: out.tokens_used,
+      usage_written: out.usage_written,
+      usage_cost_usd: out.usage_cost_usd,
+      retry_count: 0,
+      result_status: out.status === "completed" ? "success" : out.status,
+      phase_name: input.phase_name ?? null,
+      call_type: input.call_type,
+    });
+    logLunaProCallMetrics(metrics);
     const llm_debug = buildLlmDebug({
       phase: input.phase_name ?? input.call_type,
       requested_effort: policy.effort,
@@ -333,11 +337,8 @@ export async function callLLM(input: CallLLMInput): Promise<CallLLMResult> {
         call_type: input.call_type,
         tokens_used: out.tokens_used,
         latency_ms,
-        cost_usd: estimateCostUsd(
-          out.prompt_tokens,
-          out.completion_tokens,
-          out.cached_tokens,
-        ),
+        // Never feed legacy DeepSeek estimateCostUsd into Luna Pro.
+        cost_usd: metrics.actual_cost_usd,
         cached_tokens: out.cached_tokens,
         thinking_enabled: true,
         thinking_effort: policy.effort,
@@ -348,7 +349,7 @@ export async function callLLM(input: CallLLMInput): Promise<CallLLMResult> {
         reasoning_tokens: out.reasoning_tokens,
         generation_id: out.generation_id,
         generation_time_ms: out.generation_time_ms,
-        usage_written: out.tokens_used > 0,
+        usage_written: out.usage_written,
       },
     };
   }

@@ -501,7 +501,7 @@ export async function fetchLlmAdviceBatch(input: {
     task_response: parseSyncroTaskResponse(parsed.task_response),
     model: result.actual_model,
     tokens_used: result.meta.tokens_used,
-    cost_usd: result.meta.cost_usd ?? 0,
+    cost_usd: result.meta.cost_usd == null ? 0 : result.meta.cost_usd,
   };
 }
 

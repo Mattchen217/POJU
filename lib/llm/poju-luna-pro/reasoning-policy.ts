@@ -68,8 +68,18 @@ export function isPojuReasoningProfile(value: string): value is PojuReasoningPro
 
 /** Page 03 is code-only — never a reasoning profile. */
 export function assertReportPageAllowsModel(pageId: string): void {
-  const id = pageId.trim();
-  if (id === "03" || id === "3" || id === "report_page_03") {
+  const raw = pageId.trim();
+  if (!raw) return;
+  const id = raw.toLowerCase();
+  if (
+    id === "03" ||
+    id === "3" ||
+    id === "report_page_03" ||
+    id === "glossary" ||
+    id === "appendix" ||
+    id === "terms" ||
+    /(?:^|[_\s.-])(?:face|page)[_-]?0?3(?:$|[_\s.-])/.test(id)
+  ) {
     throw new Error("luna_pro_policy_forbidden: report page 03 must not call the model");
   }
 }
@@ -148,6 +158,43 @@ export function reasoningProfileFromDeliveryPhase(
     return "report_page_08";
   }
   return null;
+}
+
+/**
+ * Production Delivery ALS: resolve a profile or throw (never silent Chat Completions).
+ * Ops LAB (ALS inactive) should not call this — callers check ALS first.
+ */
+export function requireLunaProDeliveryProfile(input: {
+  explicit?: PojuReasoningProfile | null;
+  phase_name?: string | null;
+  segment_key?: string | null;
+  page_id?: string | null;
+}): PojuReasoningProfile {
+  if (input.page_id != null && String(input.page_id).trim()) {
+    assertReportPageAllowsModel(String(input.page_id));
+  }
+  // Segment / phase that name page 03 must fail as forbidden, not "unresolved".
+  assertReportPageAllowsModel(String(input.segment_key ?? ""));
+  assertReportPageAllowsModel(String(input.phase_name ?? ""));
+  if (input.explicit) {
+    if (!PRODUCTION_HIGH_PROFILES.has(input.explicit)) {
+      throw new Error(`luna_pro_policy_unknown_profile:${input.explicit}`);
+    }
+    return input.explicit;
+  }
+  if (input.page_id != null && String(input.page_id).trim()) {
+    return reasoningProfileForReportPage(String(input.page_id));
+  }
+  const fromPhase = reasoningProfileFromDeliveryPhase(input.phase_name);
+  if (fromPhase) return fromPhase;
+  // Phase named page03 → reasoningProfileFromDeliveryPhase returns null; already asserted above.
+  const fromKey = reasoningProfileFromDeliverySegmentKey(input.segment_key);
+  if (fromKey) return fromKey;
+  const phase = (input.phase_name ?? "").trim() || "—";
+  const key = (input.segment_key ?? "").trim() || "—";
+  throw new Error(
+    `luna_pro_profile_required: unresolved delivery model call (phase=${phase}, segment_key=${key})`,
+  );
 }
 
 /**

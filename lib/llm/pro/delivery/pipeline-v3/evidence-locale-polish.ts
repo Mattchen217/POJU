@@ -57,6 +57,7 @@ export type EvidenceLocalePolishLlm = (input: {
   locale: string;
   session_id?: string;
   timeout_ms?: number;
+  key?: string;
 }) => Promise<EvidenceLocalePolishLlmResult>;
 
 const TERM_MARKER_RE = /⟦t:[^⟧]*⟧/g;
@@ -194,9 +195,23 @@ export async function defaultEvidenceLocalePolishLlm(input: {
   locale: string;
   session_id?: string;
   timeout_ms?: number;
+  /** Delivery segment / face key — required under Luna Pro Delivery ALS. */
+  key?: string;
 }): Promise<EvidenceLocalePolishLlmResult> {
   void input.locale;
   try {
+    const { isLunaProDeliveryTransportActive } = await import(
+      "@/lib/llm/poju-luna-pro/delivery-als"
+    );
+    const { requireLunaProDeliveryProfile } = await import(
+      "@/lib/llm/poju-luna-pro/reasoning-policy"
+    );
+    const lunaProfile = isLunaProDeliveryTransportActive()
+      ? requireLunaProDeliveryProfile({
+          phase_name: "evidence_soft_locale_polish",
+          segment_key: input.key,
+        })
+      : undefined;
     const result = await callLLM({
       call_type: "main_delivery",
       system: input.system,
@@ -208,6 +223,8 @@ export async function defaultEvidenceLocalePolishLlm(input: {
       session_id: input.session_id,
       temperature: 0.3,
       max_attempts: 1,
+      phase_name: "evidence_soft_locale_polish",
+      luna_pro_profile: lunaProfile,
     });
     const text = result.content?.trim() ?? "";
     const tokens_used = result.meta.tokens_used ?? 0;
@@ -333,6 +350,7 @@ export async function runEvidenceLocalePolish(input: {
     locale,
     session_id: input.session_id,
     timeout_ms: input.timeout_ms,
+    key: input.key,
   });
 
   if (!called.ok) {
