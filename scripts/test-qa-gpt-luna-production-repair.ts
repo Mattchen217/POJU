@@ -114,6 +114,157 @@ async function main() {
     }
   });
 
+  async function withEnv(
+    patch: Record<string, string | undefined>,
+    fn: () => void | Promise<void>,
+  ) {
+    const keys = Object.keys(patch);
+    const prev: Record<string, string | undefined> = {};
+    for (const key of keys) {
+      prev[key] = process.env[key];
+      const next = patch[key];
+      if (next === undefined) delete process.env[key];
+      else process.env[key] = next;
+    }
+    try {
+      await fn();
+    } finally {
+      for (const key of keys) {
+        const v = prev[key];
+        if (v === undefined) delete process.env[key];
+        else process.env[key] = v;
+      }
+    }
+  }
+
+  await check("legacy switch cannot bypass fail-closed when VERCEL=1", async () => {
+    const {
+      __resetQaGptLunaAlsForTests,
+      requireQaGptLunaTurnActive,
+      shouldFailClosedWithoutLuna,
+      QaGptLunaContextError,
+    } = await import("@/lib/poju/qa-gpt-luna/reasoning-summary-als");
+    __resetQaGptLunaAlsForTests();
+    await withEnv(
+      {
+        VERCEL: "1",
+        VERCEL_ENV: undefined,
+        NODE_ENV: "development",
+        POJU_QA_ALLOW_LEGACY_CHAT: "1",
+        POJU_QA_LUNA_REQUIRE: undefined,
+      },
+      () => {
+        assert.equal(shouldFailClosedWithoutLuna(), true);
+        assert.throws(
+          () => requireQaGptLunaTurnActive("bypass_vercel"),
+          (err: unknown) => err instanceof QaGptLunaContextError,
+        );
+      },
+    );
+  });
+
+  await check("legacy switch cannot bypass when VERCEL_ENV=production", async () => {
+    const {
+      __resetQaGptLunaAlsForTests,
+      requireQaGptLunaTurnActive,
+      shouldFailClosedWithoutLuna,
+      QaGptLunaContextError,
+    } = await import("@/lib/poju/qa-gpt-luna/reasoning-summary-als");
+    __resetQaGptLunaAlsForTests();
+    await withEnv(
+      {
+        VERCEL: undefined,
+        VERCEL_ENV: "production",
+        NODE_ENV: "development",
+        POJU_QA_ALLOW_LEGACY_CHAT: "1",
+        POJU_QA_LUNA_REQUIRE: undefined,
+      },
+      () => {
+        assert.equal(shouldFailClosedWithoutLuna(), true);
+        assert.throws(
+          () => requireQaGptLunaTurnActive("bypass_vercel_env_production"),
+          (err: unknown) => err instanceof QaGptLunaContextError,
+        );
+      },
+    );
+  });
+
+  await check("legacy switch cannot bypass when VERCEL_ENV=preview", async () => {
+    const {
+      __resetQaGptLunaAlsForTests,
+      requireQaGptLunaTurnActive,
+      shouldFailClosedWithoutLuna,
+      QaGptLunaContextError,
+    } = await import("@/lib/poju/qa-gpt-luna/reasoning-summary-als");
+    __resetQaGptLunaAlsForTests();
+    await withEnv(
+      {
+        VERCEL: undefined,
+        VERCEL_ENV: "preview",
+        NODE_ENV: "development",
+        POJU_QA_ALLOW_LEGACY_CHAT: "1",
+        POJU_QA_LUNA_REQUIRE: undefined,
+      },
+      () => {
+        assert.equal(shouldFailClosedWithoutLuna(), true);
+        assert.throws(
+          () => requireQaGptLunaTurnActive("bypass_vercel_env_preview"),
+          (err: unknown) => err instanceof QaGptLunaContextError,
+        );
+      },
+    );
+  });
+
+  await check("legacy switch cannot bypass when NODE_ENV=production", async () => {
+    const {
+      __resetQaGptLunaAlsForTests,
+      requireQaGptLunaTurnActive,
+      shouldFailClosedWithoutLuna,
+      QaGptLunaContextError,
+    } = await import("@/lib/poju/qa-gpt-luna/reasoning-summary-als");
+    __resetQaGptLunaAlsForTests();
+    await withEnv(
+      {
+        VERCEL: undefined,
+        VERCEL_ENV: undefined,
+        NODE_ENV: "production",
+        POJU_QA_ALLOW_LEGACY_CHAT: "1",
+        POJU_QA_LUNA_REQUIRE: undefined,
+      },
+      () => {
+        assert.equal(shouldFailClosedWithoutLuna(), true);
+        assert.throws(
+          () => requireQaGptLunaTurnActive("bypass_node_env_production"),
+          (err: unknown) => err instanceof QaGptLunaContextError,
+        );
+      },
+    );
+  });
+
+  await check("local development may allow legacy with POJU_QA_ALLOW_LEGACY_CHAT=1", async () => {
+    const {
+      __resetQaGptLunaAlsForTests,
+      requireQaGptLunaTurnActive,
+      shouldFailClosedWithoutLuna,
+    } = await import("@/lib/poju/qa-gpt-luna/reasoning-summary-als");
+    __resetQaGptLunaAlsForTests();
+    await withEnv(
+      {
+        VERCEL: undefined,
+        VERCEL_ENV: undefined,
+        NODE_ENV: "development",
+        POJU_QA_ALLOW_LEGACY_CHAT: "1",
+        POJU_QA_LUNA_REQUIRE: undefined,
+      },
+      () => {
+        assert.equal(shouldFailClosedWithoutLuna(), false);
+        assert.doesNotThrow(() =>
+          requireQaGptLunaTurnActive("local_legacy_allowed"),
+        );
+      },
+    );
+  });
+
   await check("callQaGptLunaJson blocks non-Luna model slug", async () => {
     const src = read("lib/poju/qa-gpt-luna/call-json.ts");
     assert.match(src, /qa_luna_model_blocked/);
@@ -137,6 +288,13 @@ async function main() {
     assert.match(src, /qa_luna_als_unavailable/);
     assert.match(src, /getBuiltinModule/);
     assert.match(src, /__poju_qa_gpt_luna_als_store_v2__/);
+    assert.match(src, /isLegacyChatAllowedForLocalDev/);
+    // Production runtime body must not mention the legacy env switch.
+    const prodFn = src.match(
+      /function isProductionQaRuntime\(\): boolean \{[\s\S]*?\n\}/,
+    );
+    assert.ok(prodFn, "isProductionQaRuntime function missing");
+    assert.doesNotMatch(prodFn[0], /POJU_QA_ALLOW_LEGACY_CHAT/);
     // The dangerous pattern: finally { current = prev } right after return fn() without Promise.finally
     assert.doesNotMatch(
       src,

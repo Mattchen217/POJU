@@ -45,15 +45,28 @@ type AlsCtor = new <T>() => {
   getStore: () => T | undefined;
 };
 
+/**
+ * Protected runtime (Vercel / production Node). Independent of any legacy-chat
+ * env switch — production fail-closed cannot be disabled by env.
+ */
 function isProductionQaRuntime(): boolean {
   if (typeof window !== "undefined") return false;
-  if (process.env.POJU_QA_ALLOW_LEGACY_CHAT === "1") return false;
   return (
     process.env.VERCEL === "1" ||
     process.env.VERCEL_ENV === "production" ||
     process.env.VERCEL_ENV === "preview" ||
     process.env.NODE_ENV === "production"
   );
+}
+
+/**
+ * Legacy Chat Completions is local-dev only.
+ * Never honored under Vercel, Vercel preview/production, or NODE_ENV=production.
+ */
+function isLegacyChatAllowedForLocalDev(): boolean {
+  if (process.env.POJU_QA_ALLOW_LEGACY_CHAT !== "1") return false;
+  if (isProductionQaRuntime()) return false;
+  return true;
 }
 
 function loadAsyncLocalStorageCtor(): AlsCtor | null {
@@ -99,7 +112,7 @@ function createAsyncSafeFallbackStore(): FrameStore {
           result != null &&
           typeof (result as { then?: unknown }).then === "function"
         ) {
-          return (result as Promise<unknown>).finally(() => {
+          return (result as unknown as Promise<unknown>).finally(() => {
             current = prev;
           }) as ReturnType<typeof fn>;
         }
@@ -184,13 +197,14 @@ export function isQaGptLunaTurnActive(): boolean {
 /**
  * Production Q&A model paths must call this before any LLM transport.
  * Throws instead of silently falling back to DeepSeek / OPENROUTER_MODEL.
+ * POJU_QA_ALLOW_LEGACY_CHAT cannot bypass protected (Vercel/production) runtimes.
  */
 export function requireQaGptLunaTurnActive(context: string): void {
   if (isQaGptLunaTurnActive()) return;
   if (typeof window !== "undefined") {
     throw new QaGptLunaContextError(`${context} (browser)`);
   }
-  if (process.env.POJU_QA_ALLOW_LEGACY_CHAT === "1") return;
+  if (isLegacyChatAllowedForLocalDev()) return;
   if (isProductionQaRuntime() || process.env.POJU_QA_LUNA_REQUIRE === "1") {
     throw new QaGptLunaContextError(context);
   }
@@ -200,7 +214,7 @@ export function requireQaGptLunaTurnActive(context: string): void {
 export function shouldFailClosedWithoutLuna(): boolean {
   if (isQaGptLunaTurnActive()) return false;
   if (typeof window !== "undefined") return true;
-  if (process.env.POJU_QA_ALLOW_LEGACY_CHAT === "1") return false;
+  if (isLegacyChatAllowedForLocalDev()) return false;
   return isProductionQaRuntime() || process.env.POJU_QA_LUNA_REQUIRE === "1";
 }
 
