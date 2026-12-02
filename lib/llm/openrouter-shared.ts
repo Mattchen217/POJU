@@ -61,6 +61,7 @@ export {
 
 export {
   isTransientNoEndpoints404,
+  isProviderRoutingFiltered404,
   parseOpenRouterErrorStatus,
 } from "@/lib/llm/openrouter-retry";
 

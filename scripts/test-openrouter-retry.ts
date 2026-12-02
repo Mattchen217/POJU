@@ -22,6 +22,7 @@ import {
 } from "@/lib/llm/openrouter-retry";
 import {
   callWithOpenRouterModelFallback,
+  OPENROUTER_MODEL_CANDIDATES_BUILTIN,
   resetOpenRouterModelResolverForTests,
 } from "@/lib/llm/openrouter-model-resolver";
 
@@ -314,6 +315,46 @@ if (noEp.action === "throw_queue") {
       modelsTried.join(","),
     );
     assert("queue busy retries then throws (2 attempts)", attempts === 2, String(attempts));
+  }
+
+  // Routing filter 404 (provider.order removed every endpoint) → next slug, not queue.
+  {
+    resetOpenRouterModelResolverForTests();
+    const prevEnv = process.env.OPENROUTER_MODEL;
+    process.env.OPENROUTER_MODEL = "deepseek/dead-routing-filtered-slug";
+    const modelsTried: string[] = [];
+    let result: string | null = null;
+    try {
+      result = await callWithOpenRouterModelFallback(
+        async (model) => {
+          modelsTried.push(model);
+          if (model === "deepseek/dead-routing-filtered-slug") {
+            throw new OpenRouterHttpError(
+              "http",
+              404,
+              "No endpoints found for deepseek/dead-routing-filtered-slug. Every candidate endpoint was removed during routing: Filtered by provider preferences (ignore/order/allow_fallbacks).",
+            );
+          }
+          return `ok:${model}`;
+        },
+        { maxAttempts: 2 },
+      );
+    } finally {
+      if (prevEnv === undefined) delete process.env.OPENROUTER_MODEL;
+      else process.env.OPENROUTER_MODEL = prevEnv;
+      resetOpenRouterModelResolverForTests();
+    }
+    assert(
+      "routing-filtered 404 advances to next slug",
+      result === `ok:${OPENROUTER_MODEL_CANDIDATES_BUILTIN[0]}`,
+      String(result),
+    );
+    assert(
+      "routing-filtered tried dead slug then builtin",
+      modelsTried[0] === "deepseek/dead-routing-filtered-slug" &&
+        modelsTried[1] === OPENROUTER_MODEL_CANDIDATES_BUILTIN[0],
+      modelsTried.join(","),
+    );
   }
 })().then(() => {
   console.log(process.exitCode === 1 ? "\nSome checks failed.\n" : "\nAll checks passed.\n");

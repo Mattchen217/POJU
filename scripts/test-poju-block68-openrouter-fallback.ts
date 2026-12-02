@@ -33,7 +33,7 @@ async function main(): Promise<void> {
 
     assert(
       "built-in has live slug",
-      OPENROUTER_MODEL_CANDIDATES_BUILTIN[0] === "deepseek/deepseek-v4-pro-0813",
+      OPENROUTER_MODEL_CANDIDATES_BUILTIN[0] === "deepseek/deepseek-v4-pro",
     );
     assert(
       "resolve order includes env + built-in",

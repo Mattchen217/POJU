@@ -5,16 +5,22 @@ import {
   isEmptyResponseError,
   isLlmTimeoutError,
   isProviderQueueClassError,
+  isProviderRoutingFiltered404,
   isTransientNoEndpoints404,
   parseOpenRouterErrorStatus,
 } from "@/lib/llm/openrouter-retry";
 
 export { isEmptyResponseError, MAX_EMPTY_CONTENT_RESEND } from "@/lib/llm/openrouter-retry";
 
-/** Built-in fallbacks when OPENROUTER_MODEL env is unset. Keep at least one live slug on OpenRouter. */
+/**
+ * Built-in fallbacks when OPENROUTER_MODEL env is unset.
+ * Prefer the StreamLake-hosted slug first — production pins
+ * OPENROUTER_PROVIDER_ORDER=streamlake with allow_fallbacks:false.
+ * `deepseek-v4-pro-0813` no longer lists StreamLake/Sail Research endpoints.
+ */
 export const OPENROUTER_MODEL_CANDIDATES_BUILTIN = [
-  "deepseek/deepseek-v4-pro-0813",
   "deepseek/deepseek-v4-pro",
+  "deepseek/deepseek-v4-pro-0813",
 ] as const;
 
 /** Primary default (first built-in) — legacy alias for tests / logs. */
@@ -191,7 +197,24 @@ export async function callWithOpenRouterModelFallback<T>(
           break;
         }
 
-                // Never wrap / never silently sink llm_timeout as provider_queue.
+        // Provider.order + allow_fallbacks:false filtered every endpoint for this
+        // slug (not a transient StreamLake blip). Advance to the next candidate —
+        // same-slug retries cannot create endpoints that are not listed.
+        if (isProviderRoutingFiltered404(e)) {
+          tried.push(model);
+          markOpenRouterSlugDead(model);
+          const next = candidates[i + 1];
+          console.warn(
+            `[openrouter] provider routing removed all endpoints for ${model}` +
+              `${next ? ` → try ${next}` : " (no more candidates)"}`,
+          );
+          if (!next) {
+            throw new OpenRouterProviderQueueError(undefined, { cause: e });
+          }
+          break;
+        }
+
+        // Never wrap / never silently sink llm_timeout as provider_queue.
         if (isLlmTimeoutError(e)) {
           throw e;
         }

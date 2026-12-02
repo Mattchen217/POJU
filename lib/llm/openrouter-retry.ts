@@ -198,8 +198,12 @@ export function isNonRetryableOpenRouterError(error: unknown): boolean {
   );
 }
 
-/** Streamlake / provider endpoint temporarily unavailable — same slug+provider retry. */
-export function isTransientNoEndpoints404(error: unknown): boolean {
+/**
+ * Hard filter: OpenRouter removed every endpoint because of provider.order /
+ * ignore / allow_fallbacks:false — not a temporary supplier blip.
+ * Callers should advance to the next model slug (same-slug retry cannot help).
+ */
+export function isProviderRoutingFiltered404(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   if (isNonRetryableOpenRouterError(error)) return false;
   const status =
@@ -209,9 +213,26 @@ export function isTransientNoEndpoints404(error: unknown): boolean {
   if (status !== 404) return false;
   const msg = openRouterErrorBody(error);
   return (
+    msg.includes("removed during routing") ||
+    msg.includes("filtered by provider") ||
+    msg.includes("no allowed providers")
+  );
+}
+
+/** Streamlake / provider endpoint temporarily unavailable — same slug+provider retry. */
+export function isTransientNoEndpoints404(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (isNonRetryableOpenRouterError(error)) return false;
+  if (isProviderRoutingFiltered404(error)) return false;
+  const status =
+    error instanceof OpenRouterHttpError
+      ? error.status
+      : parseOpenRouterErrorStatus(error.message);
+  if (status !== 404) return false;
+  const msg = openRouterErrorBody(error);
+  return (
     msg.includes("no endpoints") ||
     msg.includes("no endpoint found") ||
-    msg.includes("no allowed providers") ||
     msg.includes("provider unavailable") ||
     msg.includes("temporarily unavailable")
   );
