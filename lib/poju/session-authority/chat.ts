@@ -47,6 +47,13 @@ import {
   runWithQaReasoningSummarySink,
   type QaReasoningSummarySink,
 } from "@/lib/poju/qa-gpt-luna/reasoning-summary-als";
+import {
+  runWithClarificationClaimRequestScope,
+  clearClarificationClaimsReservedThisRequest,
+  listClarificationClaimReservationsThisRequest,
+  releaseClarificationClaimCas,
+  isDefiniteClarificationReleaseFailure,
+} from "@/lib/poju/decision-intake/clarification-claim-cas";
 
 export type AuthoritativeChatBody = {
   locale?: string;
@@ -229,14 +236,6 @@ async function executeAuthoritativeChatTurnInner(
       serverSnapshotForTurn.agent_v2?.selected_profile_id?.trim() ||
       null,
   });
-
-  const {
-    runWithClarificationClaimRequestScope,
-    clearClarificationClaimsReservedThisRequest,
-    listClarificationClaimReservationsThisRequest,
-    releaseClarificationClaimCas,
-    isDefiniteClarificationReleaseFailure,
-  } = await import("@/lib/poju/decision-intake/clarification-claim-cas");
 
   const releaseReservedClaimsIfDefinite = async (
     working: POJUSessionState | undefined,

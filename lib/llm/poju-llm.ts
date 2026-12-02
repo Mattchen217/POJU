@@ -112,9 +112,10 @@ export async function callPOJULLM(input: CallInput): Promise<POJULLMResponse> {
   const localReason = getLocalIntakeTerminalReason(session);
   if (localReason) throw new POJUIntakeTerminalError(localReason);
   if (typeof window === "undefined") {
+    // Use impl (no server-only) + normal dynamic import so webpack rewrites `@/`.
+    // webpackIgnore + `@/` left a native import that Vercel Node cannot resolve.
     const { assertSessionCanEnterIntake } = await import(
-      /* webpackIgnore: true */
-      "@/lib/poju/decision-authority/server/intake-guard"
+      "@/lib/poju/decision-authority/server/intake-guard-impl"
     );
     await assertSessionCanEnterIntake(session);
   }

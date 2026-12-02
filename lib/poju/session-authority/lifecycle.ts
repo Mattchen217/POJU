@@ -3,8 +3,7 @@
  * Client-submitted Session fields cannot create or restore this record.
  */
 
-import { randomUUID } from "node:crypto";
-
+import { safeRandomUUID } from "@/lib/client/safe-crypto";
 import { canonicalHash } from "@/lib/poju/decision-authority/hash";
 import { readLedgerHead } from "@/lib/poju/decision-authority/server/ledger-store";
 import { createNewCycle } from "@/lib/poju/cycle-manager";
@@ -268,7 +267,7 @@ export async function initializeAuthoritativeSession(input: {
 }): Promise<ServerSessionRecord> {
   const now = input.now ?? new Date();
   const nowIso = now.toISOString();
-  const sessionId = normalizeProposedSessionId(input.session_id) ?? randomUUID();
+  const sessionId = normalizeProposedSessionId(input.session_id) ?? safeRandomUUID();
   const expiresAt = new Date(now.getTime() + SERVER_SESSION_TTL_MS).toISOString();
   const originalQuestion =
     typeof input.original_question === "string" ? input.original_question.trim() : "";

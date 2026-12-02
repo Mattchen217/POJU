@@ -215,8 +215,9 @@ export async function createPOJUSession(input: {
   const isNodeRuntime = typeof process !== "undefined" && Boolean(process.versions?.node);
   const isBrowserDocument = typeof document !== "undefined";
   if (isNodeRuntime && !isBrowserDocument) {
+    // Normal dynamic import so webpack rewrites `@/`. webpackIgnore + `@/`
+    // breaks on Vercel Node (Cannot find package '@/lib').
     const { initializeAuthoritativeSession, toAuthoritativeEnvelope } = await import(
-      /* webpackIgnore: true */
       "@/lib/poju/session-authority/lifecycle"
     );
     const record = await initializeAuthoritativeSession({

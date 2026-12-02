@@ -1676,15 +1676,12 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       const { classifyCollectionMode } = await import(
         "@/lib/poju/decision-intake/budget-ledger"
       );
-      // Node-only CAS (async_hooks / crypto). Keep out of client webpack graphs
-      // the same way assistant-history attestation uses webpackIgnore.
+      // Bundled dynamic import (CAS ALS no longer top-level node:async_hooks).
+      // Never use webpackIgnore + @/ alias — Node on Vercel cannot resolve @/.
       const {
         reserveClarificationClaimCas,
         releaseClarificationClaimCas,
-      } = await import(
-        /* webpackIgnore: true */
-        "@/lib/poju/decision-intake/clarification-claim-cas"
-      );
+      } = await import("@/lib/poju/decision-intake/clarification-claim-cas");
       const plan = m1CollectingTurn.plan;
       let sessionForGuard = sessionOut;
       let clarificationReservation: { plan_id: string; claimed_at: string } | null =
@@ -2257,10 +2254,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     const {
       reserveClarificationClaimCas,
       releaseClarificationClaimCas,
-    } = await import(
-      /* webpackIgnore: true */
-      "@/lib/poju/decision-intake/clarification-claim-cas"
-    );
+    } = await import("@/lib/poju/decision-intake/clarification-claim-cas");
     const matched = assertQuestionMatchesPlan(finalContent, m1CollectingTurn.plan);
     finalContent = matched.text;
     const lastUser = [...messagesWithUser]

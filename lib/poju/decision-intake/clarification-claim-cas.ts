@@ -7,8 +7,6 @@
  * claims on definite abort / commit failure without guessing concurrent claims.
  */
 
-import { AsyncLocalStorage } from "node:async_hooks";
-
 import type { POJUSessionState } from "@/lib/poju/types";
 import {
   SessionPersistenceUnavailableError,
@@ -41,8 +39,57 @@ type ClarificationClaimRequestFrame = {
   reservations: ClarificationClaimReservation[];
 };
 
-const clarificationClaimRequestAls =
-  new AsyncLocalStorage<ClarificationClaimRequestFrame>();
+type FrameStore = {
+  run: <T>(frame: ClarificationClaimRequestFrame, fn: () => T) => T;
+  getStore: () => ClarificationClaimRequestFrame | undefined;
+};
+
+/**
+ * Hide `node:async_hooks` from client webpack graphs (same pattern as Luna ALS).
+ * Server uses real AsyncLocalStorage; browser/test falls back to a stack frame.
+ */
+function createClarificationClaimFrameStore(): FrameStore {
+  if (typeof window !== "undefined") {
+    let current: ClarificationClaimRequestFrame | undefined;
+    return {
+      run: (frame, fn) => {
+        const prev = current;
+        current = frame;
+        try {
+          return fn();
+        } finally {
+          current = prev;
+        }
+      },
+      getStore: () => current,
+    };
+  }
+  try {
+    const nodeRequire = (0, eval)("require") as NodeRequire;
+    const { AsyncLocalStorage } = nodeRequire("async_hooks") as typeof import("async_hooks");
+    const als = new AsyncLocalStorage<ClarificationClaimRequestFrame>();
+    return {
+      run: (frame, fn) => als.run(frame, fn),
+      getStore: () => als.getStore(),
+    };
+  } catch {
+    let current: ClarificationClaimRequestFrame | undefined;
+    return {
+      run: (frame, fn) => {
+        const prev = current;
+        current = frame;
+        try {
+          return fn();
+        } finally {
+          current = prev;
+        }
+      },
+      getStore: () => current,
+    };
+  }
+}
+
+const clarificationClaimRequestAls = createClarificationClaimFrameStore();
 
 export function runWithClarificationClaimRequestScope<T>(
   fn: () => T | Promise<T>,
