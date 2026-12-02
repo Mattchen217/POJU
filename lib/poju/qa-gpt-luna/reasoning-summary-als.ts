@@ -1,9 +1,10 @@
 /**
  * Request-scoped sink for GPT-6 Luna reasoning_summary_text deltas.
  * Set by the authoritative chat SSE entry; consumed by the Q&A Responses transport.
+ *
+ * No static `node:*` imports — adaptive-turn reaches this module from client-bundled
+ * ops pages (delivery-lab/di2). Server uses AsyncLocalStorage via hidden require.
  */
-
-import { AsyncLocalStorage } from "node:async_hooks";
 
 export type QaReasoningSummaryDelta = {
   call_id: string;
@@ -28,21 +29,61 @@ type Frame = {
   active: boolean;
 };
 
-const als = new AsyncLocalStorage<Frame>();
+type FrameStore = {
+  run: <T>(frame: Frame, fn: () => T) => T;
+  getStore: () => Frame | undefined;
+};
+
+function createFrameStore(): FrameStore {
+  if (typeof window !== "undefined") {
+    return {
+      run: (_frame, fn) => fn(),
+      getStore: () => undefined,
+    };
+  }
+
+  try {
+    // Hide from webpack static analysis so client bundles do not resolve node builtins.
+    const nodeRequire = (0, eval)("require") as NodeRequire;
+    const { AsyncLocalStorage } = nodeRequire("async_hooks") as typeof import("async_hooks");
+    const als = new AsyncLocalStorage<Frame>();
+    return {
+      run: (frame, fn) => als.run(frame, fn),
+      getStore: () => als.getStore(),
+    };
+  } catch {
+    // Fallback: single-flight only (dev/test without async_hooks).
+    let current: Frame | undefined;
+    return {
+      run: (frame, fn) => {
+        const prev = current;
+        current = frame;
+        try {
+          return fn();
+        } finally {
+          current = prev;
+        }
+      },
+      getStore: () => current,
+    };
+  }
+}
+
+const store = createFrameStore();
 
 export function runWithQaReasoningSummarySink<T>(
   sink: QaReasoningSummarySink,
   fn: () => T | Promise<T>,
 ): Promise<T> {
-  return Promise.resolve(als.run({ sink, active: true }, fn));
+  return Promise.resolve(store.run({ sink, active: true }, fn));
 }
 
 export function isQaGptLunaTurnActive(): boolean {
-  return als.getStore()?.active === true;
+  return store.getStore()?.active === true;
 }
 
 export function emitQaReasoningSummaryDelta(event: QaReasoningSummaryDelta): void {
-  const frame = als.getStore();
+  const frame = store.getStore();
   if (!frame?.active) return;
   const delta = event.delta;
   if (!delta) return;
@@ -50,9 +91,9 @@ export function emitQaReasoningSummaryDelta(event: QaReasoningSummaryDelta): voi
 }
 
 export function emitQaReasoningSummaryDone(event: QaReasoningSummaryCallMeta): void {
-  als.getStore()?.sink.onDone?.(event);
+  store.getStore()?.sink.onDone?.(event);
 }
 
 export function emitQaReasoningSummaryReset(event: QaReasoningSummaryCallMeta): void {
-  als.getStore()?.sink.onReset?.(event);
+  store.getStore()?.sink.onReset?.(event);
 }

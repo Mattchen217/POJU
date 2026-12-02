@@ -24,7 +24,6 @@ import {
   isQaGptLunaTurnActive,
 } from "@/lib/poju/qa-gpt-luna/reasoning-summary-als";
 import type { PhaseTransportResult } from "@/lib/poju/shared/transport";
-import { randomUUID } from "node:crypto";
 
 export type QaGptLunaJsonCallInput = {
   messages: OpenRouterChatMessage[];
@@ -48,12 +47,13 @@ export type QaGptLunaJsonCallResult = PhaseTransportResult & {
   reasoning_summary?: string;
 };
 
+/** Avoid `node:crypto` — this module is reachable from client-bundled agent graphs. */
 function newCallId(): string {
-  try {
-    return randomUUID();
-  } catch {
-    return `qa-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === "function") {
+    return c.randomUUID();
   }
+  return `qa-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function inferProfile(phase_name: string | undefined): PojuReasoningProfile {
