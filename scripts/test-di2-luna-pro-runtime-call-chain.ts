@@ -517,13 +517,13 @@ async function main() {
           .filter((m) => m?.role === "user")
           .map((m) => String(m.content ?? ""))
           .join("\n");
-        const profileMarker = "personal_profile (本地真算，禁止改写/补算):\n";
-        const profileIdx = userContent.indexOf(profileMarker);
-        assert.ok(profileIdx >= 0, "personal_profile block missing from user payload");
-        const afterProfile = userContent.slice(profileIdx + profileMarker.length);
-        const gateIdx = afterProfile.indexOf("\n\npersonalization_gate:");
+        const profileMarkerMatch = /personal_profile \([^)]+\):\n/.exec(userContent);
+        assert.ok(profileMarkerMatch, "personal_profile block missing from user payload");
+        const profileIdx = profileMarkerMatch.index;
+        const afterProfile = userContent.slice(profileIdx + profileMarkerMatch[0].length);
+        const gateIdx = afterProfile.indexOf("\npersonalization_gate:");
         const profileJsonText =
-          gateIdx >= 0 ? afterProfile.slice(0, gateIdx) : afterProfile.split("\n\n")[0] ?? "";
+          gateIdx >= 0 ? afterProfile.slice(0, gateIdx).trim() : afterProfile.split("\n\n")[0] ?? "";
         const profilePrompt = JSON.parse(profileJsonText) as Record<string, unknown>;
         assert.equal(profilePrompt.personalization_incomplete, true);
         assert.equal(profilePrompt.personal_analysis_ready, false);

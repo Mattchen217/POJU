@@ -4,20 +4,20 @@
  * Display-only GPT-6 Luna reasoning_summary_text.
  * Never shows fallback fake steps or raw chain-of-thought.
  *
- * Live mode stays visible for the whole model wait:
- * empty text → request-state caption only (not invented analysis).
+ * Live mode: fixed waiting caption stays for the whole model wait;
+ * real summary appears underneath when the model emits it.
  */
 
 type Props = {
-  /** Accumulated model summary (empty = waiting caption in live mode). */
+  /** Accumulated model summary (empty = waiting caption only in live mode). */
   text?: string | null;
   /** Live streaming vs completed (collapsible). */
   mode?: "live" | "completed";
   locale?: string;
   className?: string;
   /**
-   * When true and live text is empty, show a real request-state line.
-   * Defaults true for live mode so the wait is never blank.
+   * When true in live mode, always show the fixed waiting caption.
+   * Defaults true so the wait is never blank.
    */
   showWaitingState?: boolean;
   /**
@@ -64,7 +64,7 @@ export function ReasoningSummaryPanel({
   const phase = phaseLabel?.trim() || "";
 
   if (mode === "live") {
-    if (!body && !showWaitingState) return null;
+    if (!showWaitingState && !body) return null;
     return (
       <div
         className={`poju-reasoning-summary poju-reasoning-summary--live ${className}`.trim()}
@@ -79,9 +79,22 @@ export function ReasoningSummaryPanel({
             <span className="poju-reasoning-summary__phase"> · {phase}</span>
           ) : null}
         </div>
-        <p className="poju-reasoning-summary__body">
-          {body || waitingCaption(locale)}
-        </p>
+        {showWaitingState ? (
+          <p
+            className="poju-reasoning-summary__waiting"
+            data-testid="reasoning-summary-waiting"
+          >
+            {waitingCaption(locale)}
+          </p>
+        ) : null}
+        {body ? (
+          <p
+            className="poju-reasoning-summary__body"
+            data-testid="reasoning-summary-live-body"
+          >
+            {body}
+          </p>
+        ) : null}
       </div>
     );
   }

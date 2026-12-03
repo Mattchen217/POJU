@@ -466,7 +466,7 @@ export function buildModelInterpretationContext(input: {
     correctable_prior_answers: correctablePriorAnswers(session, "")
       .filter((p) => !factRoleCodes.includes(p.role_code))
       .map((p) => ({ role_code: p.role_code, statement: p.statement })),
-    user_answer: input.statement.trim().slice(0, 2000),
+    user_answer: input.statement.trim(),
     locale,
   };
 }

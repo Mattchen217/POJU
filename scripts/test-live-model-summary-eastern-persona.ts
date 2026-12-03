@@ -374,11 +374,11 @@ async function main() {
     const src = readSrc("lib/poju/decision-intake/understanding-response-model.ts");
     assert.match(src, /强制工作流程/);
     assert.match(src, /步骤 1 · 理解本轮输入/);
-    assert.match(src, /步骤 4 · 处理个人东方命理分析/);
-    assert.match(src, /步骤 6 · 形成本轮用户回复/);
+    assert.match(src, /步骤 4 · 个人东方命理分析/);
+    assert.match(src, /步骤 6 · 形成回复/);
     assert.match(src, /实时工作摘要/);
-    assert.match(src, /中文用户优先使用简体中文/);
-    assert.match(src, /不得声称已经完成尚未执行的任务/);
+    assert.match(src, /摘要语言允许模型实际生成语言/);
+    assert.match(src, /不得声称已完成未执行任务/);
   });
 
   await check("C/D: EASTERN_OS_PERSONA defines Eastern decision model systems", async () => {
