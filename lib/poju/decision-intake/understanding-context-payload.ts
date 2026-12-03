@@ -2,7 +2,8 @@
  * Understanding user-payload assembly — full context integrity.
  *
  * Product rule: prefer complete accurate continuous context over token savings.
- * Do not silently truncate history or Understanding/DC arrays.
+ * Decision Understanding State and Decision Context are passed losslessly
+ * (JSON clone of the full objects) — no hand-projected field subsets.
  */
 
 import { buildUserFacingExpressionContractBlock } from "@/lib/llm/prompts/user-facing-expression-contract";
@@ -30,7 +31,10 @@ export type UnderstandingPayloadCandidate = {
   [key: string]: unknown;
 };
 
-/** Soft detect-only ceiling (chars≈tokens*4). Not a truncation budget. */
+/**
+ * Application soft ceiling for local char/4 estimate (user payload + optional
+ * system prompts). Not the vendor context window; refuse silent truncation.
+ */
 export const UNDERSTANDING_CONTEXT_WINDOW_TOKEN_SOFT_LIMIT = 180_000;
 
 export type UnderstandingHistoryTurn = {
@@ -53,6 +57,8 @@ export type UnderstandingInputAudit = {
   total_chars: number;
   total_bytes: number;
   estimated_tokens: number;
+  /** User-payload-only estimate (excludes system prompts). */
+  user_payload_estimated_tokens: number;
   history_message_count: number;
   reality_fact_count: number;
   understood_item_count: number;
@@ -68,6 +74,10 @@ export type UnderstandingUserPayloadBuild = {
   history: UnderstandingHistoryTurn[];
   /** Structured sections for tests (no privacy logging of full text). */
   section_keys: string[];
+  /** Lossless UnderstandingState clone that entered the payload. */
+  understanding_state: UnderstandingState;
+  /** Lossless DecisionContext clone (or null). */
+  decision_context: POJUSessionState["decision_context"] | null;
 };
 
 function utf8Bytes(s: string): number {
@@ -81,6 +91,11 @@ function utf8Bytes(s: string): number {
 export function estimateTokensFromChars(chars: number): number {
   if (chars <= 0) return 0;
   return Math.ceil(chars / 4);
+}
+
+/** Deep JSON clone — preserves all enumerable JSON-serializable fields. */
+export function losslessJsonClone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
 }
 
 function partStat(
@@ -110,6 +125,7 @@ function languageLine(locale: string): string {
 /**
  * Full chronological user/assistant history for Understanding.
  * No message-count cap; no per-message character cap; original order preserved.
+ * Rejected jailbreak/spam turns stay filtered (security), not ordinary truncation.
  */
 export function assembleFullSessionHistory(
   session: POJUSessionState,
@@ -125,105 +141,10 @@ export function assembleFullSessionHistory(
     }));
 }
 
-function mapRealityFacts(session: POJUSessionState) {
-  return (session.decision_context?.reality_facts ?? []).map((f) => ({
-    fact_id: f.fact_id,
-    statement: f.statement,
-    status: f.status,
-    verification_level: f.verification_level,
-    fact_roles: f.fact_roles ?? [],
-    related_dir_ids: f.related_dir_ids ?? [],
-    user_confirmed: f.user_confirmed,
-    source_stage: f.source_stage,
-    source_turn_id: f.source_turn_id,
-    corrects_fact_ids: f.corrects_fact_ids ?? [],
-    updated_at: f.updated_at ?? null,
-  }));
-}
-
-function mapConstraints(session: POJUSessionState) {
-  return (session.decision_context?.constraints ?? []).map((c) => ({
-    constraint_id: c.constraint_id,
-    statement: c.statement,
-    category: c.category,
-    status: c.status,
-    verification_level: c.verification_level,
-    rigidity: c.rigidity,
-    user_confirmed: c.user_confirmed,
-    related_dir_ids: c.related_dir_ids ?? [],
-    source_stage: c.source_stage,
-    source_turn_id: c.source_turn_id,
-    updated_at: c.updated_at ?? null,
-  }));
-}
-
-function mapHypotheses(session: POJUSessionState) {
-  return (session.decision_context?.hypotheses ?? []).map((h) => ({
-    ...h,
-  }));
-}
-
-function mapConflicts(session: POJUSessionState) {
-  return (session.decision_context?.conflicts ?? []).map((c) => ({
-    ...c,
-  }));
-}
-
-function mapDirs(session: POJUSessionState) {
-  return (session.decision_context?.dirs ?? []).map((d) => ({ ...d }));
-}
-
-function mapUnderstoodItems(understanding: UnderstandingState) {
-  return understanding.understood.items.map((i) => ({
-    dir_id: i.dir_id,
-    label: i.label,
-    fact_ids: i.fact_ids,
-    status: i.status,
-    user_confirmed_any: i.user_confirmed_any,
-  }));
-}
-
-function mapNeedItems(understanding: UnderstandingState) {
-  return understanding.need_to_understand.items.map((n) =>
-    n.kind === "dir_based"
-      ? {
-          kind: n.kind,
-          dir_id: n.dir_id,
-          ddr_ids: n.ddr_ids,
-          direction_id: n.direction_id,
-          priority: n.priority,
-          why: n.why,
-          missing_content: n.missing_content,
-          gap_type: n.gap_type,
-          may_affect_p5_ranking: n.may_affect_p5_ranking,
-          must_continue: n.must_continue,
-          need_id: n.need_id,
-          necessity: n.necessity,
-          report_unit_ids: n.report_unit_ids,
-          source_kind: n.source_kind,
-        }
-      : {
-          kind: n.kind,
-          ddr_id: n.ddr_id,
-          source_code: n.source_code,
-          source_state: n.source_state,
-          priority: n.priority,
-          why: n.why,
-          may_affect_p5_ranking: n.may_affect_p5_ranking,
-          gap_type: n.gap_type,
-          user_askable: n.user_askable,
-          must_continue: n.must_continue,
-          need_id: n.need_id,
-          necessity: n.necessity,
-          report_unit_ids: n.report_unit_ids,
-          source_kind: n.source_kind,
-        },
-  );
-}
-
 /**
  * Build the Understanding user message with full Session / DC / Understanding /
  * Blueprint / candidates / personal profile — no array or history truncation.
+ * UnderstandingState + DecisionContext are full-object JSON clones.
  */
 export function buildUnderstandingUserPayload(input: {
   locale: string;
@@ -236,7 +157,21 @@ export function buildUnderstandingUserPayload(input: {
   legal_candidates: UnderstandingPayloadCandidate[];
   profile: PersonalProfileContext;
   session: POJUSessionState;
+  /**
+   * Optional system prompt texts (Persona + task) for soft-limit estimation only.
+   * Not written into the user payload body.
+   */
+  system_prompt_parts?: Array<{ key: string; text: string }>;
+  /** Override soft ceiling (tests). */
+  context_window_soft_limit_tokens?: number;
 }): UnderstandingUserPayloadBuild {
+  const softLimit =
+    typeof input.context_window_soft_limit_tokens === "number" &&
+    Number.isFinite(input.context_window_soft_limit_tokens) &&
+    input.context_window_soft_limit_tokens > 0
+      ? input.context_window_soft_limit_tokens
+      : UNDERSTANDING_CONTEXT_WINDOW_TOKEN_SOFT_LIMIT;
+
   const contract = buildUserFacingExpressionContractBlock({
     locale: input.locale,
     preset: "collecting",
@@ -246,11 +181,19 @@ export function buildUnderstandingUserPayload(input: {
     input.session.original_question ||
     input.understanding.current_understanding.decision_question ||
     "";
-  const realityFacts = mapRealityFacts(input.session);
-  const constraints = mapConstraints(input.session);
-  const hypotheses = mapHypotheses(input.session);
-  const conflicts = mapConflicts(input.session);
-  const dirs = mapDirs(input.session);
+
+  // Lossless: full objects, not hand-picked field projections.
+  const decision_understanding_state = losslessJsonClone(input.understanding);
+  const decision_context = input.session.decision_context
+    ? losslessJsonClone(input.session.decision_context)
+    : null;
+  const blueprint = input.session.decision_blueprint
+    ? losslessJsonClone(input.session.decision_blueprint)
+    : null;
+  const previousPlanJson = input.previous_plan
+    ? losslessJsonClone(input.previous_plan)
+    : null;
+
   const candidatesWithPurpose = input.legal_candidates.map((c) => {
     const purpose = formatReportPurposeForPrompt(c.dir_ids, input.locale);
     return {
@@ -262,82 +205,7 @@ export function buildUnderstandingUserPayload(input: {
     };
   });
 
-  const blueprint = input.session.decision_blueprint
-    ? { ...input.session.decision_blueprint }
-    : null;
-
-  const reportCoverage = input.understanding.report_coverage
-    ? {
-        missing_required_count:
-          input.understanding.report_coverage.missing_required_count,
-        optional_missing_count:
-          input.understanding.report_coverage.optional_missing_count,
-        delivery_ready: input.understanding.report_coverage.delivery_ready,
-        reasons: [...input.understanding.report_coverage.reasons],
-        items: input.understanding.report_coverage.items.map((it) => ({ ...it })),
-      }
-    : null;
-
-  const understood_items = mapUnderstoodItems(input.understanding);
-  const need_items = mapNeedItems(input.understanding);
-
-  const decision_understanding_state = {
-    understanding_id: input.understanding.understanding_id,
-    decision_question: input.understanding.current_understanding.decision_question,
-    current_understanding_briefs: {
-      confirmed_briefs: input.understanding.current_understanding.confirmed_briefs,
-      unconfirmed_briefs:
-        input.understanding.current_understanding.unconfirmed_briefs,
-      analysis_briefs: input.understanding.current_understanding.analysis_briefs,
-      conflict_briefs: input.understanding.current_understanding.conflict_briefs,
-      confidence: input.understanding.current_understanding.confidence,
-    },
-    code_summary_do_not_copy: input.understanding.current_understanding.summary,
-    current_intake_layer: input.understanding.current_intake_layer ?? null,
-    intake_layer_gates: input.understanding.intake_layer_gates ?? null,
-    report_coverage: reportCoverage,
-    readiness: input.understanding.readiness,
-    budget: {
-      session_asked_count: input.understanding.budget.session_asked_count,
-      remaining_hard_budget: input.understanding.budget.remaining_hard_budget,
-      depth_by_dir: input.understanding.budget.depth_by_dir,
-    },
-    personal_pattern_insight: input.understanding.personal_pattern_insight ?? null,
-    last_sent_question: input.understanding.last_sent_question ?? null,
-    understood_items,
-    need_items,
-  };
-
-  const decision_context = {
-    context_id: input.session.decision_context?.context_id ?? null,
-    version: input.session.decision_context?.version ?? null,
-    status: input.session.decision_context?.status ?? null,
-    definition: input.session.decision_context?.definition ?? null,
-    reality_facts: realityFacts,
-    constraints,
-    hypotheses,
-    conflicts,
-    dirs,
-    information_boundaries:
-      input.session.decision_context?.information_boundaries ?? [],
-    delivery_mode: input.session.decision_context?.delivery_mode ?? null,
-    explicit_na_evidence:
-      input.session.decision_context?.explicit_na_evidence ?? [],
-    explicit_na_classifications:
-      input.session.decision_context?.explicit_na_classifications ?? [],
-  };
-
   const profileForPrompt = personalProfileContextForPrompt(input.profile);
-  const previousPlanJson = input.previous_plan
-    ? {
-        candidate_id: input.previous_plan.candidate_id,
-        question_text: input.previous_plan.question_text,
-        dir_ids: input.previous_plan.dir_ids,
-        missing_info: input.previous_plan.missing_info,
-        expected_info: input.previous_plan.expected_info,
-        decision_value: input.previous_plan.decision_value,
-      }
-    : null;
 
   const turnNote = input.init_only
     ? "本轮是 Fresh Session 首问：用户刚提出决策问题。先从 user_statement 提取明确现实信息到 understood_labels（引用 reality_facts 的 fact_ids，并区分 status / verification_level），再在本层合法候选中自主选题。若期望结果未明，优先期望层候选。"
@@ -374,23 +242,25 @@ export function buildUnderstandingUserPayload(input: {
     },
     {
       key: "previous_plan",
-      body: `previous_plan (上一轮已发送计划，若有；不是本轮必须沿用):\n${JSON.stringify(previousPlanJson)}`,
-      records: null,
+      body: `previous_plan (上一轮已发送计划，若有；不是本轮必须沿用 · 完整对象):\n${JSON.stringify(previousPlanJson)}`,
+      records: previousPlanJson ? 1 : 0,
     },
     {
       key: "decision_blueprint",
-      body: `decision_blueprint (代码权威 · 只读):\n${JSON.stringify(blueprint)}`,
+      body: `decision_blueprint (代码权威 · 只读 · 完整对象):\n${JSON.stringify(blueprint)}`,
       records: blueprint ? 1 : 0,
     },
     {
       key: "decision_context",
-      body: `decision_context (完整 RealityFacts/Constraints/Hypotheses/Conflicts/DIR · 只读):\n${JSON.stringify(decision_context)}`,
-      records: realityFacts.length,
+      body: `decision_context (代码权威 · 只读 · 完整对象无损):\n${JSON.stringify(decision_context)}`,
+      records: decision_context?.reality_facts?.length ?? 0,
     },
     {
       key: "decision_understanding_state",
-      body: `decision_understanding_state (完整 Understanding · Gate/覆盖/预算；禁止原样输出统计摘要；Gate 由代码裁定):\n${JSON.stringify(decision_understanding_state)}`,
-      records: understood_items.length + need_items.length,
+      body: `decision_understanding_state (代码权威 · 只读 · 完整 UnderstandingState 无损；禁止原样输出统计摘要；Gate 由代码裁定):\n${JSON.stringify(decision_understanding_state)}`,
+      records:
+        decision_understanding_state.understood.items.length +
+        decision_understanding_state.need_to_understand.items.length,
     },
     {
       key: "personal_profile",
@@ -412,23 +282,30 @@ export function buildUnderstandingUserPayload(input: {
   }
 
   const text = sections.map((s) => s.body).filter(Boolean).join("\n\n");
-  const parts = sections.map((s) => partStat(s.key, s.body, s.records));
+  const userParts = sections.map((s) => partStat(s.key, s.body, s.records));
+  const systemParts = (input.system_prompt_parts ?? []).map((p) =>
+    partStat(`system:${p.key}`, p.text, null),
+  );
+  const parts = [...systemParts, ...userParts];
+  const user_payload_chars = userParts.reduce((a, p) => a + p.chars, 0);
   const total_chars = parts.reduce((a, p) => a + p.chars, 0);
   const total_bytes = parts.reduce((a, p) => a + p.bytes, 0);
+  const user_payload_estimated_tokens = estimateTokensFromChars(user_payload_chars);
   const estimated_tokens = estimateTokensFromChars(total_chars);
+
   const audit: UnderstandingInputAudit = {
     parts,
     total_chars,
     total_bytes,
     estimated_tokens,
+    user_payload_estimated_tokens,
     history_message_count: history.length,
-    reality_fact_count: realityFacts.length,
-    understood_item_count: understood_items.length,
-    need_item_count: need_items.length,
+    reality_fact_count: decision_context?.reality_facts?.length ?? 0,
+    understood_item_count: decision_understanding_state.understood.items.length,
+    need_item_count: decision_understanding_state.need_to_understand.items.length,
     legal_candidate_count: candidatesWithPurpose.length,
-    context_window_exceeded:
-      estimated_tokens > UNDERSTANDING_CONTEXT_WINDOW_TOKEN_SOFT_LIMIT,
-    context_window_soft_limit_tokens: UNDERSTANDING_CONTEXT_WINDOW_TOKEN_SOFT_LIMIT,
+    context_window_exceeded: estimated_tokens > softLimit,
+    context_window_soft_limit_tokens: softLimit,
   };
 
   return {
@@ -436,6 +313,8 @@ export function buildUnderstandingUserPayload(input: {
     audit,
     history,
     section_keys: sections.map((s) => s.key),
+    understanding_state: decision_understanding_state,
+    decision_context,
   };
 }
 
@@ -458,6 +337,7 @@ export function logUnderstandingInputAudit(input: {
       event: "di2_understanding_input_audit",
       session_id: input.session_id,
       estimated_tokens: input.audit.estimated_tokens,
+      user_payload_estimated_tokens: input.audit.user_payload_estimated_tokens,
       total_chars: input.audit.total_chars,
       history_message_count: input.audit.history_message_count,
       reality_fact_count: input.audit.reality_fact_count,
@@ -465,6 +345,7 @@ export function logUnderstandingInputAudit(input: {
       need_item_count: input.audit.need_item_count,
       legal_candidate_count: input.audit.legal_candidate_count,
       context_window_exceeded: input.audit.context_window_exceeded,
+      context_window_soft_limit_tokens: input.audit.context_window_soft_limit_tokens,
       parts: input.audit.parts.map((p) => ({
         part: p.part,
         chars: p.chars,
@@ -473,7 +354,7 @@ export function logUnderstandingInputAudit(input: {
         estimated_tokens: p.estimated_tokens,
       })),
       provider_usage: input.provider_usage ?? null,
-      note: "estimated_tokens is a local char/4 stand-in; not vendor itemization",
+      note: "estimated_tokens is a local char/4 stand-in (user+system when provided); not vendor itemization",
     }),
   );
 }

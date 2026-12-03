@@ -180,7 +180,38 @@ function baseUnderstanding(): UnderstandingState {
     answered_pending_confirmation: { items: [] },
     need_to_understand: { items: needs },
     personal_pattern_insight: { status: "none", insights: [] },
-    next_question_plan: null,
+    answered_pending_confirmation: {
+      items: [
+        {
+          dir_id: "DIR-PENDING",
+          label: "待确认：新 offer 细节",
+          fact_ids: ["fact_pending"],
+          answer_statuses: ["answered_pending_confirm"],
+          information_boundary: false,
+        },
+      ],
+    },
+    next_question_plan: {
+      plan_id: "plan_next",
+      candidate_id: "cand_next",
+      direction_id: "dir_next",
+      ddr_ids: ["DDR-0"],
+      dir_ids: ["DIR-0"],
+      fact_role_codes: ["employment_status"],
+      missing_info: "缺口",
+      decision_value: "价值",
+      ask_now_reason: "现在问",
+      expected_info: "期望信息",
+      depth: 1,
+      budget_cost: 1,
+      remaining_hard_budget: 16,
+      gate_class: "P0",
+      scope_boundary: "scope",
+      rationale: "理由",
+      question_text: "计划中的下一问",
+      built_at: "2026-12-03T00:00:00.000Z",
+      scoring_path: "test",
+    },
     readiness: {
       verdict: "continue",
       can_ask: true,
@@ -189,20 +220,36 @@ function baseUnderstanding(): UnderstandingState {
     },
     readiness_progress: {
       percent: 40,
-      bands: { critical: 0.4, supporting: 0.3, optional: 0.2 },
-      reasons: ["progress"],
+      complete: false,
+      basis: "ddr_dir_gate",
+      components: {
+        ddr: 0.4,
+        p0_dir: 0.3,
+        p1_dir: 0.2,
+        constraints: 0.1,
+        conflicts: 0,
+        sufficiency: 0.2,
+      },
     },
     budget: {
       session_asked_count: 4,
       hard_budget_limit: 20,
       remaining_hard_budget: 16,
       depth_by_dir: { "DIR-0": 1 },
+      core_effective_answer_rounds: 3,
+      clarification_rounds: 1,
+      complexity_band: "medium",
+      core_round_hard_cap: 12,
+      clarification_allowance: 2,
     },
+    last_answer_event_id: "ans_evt_9",
     last_sent_question: {
       question_text: "上一问",
-      candidate_id: "cand_prev",
+      plan_id: "plan_prev",
+      direction_id: "dir_prev",
       dir_ids: ["DIR-0"],
-      asked_at: "2026-12-03T00:00:00.000Z",
+      ddr_ids: ["DDR-0"],
+      turn_id: "turn_prev",
     },
   } as UnderstandingState;
 }
@@ -456,11 +503,13 @@ async function main() {
     const { buildUnderstandingUserPayload } = await import(
       "@/lib/poju/decision-intake/understanding-context-payload"
     );
+    const understanding = baseUnderstanding();
+    const session = baseSession();
     const built = buildUnderstandingUserPayload({
       locale: "zh",
       init_only: false,
       user_statement: "补充",
-      understanding: baseUnderstanding(),
+      understanding,
       plan: null,
       previous_plan: null,
       code_rank_hint_candidate_id: null,
@@ -475,7 +524,7 @@ async function main() {
         template_question: "q",
       }],
       profile: incompleteProfile(),
-      session: baseSession(),
+      session,
     });
     assert.ok(built.audit.reality_fact_count > 24);
     assert.equal(built.audit.understood_item_count, 22);
@@ -495,6 +544,94 @@ async function main() {
     assert.match(built.text, /constraints/);
     assert.match(built.text, /hypotheses/);
     assert.match(built.text, /conflicts/);
+  });
+
+  await check("Lossless UnderstandingState + DecisionContext (no hand projection gaps)", async () => {
+    const { buildUnderstandingUserPayload, losslessJsonClone } = await import(
+      "@/lib/poju/decision-intake/understanding-context-payload"
+    );
+    const understanding = baseUnderstanding();
+    const session = baseSession();
+    const built = buildUnderstandingUserPayload({
+      locale: "zh",
+      init_only: false,
+      user_statement: "无损",
+      understanding,
+      plan: null,
+      previous_plan: null,
+      code_rank_hint_candidate_id: null,
+      legal_candidates: [],
+      profile: incompleteProfile(),
+      session,
+    });
+
+    // Clone equals source UnderstandingState field-for-field.
+    assert.deepEqual(built.understanding_state, losslessJsonClone(understanding));
+    assert.deepEqual(built.decision_context, losslessJsonClone(session.decision_context));
+
+    // Previously omitted fields must appear in the serialized payload text.
+    assert.match(built.text, /answered_pending_confirmation/);
+    assert.match(built.text, /待确认：新 offer 细节/);
+    assert.match(built.text, /next_question_plan/);
+    assert.match(built.text, /计划中的下一问/);
+    assert.match(built.text, /readiness_progress/);
+    assert.match(built.text, /last_answer_event_id/);
+    assert.match(built.text, /ans_evt_9/);
+    assert.match(built.text, /hard_budget_limit/);
+    assert.match(built.text, /core_effective_answer_rounds/);
+    assert.match(built.text, /clarification_rounds/);
+    assert.match(built.text, /complexity_band/);
+    // DecisionContext metadata (strict lossless).
+    assert.match(built.text, /content_hash/);
+    assert.match(built.text, /created_at/);
+    assert.match(built.text, /updated_at/);
+
+    // Source markers must say 完整对象/无损 — not a projected subset label alone.
+    assert.match(built.text, /完整 UnderstandingState 无损/);
+    assert.match(built.text, /完整对象无损/);
+  });
+
+  await check("context_window_exceeded skips model call and authorizes no ask", async () => {
+    const { generateDecisionUnderstandingTurn } = await import(
+      "@/lib/poju/decision-intake/understanding-response-model"
+    );
+    let fetchCalls = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      throw new Error("fetch must not run when context window exceeded");
+    }) as typeof fetch;
+    process.env.OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY || "test-key-not-real";
+    try {
+      const result = await generateDecisionUnderstandingTurn({
+        session: baseSession(),
+        understanding: baseUnderstanding(),
+        plan: null,
+        legal_candidate_ids: ["c0"],
+        legal_candidates: [
+          {
+            candidate_id: "c0",
+            direction_id: "d0",
+            dir_ids: ["DIR-0"],
+            missing_info: "m",
+            decision_value: "d",
+            expected_info: "e",
+            template_question: "q",
+          },
+        ],
+        locale: "zh",
+        user_statement: "超窗测试",
+        // Force soft ceiling below any real payload estimate.
+        context_window_soft_limit_tokens: 50,
+      });
+      assert.equal(result.ok, false);
+      if (!result.ok) {
+        assert.equal(result.reason, "context_window_exceeded");
+      }
+      assert.equal(fetchCalls, 0, "OpenRouter/model must not be invoked");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   await check("Complete profile fields enter payload; incomplete stays gated", async () => {

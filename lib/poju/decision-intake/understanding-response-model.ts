@@ -530,6 +530,8 @@ export async function generateDecisionUnderstandingTurn(input: {
   user_statement?: string;
   signal?: AbortSignal;
   testHook?: UnderstandingModelTestHook;
+  /** Test-only: override application soft ceiling for context_window_exceeded. */
+  context_window_soft_limit_tokens?: number;
 }): Promise<UnderstandingModelResult> {
   const nowIso = new Date().toISOString();
   const profile = buildPersonalProfileContext(input.session, nowIso);
@@ -659,6 +661,11 @@ export async function generateDecisionUnderstandingTurn(input: {
     legal_candidates: input.legal_candidates,
     profile,
     session: input.session,
+    system_prompt_parts: [
+      { key: "eastern_os_persona", text: EASTERN_OS_PERSONA },
+      { key: "understanding_task", text: UNDERSTANDING_TASK_PROMPT },
+    ],
+    context_window_soft_limit_tokens: input.context_window_soft_limit_tokens,
   });
   logUnderstandingInputAudit({
     session_id: input.session.session_id,
@@ -670,6 +677,8 @@ export async function generateDecisionUnderstandingTurn(input: {
         event: "di2_understanding_context_window_exceeded",
         session_id: input.session.session_id,
         estimated_tokens: payloadBuild.audit.estimated_tokens,
+        user_payload_estimated_tokens:
+          payloadBuild.audit.user_payload_estimated_tokens,
         soft_limit_tokens: payloadBuild.audit.context_window_soft_limit_tokens,
         history_message_count: payloadBuild.audit.history_message_count,
         note: "refusing silent truncation; model call skipped",
