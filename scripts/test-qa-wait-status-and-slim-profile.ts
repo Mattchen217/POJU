@@ -148,6 +148,11 @@ async function main() {
     "身旺",
     "身弱",
     "中和",
+    // Prototype-chain false positives if Object `in` were used for allowlist.
+    "constructor",
+    "toString",
+    "__proto__",
+    "hasOwnProperty",
   ]) {
     const t = buildQaRelevantTraits({
       structured: { day_master: "甲", strength: raw } as never,

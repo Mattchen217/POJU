@@ -343,12 +343,9 @@ function mapAuditedStrengthTrait(input: {
   const v = String(input.raw ?? "").trim().toLowerCase();
   if (!v) return null;
 
-  const allowed: Record<ProfileStrength, true> = {
-    strong: true,
-    weak: true,
-    balanced: true,
-  };
-  if (!(v in allowed)) return null;
+  // Set.has — never Object `in` (prototype chain would admit constructor/toString/…).
+  const allowed = new Set<ProfileStrength>(["strong", "weak", "balanced"]);
+  if (!allowed.has(v as ProfileStrength)) return null;
   const strength = v as ProfileStrength;
 
   if (strength === "strong") {
