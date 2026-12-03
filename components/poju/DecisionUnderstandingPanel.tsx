@@ -47,10 +47,10 @@ export function DecisionUnderstandingPanel({
   const currentTitle = isZh ? "\u5f53\u524d\u7406\u89e3" : "Current understanding";
   const understoodTitle = isZh ? "\u5df2\u7ecf\u4e86\u89e3" : "Already understood";
   const needTitle = isZh ? "\u8fd8\u9700\u8981\u4e86\u89e3" : "Still need to understand";
-  const insightTitle = isZh ? "\u4e2a\u4eba\u6a21\u5f0f\u6d1e\u5bdf" : "Personal Pattern Insight";
+  const insightTitle = isZh ? "\u4e2a\u4eba\u7279\u5f81\u5206\u6790" : "Personal trait analysis";
   const insightNature = isZh
-    ? "\u4e3a\u4f20\u7edf\u89e3\u91ca\u6216\u5f85\u9a8c\u8bc1\u5047\u8bbe\uff0c\u4e0d\u662f\u5df2\u786e\u8ba4\u4e8b\u5b9e"
-    : "Traditional interpretation or an unverified hypothesis, not a confirmed fact";
+    ? "\u57fa\u4e8e\u4e2a\u4eba\u4f20\u7edf\u547d\u7406\u6570\u636e\u7684\u5206\u6790\u89c6\u89d2\uff0c\u4e0d\u7b49\u540c\u4e8e\u5df2\u786e\u8ba4\u7684\u73b0\u5b9e\u4e8b\u5b9e"
+    : "An analysis perspective based on personal traditional chart data — not a confirmed real-world fact";
   const conflictTitle = isZh ? "\u5c1a\u5f85\u6f84\u6e05\u7684\u77db\u76fe" : "Open conflicts";
   const naMarker = isZh ? "\u5df2\u786e\u8ba4\u4e0d\u9002\u7528" : "Not applicable";
   const progressHint = isZh

@@ -13,11 +13,25 @@ export type QaReasoningSummaryDelta = {
   call_id: string;
   phase_name: string;
   delta: string;
+  item_id?: string | null;
+  summary_index?: number | null;
+  /** append = stream chunk; replace = sealed absolute fragment text. */
+  mode?: "append" | "replace";
+  request_id?: string | null;
 };
 
 export type QaReasoningSummaryCallMeta = {
   call_id: string;
   phase_name: string;
+  request_id?: string | null;
+  status?: "started" | "completed" | "failed";
+};
+
+export type QaModelCallLifecycle = {
+  call_id: string;
+  phase_name: string;
+  request_id?: string | null;
+  status: "started" | "completed" | "failed";
 };
 
 export type QaReasoningSummarySink = {
@@ -25,6 +39,8 @@ export type QaReasoningSummarySink = {
   onDone?: (event: QaReasoningSummaryCallMeta) => void;
   /** Clear incomplete summary before a same-call regenerate / provider retry. */
   onReset?: (event: QaReasoningSummaryCallMeta) => void;
+  /** Real model-call lifecycle (not invented UI stages). */
+  onModelCall?: (event: QaModelCallLifecycle) => void;
 };
 
 type Frame = {
@@ -239,6 +255,10 @@ export function emitQaReasoningSummaryDone(event: QaReasoningSummaryCallMeta): v
 
 export function emitQaReasoningSummaryReset(event: QaReasoningSummaryCallMeta): void {
   getSharedStore().getStore()?.sink.onReset?.(event);
+}
+
+export function emitQaModelCallLifecycle(event: QaModelCallLifecycle): void {
+  getSharedStore().getStore()?.sink.onModelCall?.(event);
 }
 
 /** Test-only: reset global store so suites can re-install ALS. */

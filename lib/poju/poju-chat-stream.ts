@@ -65,7 +65,14 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
                 type: "reasoning_summary_delta",
                 call_id: event.call_id,
                 phase_name: event.phase_name,
+                request_id: event.request_id ?? null,
                 delta: event.delta,
+                item_id: event.item_id ?? null,
+                summary_index:
+                  typeof event.summary_index === "number"
+                    ? event.summary_index
+                    : null,
+                mode: event.mode ?? "append",
               });
             },
             onDone: (event) => {
@@ -73,6 +80,7 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
                 type: "reasoning_summary_done",
                 call_id: event.call_id,
                 phase_name: event.phase_name,
+                request_id: event.request_id ?? null,
               });
             },
             onReset: (event) => {
@@ -80,6 +88,21 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
                 type: "reasoning_summary_reset",
                 call_id: event.call_id,
                 phase_name: event.phase_name,
+                request_id: event.request_id ?? null,
+              });
+            },
+            onModelCall: (event) => {
+              send({
+                type:
+                  event.status === "started"
+                    ? "model_call_started"
+                    : event.status === "completed"
+                      ? "model_call_completed"
+                      : "model_call_failed",
+                call_id: event.call_id,
+                phase_name: event.phase_name,
+                request_id: event.request_id ?? null,
+                status: event.status,
               });
             },
           },

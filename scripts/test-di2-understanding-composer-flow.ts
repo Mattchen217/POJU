@@ -189,7 +189,7 @@ function main() {
     const currentIdx = panel.indexOf("Current understanding");
     const alreadyIdx = panel.indexOf("Already understood");
     const needIdx = panel.indexOf("Still need to understand");
-    const insightIdx = panel.indexOf("Personal Pattern Insight");
+    const insightIdx = panel.indexOf("Personal trait analysis");
     assert.ok(titleIdx < currentIdx && currentIdx < alreadyIdx && alreadyIdx < needIdx && needIdx < insightIdx);
     assert.match(panel, /Current question lives in the chat bubble/);
     assert.match(panel, /projectDecisionUnderstandingBox/);
@@ -455,7 +455,7 @@ function main() {
       createElement(DecisionUnderstandingPanel, { session, locale: "en" }),
     );
     assert.match(collapsedMarkup, /Show details/);
-    assert.doesNotMatch(collapsedMarkup, /Personal Pattern Insight/);
+    assert.doesNotMatch(collapsedMarkup, /Personal trait analysis/);
     assert.doesNotMatch(collapsedMarkup, /Already understood/);
     assert.match(collapsedMarkup, /Information readiness/);
     const zhNa = "\u5df2\u786e\u8ba4\u4e0d\u9002\u7528";
@@ -480,7 +480,7 @@ function main() {
     // Current question lives in the chat bubble / composer replies, not the Understanding box.
     assert.doesNotMatch(zhMarkup, /What is the latest date you must decide\?/);
     assert.match(enMarkup, /Still need to understand/);
-    assert.match(enMarkup, /Personal Pattern Insight/);
+    assert.match(enMarkup, /Personal trait analysis/);
     assert.match(enMarkup, /Already understood/);
   });
 

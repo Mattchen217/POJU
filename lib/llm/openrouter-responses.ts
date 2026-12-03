@@ -25,9 +25,17 @@ export type OpenRouterResponsesReasoning = {
   summary?: "auto" | "concise" | "detailed" | null;
 };
 
+export type OpenRouterReasoningSummaryHookEvent = {
+  delta: string;
+  item_id?: string | null;
+  summary_index?: number | null;
+  /** append = live chunk; replace = sealed absolute fragment (part.done / fallback). */
+  mode?: "append" | "replace";
+};
+
 export type OpenRouterResponsesStreamHooks = {
-  /** Only response.reasoning_summary_text.delta — never raw reasoning_text. */
-  onReasoningSummaryDelta?: (delta: string) => void;
+  /** Only reasoning_summary_text — never raw reasoning_text. */
+  onReasoningSummaryDelta?: (event: OpenRouterReasoningSummaryHookEvent) => void;
   onReasoningSummaryDone?: () => void;
 };
 
@@ -554,12 +562,23 @@ export async function openRouterResponsesCompletionStream(
           if (delta) {
             streamedSummary += delta;
             summaryDeltaCount += 1;
+            const itemId =
+              typeof payload.item_id === "string" ? payload.item_id : null;
+            const summaryIndex =
+              typeof payload.summary_index === "number"
+                ? payload.summary_index
+                : null;
             // Prefer sealed multi-part composition when present; else live stream.
             reasoningSummary =
               sealedSummaryParts.size > 0
                 ? composeSealedSummary(sealedSummaryParts)
                 : streamedSummary;
-            options.stream_hooks?.onReasoningSummaryDelta?.(delta);
+            options.stream_hooks?.onReasoningSummaryDelta?.({
+              delta,
+              item_id: itemId,
+              summary_index: summaryIndex,
+              mode: "append",
+            });
           }
           continue;
         }
@@ -569,6 +588,12 @@ export async function openRouterResponsesCompletionStream(
           type === "response.reasoning_summary_part.done"
         ) {
           const key = reasoningSummaryPartKey(payload);
+          const itemId =
+            typeof payload.item_id === "string" ? payload.item_id : null;
+          const summaryIndex =
+            typeof payload.summary_index === "number"
+              ? payload.summary_index
+              : null;
           // Same fragment via text.done + part.done → first wins, no duplicate emit.
           if (!sealedSummaryParts.has(key)) {
             const partText = extractSummaryTextFromDoneEvent(payload);
@@ -577,9 +602,19 @@ export async function openRouterResponsesCompletionStream(
               summaryFallbackUsed = summaryDeltaCount === 0;
               // Emit only when this fragment was not already covered by live deltas.
               if (summaryDeltaCount === 0) {
-                options.stream_hooks?.onReasoningSummaryDelta?.(partText);
+                options.stream_hooks?.onReasoningSummaryDelta?.({
+                  delta: partText,
+                  item_id: itemId,
+                  summary_index: summaryIndex,
+                  mode: "replace",
+                });
               } else if (!streamedSummary.includes(partText)) {
-                options.stream_hooks?.onReasoningSummaryDelta?.(partText);
+                options.stream_hooks?.onReasoningSummaryDelta?.({
+                  delta: partText,
+                  item_id: itemId,
+                  summary_index: summaryIndex,
+                  mode: "replace",
+                });
               }
             }
           }
@@ -633,7 +668,14 @@ export async function openRouterResponsesCompletionStream(
             sealedSummaryParts.set(frag.key, frag.text);
             summaryFallbackUsed = true;
             if (summaryDeltaCount === 0 || !streamedSummary.includes(frag.text)) {
-              options.stream_hooks?.onReasoningSummaryDelta?.(frag.text);
+              const [itemId, idxRaw] = frag.key.split(":");
+              const summaryIndex = Number(idxRaw);
+              options.stream_hooks?.onReasoningSummaryDelta?.({
+                delta: frag.text,
+                item_id: itemId === "_" ? null : itemId,
+                summary_index: Number.isFinite(summaryIndex) ? summaryIndex : 0,
+                mode: "replace",
+              });
             }
           }
           if (sealedSummaryParts.size > 0) {
@@ -645,7 +687,10 @@ export async function openRouterResponsesCompletionStream(
             if (fallback.trim()) {
               reasoningSummary = fallback;
               summaryFallbackUsed = true;
-              options.stream_hooks?.onReasoningSummaryDelta?.(fallback);
+              options.stream_hooks?.onReasoningSummaryDelta?.({
+                delta: fallback,
+                mode: "replace",
+              });
             }
           }
           if (!summaryDone) {

@@ -560,6 +560,9 @@ async function main() {
     assert.doesNotMatch(EASTERN_OS_PERSONA, /你是\s*\*?POJU/);
     assert.doesNotMatch(EASTERN_OS_PERSONA, /\bPOJU\b/);
     assert.match(EASTERN_OS_PERSONA, /个性化决策报告/);
+    assert.match(EASTERN_OS_PERSONA, /八字（四柱）/);
+    assert.match(EASTERN_OS_PERSONA, /紫微斗数/);
+    assert.match(EASTERN_OS_PERSONA, /本地计算模块/);
   });
 
   await check("Understanding / Answer Interpretation use 20000 Luna output budget", async () => {

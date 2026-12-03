@@ -88,6 +88,8 @@ export interface PojuChatProps {
    * Distinct from delivery progress `thinkingLiveLine`.
    */
   liveReasoningSummary?: string | null;
+  /** Real started model-call phase label (never fake progress copy). */
+  liveModelPhaseLabel?: string | null;
   /** Completed per-assistant-message reasoning summaries (collapsible). */
   messageReasoningSummaries?: Record<string, string> | null;
   thinkingLocale?: string;
@@ -264,7 +266,7 @@ export default function PojuChat(props: PojuChatProps) {
   const {
     sessions, currentSessionId, messages,
     isStreaming, pendingActivityLines, pendingActivityFading, thinkingLiveLine,
-    liveReasoningSummary, messageReasoningSummaries, thinkingLocale,
+    liveReasoningSummary, liveModelPhaseLabel, messageReasoningSummaries, thinkingLocale,
     pendingActivityPlacement = "trailing",
     typewritingMessageId, onTypewriterDone,
     onSend,
@@ -1166,6 +1168,7 @@ export default function PojuChat(props: PojuChatProps) {
                       text={liveReasoningSummary}
                       mode="live"
                       locale={thinkingLocale}
+                      phaseLabel={liveModelPhaseLabel}
                     />
                   </AiThinkingShell>
                 </div>
@@ -1270,6 +1273,7 @@ export default function PojuChat(props: PojuChatProps) {
                       text={liveReasoningSummary}
                       mode="live"
                       locale={thinkingLocale}
+                      phaseLabel={liveModelPhaseLabel}
                     />
                   </AiThinkingShell>
                 </div>

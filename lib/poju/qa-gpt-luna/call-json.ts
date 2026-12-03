@@ -18,6 +18,7 @@ import {
 import { resolvePojuQaGptLunaModel } from "@/lib/poju/qa-gpt-luna/config";
 import { openRouterQaProviderExtras } from "@/lib/poju/qa-gpt-luna/provider-routing";
 import {
+  emitQaModelCallLifecycle,
   emitQaReasoningSummaryDelta,
   emitQaReasoningSummaryDone,
   emitQaReasoningSummaryReset,
@@ -93,10 +94,17 @@ export async function callQaGptLunaJson(
     );
   }
   const call_id = newCallId();
+  const request_id = input.session_id?.trim() || call_id;
   const emit = input.emit_summary !== false && isQaGptLunaTurnActive();
 
   if (emit) {
-    emitQaReasoningSummaryReset({ call_id, phase_name });
+    emitQaModelCallLifecycle({
+      call_id,
+      phase_name,
+      request_id,
+      status: "started",
+    });
+    emitQaReasoningSummaryReset({ call_id, phase_name, request_id });
   }
 
   const provider = openRouterQaProviderExtras({
@@ -167,11 +175,19 @@ export async function callQaGptLunaJson(
         store: false,
         stream_hooks: emit
           ? {
-              onReasoningSummaryDelta: (delta) => {
-                emitQaReasoningSummaryDelta({ call_id, phase_name, delta });
+              onReasoningSummaryDelta: (event) => {
+                emitQaReasoningSummaryDelta({
+                  call_id,
+                  phase_name,
+                  request_id,
+                  delta: event.delta,
+                  item_id: event.item_id,
+                  summary_index: event.summary_index,
+                  mode: event.mode,
+                });
               },
               onReasoningSummaryDone: () => {
-                emitQaReasoningSummaryDone({ call_id, phase_name });
+                emitQaReasoningSummaryDone({ call_id, phase_name, request_id });
               },
             }
           : undefined,
@@ -233,6 +249,15 @@ export async function callQaGptLunaJson(
       fell_back: false,
     });
 
+    if (emit) {
+      emitQaModelCallLifecycle({
+        call_id,
+        phase_name,
+        request_id,
+        status: "completed",
+      });
+    }
+
     return {
       content: out.text,
       model: out.model || model,
@@ -248,6 +273,14 @@ export async function callQaGptLunaJson(
     if (/abort/i.test(msg)) resultStatus = "cancelled";
     else if (/timeout/i.test(msg)) resultStatus = "timeout";
     else resultStatus = "failed";
+    if (emit) {
+      emitQaModelCallLifecycle({
+        call_id,
+        phase_name,
+        request_id,
+        status: "failed",
+      });
+    }
     logLunaProCallMetrics(
       buildLunaProCallMetrics({
         model_id: model,

@@ -132,6 +132,12 @@ import {
 } from "@/lib/poju/chat-bootstrap";
 import { AgendaProgressPanel } from "@/components/poju/AgendaProgressPanel";
 import { DecisionUnderstandingPanel } from "@/components/poju/DecisionUnderstandingPanel";
+import {
+  createLiveReasoningSummaryState,
+  phaseNameToUiLabel,
+  reduceLiveReasoningSummary,
+  type LiveSummaryEvent,
+} from "@/lib/poju/qa-gpt-luna/live-reasoning-summary-state";
 import { INTAKE_CONTINUE_TOKEN, intakeProtectionBannerMessage } from "@/lib/poju/decision-intake/intake-protection";
 import { RegenerateAnalysisAction } from "@/components/poju/RegenerateAnalysisAction";
 import { RegenerateQuestionAction } from "@/components/poju/RegenerateQuestionAction";
@@ -338,13 +344,14 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   const [thinkingLiveLine, setThinkingLiveLine] = useState<string | null>(null);
   /** Live GPT-6 Luna reasoning_summary_text (not delivery progress copy). */
   const [liveReasoningSummary, setLiveReasoningSummary] = useState<string | null>(null);
-  /** Completed summary keyed by assistant message id (browser-only display). */
-  const [messageReasoningSummaries, setMessageReasoningSummaries] = useState<
-    Record<string, string>
-  >({});
-  const reasoningSummaryBuffersRef = useRef<Map<string, string>>(new Map());
-  const reasoningSummaryOrderRef = useRef<string[]>([]);
-  const lastTurnReasoningSummaryRef = useRef<string>("");
+  /** Active real model-call phase label (not invented stage copy). */
+  const [liveModelPhaseLabel, setLiveModelPhaseLabel] = useState<string | null>(null);
+  /**
+   * Completed per-message summaries intentionally unused for this product surface:
+   * live panel ends when the reply appears; no collapsed history under the bubble.
+   */
+  const [messageReasoningSummaries] = useState<Record<string, string>>({});
+  const liveSummaryStateRef = useRef(createLiveReasoningSummaryState());
   /** Stages 1?3: typewriter the latest assistant bubble after wait dismisses. */
   const [typewritingMessageId, setTypewritingMessageId] = useState<string | null>(null);
   /** Segment-2 Call B: trailing spinner so Call A report stays visible. */
@@ -989,71 +996,105 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     return getActivityLines(slotActivity);
   }, [slotActivity, getActivityLines]);
 
-  const syncLiveReasoningSummary = useCallback(() => {
-    const text = reasoningSummaryOrderRef.current
-      .map((id) => reasoningSummaryBuffersRef.current.get(id) ?? "")
-      .filter((s) => s.trim().length > 0)
-      .join("\n\n");
-    setLiveReasoningSummary(text || null);
-    lastTurnReasoningSummaryRef.current = text;
-  }, []);
+  const publishLiveSummaryState = useCallback(() => {
+    const s = liveSummaryStateRef.current;
+    setLiveReasoningSummary(s.display_text);
+    setLiveModelPhaseLabel(
+      phaseNameToUiLabel(s.active_phase_name, locale) ?? null,
+    );
+  }, [locale]);
+
+  const applyLiveSummaryEvent = useCallback(
+    (event: LiveSummaryEvent) => {
+      liveSummaryStateRef.current = reduceLiveReasoningSummary(
+        liveSummaryStateRef.current,
+        event,
+      );
+      publishLiveSummaryState();
+    },
+    [publishLiveSummaryState],
+  );
 
   const resetReasoningSummaryStream = useCallback(() => {
-    reasoningSummaryBuffersRef.current = new Map();
-    reasoningSummaryOrderRef.current = [];
-    lastTurnReasoningSummaryRef.current = "";
+    liveSummaryStateRef.current = createLiveReasoningSummaryState();
     setLiveReasoningSummary(null);
+    setLiveModelPhaseLabel(null);
   }, []);
 
   const reasoningSummaryStreamHandlers = useMemo(
     () => ({
+      onModelCallLifecycle: (event: {
+        call_id: string;
+        phase_name: string;
+        request_id?: string | null;
+        status: "started" | "completed" | "failed";
+      }) => {
+        applyLiveSummaryEvent({
+          type:
+            event.status === "started"
+              ? "model_call_started"
+              : event.status === "completed"
+                ? "model_call_completed"
+                : "model_call_failed",
+          call_id: event.call_id,
+          phase_name: event.phase_name,
+          request_id: event.request_id,
+        });
+      },
       onReasoningSummaryDelta: (event: {
         call_id: string;
         phase_name: string;
         delta: string;
+        request_id?: string | null;
+        item_id?: string | null;
+        summary_index?: number | null;
+        mode?: "append" | "replace";
       }) => {
-        const id = event.call_id || event.phase_name || "call";
-        if (!reasoningSummaryBuffersRef.current.has(id)) {
-          reasoningSummaryOrderRef.current = [
-            ...reasoningSummaryOrderRef.current.filter((x) => x !== id),
-            id,
-          ];
-        }
-        reasoningSummaryBuffersRef.current.set(
-          id,
-          (reasoningSummaryBuffersRef.current.get(id) ?? "") + event.delta,
-        );
-        syncLiveReasoningSummary();
+        applyLiveSummaryEvent({
+          type: "summary_delta",
+          call_id: event.call_id || event.phase_name || "call",
+          phase_name: event.phase_name,
+          request_id: event.request_id,
+          delta: event.delta,
+          item_id: event.item_id,
+          summary_index: event.summary_index,
+          mode: event.mode ?? "append",
+        });
       },
-      onReasoningSummaryDone: (_event: { call_id: string; phase_name: string }) => {
-        syncLiveReasoningSummary();
+      onReasoningSummaryDone: (event: {
+        call_id: string;
+        phase_name: string;
+        request_id?: string | null;
+      }) => {
+        applyLiveSummaryEvent({
+          type: "summary_done",
+          call_id: event.call_id,
+          phase_name: event.phase_name,
+          request_id: event.request_id,
+        });
       },
-      onReasoningSummaryReset: (event: { call_id: string; phase_name: string }) => {
-        const id = event.call_id || event.phase_name || "call";
-        reasoningSummaryBuffersRef.current.delete(id);
-        reasoningSummaryOrderRef.current = reasoningSummaryOrderRef.current.filter(
-          (x) => x !== id,
-        );
-        syncLiveReasoningSummary();
+      onReasoningSummaryReset: (event: {
+        call_id: string;
+        phase_name: string;
+        request_id?: string | null;
+      }) => {
+        applyLiveSummaryEvent({
+          type: "summary_reset",
+          call_id: event.call_id || event.phase_name || "call",
+          phase_name: event.phase_name,
+          request_id: event.request_id,
+        });
       },
     }),
-    [syncLiveReasoningSummary],
+    [applyLiveSummaryEvent],
   );
 
+  /** End live panel with the reply — do not re-attach collapsed summary history. */
   const attachCompletedReasoningSummary = useCallback(
-    (assistantMessageId: string | undefined) => {
-      const text = lastTurnReasoningSummaryRef.current.trim();
-      if (!assistantMessageId || !text) {
-        resetReasoningSummaryStream();
-        return;
-      }
-      setMessageReasoningSummaries((prev) => ({
-        ...prev,
-        [assistantMessageId]: text,
-      }));
-      resetReasoningSummaryStream();
+    (_assistantMessageId: string | undefined) => {
+      applyLiveSummaryEvent({ type: "turn_complete" });
     },
-    [resetReasoningSummaryStream],
+    [applyLiveSummaryEvent],
   );
 
   const scrollChatToBottom = useCallback((_behavior: ScrollBehavior = "smooth") => {
@@ -4921,6 +4962,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         pendingActivityPlacement={pendingActivityPlacement}
         thinkingLiveLine={thinkingLiveLine}
         liveReasoningSummary={liveReasoningSummary}
+        liveModelPhaseLabel={liveModelPhaseLabel}
         messageReasoningSummaries={messageReasoningSummaries}
         thinkingLocale={locale}
         typewritingMessageId={typewritingMessageId}

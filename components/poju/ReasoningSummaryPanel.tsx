@@ -20,6 +20,11 @@ type Props = {
    * Defaults true for live mode so the wait is never blank.
    */
   showWaitingState?: boolean;
+  /**
+   * Optional label for a real backend model-call phase that has already started.
+   * Never used as fake summary body.
+   */
+  phaseLabel?: string | null;
 };
 
 function titleFor(locale?: string): string {
@@ -52,9 +57,11 @@ export function ReasoningSummaryPanel({
   locale,
   className = "",
   showWaitingState = true,
+  phaseLabel = null,
 }: Props) {
   const body = text?.trim() ?? "";
   const title = titleFor(locale);
+  const phase = phaseLabel?.trim() || "";
 
   if (mode === "live") {
     if (!body && !showWaitingState) return null;
@@ -64,8 +71,14 @@ export function ReasoningSummaryPanel({
         role="status"
         aria-live="polite"
         data-state={body ? "streaming" : "waiting"}
+        data-phase={phase || undefined}
       >
-        <div className="poju-reasoning-summary__title">{title}</div>
+        <div className="poju-reasoning-summary__title">
+          {title}
+          {phase ? (
+            <span className="poju-reasoning-summary__phase"> · {phase}</span>
+          ) : null}
+        </div>
         <p className="poju-reasoning-summary__body">
           {body || waitingCaption(locale)}
         </p>

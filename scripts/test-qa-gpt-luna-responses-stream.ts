@@ -217,7 +217,7 @@ async function main() {
         reasoning: { effort: "high", summary: "auto" },
         json_mode: true,
         stream_hooks: {
-          onReasoningSummaryDelta: (d) => deltas.push(d),
+          onReasoningSummaryDelta: (d) => deltas.push(d.delta),
           onReasoningSummaryDone: () => {
             done += 1;
           },
@@ -256,7 +256,7 @@ async function main() {
         reasoning: { effort: "high", summary: "auto" },
         json_mode: true,
         stream_hooks: {
-          onReasoningSummaryDelta: (d) => deltas.push(d),
+          onReasoningSummaryDelta: (d) => deltas.push(d.delta),
         },
       });
       assert.equal(result.reasoning_summary, "同一片段");
@@ -286,7 +286,7 @@ async function main() {
         messages: [{ role: "user", content: "hi" }],
         reasoning: { effort: "high", summary: "auto" },
         stream_hooks: {
-          onReasoningSummaryDelta: (d) => deltas.push(d),
+          onReasoningSummaryDelta: (d) => deltas.push(d.delta),
         },
       });
       assert.equal(deltas.join(""), "正在确认可选路径");
@@ -322,7 +322,7 @@ async function main() {
         reasoning: { effort: "xhigh", summary: "auto" },
         json_mode: true,
         stream_hooks: {
-          onReasoningSummaryDelta: (d) => summaries.push(d),
+          onReasoningSummaryDelta: (d) => summaries.push(d.delta),
         },
       });
       assert.equal(summaries.join(""), "正在核对");

@@ -44,9 +44,28 @@ export type AuthoritativeChatClientInput = {
     call_id: string;
     phase_name: string;
     delta: string;
+    request_id?: string | null;
+    item_id?: string | null;
+    summary_index?: number | null;
+    mode?: "append" | "replace";
   }) => void;
-  onReasoningSummaryDone?: (event: { call_id: string; phase_name: string }) => void;
-  onReasoningSummaryReset?: (event: { call_id: string; phase_name: string }) => void;
+  onReasoningSummaryDone?: (event: {
+    call_id: string;
+    phase_name: string;
+    request_id?: string | null;
+  }) => void;
+  onReasoningSummaryReset?: (event: {
+    call_id: string;
+    phase_name: string;
+    request_id?: string | null;
+  }) => void;
+  /** Real backend model-call lifecycle (Answer Interpretation / Understanding…). */
+  onModelCallLifecycle?: (event: {
+    call_id: string;
+    phase_name: string;
+    request_id?: string | null;
+    status: "started" | "completed" | "failed";
+  }) => void;
 };
 
 export type AuthoritativeChatClientSuccess = {
@@ -189,7 +208,19 @@ async function readSseAuthoritativeChat(
       const phase_name = typeof payload.phase_name === "string" ? payload.phase_name : "";
       const delta = typeof payload.delta === "string" ? payload.delta : "";
       if (delta) {
-        input.onReasoningSummaryDelta?.({ call_id, phase_name, delta });
+        input.onReasoningSummaryDelta?.({
+          call_id,
+          phase_name,
+          delta,
+          request_id:
+            typeof payload.request_id === "string" ? payload.request_id : null,
+          item_id: typeof payload.item_id === "string" ? payload.item_id : null,
+          summary_index:
+            typeof payload.summary_index === "number"
+              ? payload.summary_index
+              : null,
+          mode: payload.mode === "replace" ? "replace" : "append",
+        });
       }
       return;
     }
@@ -197,6 +228,8 @@ async function readSseAuthoritativeChat(
       input.onReasoningSummaryDone?.({
         call_id: typeof payload.call_id === "string" ? payload.call_id : "",
         phase_name: typeof payload.phase_name === "string" ? payload.phase_name : "",
+        request_id:
+          typeof payload.request_id === "string" ? payload.request_id : null,
       });
       return;
     }
@@ -204,6 +237,28 @@ async function readSseAuthoritativeChat(
       input.onReasoningSummaryReset?.({
         call_id: typeof payload.call_id === "string" ? payload.call_id : "",
         phase_name: typeof payload.phase_name === "string" ? payload.phase_name : "",
+        request_id:
+          typeof payload.request_id === "string" ? payload.request_id : null,
+      });
+      return;
+    }
+    if (
+      type === "model_call_started" ||
+      type === "model_call_completed" ||
+      type === "model_call_failed"
+    ) {
+      const status =
+        type === "model_call_started"
+          ? "started"
+          : type === "model_call_completed"
+            ? "completed"
+            : "failed";
+      input.onModelCallLifecycle?.({
+        call_id: typeof payload.call_id === "string" ? payload.call_id : "",
+        phase_name: typeof payload.phase_name === "string" ? payload.phase_name : "",
+        request_id:
+          typeof payload.request_id === "string" ? payload.request_id : null,
+        status,
       });
       return;
     }
