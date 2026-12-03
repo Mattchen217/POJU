@@ -214,46 +214,97 @@ function extractOutputTextFromResponse(response: Record<string, unknown>): strin
   return parts.join("");
 }
 
+/** Stable key for one summary fragment (item_id + summary_index). */
+function reasoningSummaryPartKey(
+  payload: Record<string, unknown>,
+  summaryIndexFallback = 0,
+): string {
+  const itemId =
+    typeof payload.item_id === "string" && payload.item_id.trim()
+      ? payload.item_id.trim()
+      : "_";
+  const idx =
+    typeof payload.summary_index === "number" && Number.isFinite(payload.summary_index)
+      ? payload.summary_index
+      : summaryIndexFallback;
+  return `${itemId}:${idx}`;
+}
+
+/** Event-level text on text.done / part.done (never reasoning_text). */
+function extractSummaryTextFromDoneEvent(payload: Record<string, unknown>): string {
+  if (typeof payload.text === "string" && payload.text.trim()) return payload.text;
+  const part = payload.part;
+  if (part && typeof part === "object") {
+    const t = (part as { text?: unknown }).text;
+    if (typeof t === "string" && t.trim()) return t;
+  }
+  return "";
+}
+
+/**
+ * Enumerate reasoning.summary[] fragments from a final response object.
+ * Never reads reasoning_text / encrypted_content.
+ */
+function listReasoningSummaryPartsFromResponse(
+  response: Record<string, unknown>,
+): Array<{ key: string; text: string }> {
+  const out: Array<{ key: string; text: string }> = [];
+  const output = response.output;
+  if (!Array.isArray(output)) return out;
+  for (const item of output) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (rec.type !== "reasoning") continue;
+    const itemId =
+      typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : "_";
+    const summary = rec.summary;
+    if (!Array.isArray(summary)) continue;
+    summary.forEach((s, index) => {
+      if (!s || typeof s !== "object") return;
+      const sr = s as Record<string, unknown>;
+      if (sr.type === "reasoning_text") return;
+      if (
+        sr.type === "summary_text" ||
+        sr.type === "reasoning_summary_text" ||
+        !sr.type
+      ) {
+        if (typeof sr.text === "string" && sr.text.trim()) {
+          out.push({ key: `${itemId}:${index}`, text: sr.text });
+        }
+      }
+    });
+  }
+  return out;
+}
+
+function composeSealedSummary(sealed: Map<string, string>): string {
+  return [...sealed.entries()]
+    .sort((a, b) => {
+      const ai = Number(a[0].split(":")[1] ?? 0);
+      const bi = Number(b[0].split(":")[1] ?? 0);
+      if (ai !== bi) return ai - bi;
+      return a[0].localeCompare(b[0]);
+    })
+    .map(([, text]) => text.trim())
+    .filter(Boolean)
+    .join("\n\n");
+}
+
 /**
  * Pull allowed reasoning *summary* text from a Responses payload / final response.
  * Never reads reasoning_text / encrypted_content.
  */
 function extractReasoningSummaryText(payload: Record<string, unknown>): string {
-  const chunks: string[] = [];
-  const pushText = (value: unknown) => {
-    if (typeof value === "string" && value.trim()) chunks.push(value);
-  };
-
-  // Event-level: done payloads sometimes carry the full summary text.
-  pushText(payload.text);
-  const part = payload.part;
-  if (part && typeof part === "object") {
-    pushText((part as { text?: unknown }).text);
-  }
-
+  const fromEvent = extractSummaryTextFromDoneEvent(payload);
   const response =
     payload.response && typeof payload.response === "object"
       ? (payload.response as Record<string, unknown>)
       : payload;
-  const output = response.output;
-  if (!Array.isArray(output)) return chunks.join("");
-
-  for (const item of output) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    if (rec.type !== "reasoning") continue;
-    const summary = rec.summary;
-    if (!Array.isArray(summary)) continue;
-    for (const s of summary) {
-      if (!s || typeof s !== "object") continue;
-      const sr = s as Record<string, unknown>;
-      // Prefer summary_text parts; never accept reasoning_text.
-      if (sr.type === "summary_text" || sr.type === "reasoning_summary_text" || !sr.type) {
-        pushText(sr.text);
-      }
-    }
-  }
-  return chunks.join("");
+  const fromOutput = listReasoningSummaryPartsFromResponse(response)
+    .map((p) => p.text)
+    .join("\n\n");
+  if (fromEvent && fromOutput) return `${fromEvent}\n\n${fromOutput}`;
+  return fromEvent || fromOutput;
 }
 
 function extractProvider(payload: Record<string, unknown>): string | null {
@@ -433,10 +484,12 @@ export async function openRouterResponsesCompletionStream(
   let buffer = "";
   let outputText = "";
   let reasoningSummary = "";
+  let streamedSummary = "";
   let summaryDone = false;
   let summaryDeltaCount = 0;
   let summaryFallbackUsed = false;
-  const seenSummaryPartKeys = new Set<string>();
+  /** Sealed fragments keyed by item_id:summary_index (first wins; multi-part OK). */
+  const sealedSummaryParts = new Map<string, string>();
   let status: OpenRouterResponsesResult["status"] = "incomplete";
   let finish_reason: string | null = null;
   let provider: string | null = null;
@@ -499,8 +552,13 @@ export async function openRouterResponsesCompletionStream(
                 ? String((payload as { text: string }).text)
                 : "";
           if (delta) {
-            reasoningSummary += delta;
+            streamedSummary += delta;
             summaryDeltaCount += 1;
+            // Prefer sealed multi-part composition when present; else live stream.
+            reasoningSummary =
+              sealedSummaryParts.size > 0
+                ? composeSealedSummary(sealedSummaryParts)
+                : streamedSummary;
             options.stream_hooks?.onReasoningSummaryDelta?.(delta);
           }
           continue;
@@ -510,29 +568,27 @@ export async function openRouterResponsesCompletionStream(
           type === "response.reasoning_summary_text.done" ||
           type === "response.reasoning_summary_part.done"
         ) {
-          const partKey = [
-            typeof payload.item_id === "string" ? payload.item_id : "",
-            typeof payload.summary_index === "number" ? String(payload.summary_index) : "",
-            type,
-          ].join(":");
-          if (partKey !== "::" && seenSummaryPartKeys.has(partKey)) {
-            continue;
-          }
-          if (partKey !== "::") seenSummaryPartKeys.add(partKey);
-
-          // If no deltas arrived, done/part.done may carry the full summary text.
-          if (!reasoningSummary.trim()) {
-            const fallback = extractReasoningSummaryText(payload);
-            if (fallback.trim()) {
-              reasoningSummary = fallback;
-              summaryFallbackUsed = true;
-              options.stream_hooks?.onReasoningSummaryDelta?.(fallback);
+          const key = reasoningSummaryPartKey(payload);
+          // Same fragment via text.done + part.done → first wins, no duplicate emit.
+          if (!sealedSummaryParts.has(key)) {
+            const partText = extractSummaryTextFromDoneEvent(payload);
+            if (partText.trim()) {
+              sealedSummaryParts.set(key, partText);
+              summaryFallbackUsed = summaryDeltaCount === 0;
+              // Emit only when this fragment was not already covered by live deltas.
+              if (summaryDeltaCount === 0) {
+                options.stream_hooks?.onReasoningSummaryDelta?.(partText);
+              } else if (!streamedSummary.includes(partText)) {
+                options.stream_hooks?.onReasoningSummaryDelta?.(partText);
+              }
             }
           }
-          if (!summaryDone) {
-            summaryDone = true;
-            options.stream_hooks?.onReasoningSummaryDone?.();
-          }
+          reasoningSummary =
+            sealedSummaryParts.size > 0
+              ? composeSealedSummary(sealedSummaryParts)
+              : streamedSummary || reasoningSummary;
+          // Do not fire onReasoningSummaryDone here — wait for response.completed
+          // so multi-part summaries can finish sealing first.
           continue;
         }
 
@@ -571,7 +627,20 @@ export async function openRouterResponsesCompletionStream(
           finish_reason =
             typeof resp.status === "string" ? resp.status : finish_reason;
           generation_time_ms = parseGenerationTimeMs(resp);
-          if (!reasoningSummary.trim()) {
+          // Merge any summary[] fragments not already sealed (multi-part safe).
+          for (const frag of listReasoningSummaryPartsFromResponse(resp)) {
+            if (sealedSummaryParts.has(frag.key)) continue;
+            sealedSummaryParts.set(frag.key, frag.text);
+            summaryFallbackUsed = true;
+            if (summaryDeltaCount === 0 || !streamedSummary.includes(frag.text)) {
+              options.stream_hooks?.onReasoningSummaryDelta?.(frag.text);
+            }
+          }
+          if (sealedSummaryParts.size > 0) {
+            reasoningSummary = composeSealedSummary(sealedSummaryParts);
+          } else if (!reasoningSummary.trim() && streamedSummary.trim()) {
+            reasoningSummary = streamedSummary;
+          } else if (!reasoningSummary.trim()) {
             const fallback = extractReasoningSummaryText(resp);
             if (fallback.trim()) {
               reasoningSummary = fallback;
@@ -579,7 +648,7 @@ export async function openRouterResponsesCompletionStream(
               options.stream_hooks?.onReasoningSummaryDelta?.(fallback);
             }
           }
-          if (!summaryDone && reasoningSummary) {
+          if (!summaryDone) {
             summaryDone = true;
             options.stream_hooks?.onReasoningSummaryDone?.();
           }
@@ -711,6 +780,9 @@ export const __openRouterResponsesTest = {
   parseSseChunkBuffer,
   extractOutputTextFromResponse,
   extractReasoningSummaryText,
+  listReasoningSummaryPartsFromResponse,
+  reasoningSummaryPartKey,
+  composeSealedSummary,
   splitSystemAndInput,
   ensureJsonWordInInput,
   buildOpenRouterResponsesBody,

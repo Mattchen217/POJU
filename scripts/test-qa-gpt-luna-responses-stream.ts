@@ -192,14 +192,15 @@ async function main() {
     }
   });
 
-  await check("C1b: summary done/part.done without deltas still reaches hook", async () => {
+  await check("C1b: two part.done fragments accumulate; done fires once on completed", async () => {
     const { openRouterResponsesCompletionStream } = await import(
       "@/lib/llm/openrouter-responses"
     );
     const deltas: string[] = [];
     let done = 0;
     const sse =
-      'data: {"type":"response.reasoning_summary_text.done","text":"核对期望结果缺口"}\n\n' +
+      'data: {"type":"response.reasoning_summary_part.done","item_id":"rs_1","summary_index":0,"part":{"type":"summary_text","text":"核对期望结果缺口"}}\n\n' +
+      'data: {"type":"response.reasoning_summary_part.done","item_id":"rs_1","summary_index":1,"part":{"type":"summary_text","text":"准备下一问"}}\n\n' +
       'data: {"type":"response.output_text.delta","delta":"{}"}\n\n' +
       'data: {"type":"response.completed","response":{"id":"r1b","model":"openai/gpt-6-luna-pro","status":"completed","provider":"Azure","output":[{"type":"message","content":[{"type":"output_text","text":"{}"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}\n\n';
     const originalFetch = globalThis.fetch;
@@ -222,9 +223,44 @@ async function main() {
           },
         },
       });
-      assert.equal(deltas.join(""), "核对期望结果缺口");
-      assert.equal(result.reasoning_summary, "核对期望结果缺口");
-      assert.equal(done, 1);
+      assert.match(result.reasoning_summary, /核对期望结果缺口/);
+      assert.match(result.reasoning_summary, /准备下一问/);
+      assert.equal(deltas.join("\n\n").includes("核对期望结果缺口"), true);
+      assert.equal(deltas.join("\n\n").includes("准备下一问"), true);
+      assert.equal(done, 1, "onReasoningSummaryDone must fire once at completed");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  await check("C1b2: text.done + part.done same fragment does not duplicate", async () => {
+    const { openRouterResponsesCompletionStream } = await import(
+      "@/lib/llm/openrouter-responses"
+    );
+    const deltas: string[] = [];
+    const sse =
+      'data: {"type":"response.reasoning_summary_text.done","item_id":"rs_dup","summary_index":0,"text":"同一片段"}\n\n' +
+      'data: {"type":"response.reasoning_summary_part.done","item_id":"rs_dup","summary_index":0,"part":{"type":"summary_text","text":"同一片段"}}\n\n' +
+      'data: {"type":"response.completed","response":{"id":"r1b2","model":"openai/gpt-6-luna-pro","status":"completed","provider":"Azure","output":[{"type":"message","content":[{"type":"output_text","text":"{}"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}\n\n';
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(sse, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      })) as typeof fetch;
+    process.env.OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY || "test-key-not-real";
+    try {
+      const result = await openRouterResponsesCompletionStream({
+        model: "openai/gpt-6-luna-pro",
+        messages: [{ role: "user", content: "x" }],
+        reasoning: { effort: "high", summary: "auto" },
+        json_mode: true,
+        stream_hooks: {
+          onReasoningSummaryDelta: (d) => deltas.push(d),
+        },
+      });
+      assert.equal(result.reasoning_summary, "同一片段");
+      assert.equal(deltas.filter((d) => d === "同一片段").length, 1);
     } finally {
       globalThis.fetch = originalFetch;
     }

@@ -694,6 +694,91 @@ async function main() {
     assert.notEqual(box.progress_percent, 0);
   });
 
+  await check("progress: archived known DIR alone does not surface readiness percent", async () => {
+    const { computeReadinessProgress } = await import(
+      "@/lib/poju/decision-intake/understanding-state"
+    );
+    const { projectDecisionUnderstandingBox } = await import(
+      "@/lib/poju/decision-intake/ui-projection"
+    );
+    const dc = {
+      context_id: "c_archived",
+      version: 1,
+      status: "draft",
+      content_hash: "h",
+      updated_at: new Date().toISOString(),
+      definition: { decision_question: "换工作吗" },
+      dirs: [
+        {
+          dir_id: "DIR-OLD",
+          need: "archived",
+          why: "x",
+          required_fact_roles: [],
+          current_state: "known",
+          partial_satisfaction: false,
+          agenda_item_ids: [],
+          id_lifecycle: "archived",
+        },
+      ],
+      reality_facts: [
+        {
+          fact_id: "fact_open_considering_job_change_arch",
+          statement: "正在判断现在是否应该换工作",
+          status: "unverified",
+          verification_level: "user_asserted",
+          source_stage: "opening",
+          source_turn_id: "t1",
+          fact_roles: ["decision_question"],
+          related_dir_ids: [],
+          updated_at: new Date().toISOString(),
+        },
+      ],
+      constraints: [],
+      conflicts: [],
+      hypotheses: [],
+    };
+    const progress = computeReadinessProgress({
+      dc: dc as never,
+      blueprint: {
+        blueprint_version: 1,
+        decision_question: "换工作吗",
+        dir_ids: ["DIR-OLD"],
+        directions: [
+          {
+            direction_id: "d_old",
+            label: "old",
+            priority: "P0",
+            dir_ids: ["DIR-OLD"],
+            needed_info: "x",
+          },
+        ],
+      } as never,
+      sufficiency: { verdict: "insufficient", canStop: false, reasons: [] },
+    });
+    assert.equal(progress.percent, 0);
+    const box = projectDecisionUnderstandingBox({
+      session_id: "s_arch",
+      original_question: "换工作吗",
+      locked_output_locale: "zh",
+      messages: [],
+      decision_context: dc,
+      decision_understanding: {
+        readiness_progress: progress,
+        need_to_understand: { items: [] },
+        understood: { items: [] },
+        current_understanding: { summary: "开场" },
+        personal_pattern_insight: { status: "none", insights: [] },
+        readiness: { verdict: "continue", can_ask: true, reasons: [] },
+        budget: {
+          session_asked_count: 0,
+          hard_budget_limit: 12,
+          remaining_hard_budget: 12,
+        },
+      },
+    } as never);
+    assert.equal(box.progress_percent, null);
+  });
+
   await check("progress: substantive fact without conflict credit stays low (not ~18%)", async () => {
     const { computeReadinessProgress } = await import(
       "@/lib/poju/decision-intake/understanding-state"

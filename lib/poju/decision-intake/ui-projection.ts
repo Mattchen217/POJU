@@ -299,9 +299,11 @@ export function projectDecisionUnderstandingBox(
     projectUserAssertedFacts(session),
   );
   const substantiveCoverageStarted =
-    (session.decision_context?.dirs ?? []).some(
-      (d) => d.current_state === "known" || d.current_state === "n_a",
-    ) ||
+    (session.decision_context?.dirs ?? []).some((d) => {
+      // Match computeReadinessProgress: only active (or unset) DIRs count.
+      if (d.id_lifecycle != null && d.id_lifecycle !== "active") return false;
+      return d.current_state === "known" || d.current_state === "n_a";
+    }) ||
     (session.decision_context?.reality_facts ?? []).some((f) => {
       if ((f.fact_roles ?? []).includes("decision_question")) return false;
       if (f.fact_id.startsWith("fact_dq_")) return false;

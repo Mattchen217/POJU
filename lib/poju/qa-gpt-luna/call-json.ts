@@ -217,7 +217,7 @@ export async function callQaGptLunaJson(
     const llm_debug = buildLlmDebug({
       phase: phase_name,
       requested_effort: policy.effort,
-      max_tokens: input.max_output_tokens ?? 8192,
+      max_tokens: input.max_output_tokens ?? QA_LUNA_MAX_OUTPUT_TOKENS,
       model: out.model || model,
       served_provider: out.provider,
       finish_reason: out.finish_reason,
