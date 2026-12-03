@@ -29,12 +29,19 @@ export type OpenRouterReasoningSummaryHookEvent = {
   delta: string;
   item_id?: string | null;
   summary_index?: number | null;
-  /** append = live chunk; replace = sealed absolute fragment (part.done / fallback). */
+  /**
+   * Live UI path: only `append` from real `response.reasoning_summary_text.delta`.
+   * `replace` is retained for callers/tests that synthesize sealed fragments —
+   * the stream parser never emits replace from done/completed fallbacks.
+   */
   mode?: "append" | "replace";
 };
 
 export type OpenRouterResponsesStreamHooks = {
-  /** Only reasoning_summary_text — never raw reasoning_text. */
+  /**
+   * Live UI only: real `response.reasoning_summary_text.delta` chunks.
+   * Never raw reasoning_text. Never done/completed final-summary fallbacks.
+   */
   onReasoningSummaryDelta?: (event: OpenRouterReasoningSummaryHookEvent) => void;
   onReasoningSummaryDone?: () => void;
   /**
@@ -594,34 +601,13 @@ export async function openRouterResponsesCompletionStream(
           type === "response.reasoning_summary_part.done"
         ) {
           const key = reasoningSummaryPartKey(payload);
-          const itemId =
-            typeof payload.item_id === "string" ? payload.item_id : null;
-          const summaryIndex =
-            typeof payload.summary_index === "number"
-              ? payload.summary_index
-              : null;
-          // Same fragment via text.done + part.done → first wins, no duplicate emit.
+          // Seal for internal/diagnostic composition only.
+          // Do NOT masquerade done/part.done as live UI deltas.
           if (!sealedSummaryParts.has(key)) {
             const partText = extractSummaryTextFromDoneEvent(payload);
             if (partText.trim()) {
               sealedSummaryParts.set(key, partText);
-              summaryFallbackUsed = summaryDeltaCount === 0;
-              // Emit only when this fragment was not already covered by live deltas.
-              if (summaryDeltaCount === 0) {
-                options.stream_hooks?.onReasoningSummaryDelta?.({
-                  delta: partText,
-                  item_id: itemId,
-                  summary_index: summaryIndex,
-                  mode: "replace",
-                });
-              } else if (!streamedSummary.includes(partText)) {
-                options.stream_hooks?.onReasoningSummaryDelta?.({
-                  delta: partText,
-                  item_id: itemId,
-                  summary_index: summaryIndex,
-                  mode: "replace",
-                });
-              }
+              if (summaryDeltaCount === 0) summaryFallbackUsed = true;
             }
           }
           reasoningSummary =
@@ -669,21 +655,12 @@ export async function openRouterResponsesCompletionStream(
           finish_reason =
             typeof resp.status === "string" ? resp.status : finish_reason;
           generation_time_ms = parseGenerationTimeMs(resp);
-          // Merge any summary[] fragments not already sealed (multi-part safe).
+          // Merge final summary[] for internal/diagnostic result only.
+          // Never forward completed-response summaries as live UI deltas.
           for (const frag of listReasoningSummaryPartsFromResponse(resp)) {
             if (sealedSummaryParts.has(frag.key)) continue;
             sealedSummaryParts.set(frag.key, frag.text);
             summaryFallbackUsed = true;
-            if (summaryDeltaCount === 0 || !streamedSummary.includes(frag.text)) {
-              const [itemId, idxRaw] = frag.key.split(":");
-              const summaryIndex = Number(idxRaw);
-              options.stream_hooks?.onReasoningSummaryDelta?.({
-                delta: frag.text,
-                item_id: itemId === "_" ? null : itemId,
-                summary_index: Number.isFinite(summaryIndex) ? summaryIndex : 0,
-                mode: "replace",
-              });
-            }
           }
           if (sealedSummaryParts.size > 0) {
             reasoningSummary = composeSealedSummary(sealedSummaryParts);
@@ -694,10 +671,6 @@ export async function openRouterResponsesCompletionStream(
             if (fallback.trim()) {
               reasoningSummary = fallback;
               summaryFallbackUsed = true;
-              options.stream_hooks?.onReasoningSummaryDelta?.({
-                delta: fallback,
-                mode: "replace",
-              });
             }
           }
           if (!summaryDone) {

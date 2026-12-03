@@ -3,7 +3,10 @@
  * Authority: local ProfileStructured + Ziwei fact pack — model must not invent chart data.
  */
 
-import type { ProfileStructured } from "@/lib/calculations/build-profile-structured";
+import type {
+  ProfileStrength,
+  ProfileStructured,
+} from "@/lib/calculations/build-profile-structured";
 import { computeProfileHash } from "@/lib/poju/decision-intake/personal-analysis";
 import type { UserProfile } from "@/lib/profile/types";
 import type { POJUSessionState } from "@/lib/poju/types";
@@ -313,40 +316,66 @@ export function buildQaRelevantTraits(input: {
   const relevance = decisionRelevanceBucket(input.decision_question);
   const traits: QaRelevantTrait[] = [];
 
-  // Audited mapping only: local day-master strength → traditional 身旺/身弱/中和 label.
-  // Framed as a structural tag from local calc — not a verified life-behavior claim.
-  // yong_shen / pattern → vernacular behavior mappings are NOT emitted here until
-  // separately audited against traditional interpretation rules.
-  const strengthRaw = String(s.strength ?? "").trim();
-  const strength = strengthRaw.toLowerCase();
-  if (strength.includes("strong") || strength.includes("旺") || strength === "strong") {
-    traits.push({
-      trait: zh
-        ? "本地结构标签：日主身旺（传统强弱判断；不是已确认的现实行为）"
-        : "Local structural tag: day-master strong (traditional strength label; not verified real-world behavior)",
-      basis_ref: "structured.strength",
-      relevance,
-    });
-  } else if (strength.includes("weak") || strength.includes("弱") || strength === "weak") {
-    traits.push({
-      trait: zh
-        ? "本地结构标签：日主身弱（传统强弱判断；不是已确认的现实行为）"
-        : "Local structural tag: day-master weak (traditional strength label; not verified real-world behavior)",
-      basis_ref: "structured.strength",
-      relevance,
-    });
-  } else if (strengthRaw) {
-    traits.push({
-      trait: zh
-        ? "本地结构标签：日主强弱大致中和（传统结构标签；不是已确认的现实行为）"
-        : "Local structural tag: day-master roughly balanced (traditional label; not verified real-world behavior)",
-      basis_ref: "structured.strength",
-      relevance,
-    });
-  }
+  // Audited allowlist only — ProfileStrength SSOT:
+  // lib/calculations/build-profile-structured.ts → "strong" | "balanced" | "weak".
+  // Exact match after trim+lower; never includes(); never default unknown → balanced.
+  // yong_shen / pattern vernacular mappings stay omitted until separately audited.
+  const strengthTrait = mapAuditedStrengthTrait({
+    raw: s.strength,
+    zh,
+    relevance,
+  });
+  if (strengthTrait) traits.push(strengthTrait);
 
   // Hard cap — Q&A needs a few decision-relevant traits, not a chart dump.
   return traits.slice(0, 2);
+}
+
+/**
+ * Map local ProfileStrength enum → epistemic structural label.
+ * Unknown / empty / invalid / negation-like strings → no trait.
+ */
+function mapAuditedStrengthTrait(input: {
+  raw: ProfileStructured["strength"] | string | null | undefined;
+  zh: boolean;
+  relevance: string;
+}): QaRelevantTrait | null {
+  const v = String(input.raw ?? "").trim().toLowerCase();
+  if (!v) return null;
+
+  const allowed: Record<ProfileStrength, true> = {
+    strong: true,
+    weak: true,
+    balanced: true,
+  };
+  if (!(v in allowed)) return null;
+  const strength = v as ProfileStrength;
+
+  if (strength === "strong") {
+    return {
+      trait: input.zh
+        ? "本地结构标签：日主身旺（传统强弱判断；不是已确认的现实行为）"
+        : "Local structural tag: day-master strong (traditional strength label; not verified real-world behavior)",
+      basis_ref: "structured.strength",
+      relevance: input.relevance,
+    };
+  }
+  if (strength === "weak") {
+    return {
+      trait: input.zh
+        ? "本地结构标签：日主身弱（传统强弱判断；不是已确认的现实行为）"
+        : "Local structural tag: day-master weak (traditional strength label; not verified real-world behavior)",
+      basis_ref: "structured.strength",
+      relevance: input.relevance,
+    };
+  }
+  return {
+    trait: input.zh
+      ? "本地结构标签：日主强弱大致中和（传统结构标签；不是已确认的现实行为）"
+      : "Local structural tag: day-master roughly balanced (traditional label; not verified real-world behavior)",
+    basis_ref: "structured.strength",
+    relevance: input.relevance,
+  };
 }
 
 /**

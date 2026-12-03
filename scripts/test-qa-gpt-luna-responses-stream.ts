@@ -225,8 +225,8 @@ async function main() {
       });
       assert.match(result.reasoning_summary, /核对期望结果缺口/);
       assert.match(result.reasoning_summary, /准备下一问/);
-      assert.equal(deltas.join("\n\n").includes("核对期望结果缺口"), true);
-      assert.equal(deltas.join("\n\n").includes("准备下一问"), true);
+      // part.done seals internally — must not masquerade as live UI deltas.
+      assert.equal(deltas.length, 0);
       assert.equal(done, 1, "onReasoningSummaryDone must fire once at completed");
     } finally {
       globalThis.fetch = originalFetch;
@@ -260,13 +260,14 @@ async function main() {
         },
       });
       assert.equal(result.reasoning_summary, "同一片段");
-      assert.equal(deltas.filter((d) => d === "同一片段").length, 1);
+      // text.done + part.done: internal seal only, no live UI delta.
+      assert.equal(deltas.length, 0);
     } finally {
       globalThis.fetch = originalFetch;
     }
   });
 
-  await check("C1c: completed response reasoning.summary[] used as fallback", async () => {
+  await check("C1c: completed summary kept internal — never live UI delta", async () => {
     const { openRouterResponsesCompletionStream } = await import(
       "@/lib/llm/openrouter-responses"
     );
@@ -289,8 +290,10 @@ async function main() {
           onReasoningSummaryDelta: (d) => deltas.push(d.delta),
         },
       });
-      assert.equal(deltas.join(""), "正在确认可选路径");
+      // Final summary stays on result for diagnostics — not forwarded as live delta.
+      assert.equal(deltas.length, 0);
       assert.equal(result.reasoning_summary, "正在确认可选路径");
+      assert.equal(result.text, '{"ok":true}');
       assert.ok(!result.reasoning_summary.includes("encrypted"));
     } finally {
       globalThis.fetch = originalFetch;

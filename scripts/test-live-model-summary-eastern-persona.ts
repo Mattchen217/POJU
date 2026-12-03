@@ -397,9 +397,16 @@ async function main() {
           mode: e.mode === "replace" ? "replace" : "append",
         });
       }
-      // Latest fragment wins in UI.
-      assert.equal(s.display_text, "判断下一步");
+      // Live UI only receives real text.delta chunks ("核对事实").
+      // part.done second fragment must NOT arrive as a live delta.
+      assert.equal(events.length, 2);
+      assert.ok(events.every((e) => e.mode === "append" || e.mode == null));
+      assert.equal(s.display_text, "核对事实");
       assert.match(diagnosticJoinedSummaries(s), /核对事实/);
+      assert.doesNotMatch(diagnosticJoinedSummaries(s), /判断下一步/);
+      assert.ok(!result.reasoning_summary.includes("HIDDEN_RAW"));
+      assert.match(result.reasoning_summary, /核对事实/);
+      assert.match(result.reasoning_summary, /判断下一步/);
     } finally {
       globalThis.fetch = originalFetch;
     }

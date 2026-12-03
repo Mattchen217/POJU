@@ -122,6 +122,41 @@ async function main() {
   assert.match(traits[0]!.trait, /身旺|结构标签/);
   assert.doesNotMatch(traits[0]!.trait, /可恢复的节奏|主动\/被动/);
 
+  // ProfileStrength allowlist SSOT: strong | balanced | weak only
+  for (const [raw, expect] of [
+    ["strong", /身旺/],
+    ["weak", /身弱/],
+    ["balanced", /中和/],
+    ["STRONG", /身旺/],
+    [" balanced ", /中和/],
+  ] as const) {
+    const t = buildQaRelevantTraits({
+      structured: { day_master: "甲", strength: raw } as never,
+      decision_question: "要不要换工作",
+      locale: "zh",
+    });
+    assert.equal(t.length, 1, `expected trait for ${JSON.stringify(raw)}`);
+    assert.match(t[0]!.trait, expect);
+  }
+  for (const raw of [
+    "",
+    "unknown",
+    "invalid",
+    "moderate?",
+    "not strong",
+    "不旺",
+    "身旺",
+    "身弱",
+    "中和",
+  ]) {
+    const t = buildQaRelevantTraits({
+      structured: { day_master: "甲", strength: raw } as never,
+      decision_question: "要不要换工作",
+      locale: "zh",
+    });
+    assert.equal(t.length, 0, `must omit trait for ${JSON.stringify(raw)}`);
+  }
+
   const incomplete = personalProfileContextForPrompt({
     profile_id: "p",
     profile_hash: null,
@@ -172,7 +207,7 @@ async function main() {
   const profileSrc = read("lib/poju/decision-intake/personal-profile-context.ts");
   assert.match(profileSrc, /relevant_traits/);
   assert.match(profileSrc, /Q&A slim traits only/);
-  assert.match(profileSrc, /Audited mapping only/);
+  assert.match(profileSrc, /Audited allowlist only/);
   assert.doesNotMatch(
     profileSrc,
     /personal_analysis_ready: true,\s*structured: ctx\.structured/,
