@@ -2,14 +2,17 @@
  * Single-active live reasoning summary state (UI + mock tests).
  *
  * Display rules (product):
- * - Waiting caption until the first real summary text for the active call.
+ * - Layer-1 wait_status sets a single-line status immediately.
+ * - Filtered reasoning_summary deltas replace that line when usable.
  * - Deltas for the same item_id + summary_index append into one fragment.
  * - A new summary_index replaces the displayed fragment (no history stack).
  * - Only the active call_id may update the display; late events from older calls
  *   are ignored for UI (still recorded in diagnostic cache).
  * - text.done / part.done seals are de-duplicated per fragment key.
- * - No fabricated stage copy — empty displayText means "still waiting".
+ * - No fabricated carousel — empty displayText means still on prior wait line / blank.
  */
+
+import { filterReasoningSummaryForUi } from "@/lib/poju/qa-gpt-luna/wait-status";
 
 export type LiveModelCallStatus = "started" | "completed" | "failed";
 
@@ -86,6 +89,14 @@ export type LiveSummaryEvent =
       call_id: string;
       phase_name: string;
     }
+  | {
+      type: "wait_status";
+      request_id?: string | null;
+      call_id?: string | null;
+      phase_name?: string | null;
+      stage: string;
+      text: string;
+    }
   | { type: "turn_reset" }
   | { type: "turn_complete" };
 
@@ -141,24 +152,21 @@ function ensureCall(
 function refreshDisplay(state: LiveReasoningSummaryState): void {
   const callId = state.active_call_id;
   if (!callId) {
-    state.display_text = null;
     state.active_fragment_key = null;
     return;
   }
   const call = state.calls.get(callId);
   if (!call) {
-    state.display_text = null;
     state.active_fragment_key = null;
     return;
   }
   const key = state.active_fragment_key;
-  if (!key) {
-    state.display_text = null;
-    return;
-  }
+  if (!key) return;
   const frag = call.fragments.get(key);
   const text = frag?.text?.trim() ?? "";
-  state.display_text = text || null;
+  const filtered = filterReasoningSummaryForUi(text);
+  // Keep prior wait_status / last good line when filter rejects boilerplate.
+  if (filtered) state.display_text = filtered;
 }
 
 /**
@@ -211,11 +219,26 @@ export function reduceLiveReasoningSummary(
       state.active_call_id = call_id;
       state.active_phase_name = event.phase_name;
       state.active_fragment_key = null;
+      // New call: drop prior call's summary. Layer-1 wait_status re-seeds immediately.
       state.display_text = null;
       state.call_status = "started";
       if (!state.phases_started.includes(event.phase_name)) {
         state.phases_started.push(event.phase_name);
       }
+      return state;
+    }
+    case "wait_status": {
+      const text = event.text.trim();
+      if (!text) return prev;
+      if (event.request_id) state.request_id = event.request_id;
+      if (event.call_id?.trim()) {
+        state.active_call_id = event.call_id.trim();
+      }
+      if (event.phase_name?.trim()) {
+        state.active_phase_name = event.phase_name.trim();
+      }
+      state.display_text = text.length > 72 ? `${text.slice(0, 71)}…` : text;
+      if (state.call_status === "idle") state.call_status = "started";
       return state;
     }
     case "model_call_completed":
@@ -260,7 +283,7 @@ export function reduceLiveReasoningSummary(
       }
       if (state.active_call_id === call_id) {
         state.active_fragment_key = null;
-        state.display_text = null;
+        // Preserve Layer-1 wait copy across provider retries.
         state.active_phase_name = event.phase_name || state.active_phase_name;
         state.call_status = "started";
       }

@@ -25,7 +25,8 @@ export const WAIT_FINISH_COPY_MS = 600;
 export const WAIT_CONVERGE_MS = 900;
 export const WAIT_CROSSFADE_MS = 700;
 export const WAIT_FLASH_MS = 300;
-export const WAIT_BAZI_CACHED_MIN_MS = 10_000;
+/** Returning / cached birth profile wait beat (align with PREPARING_MIN_SPLINE_CACHE_MS). */
+export const WAIT_BAZI_CACHED_MIN_MS = 3_000;
 export const WAIT_STEP_INTERVAL_MS = ACTIVITY_CAPTION_ROTATE_MS;
 
 /** Non-zh finalize theater: show artifact ④ + convert copy. */

@@ -32,19 +32,24 @@ function readSrc(rel: string): string {
 async function main() {
   console.log("\n=== Live Model Summary + Eastern Persona ===\n");
 
-  await check("A1: waiting caption preserved in ReasoningSummaryPanel", async () => {
+  await check("A1: single-line live wait panel (stable title + latest status)", async () => {
     const panel = readSrc("components/poju/ReasoningSummaryPanel.tsx");
-    assert.match(panel, /正在分析你提供的信息……/);
+    assert.match(panel, /liveAnalyzingTitle/);
     assert.match(panel, /data-state=\{body \? "streaming" : "waiting"\}/);
     assert.match(panel, /data-testid="reasoning-summary-spin"/);
     assert.match(panel, /poju-reasoning-summary__wait-row/);
-    // Live wait row has caption + spin; yellow title stays on completed <details> only.
+    assert.match(panel, /waitStartedAtMs/);
     const liveStart = panel.indexOf('if (mode === "live")');
     const liveEnd = panel.indexOf("if (!body)", liveStart);
     assert.ok(liveStart >= 0 && liveEnd > liveStart);
     const liveBlock = panel.slice(liveStart, liveEnd);
     assert.doesNotMatch(liveBlock, /poju-reasoning-summary__title/);
     assert.match(liveBlock, /poju-reasoning-summary__waiting/);
+    const wait = readSrc("lib/poju/qa-gpt-luna/wait-status.ts");
+    assert.match(wait, /message_received/);
+    assert.match(wait, /filterReasoningSummaryForUi/);
+    const stream = readSrc("lib/poju/poju-chat-stream.ts");
+    assert.match(stream, /type: "wait_status"/);
   });
 
   await check("A1b: Understanding / Answer Interpretation use 280s SSOT", async () => {
@@ -404,10 +409,10 @@ async function main() {
     const src = readSrc("lib/poju/decision-intake/understanding-response-model.ts");
     assert.match(src, /强制工作流程/);
     assert.match(src, /步骤 1 · 理解本轮输入/);
-    assert.match(src, /步骤 4 · 个人东方命理分析/);
+    assert.match(src, /步骤 4 · 个人特征分析/);
     assert.match(src, /步骤 6 · 形成回复/);
     assert.match(src, /实时工作摘要/);
-    assert.match(src, /摘要语言允许模型实际生成语言/);
+    assert.match(src, /用户可见表达风格/);
     assert.match(src, /不得声称已完成未执行任务/);
   });
 

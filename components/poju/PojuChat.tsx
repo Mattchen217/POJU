@@ -640,6 +640,14 @@ export default function PojuChat(props: PojuChatProps) {
   // Overlay/pending-bundle morph was the “bubble grows then shrinks” jank.
   const thinkingActive = pendingActivityLines != null || pendingActivityFading;
   const activitySlotVisible = thinkingActive;
+  const [waitStartedAtMs, setWaitStartedAtMs] = useState<number | null>(null);
+  useEffect(() => {
+    if (thinkingActive) {
+      setWaitStartedAtMs((prev) => prev ?? Date.now());
+      return;
+    }
+    setWaitStartedAtMs(null);
+  }, [thinkingActive]);
 
   /**
    * After send, the wait spinner / live line often mounts after the user bubble.
@@ -1170,6 +1178,7 @@ export default function PojuChat(props: PojuChatProps) {
                       mode="live"
                       locale={thinkingLocale}
                       phaseLabel={liveModelPhaseLabel}
+                      waitStartedAtMs={waitStartedAtMs}
                     />
                   </AiThinkingShell>
                 </div>
@@ -1276,6 +1285,7 @@ export default function PojuChat(props: PojuChatProps) {
                       mode="live"
                       locale={thinkingLocale}
                       phaseLabel={liveModelPhaseLabel}
+                      waitStartedAtMs={waitStartedAtMs}
                     />
                   </AiThinkingShell>
                 </div>

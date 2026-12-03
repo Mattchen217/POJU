@@ -359,11 +359,12 @@ async function main() {
     const ui = readSrc("components/poju/POJUChatUI.tsx");
     const chat = readSrc("components/poju/PojuChat.tsx");
     assert.ok(panel.includes("模型工作摘要")); // completed fold title only
-    assert.ok(panel.includes("正在分析你提供的信息"));
+    assert.ok(panel.includes("liveAnalyzingTitle"));
     assert.ok(panel.includes("reasoning-summary-waiting"));
     assert.ok(panel.includes("reasoning-summary-spin"));
     assert.ok(!panel.includes("{body || waitingCaption"));
     assert.ok(ui.includes("liveReasoningSummary"));
+    assert.ok(ui.includes("onWaitStatus"));
     assert.ok(!ui.includes("ThinkingProcessDetails"));
     assert.ok(chat.includes("showSpinner={false}"));
   });

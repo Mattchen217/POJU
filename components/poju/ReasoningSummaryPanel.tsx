@@ -1,52 +1,34 @@
 "use client";
 
 /**
- * Display-only GPT-6 Luna reasoning_summary_text.
- * Never shows fallback fake steps or raw chain-of-thought.
- *
- * Live mode: fixed waiting caption (+ small trailing spinner) stays for the
- * whole model wait; real summary appears underneath when the model emits it.
- * No yellow "model work summary" title in live mode.
+ * Single-line live work status for Q&A waits.
+ * Title stays stable ("正在分析"); body shows only the latest valid status.
+ * Never shows raw chain-of-thought, JSON, or multi-paragraph history.
  */
 
+import { useEffect, useState } from "react";
+import { liveAnalyzingTitle } from "@/lib/poju/qa-gpt-luna/wait-status";
+
 type Props = {
-  /** Accumulated model summary (empty = waiting caption only in live mode). */
+  /** Latest single-line status (wait_status or filtered summary). */
   text?: string | null;
-  /** Live streaming vs completed (collapsible). */
   mode?: "live" | "completed";
   locale?: string;
   className?: string;
-  /**
-   * When true in live mode, always show the fixed waiting caption.
-   * Defaults true so the wait is never blank.
-   */
   showWaitingState?: boolean;
-  /**
-   * Optional label for a real backend model-call phase that has already started.
-   * Live mode no longer paints this as a yellow title (kept for data attrs / completed).
-   */
+  /** Kept for data attrs / diagnostics — not painted as a yellow live title. */
   phaseLabel?: string | null;
-  /**
-   * Live mode: show a compact spinner after the waiting caption.
-   * Defaults true for live so PojuActivityIndicator need not duplicate it.
-   */
   showInlineSpinner?: boolean;
+  /** Live wait started_at (ms) for honest elapsed seconds — never a fake %. */
+  waitStartedAtMs?: number | null;
 };
 
-function titleFor(locale?: string): string {
+function waitingFallback(locale?: string): string {
   const lang = (locale ?? "en").toLowerCase();
-  if (lang.startsWith("zh")) return "模型工作摘要";
-  if (lang.startsWith("ja")) return "モデル作業サマリー";
-  if (lang.startsWith("ko")) return "모델 작업 요약";
-  return "Model work summary";
-}
-
-function waitingCaption(locale?: string): string {
-  const lang = (locale ?? "en").toLowerCase();
-  if (lang.startsWith("zh")) return "正在分析你提供的信息……";
-  if (lang.startsWith("ja")) return "提供された情報を分析しています…";
-  if (lang.startsWith("ko")) return "제공하신 정보를 분석하는 중…";
-  return "Analyzing the information you shared…";
+  if (lang.startsWith("zh")) return "正在整理你这次提出的问题……";
+  if (lang.startsWith("ja")) return "今回の質問を整理しています…";
+  if (lang.startsWith("ko")) return "이번 질문을 정리하는 중…";
+  return "Organizing the question you just shared…";
 }
 
 function emptyCompletedCaption(locale?: string): string {
@@ -57,6 +39,15 @@ function emptyCompletedCaption(locale?: string): string {
   return "No analysis summary was provided for this turn";
 }
 
+function formatElapsed(ms: number, locale?: string): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  const zh = (locale ?? "en").toLowerCase().startsWith("zh");
+  if (sec < 60) return zh ? `${sec}s` : `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return zh ? `${m}分${s}秒` : `${m}m ${s}s`;
+}
+
 export function ReasoningSummaryPanel({
   text,
   mode = "completed",
@@ -65,13 +56,36 @@ export function ReasoningSummaryPanel({
   showWaitingState = true,
   phaseLabel = null,
   showInlineSpinner = true,
+  waitStartedAtMs = null,
 }: Props) {
   const body = text?.trim() ?? "";
-  const title = titleFor(locale);
+  const title = liveAnalyzingTitle(locale);
+  const completedTitle = (() => {
+    const lang = (locale ?? "en").toLowerCase();
+    if (lang.startsWith("zh")) return "模型工作摘要";
+    if (lang.startsWith("ja")) return "モデル作業サマリー";
+    if (lang.startsWith("ko")) return "모델 작업 요약";
+    return "Model work summary";
+  })();
   const phase = phaseLabel?.trim() || "";
+  const [elapsedLabel, setElapsedLabel] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (mode !== "live" || !waitStartedAtMs) {
+      setElapsedLabel(null);
+      return;
+    }
+    const tick = () => {
+      setElapsedLabel(formatElapsed(Date.now() - waitStartedAtMs, locale));
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [mode, waitStartedAtMs, locale]);
 
   if (mode === "live") {
-    if (!showWaitingState && !body) return null;
+    const line = body || (showWaitingState ? waitingFallback(locale) : "");
+    if (!line) return null;
     return (
       <div
         className={`poju-reasoning-summary poju-reasoning-summary--live ${className}`.trim()}
@@ -80,37 +94,39 @@ export function ReasoningSummaryPanel({
         data-state={body ? "streaming" : "waiting"}
         data-phase={phase || undefined}
       >
-        {showWaitingState ? (
-          <div
-            className="poju-reasoning-summary__wait-row"
-            data-testid="reasoning-summary-waiting"
-          >
-            <p className="poju-reasoning-summary__waiting">
-              {waitingCaption(locale)}
-            </p>
-            {showInlineSpinner ? (
-              <span
-                className="poju-reasoning-summary__spin"
-                aria-hidden
-                data-testid="reasoning-summary-spin"
-              />
-            ) : null}
-          </div>
-        ) : null}
-        {body ? (
+        <div className="poju-reasoning-summary__live-head">
+          <span className="poju-reasoning-summary__live-title">{title}</span>
+          {elapsedLabel ? (
+            <span className="poju-reasoning-summary__elapsed" data-testid="reasoning-summary-elapsed">
+              {elapsedLabel}
+            </span>
+          ) : null}
+        </div>
+        <div
+          className="poju-reasoning-summary__wait-row"
+          data-testid="reasoning-summary-waiting"
+        >
           <p
-            className="poju-reasoning-summary__body"
+            key={line}
+            className="poju-reasoning-summary__waiting"
             data-testid="reasoning-summary-live-body"
+            title={line}
           >
-            {body}
+            {line}
           </p>
-        ) : null}
+          {showInlineSpinner ? (
+            <span
+              className="poju-reasoning-summary__spin"
+              aria-hidden
+              data-testid="reasoning-summary-spin"
+            />
+          ) : null}
+        </div>
       </div>
     );
   }
 
   if (!body) {
-    // Completed with no summary — optional quiet note, not a fabricated summary.
     if (!showWaitingState) return null;
     return (
       <details
@@ -118,7 +134,7 @@ export function ReasoningSummaryPanel({
         data-state="empty"
       >
         <summary className="poju-reasoning-summary__summary">
-          <span className="poju-reasoning-summary__title">{title}</span>
+          <span className="poju-reasoning-summary__title">{completedTitle}</span>
         </summary>
         <p className="poju-reasoning-summary__body">{emptyCompletedCaption(locale)}</p>
       </details>
@@ -131,7 +147,7 @@ export function ReasoningSummaryPanel({
       data-state="ready"
     >
       <summary className="poju-reasoning-summary__summary">
-        <span className="poju-reasoning-summary__title">{title}</span>
+        <span className="poju-reasoning-summary__title">{completedTitle}</span>
       </summary>
       <p className="poju-reasoning-summary__body">{body}</p>
     </details>

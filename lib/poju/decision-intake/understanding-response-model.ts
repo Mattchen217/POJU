@@ -13,6 +13,8 @@ import {
   mapQaMaxOutputTokens,
   QA_LUNA_MAX_OUTPUT_TOKENS,
 } from "@/lib/poju/qa-gpt-luna/call-json";
+import { emitQaWaitStatus } from "@/lib/poju/qa-gpt-luna/reasoning-summary-als";
+import { buildQaWaitStatusText } from "@/lib/poju/qa-gpt-luna/wait-status";
 import type { POJUSessionState } from "@/lib/poju/types";
 import type { AdaptiveQuestionPlan, IntakeLayerFocus, UnderstandingState } from "./types";
 import {
@@ -158,20 +160,28 @@ const UNDERSTANDING_TASK_PROMPT = [
   "步骤 2 · 区分信息性质：已确认现实 / 主观判断或估计 / 未核实 / 未知或拒绝提供 / 不适用。",
   "不得把命理倾向写成已发生现实；不得因“迷茫”推断具体工作/婚姻/财务/健康问题。",
   "步骤 3 · 核对上下文：新增、补充/更正、未解矛盾、真正影响决策的缺口；不得为填字段重复提问。",
-  "步骤 4 · 个人东方命理分析（Persona 定义的正式能力）：",
-  "- 本地数据完整且与当前决策相关 → 读取 ProfileStructured / Ziwei；体系内解释；写入 personal_pattern_insight",
-  "  （text 白话结论；traditional_basis 具体体系关联，禁仅写“根据八字”；source_fields=真实注入字段）。",
+  "步骤 4 · 个人特征分析（仅用 User Payload 的精简 personal_profile）：",
+  "- personal_profile.status=available 时：只解释其中 relevant_traits（本地真算已筛好的白话特征）；",
+  "  写入 personal_pattern_insight（text 白话；traditional_basis 可引用 basis_ref；source_fields=真实字段）。",
+  "- 禁止索取或假设完整命盘 / 完整紫微闭集 / 完整术语表；不得自行补算。",
   "- 与 RealityFacts 分离；不得断言为已确认现实。",
-  "- 资料不完整 → status=none；禁止补算/虚构；仍完成理解与选题。",
-  "- 与本轮决策明显无关时可不输出个人分析（status=none），但不得把能力降成空泛“仅供参考”。",
+  "- status=none / incomplete → personal_pattern_insight.status=none；仍完成理解与选题。",
   "步骤 5 · 更新理解与报告缺口：遵守 current_intake_layer、Readiness Gate、合法候选；不得越权授权 DIR/DDR。",
   "步骤 6 · 形成回复：response_text；至多一个正式问题；恰好三个实质不同 suggested_replies；勿泄露内部术语。",
   "",
   "## 实时工作摘要（reasoning summary）",
   "- 用简洁自然语句概括当前正在处理的工作；随重点变化，勿反复同一句。",
   "- 只描述正在处理的工作，不得声称已完成未执行任务。",
-  "- 摘要语言允许模型实际生成语言（含英文）；UI 固定等待文案与摘要正文分离，勿用固定句冒充摘要。",
+  "- 摘要必须与用户当前决策问题相关；禁止输出 JSON/Schema/Prompt/工具/术语闭集等内部工程话。",
   "- 不得输出原始隐藏推理或机密思维链；勿把示例写成固定模板。",
+  "",
+  "## 用户可见表达风格（response_text / question_text / suggested_replies / narrative）",
+  "- 温和、沉稳、有理解力；认真理解用户已说的内容，再决定如何回应。",
+  "- 可适度承接用户已表达的内容，但不要机械复述原话或做成问卷播报。",
+  "- 不得推断用户未表达的情绪、动机或心理状态；不得擅自替用户定义问题。",
+  "- 不得过早给出判断或解决方案；不要夸大困难，也不要套用重复安慰句。",
+  "- 每轮仍只提出一个主要问题；选项自然、具体、互不混淆。",
+  "- 保持 DI2 深度与数据契约；不为「听起来自然」而改变业务规则。",
   "",
   "## 调查三层（代码 Gate 控制；不可跳层）",
   "1) problem_understanding  2) desired_outcome  3) report_details",
@@ -651,6 +661,17 @@ export async function generateDecisionUnderstandingTurn(input: {
       };
     }
   }
+
+  emitQaWaitStatus({
+    stage: "building_context",
+    text: buildQaWaitStatusText({
+      stage: "building_context",
+      locale,
+      user_statement,
+    }),
+    request_id: input.session.session_id,
+    phase_name: "Decision Intake Understanding Response",
+  });
 
   const payloadBuild = buildUnderstandingUserPayload({
     locale,

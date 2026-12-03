@@ -437,12 +437,13 @@ function baseSession(): POJUSessionState {
 async function main() {
   console.log("\n=== Understanding Context Integrity ===\n");
 
-  await check("Live panel: waiting caption and live body are separate", async () => {
+  await check("Live panel: single-line wait status with stable title", async () => {
     const panel = readSrc("components/poju/ReasoningSummaryPanel.tsx");
-    assert.match(panel, /正在分析你提供的信息……/);
+    assert.match(panel, /liveAnalyzingTitle/);
     assert.match(panel, /data-testid="reasoning-summary-waiting"/);
     assert.match(panel, /data-testid="reasoning-summary-live-body"/);
     assert.match(panel, /data-testid="reasoning-summary-spin"/);
+    assert.match(panel, /waitStartedAtMs/);
     assert.doesNotMatch(panel, /\{body \|\| waitingCaption/);
   });
 
@@ -655,16 +656,17 @@ async function main() {
       profile: completeProfile(),
       session: baseSession(),
     });
-    assert.match(full.text, /prof_full/);
-    assert.match(full.text, /甲子/);
-    assert.match(full.text, /da_yun/);
-    assert.match(full.text, /命宫:紫微/);
+    assert.match(full.text, /relevant_traits/);
+    assert.match(full.text, /问答精简/);
+    // Must NOT dump full chart / ziwei closed-set into Q&A Understanding.
+    assert.doesNotMatch(full.text, /"four_pillars"/);
+    assert.doesNotMatch(full.text, /命宫:紫微/);
     assert.doesNotMatch(full.text, /personalization_gate: incomplete/);
 
     const gated = personalProfileContextForPrompt(incompleteProfile());
-    assert.equal(gated.structured, null);
-    assert.equal(gated.ziwei_closed_set, null);
+    assert.equal(gated.status, "none");
     assert.equal(gated.personalization_incomplete, true);
+    assert.ok(!("structured" in gated) || gated.structured == null);
 
     const incompleteBuild = buildUnderstandingUserPayload({
       locale: "zh",
@@ -687,8 +689,8 @@ async function main() {
     assert.match(src, /EASTERN_OS_PERSONA/);
     assert.match(src, /UNDERSTANDING_TASK_PROMPT/);
     assert.match(src, /权威优先级/);
-    assert.match(src, /步骤 4 · 个人东方命理分析/);
-    assert.match(src, /摘要语言允许模型实际生成语言/);
+    assert.match(src, /步骤 4 · 个人特征分析/);
+    assert.match(src, /用户可见表达风格/);
     assert.doesNotMatch(src, /中文用户优先使用简体中文/);
     // Persona is its own system message, not inlined into task constant.
     assert.match(src, /content: EASTERN_OS_PERSONA/);

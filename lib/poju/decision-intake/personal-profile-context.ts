@@ -274,34 +274,145 @@ export function buildPersonalProfileContext(
   }
 }
 
+export type QaRelevantTrait = {
+  trait: string;
+  basis_ref: string;
+  relevance: string;
+};
+
+const CAREER_RE =
+  /工作|职业|创业|离职|跳槽|事业|offer|career|job|business|resign|startup/i;
+const REL_RE = /关系|婚姻|恋爱|家庭|合作|partner|relationship|family|marriage/i;
+const MONEY_RE = /资金|预算|收入|钱|财务|money|budget|income|finance/i;
+
+function decisionRelevanceBucket(question: string): string {
+  if (CAREER_RE.test(question)) return "career_decision";
+  if (REL_RE.test(question)) return "relationship_decision";
+  if (MONEY_RE.test(question)) return "resource_decision";
+  return "personal_development";
+}
+
 /**
- * Compact JSON for model prompts.
- * When personalization is incomplete, never ship partial chart fields — only readiness metadata.
+ * Q&A-only slim personal features from local authority fields.
+ * Never dumps full ProfileStructured / full Ziwei closed-set / glossary SSOT.
  */
-export function personalProfileContextForPrompt(ctx: PersonalProfileContext): Record<string, unknown> {
+export function buildQaRelevantTraits(input: {
+  structured: ProfileStructured | null;
+  decision_question: string;
+  locale?: string;
+}): QaRelevantTrait[] {
+  const s = input.structured;
+  if (!s?.day_master?.trim()) return [];
+  const zh = (input.locale ?? "zh").toLowerCase().startsWith("zh");
+  const relevance = decisionRelevanceBucket(input.decision_question);
+  const traits: QaRelevantTrait[] = [];
+
+  const strength = String(s.strength ?? "").toLowerCase();
+  if (strength.includes("strong") || strength.includes("旺") || strength === "strong") {
+    traits.push({
+      trait: zh
+        ? "精力与主见偏强，自主推进时更顺手，但容易把节奏拉满"
+        : "Strong drive and agency — thrives when leading, but can over-pace",
+      basis_ref: "structured.strength",
+      relevance,
+    });
+  } else if (strength.includes("weak") || strength.includes("弱") || strength === "weak") {
+    traits.push({
+      trait: zh
+        ? "需要更稳的缓冲与外部支撑，硬扛高压时更容易耗竭"
+        : "Needs steadier buffers and support; hard-forcing under pressure drains faster",
+      basis_ref: "structured.strength",
+      relevance,
+    });
+  } else if (strength) {
+    traits.push({
+      trait: zh
+        ? "精力大体平衡，适合用可验证的小步决策而不是极端摆动"
+        : "Relatively balanced energy — prefer verifiable small steps over extremes",
+      basis_ref: "structured.strength",
+      relevance,
+    });
+  }
+
+  if (relevance === "career_decision" || relevance === "personal_development") {
+    const yong = (s.yong_shen ?? "").trim();
+    if (yong) {
+      traits.push({
+        trait: zh
+          ? "做选择时更需要「可恢复的节奏与清晰边界」，而不是持续透支注意力"
+          : "Choices work better with recoverable pace and clear boundaries, not constant overdraw",
+        basis_ref: "structured.yong_shen",
+        relevance,
+      });
+    }
+  }
+
+  if (relevance === "relationship_decision" && s.pattern?.trim()) {
+    traits.push({
+      trait: zh
+        ? "关系议题上更敏感于主动/被动位置是否对等，宜先核对现实互动而非抽象标签"
+        : "In relationship topics, sensitivity to agency balance matters — verify real interaction first",
+      basis_ref: "structured.pattern",
+      relevance,
+    });
+  }
+
+  // Hard cap — Q&A needs a few decision-relevant traits, not a chart dump.
+  return traits.slice(0, 4);
+}
+
+/**
+ * Compact JSON for Understanding / Q&A model prompts.
+ * When personalization is incomplete, never ship partial chart fields — only readiness metadata.
+ * When ready: ship slim relevant_traits only (not full structured / ziwei closed-set).
+ */
+export function personalProfileContextForPrompt(
+  ctx: PersonalProfileContext,
+  opts?: { decision_question?: string; locale?: string },
+): Record<string, unknown> {
   if (ctx.personalization_incomplete) {
     return {
-      // Least privilege: no profile_id / hash / calculated_at / chart bodies.
+      status: "none",
       personalization_incomplete: true,
       birth_submitted: true,
       personal_analysis_ready: false,
       data_availability: ctx.data_availability,
       field_coverage: ctx.field_coverage,
-      structured: null,
-      ziwei_closed_set: null,
+      relevant_traits: [],
       gate_note:
         "personal analysis not ready; do not use chart conclusions this turn",
     };
   }
-  return {
-    profile_id: ctx.profile_id,
-    profile_hash: ctx.profile_hash,
-    calculated_at: ctx.calculated_at,
-    data_availability: ctx.data_availability,
-    field_coverage: ctx.field_coverage,
-    personalization_incomplete: false,
-    personal_analysis_ready: true,
+
+  const decision_question = opts?.decision_question?.trim() || "";
+  const traits = buildQaRelevantTraits({
     structured: ctx.structured,
-    ziwei_closed_set: ctx.ziwei_closed_set,
+    decision_question,
+    locale: opts?.locale,
+  });
+
+  if (!traits.length) {
+    return {
+      status: "none",
+      profile_hash: ctx.profile_hash,
+      personal_analysis_ready: true,
+      personalization_incomplete: false,
+      data_availability: ctx.data_availability,
+      relevant_traits: [],
+      note: "no decision-relevant personal traits selected for this turn",
+    };
+  }
+
+  return {
+    status: "available",
+    profile_hash: ctx.profile_hash,
+    personal_analysis_ready: true,
+    personalization_incomplete: false,
+    data_availability: {
+      bazi: ctx.data_availability.bazi,
+      ziwei: ctx.data_availability.ziwei === "available" ? "available" : ctx.data_availability.ziwei,
+    },
+    relevant_traits: traits,
+    note: "Q&A slim traits only — not full chart / glossary; do not invent RealityFacts from traits",
   };
 }

@@ -11,6 +11,7 @@ import type { UserProfile } from "@/lib/profile/types";
 import { POJUIntakeTerminalError } from "@/lib/poju/intake-terminal";
 import { executeAuthoritativeChatTurn } from "@/lib/poju/session-authority/chat";
 import { SessionAuthorityError } from "@/lib/poju/session-authority/lifecycle";
+import { buildQaWaitStatusText } from "@/lib/poju/qa-gpt-luna/wait-status";
 
 type ChatBody = {
   locale?: string;
@@ -57,10 +58,41 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
           body.session,
           String(body.locale ?? "en"),
         );
+        const userStatement =
+          typeof body.user_message === "string" ? body.user_message : "";
+        // Layer-1: immediate real phase — message accepted by this invoke.
+        send({
+          type: "wait_status",
+          stage: "message_received",
+          text: buildQaWaitStatusText({
+            stage: "message_received",
+            locale: sessionLang,
+            user_statement: userStatement,
+          }),
+          request_id: body.session.session_id,
+          call_id: null,
+          phase_name: "chat_turn",
+        });
+        let emittedModelResponding = false;
         const turn = await executeAuthoritativeChatTurn(body, {
           signal: reqSignal,
           reasoning_summary: {
             onDelta: (event) => {
+              if (!emittedModelResponding) {
+                emittedModelResponding = true;
+                send({
+                  type: "wait_status",
+                  stage: "model_responding",
+                  text: buildQaWaitStatusText({
+                    stage: "model_responding",
+                    locale: sessionLang,
+                    user_statement: userStatement,
+                  }),
+                  request_id: event.request_id ?? null,
+                  call_id: event.call_id,
+                  phase_name: event.phase_name,
+                });
+              }
               send({
                 type: "reasoning_summary_delta",
                 call_id: event.call_id,
@@ -103,6 +135,30 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
                 phase_name: event.phase_name,
                 request_id: event.request_id ?? null,
                 status: event.status,
+              });
+              if (event.status === "started") {
+                send({
+                  type: "wait_status",
+                  stage: "model_submitted",
+                  text: buildQaWaitStatusText({
+                    stage: "model_submitted",
+                    locale: sessionLang,
+                    user_statement: userStatement,
+                  }),
+                  request_id: event.request_id ?? null,
+                  call_id: event.call_id,
+                  phase_name: event.phase_name,
+                });
+              }
+            },
+            onWaitStatus: (event) => {
+              send({
+                type: "wait_status",
+                stage: event.stage,
+                text: event.text,
+                request_id: event.request_id ?? null,
+                call_id: event.call_id ?? null,
+                phase_name: event.phase_name ?? null,
               });
             },
           },

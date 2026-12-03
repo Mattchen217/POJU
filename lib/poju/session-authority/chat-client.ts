@@ -66,6 +66,14 @@ export type AuthoritativeChatClientInput = {
     request_id?: string | null;
     status: "started" | "completed" | "failed";
   }) => void;
+  /** Layer-1 execution status (real phase only). */
+  onWaitStatus?: (event: {
+    stage: string;
+    text: string;
+    request_id?: string | null;
+    call_id?: string | null;
+    phase_name?: string | null;
+  }) => void;
 };
 
 export type AuthoritativeChatClientSuccess = {
@@ -260,6 +268,21 @@ async function readSseAuthoritativeChat(
           typeof payload.request_id === "string" ? payload.request_id : null,
         status,
       });
+      return;
+    }
+    if (type === "wait_status") {
+      const text = typeof payload.text === "string" ? payload.text.trim() : "";
+      if (text) {
+        input.onWaitStatus?.({
+          stage: typeof payload.stage === "string" ? payload.stage : "",
+          text,
+          request_id:
+            typeof payload.request_id === "string" ? payload.request_id : null,
+          call_id: typeof payload.call_id === "string" ? payload.call_id : null,
+          phase_name:
+            typeof payload.phase_name === "string" ? payload.phase_name : null,
+        });
+      }
       return;
     }
     if (type === "complete") {

@@ -385,9 +385,9 @@ async function main() {
     );
     const prompt = personalProfileContextForPrompt(ctx);
     assert.equal(prompt.personalization_incomplete, true);
-    assert.equal(prompt.structured, null);
-    assert.equal(prompt.ziwei_closed_set, null);
+    assert.equal(prompt.status, "none");
     assert.equal(Object.prototype.hasOwnProperty.call(prompt, "profile_id"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(prompt, "structured"), false);
   });
 
   console.log(`\n=== Result: ${passed} passed, ${failed} failed ===\n`);

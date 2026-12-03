@@ -9,8 +9,9 @@ import { usePreparingBlockInput } from "@/components/poju/preparing-spline-contr
 import { formatBaseAnalysisForDisplay } from "@/lib/profile/format-base-analysis-zh";
 import type { StoredProfileData } from "@/lib/db/poju-db";
 import { getStoredProfile } from "@/lib/profile/stored-profiles-service";
+import { PREPARING_MIN_SPLINE_CACHE_MS } from "@/lib/poju/preparing-spline-timing";
 
-const REPLAY_MIN_MS = 10_000;
+const REPLAY_MIN_MS = PREPARING_MIN_SPLINE_CACHE_MS;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));

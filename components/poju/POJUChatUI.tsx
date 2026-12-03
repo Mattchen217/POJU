@@ -1085,6 +1085,22 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           request_id: event.request_id,
         });
       },
+      onWaitStatus: (event: {
+        stage: string;
+        text: string;
+        request_id?: string | null;
+        call_id?: string | null;
+        phase_name?: string | null;
+      }) => {
+        applyLiveSummaryEvent({
+          type: "wait_status",
+          stage: event.stage,
+          text: event.text,
+          request_id: event.request_id,
+          call_id: event.call_id,
+          phase_name: event.phase_name,
+        });
+      },
     }),
     [applyLiveSummaryEvent],
   );

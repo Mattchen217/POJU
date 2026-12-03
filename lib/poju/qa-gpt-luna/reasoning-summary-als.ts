@@ -34,6 +34,14 @@ export type QaModelCallLifecycle = {
   status: "started" | "completed" | "failed";
 };
 
+export type QaWaitStatusSinkEvent = {
+  stage: string;
+  text: string;
+  request_id?: string | null;
+  call_id?: string | null;
+  phase_name?: string | null;
+};
+
 export type QaReasoningSummarySink = {
   onDelta: (event: QaReasoningSummaryDelta) => void;
   onDone?: (event: QaReasoningSummaryCallMeta) => void;
@@ -41,6 +49,8 @@ export type QaReasoningSummarySink = {
   onReset?: (event: QaReasoningSummaryCallMeta) => void;
   /** Real model-call lifecycle (not invented UI stages). */
   onModelCall?: (event: QaModelCallLifecycle) => void;
+  /** Layer-1 backend execution status (real phase only). */
+  onWaitStatus?: (event: QaWaitStatusSinkEvent) => void;
 };
 
 type Frame = {
@@ -259,6 +269,12 @@ export function emitQaReasoningSummaryReset(event: QaReasoningSummaryCallMeta): 
 
 export function emitQaModelCallLifecycle(event: QaModelCallLifecycle): void {
   getSharedStore().getStore()?.sink.onModelCall?.(event);
+}
+
+export function emitQaWaitStatus(event: QaWaitStatusSinkEvent): void {
+  const text = event.text?.trim();
+  if (!text) return;
+  getSharedStore().getStore()?.sink.onWaitStatus?.(event);
 }
 
 /** Test-only: reset global store so suites can re-install ALS. */

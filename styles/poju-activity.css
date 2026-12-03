@@ -119,16 +119,40 @@
   display: none;
 }
 
-/* Live wait: caption + compact spinner share the avatar mid-line */
+/* Live wait: stable title + single-line status + compact spinner */
 .poju-reasoning-summary--live {
   margin: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 2.5rem;
+  gap: 0.15rem;
+}
+
+.poju-reasoning-summary__live-head {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.poju-reasoning-summary__live-title {
+  font-size: 0.75rem;
+  letter-spacing: 0.04em;
+  color: var(--ws-text-dim, #9aa3ad);
+}
+
+.poju-reasoning-summary__elapsed {
+  font-size: 0.6875rem;
+  color: rgba(154, 163, 173, 0.85);
+  font-variant-numeric: tabular-nums;
 }
 
 .poju-reasoning-summary__wait-row {
   display: flex;
   align-items: center;
   gap: 0.45rem;
-  min-height: 2.5rem; /* match .pchat__ai-avatar */
+  min-width: 0;
 }
 
 .poju-reasoning-summary__waiting {
@@ -136,6 +160,12 @@
   font-size: 0.875rem;
   line-height: 1.45;
   color: var(--ws-text, #e0e2e8);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+  animation: poju-activity-caption-in 0.28s ease-out;
 }
 
 .poju-reasoning-summary__spin {

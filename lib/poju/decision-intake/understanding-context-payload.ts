@@ -205,7 +205,10 @@ export function buildUnderstandingUserPayload(input: {
     };
   });
 
-  const profileForPrompt = personalProfileContextForPrompt(input.profile);
+  const profileForPrompt = personalProfileContextForPrompt(input.profile, {
+    decision_question: original_question,
+    locale: input.locale,
+  });
 
   const turnNote = input.init_only
     ? "本轮是 Fresh Session 首问：用户刚提出决策问题。先从 user_statement 提取明确现实信息到 understood_labels（引用 reality_facts 的 fact_ids，并区分 status / verification_level），再在本层合法候选中自主选题。若期望结果未明，优先期望层候选。"
@@ -264,8 +267,11 @@ export function buildUnderstandingUserPayload(input: {
     },
     {
       key: "personal_profile",
-      body: `personal_profile (本地真算权威 · 禁止改写/补算):\n${JSON.stringify(profileForPrompt)}`,
-      records: input.profile.personalization_incomplete ? 0 : 1,
+      body: `personal_profile (问答精简 · 本地真算筛选特征 · 禁止完整命盘/术语表/补算):\n${JSON.stringify(profileForPrompt)}`,
+      records:
+        Array.isArray((profileForPrompt as { relevant_traits?: unknown[] }).relevant_traits)
+          ? (profileForPrompt as { relevant_traits: unknown[] }).relevant_traits.length
+          : 0,
     },
   ];
 

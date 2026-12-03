@@ -8,14 +8,15 @@ import type { DeliveryWaitProduct } from "@/lib/wait-ritual/constants";
 
 type Props = {
   product: Extract<DeliveryWaitProduct, "glyph" | "match">;
-  /** Runs during bazi scene — e.g. matrix-narrative LLM. Completes → min 10s may still apply. */
+  /** Runs during bazi scene — e.g. matrix-narrative LLM. Completes → cached min may still apply. */
   prepareWork: () => Promise<void>;
   onComplete: () => void;
   onBack?: () => void;
 };
 
 /**
- * Cached profile prep — bazi matrix scene until prepareWork finishes AND 10s minimum elapsed.
+ * Cached profile prep — bazi matrix scene until prepareWork finishes AND
+ * WAIT_BAZI_CACHED_MIN_MS (3s) has elapsed.
  */
 export function CachedProfilePrepareWait({ product, prepareWork, onComplete, onBack }: Props) {
   const [baziComplete, setBaziComplete] = useState(false);

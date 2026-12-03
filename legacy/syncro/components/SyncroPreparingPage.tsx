@@ -21,7 +21,7 @@ import {
 } from "@/lib/syncro/syncro-preparing-nav";
 import { ensureProfileMatrixList } from "@/lib/poju/resolve-matrix-preview";
 
-const PREPARING_MIN_SPLINE_CACHE_MS = 10_000;
+const PREPARING_MIN_SPLINE_CACHE_MS = 3_000;
 const NAV_WATCHDOG_MS = 2500;
 
 function sleep(ms: number): Promise<void> {
