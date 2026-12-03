@@ -43,6 +43,7 @@ export function DecisionUnderstandingPanel({
 
   const isZh = locale.toLowerCase().startsWith("zh");
   const title = isZh ? "\u51b3\u7b56\u7406\u89e3" : "DECISION UNDERSTANDING";
+  const readinessTitle = isZh ? "\u4fe1\u606f\u51c6\u5907\u7a0b\u5ea6" : "Information readiness";
   const currentTitle = isZh ? "\u5f53\u524d\u7406\u89e3" : "Current understanding";
   const understoodTitle = isZh ? "\u5df2\u7ecf\u4e86\u89e3" : "Already understood";
   const needTitle = isZh ? "\u8fd8\u9700\u8981\u4e86\u89e3" : "Still need to understand";
@@ -53,8 +54,8 @@ export function DecisionUnderstandingPanel({
   const conflictTitle = isZh ? "\u5c1a\u5f85\u6f84\u6e05\u7684\u77db\u76fe" : "Open conflicts";
   const naMarker = isZh ? "\u5df2\u786e\u8ba4\u4e0d\u9002\u7528" : "Not applicable";
   const progressHint = isZh
-    ? "\u4fe1\u606f\u51c6\u5907\u7a0b\u5ea6\uff08\u57fa\u4e8e\u8c03\u67e5\u5b8c\u6210\u6761\u4ef6\u4e0e\u4fe1\u606f\u7f3a\u53e3\uff0c\u4e0d\u662f\u63d0\u95ee\u6b21\u6570\uff09"
-    : "Information readiness (completion conditions and remaining gaps, not question count)";
+    ? "\u57fa\u4e8e\u62a5\u544a\u6240\u9700\u4fe1\u606f\u8986\u76d6\u3001\u5173\u952e\u7f3a\u53e3\u4e0e\u5145\u5206\u6027\u5224\u65ad\uff0c\u4e0d\u6309\u63d0\u95ee\u6b21\u6570\u8ba1\u7b97\u3002"
+    : "Based on report information coverage, critical gaps, and sufficiency — not question count.";
   const expandLabel = isZh ? "\u5c55\u5f00\u8be6\u60c5" : "Show details";
   const collapseLabel = isZh ? "\u6536\u8d77\u8be6\u60c5" : "Hide details";
   const layerHint = (() => {
@@ -80,6 +81,8 @@ export function DecisionUnderstandingPanel({
         ? "\u82e5\u5f53\u524d\u7406\u89e3\u51c6\u786e\uff0c\u8bf7\u5728\u4e0b\u65b9\u8f93\u5165\u6846\u5185\u9009\u62e9\u786e\u8ba4\uff1b\u82e5\u6709\u9057\u6f0f\u6216\u9700\u8981\u8865\u5145\uff0c\u8bf7\u76f4\u63a5\u5728\u8f93\u5165\u6846\u91cc\u8bf4\u660e\u3002"
         : "If this understanding is accurate, choose confirm in the input box below. To point out a gap or add something, type it directly in the input box."
       : null;
+  // Information readiness is separate from "decision understanding" narrative.
+  // Opening-only turns project null — never dress readiness as "理解 0%".
   const percent = box.progress_percent;
 
   return (
@@ -90,21 +93,24 @@ export function DecisionUnderstandingPanel({
       data-expanded={expanded ? "true" : "false"}
     >
       <div className="pchat__understanding-box__summary">
-        <div className="pchat__understanding-box__title">
-          {title}
-          {percent != null ? <span className="pchat__understanding-box__pct">{percent}%</span> : null}
-        </div>
+        <div className="pchat__understanding-box__title">{title}</div>
         {percent != null ? (
-          <div className="pchat__understanding-box__meter">
-            <div className="pchat__understanding-box__bar">
-              <div
-                className="pchat__understanding-box__bar-fill"
-                style={{ width: `${Math.max(0, Math.min(100, percent))}%` }}
-              />
+          <div className="pchat__understanding-box__readiness">
+            <div className="pchat__understanding-box__title pchat__understanding-box__title--readiness">
+              {readinessTitle}
+              <span className="pchat__understanding-box__pct">{percent}%</span>
             </div>
+            <div className="pchat__understanding-box__meter">
+              <div className="pchat__understanding-box__bar">
+                <div
+                  className="pchat__understanding-box__bar-fill"
+                  style={{ width: `${Math.max(0, Math.min(100, percent))}%` }}
+                />
+              </div>
+            </div>
+            <div className="pchat__understanding-box__hint">{progressHint}</div>
           </div>
         ) : null}
-        {percent != null ? <div className="pchat__understanding-box__hint">{progressHint}</div> : null}
         {layerHint ? <div className="pchat__understanding-box__hint">{layerHint}</div> : null}
         <button
           type="button"

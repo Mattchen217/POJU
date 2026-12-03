@@ -7,10 +7,12 @@
  * Model chooses among legal candidates — code rank is a non-authoritative hint.
  */
 
+import { EASTERN_OS_PERSONA } from "@/lib/llm/prompts/eastern-os-persona";
 import { buildUserFacingExpressionContractBlock } from "@/lib/llm/prompts/user-facing-expression-contract";
 import {
   callQaGptLunaJson,
   mapQaMaxOutputTokens,
+  QA_LUNA_MAX_OUTPUT_TOKENS,
 } from "@/lib/poju/qa-gpt-luna/call-json";
 import type { POJUSessionState } from "@/lib/poju/types";
 import type { AdaptiveQuestionPlan, IntakeLayerFocus, UnderstandingState } from "./types";
@@ -130,9 +132,13 @@ export type UnderstandingModelTestHook = (input: {
 }) => Promise<DecisionUnderstandingModelOutput> | DecisionUnderstandingModelOutput;
 
 const SYSTEM_PROMPT = [
-  "你是 POJU 的个性化决策理解引擎（Report-Driven Intake）。",
+  EASTERN_OS_PERSONA,
+  "",
+  "## 本轮任务 · 决策理解与调查（内部职责，不对用户自称）",
+  "你同时承担本轮对话的决策理解与调查选题任务。",
   "每一轮你必须结合：用户原始决策问题、全部历史回答、完整 Decision Context、当前 Understanding、",
   "当前调查层次与 Gate 状态、报告章节覆盖、合法候选及其报告映射、本地 ProfileStructured。",
+  "对用户介绍自己时只用 Eastern OS；禁止使用内部工程产品代号或 Report-Driven Intake 等内部角色名。",
   "",
   "## 调查三层（硬顺序由代码 Gate 控制；你不可跳层）",
   "1) problem_understanding — 搞清用户真正的问题与情境边界",
@@ -808,10 +814,12 @@ export async function generateDecisionUnderstandingTurn(input: {
     try {
       // DI2 understanding always uses GPT-6 Luna Pro Responses API on the server.
       // Never DeepSeek / OPENROUTER_MODEL Chat Completions — ALS only gates summary SSE.
-      const maxTokens = attempt === 1 ? 3200 : 6000;
       const result = await callQaGptLunaJson({
         messages,
-        max_output_tokens: mapQaMaxOutputTokens(maxTokens, 4096),
+        max_output_tokens: mapQaMaxOutputTokens(
+          QA_LUNA_MAX_OUTPUT_TOKENS,
+          QA_LUNA_MAX_OUTPUT_TOKENS,
+        ),
         temperature: 0.3,
         session_id: input.session.session_id,
         preferred_provider: input.session.locked_provider ?? null,

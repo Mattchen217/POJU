@@ -21,12 +21,13 @@ async function main() {
     fetchRound += 1;
     const body = JSON.parse(String(init?.body ?? "{}")) as {
       max_tokens?: number;
+      max_output_tokens?: number;
       reasoning?: { effort?: string };
       messages?: Array<{ role: string; content: string }>;
     };
     calls.push({
       attempt: fetchRound,
-      max_tokens: body.max_tokens ?? 0,
+      max_tokens: body.max_output_tokens ?? body.max_tokens ?? 0,
       reasoning: body.reasoning,
     });
 
@@ -200,8 +201,8 @@ async function main() {
     assert.equal(result.call_meta.model_status, "model_retry_succeeded");
     assert.equal(result.call_meta.attempt_count, 2);
     assert.equal(calls.length, 2, "exactly two OpenRouter posts");
-    assert.equal(calls[0]!.max_tokens, 3200);
-    assert.equal(calls[1]!.max_tokens, 6000);
+    assert.equal(calls[0]!.max_tokens, 20_000);
+    assert.equal(calls[1]!.max_tokens, 20_000);
     assert.ok(result.output.response_text.includes("评价标准") || result.output.response_text.length > 8);
     assert.equal(result.output.next_question.selected_candidate_id, "cand_expect_1");
     assert.ok(result.output.problem_understanding_assessment);
@@ -213,8 +214,14 @@ async function main() {
     calls.length = 0;
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
       fetchRound += 1;
-      const body = JSON.parse(String(init?.body ?? "{}")) as { max_tokens?: number };
-      calls.push({ attempt: fetchRound, max_tokens: body.max_tokens ?? 0 });
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        max_tokens?: number;
+        max_output_tokens?: number;
+      };
+      calls.push({
+        attempt: fetchRound,
+        max_tokens: body.max_output_tokens ?? body.max_tokens ?? 0,
+      });
       const inner = {
         current_understanding_narrative: "围栏 JSON 也应可解析成完整对象。".padEnd(20, "。"),
         understood_labels: [{ label: "围栏", fact_ids: [] }],

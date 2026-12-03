@@ -170,7 +170,7 @@ export async function callPhaseJsonTransport(
       if (isQaGptLunaTurnActive()) {
         const luna = await callQaGptLunaJson({
           messages: chatMessages,
-          max_output_tokens: mapQaMaxOutputTokens(max_tokens, 4096),
+          max_output_tokens: mapQaMaxOutputTokens(max_tokens),
           temperature,
           session_id: options?.session_id,
           preferred_provider: locked ?? null,

@@ -546,6 +546,43 @@ async function main() {
     );
   });
 
+  await check("Eastern OS persona is active; POJU engine title absent from system prompt", async () => {
+    const src = await import("node:fs").then((fs) =>
+      fs.readFileSync(
+        new URL("../lib/poju/decision-intake/understanding-response-model.ts", import.meta.url),
+        "utf8",
+      ),
+    );
+    assert.match(src, /EASTERN_OS_PERSONA/);
+    assert.doesNotMatch(src, /你是 POJU 的个性化决策理解引擎/);
+    const { EASTERN_OS_PERSONA } = await import("@/lib/llm/prompts/eastern-os-persona");
+    assert.match(EASTERN_OS_PERSONA, /Eastern OS/);
+    assert.doesNotMatch(EASTERN_OS_PERSONA, /你是\s*\*?POJU/);
+    assert.doesNotMatch(EASTERN_OS_PERSONA, /\bPOJU\b/);
+    assert.match(EASTERN_OS_PERSONA, /个性化决策报告/);
+  });
+
+  await check("Understanding / Answer Interpretation use 20000 Luna output budget", async () => {
+    const understandingSrc = await import("node:fs").then((fs) =>
+      fs.readFileSync(
+        new URL("../lib/poju/decision-intake/understanding-response-model.ts", import.meta.url),
+        "utf8",
+      ),
+    );
+    const answerSrc = await import("node:fs").then((fs) =>
+      fs.readFileSync(
+        new URL("../lib/poju/decision-intake/answer-interpretation-model.ts", import.meta.url),
+        "utf8",
+      ),
+    );
+    assert.match(understandingSrc, /QA_LUNA_MAX_OUTPUT_TOKENS/);
+    assert.doesNotMatch(understandingSrc, /3200|6000/);
+    assert.match(answerSrc, /QA_LUNA_MAX_OUTPUT_TOKENS/);
+    assert.doesNotMatch(answerSrc, /1600/);
+    const { QA_LUNA_MAX_OUTPUT_TOKENS } = await import("@/lib/poju/qa-gpt-luna/call-json");
+    assert.equal(QA_LUNA_MAX_OUTPUT_TOKENS, 20_000);
+  });
+
   await check("progress: intent/subjective opening only → 0; empty conflicts no credit", async () => {
     const { computeReadinessProgress } = await import(
       "@/lib/poju/decision-intake/understanding-state"
@@ -649,6 +686,12 @@ async function main() {
     } as never);
     assert.equal(box.progress_percent, null);
     assert.ok(box.already_understood.some((i) => i.label.includes("换工作")));
+    assert.ok(
+      box.already_understood.some((i) => i.label.includes("迷茫")),
+      "opening subjective confusion must remain in already_understood",
+    );
+    // Title must not be dressed as "决策理解 0%" — percent is null until substantive coverage.
+    assert.notEqual(box.progress_percent, 0);
   });
 
   await check("progress: substantive fact without conflict credit stays low (not ~18%)", async () => {

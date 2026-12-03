@@ -25,6 +25,9 @@ import {
 } from "@/lib/poju/qa-gpt-luna/reasoning-summary-als";
 import type { PhaseTransportResult } from "@/lib/poju/shared/transport";
 
+/** Unified application-layer max for substantive Luna Pro Q&A analysis calls. */
+export const QA_LUNA_MAX_OUTPUT_TOKENS = 20_000;
+
 export type QaGptLunaJsonCallInput = {
   messages: OpenRouterChatMessage[];
   max_output_tokens?: number;
@@ -148,7 +151,7 @@ export async function callQaGptLunaJson(
       out = await openRouterResponsesCompletionStream({
         model: policy.model,
         messages: input.messages,
-        max_output_tokens: input.max_output_tokens ?? 8192,
+        max_output_tokens: input.max_output_tokens ?? QA_LUNA_MAX_OUTPUT_TOKENS,
         temperature: input.temperature,
         json_mode: true,
         reasoning: {
@@ -272,7 +275,10 @@ export async function callQaGptLunaJson(
 }
 
 /** Map Chat Completions-style max_tokens onto Responses max_output_tokens. */
-export function mapQaMaxOutputTokens(maxTokens: number | undefined, fallback = 4096): number {
+export function mapQaMaxOutputTokens(
+  maxTokens: number | undefined,
+  fallback = QA_LUNA_MAX_OUTPUT_TOKENS,
+): number {
   if (typeof maxTokens !== "number" || !Number.isFinite(maxTokens) || maxTokens <= 0) {
     return fallback;
   }

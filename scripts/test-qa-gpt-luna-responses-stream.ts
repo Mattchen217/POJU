@@ -192,6 +192,75 @@ async function main() {
     }
   });
 
+  await check("C1b: summary done/part.done without deltas still reaches hook", async () => {
+    const { openRouterResponsesCompletionStream } = await import(
+      "@/lib/llm/openrouter-responses"
+    );
+    const deltas: string[] = [];
+    let done = 0;
+    const sse =
+      'data: {"type":"response.reasoning_summary_text.done","text":"核对期望结果缺口"}\n\n' +
+      'data: {"type":"response.output_text.delta","delta":"{}"}\n\n' +
+      'data: {"type":"response.completed","response":{"id":"r1b","model":"openai/gpt-6-luna-pro","status":"completed","provider":"Azure","output":[{"type":"message","content":[{"type":"output_text","text":"{}"}]}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}\n\n';
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(sse, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      })) as typeof fetch;
+    process.env.OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY || "test-key-not-real";
+    try {
+      const result = await openRouterResponsesCompletionStream({
+        model: "openai/gpt-6-luna-pro",
+        messages: [{ role: "user", content: "x" }],
+        reasoning: { effort: "high", summary: "auto" },
+        json_mode: true,
+        stream_hooks: {
+          onReasoningSummaryDelta: (d) => deltas.push(d),
+          onReasoningSummaryDone: () => {
+            done += 1;
+          },
+        },
+      });
+      assert.equal(deltas.join(""), "核对期望结果缺口");
+      assert.equal(result.reasoning_summary, "核对期望结果缺口");
+      assert.equal(done, 1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  await check("C1c: completed response reasoning.summary[] used as fallback", async () => {
+    const { openRouterResponsesCompletionStream } = await import(
+      "@/lib/llm/openrouter-responses"
+    );
+    const deltas: string[] = [];
+    const sse =
+      'data: {"type":"response.completed","response":{"id":"r1c","model":"openai/gpt-6-luna-pro","status":"completed","provider":"OpenAI","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"正在确认可选路径"}]},{"type":"message","content":[{"type":"output_text","text":"{\\"ok\\":true}"}]}],"usage":{"input_tokens":2,"output_tokens":2,"total_tokens":4}}}\n\n';
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(sse, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      })) as typeof fetch;
+    process.env.OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY || "test-key-not-real";
+    try {
+      const result = await openRouterResponsesCompletionStream({
+        model: "openai/gpt-6-luna-pro",
+        messages: [{ role: "user", content: "hi" }],
+        reasoning: { effort: "high", summary: "auto" },
+        stream_hooks: {
+          onReasoningSummaryDelta: (d) => deltas.push(d),
+        },
+      });
+      assert.equal(deltas.join(""), "正在确认可选路径");
+      assert.equal(result.reasoning_summary, "正在确认可选路径");
+      assert.ok(!result.reasoning_summary.includes("encrypted"));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   await check("C2: summary deltas parse; raw reasoning ignored", async () => {
     const summaries: string[] = [];
     const { openRouterResponsesCompletionStream } = await import(
@@ -252,7 +321,8 @@ async function main() {
   await check("E1: UI reasoning summary panel present", async () => {
     const panel = readSrc("components/poju/ReasoningSummaryPanel.tsx");
     const ui = readSrc("components/poju/POJUChatUI.tsx");
-    assert.ok(panel.includes("模型推理摘要"));
+    assert.ok(panel.includes("模型工作摘要"));
+    assert.ok(panel.includes("正在分析你提供的信息"));
     assert.ok(ui.includes("liveReasoningSummary"));
     assert.ok(!ui.includes("ThinkingProcessDetails"));
   });

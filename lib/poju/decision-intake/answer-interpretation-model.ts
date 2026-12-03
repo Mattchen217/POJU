@@ -13,6 +13,7 @@
 import {
   callQaGptLunaJson,
   mapQaMaxOutputTokens,
+  QA_LUNA_MAX_OUTPUT_TOKENS,
 } from "@/lib/poju/qa-gpt-luna/call-json";
 import type { POJUSessionState } from "@/lib/poju/types";
 import { activeTargets, correctablePriorAnswers } from "./answer-interpretation";
@@ -630,7 +631,10 @@ export async function callAnswerInterpretationModel(input: {
   // Always GPT-6 Luna Pro on server — never DeepSeek Chat Completions fallback.
   const luna = await callQaGptLunaJson({
     messages,
-    max_output_tokens: mapQaMaxOutputTokens(1600, 2048),
+    max_output_tokens: mapQaMaxOutputTokens(
+      QA_LUNA_MAX_OUTPUT_TOKENS,
+      QA_LUNA_MAX_OUTPUT_TOKENS,
+    ),
     temperature: 0.1,
     session_id: input.session_id,
     preferred_provider: input.locked_provider,

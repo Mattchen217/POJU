@@ -149,7 +149,7 @@ export function buildOpenRouterResponsesBody(
         ? { summary: options.reasoning.summary }
         : {}),
     },
-    max_output_tokens: options.max_output_tokens ?? 8192,
+    max_output_tokens: options.max_output_tokens ?? 20_000,
   };
   if (typeof options.temperature === "number") {
     body.temperature = options.temperature;
@@ -212,6 +212,48 @@ function extractOutputTextFromResponse(response: Record<string, unknown>): strin
     }
   }
   return parts.join("");
+}
+
+/**
+ * Pull allowed reasoning *summary* text from a Responses payload / final response.
+ * Never reads reasoning_text / encrypted_content.
+ */
+function extractReasoningSummaryText(payload: Record<string, unknown>): string {
+  const chunks: string[] = [];
+  const pushText = (value: unknown) => {
+    if (typeof value === "string" && value.trim()) chunks.push(value);
+  };
+
+  // Event-level: done payloads sometimes carry the full summary text.
+  pushText(payload.text);
+  const part = payload.part;
+  if (part && typeof part === "object") {
+    pushText((part as { text?: unknown }).text);
+  }
+
+  const response =
+    payload.response && typeof payload.response === "object"
+      ? (payload.response as Record<string, unknown>)
+      : payload;
+  const output = response.output;
+  if (!Array.isArray(output)) return chunks.join("");
+
+  for (const item of output) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (rec.type !== "reasoning") continue;
+    const summary = rec.summary;
+    if (!Array.isArray(summary)) continue;
+    for (const s of summary) {
+      if (!s || typeof s !== "object") continue;
+      const sr = s as Record<string, unknown>;
+      // Prefer summary_text parts; never accept reasoning_text.
+      if (sr.type === "summary_text" || sr.type === "reasoning_summary_text" || !sr.type) {
+        pushText(sr.text);
+      }
+    }
+  }
+  return chunks.join("");
 }
 
 function extractProvider(payload: Record<string, unknown>): string | null {
@@ -392,6 +434,9 @@ export async function openRouterResponsesCompletionStream(
   let outputText = "";
   let reasoningSummary = "";
   let summaryDone = false;
+  let summaryDeltaCount = 0;
+  let summaryFallbackUsed = false;
+  const seenSummaryPartKeys = new Set<string>();
   let status: OpenRouterResponsesResult["status"] = "incomplete";
   let finish_reason: string | null = null;
   let provider: string | null = null;
@@ -455,6 +500,7 @@ export async function openRouterResponsesCompletionStream(
                 : "";
           if (delta) {
             reasoningSummary += delta;
+            summaryDeltaCount += 1;
             options.stream_hooks?.onReasoningSummaryDelta?.(delta);
           }
           continue;
@@ -464,6 +510,25 @@ export async function openRouterResponsesCompletionStream(
           type === "response.reasoning_summary_text.done" ||
           type === "response.reasoning_summary_part.done"
         ) {
+          const partKey = [
+            typeof payload.item_id === "string" ? payload.item_id : "",
+            typeof payload.summary_index === "number" ? String(payload.summary_index) : "",
+            type,
+          ].join(":");
+          if (partKey !== "::" && seenSummaryPartKeys.has(partKey)) {
+            continue;
+          }
+          if (partKey !== "::") seenSummaryPartKeys.add(partKey);
+
+          // If no deltas arrived, done/part.done may carry the full summary text.
+          if (!reasoningSummary.trim()) {
+            const fallback = extractReasoningSummaryText(payload);
+            if (fallback.trim()) {
+              reasoningSummary = fallback;
+              summaryFallbackUsed = true;
+              options.stream_hooks?.onReasoningSummaryDelta?.(fallback);
+            }
+          }
           if (!summaryDone) {
             summaryDone = true;
             options.stream_hooks?.onReasoningSummaryDone?.();
@@ -506,6 +571,14 @@ export async function openRouterResponsesCompletionStream(
           finish_reason =
             typeof resp.status === "string" ? resp.status : finish_reason;
           generation_time_ms = parseGenerationTimeMs(resp);
+          if (!reasoningSummary.trim()) {
+            const fallback = extractReasoningSummaryText(resp);
+            if (fallback.trim()) {
+              reasoningSummary = fallback;
+              summaryFallbackUsed = true;
+              options.stream_hooks?.onReasoningSummaryDelta?.(fallback);
+            }
+          }
           if (!summaryDone && reasoningSummary) {
             summaryDone = true;
             options.stream_hooks?.onReasoningSummaryDone?.();
@@ -596,6 +669,20 @@ export async function openRouterResponsesCompletionStream(
     attempt: 1,
   });
 
+  // Low-sensitivity summary observability — never log summary body / prompts / PII.
+  console.info(
+    JSON.stringify({
+      event: "poju_reasoning_summary_obs",
+      call_type: options.call_type ?? null,
+      phase_name: options.phase_name ?? null,
+      received_delta: summaryDeltaCount > 0,
+      delta_count: summaryDeltaCount,
+      summary_chars: reasoningSummary.length,
+      received_done: summaryDone,
+      used_final_fallback: summaryFallbackUsed,
+    }),
+  );
+
   void finalResponse;
 
   return {
@@ -623,6 +710,7 @@ export async function openRouterResponsesCompletionStream(
 export const __openRouterResponsesTest = {
   parseSseChunkBuffer,
   extractOutputTextFromResponse,
+  extractReasoningSummaryText,
   splitSystemAndInput,
   ensureJsonWordInInput,
   buildOpenRouterResponsesBody,
