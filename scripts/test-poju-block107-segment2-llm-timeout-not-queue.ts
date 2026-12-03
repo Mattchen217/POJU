@@ -1,5 +1,5 @@
 /**
- * Block 107 — llm_timeout must not become provider_queue; no job-inner retry; 270s budget
+ * Block 107 — llm_timeout must not become provider_queue; no job-inner retry; 280s budget
  *
  *   pnpm exec tsx scripts/test-poju-block107-segment2-llm-timeout-not-queue.ts
  */
@@ -28,9 +28,9 @@ function main(): void {
   const display = read("lib/poju/phases/segment2/display.ts");
   const poll = read("lib/poju/poll-segment2-xhigh-job.ts");
 
-  assert("timeout 270s", runner.includes("SEGMENT2_XHIGH_TIMEOUT_MS = 270_000"));
+  assert("timeout 280s", runner.includes("SEGMENT2_XHIGH_TIMEOUT_MS = 280_000"));
   assert("max tokens 26000", runner.includes("SEGMENT2_XHIGH_MAX_TOKENS = 26_000"));
-  assert("write headroom 30s", runner.includes("INVOCATION_WRITE_HEADROOM_MS = 30_000"));
+  assert("write headroom 20s", runner.includes("INVOCATION_WRITE_HEADROOM_MS = 20_000"));
   assert("hard deadline 300s", runner.includes("INVOCATION_HARD_DEADLINE_MS = 300_000"));
   assert("llm_timeout no outer retry", runner.includes("llm_timeout — fail without retry"));
   assert("failure_reason llm_timeout", runner.includes('failure_reason: "llm_timeout"'));
@@ -43,7 +43,7 @@ function main(): void {
 
   assert("type llm_timeout", types.includes('"llm_timeout"'));
   assert("UI timeout copy", display.includes("这次分析用时过长"));
-  assert("poll max covers 270s", poll.includes("XHIGH_JOB_POLL_MAX_MS = 290_000"));
+  assert("poll max covers 280s", poll.includes("XHIGH_JOB_POLL_MAX_MS = 290_000"));
 
   console.log(
     "\n" +

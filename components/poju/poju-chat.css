@@ -585,13 +585,15 @@
 }
 
 .pchat__ai-row--thinking {
-  align-items: center; /* avatar + spinner share vertical center */
-  gap: 1rem; /* a hair more space avatar → spinner than normal bubbles */
+  /* Avatar top-aligns with the wait-row mid-line (same 2.5rem box). */
+  align-items: flex-start;
+  gap: 1rem;
 }
 
 .pchat__ai-col--thinking {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: flex-start;
   justify-content: flex-start;
   min-height: 2.5rem; /* match avatar */
   padding-top: 0;

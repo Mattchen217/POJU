@@ -92,11 +92,11 @@ export type OpenRouterChatMessage = {
 
 /**
  * Default per-invoke client wall when callers omit `timeout_ms`.
- * Align with delivery (`DELIVERY_SINGLE_CALL_TIMEOUT_MS`): under Vercel
- * `maxDuration=300` hard kill, reserve ~15s for cleanup. A 90s default only
- * aborted healthy Opening/chat streams mid-generation (OR 499 / Cancelled).
+ * SSOT for one independent model call: under Vercel `maxDuration=300` hard
+ * kill, reserve ~20s for cleanup / KV / response flush. Every production
+ * model call should get this full budget — never a leftover 60s/90s stub.
  */
-export const OPENROUTER_DEFAULT_TIMEOUT_MS = 285_000;
+export const OPENROUTER_DEFAULT_TIMEOUT_MS = 280_000;
 const OPENROUTER_FETCH_TIMEOUT_MS = OPENROUTER_DEFAULT_TIMEOUT_MS;
 /** Do not start another HTTP admit under the same callLLM wall below this. */
 const OPENROUTER_RETRY_MIN_REMAINING_MS = 45_000;
@@ -116,7 +116,7 @@ export type OpenRouterChatOptions = {
   /** When true, sets response_format json_object (still instruct JSON in prompts). */
   json_mode?: boolean;
   reasoning_effort?: "off" | "low" | "medium" | "high" | "xhigh";
-  /** Override default ~285s abort (ms). Under Vercel maxDuration=300. */
+  /** Override default ~280s abort (ms). Under Vercel maxDuration=300. */
   timeout_ms?: number;
   /** Per-slug OpenRouter transport retries (default OPENROUTER_MAX_ATTEMPTS). */
   max_attempts?: number;

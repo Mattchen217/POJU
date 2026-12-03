@@ -14,10 +14,13 @@ const ROTATE_MS = ACTIVITY_CAPTION_ROTATE_MS;
 export function PojuActivityIndicator({
   lines,
   thinkingLine,
+  showSpinner = true,
 }: {
   lines: string[];
   /** Live status / progress under (or instead of) rotating captions. */
   thinkingLine?: string | null;
+  /** When false, only captions / thinking line render (live wait owns the spinner). */
+  showSpinner?: boolean;
 }) {
   const [i, setI] = useState(0);
   const linesRef = useRef(lines);
@@ -47,10 +50,14 @@ export function PojuActivityIndicator({
       : ""
     : statusParts.slice(1).join("\n");
 
+  if (!showSpinner && !primary && !secondary) return null;
+
   return (
     <div className="poju-activity" role="status" aria-live="polite" aria-busy="true">
       <div className="poju-activity__row">
-        <span className="poju-activity__spin" aria-hidden />
+        {showSpinner ? (
+          <span className="poju-activity__spin" aria-hidden />
+        ) : null}
         {primary ? (
           <div className="poju-activity__text">
             <p key={primary} className="poju-activity__caption">
@@ -58,9 +65,9 @@ export function PojuActivityIndicator({
             </p>
             {secondary ? <p className="poju-activity__sub">{secondary}</p> : null}
           </div>
-        ) : (
+        ) : showSpinner ? (
           <span className="poju-activity__visually-hidden">Loading</span>
-        )}
+        ) : null}
       </div>
     </div>
   );

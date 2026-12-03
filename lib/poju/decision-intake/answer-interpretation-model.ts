@@ -5,11 +5,11 @@
  * ModelAnswerDraft. Formal AnswerEvent construction, DIR/DDR/role
  * authorization, DC writes, and confirmation stay in deterministic code.
  *
- * Timeout is 60s: Luna Pro / OpenRouter walls shorter than
- * OPENROUTER_RETRY_MIN_REMAINING_MS (45s) are refused on the first attempt, and 60s
- * stays far below the Agent default 285s wait.
+ * Timeout matches the shared 280s single-call SSOT (Vercel maxDuration=300
+ * minus cleanup headroom) — never a leftover 60s stub.
  */
 
+import { OPENROUTER_DEFAULT_TIMEOUT_MS } from "@/lib/llm/openrouter-shared";
 import {
   callQaGptLunaJson,
   mapQaMaxOutputTokens,
@@ -22,8 +22,8 @@ import { refreshDecisionUnderstanding } from "./understanding-state";
 
 export const MODEL_ANSWER_INTERPRETER_VERSION = "model_m2_4_r2" as const;
 
-/** Short independent wall; must stay >= 45s for the shared OpenRouter client. */
-export const ANSWER_INTERPRETATION_MODEL_TIMEOUT_MS = 60_000;
+/** One independent model call — same 280s ceiling as OpenRouter / delivery SSOT. */
+export const ANSWER_INTERPRETATION_MODEL_TIMEOUT_MS = OPENROUTER_DEFAULT_TIMEOUT_MS;
 
 export const MAX_EXTRACTED_ITEMS = 8;
 export const MAX_ITEM_TEXT_LENGTH = 500;

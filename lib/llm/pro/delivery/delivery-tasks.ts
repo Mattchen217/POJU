@@ -35,17 +35,18 @@ export const DELIVERY_MARK_ARGS_PER_CALL = Math.min(
 
 /**
  * Single LLM call under a dedicated Vercel invoke (`maxDuration=300`).
- * 300s is the **invoke** hard kill, not the LLM budget — reserve ~15s for
+ * 300s is the **invoke** hard kill, not the LLM budget — reserve ~20s for
  * KV checkpoint, QStash schedule, response flush (see TASK_TAIL_MS in task-runner).
- * Abort ourselves at 285s so the worker can finish cleanly / retry.
+ * Abort ourselves at 280s so the worker can finish cleanly / retry.
+ * Keep in lockstep with `OPENROUTER_DEFAULT_TIMEOUT_MS`.
  */
-export const DELIVERY_SINGLE_CALL_TIMEOUT_MS = 285_000;
+export const DELIVERY_SINGLE_CALL_TIMEOUT_MS = 280_000;
 
 /**
  * Soft connective: args per independent invoke.
  * Default 6 = one gun for typical P2(4)/P3·P4(6) pages. Only splits when a page
  * exceeds 6 nonempty evidence args (rare). Slim prompt + high effort usually
- * finishes a full page well under the 285s wall; forced 2+2 was over-split.
+ * finishes a full page well under the 280s wall; forced 2+2 was over-split.
  */
 export const DELIVERY_SOFT_ARGS_PER_CALL = 6;
 
@@ -64,7 +65,7 @@ export const DELIVERY_EVIDENCE_TIMEOUT_MS = DELIVERY_MARK_TIMEOUT_MS;
 /**
  * Finalize: high-effort pages (default, e.g. direct_answer).
  * Was 120s leftover — under concurrent finalize + thinking=high that aborts
- * healthy StreamLake walls; align with the 270s single-call SSOT.
+ * healthy StreamLake walls; align with the 280s single-call SSOT.
  */
 export const DELIVERY_FINALIZE_TIMEOUT_HIGH_MS = DELIVERY_SINGLE_CALL_TIMEOUT_MS;
 /** Finalize: science_action / metaphysics_action use xhigh — same headroom as mark. */
@@ -72,7 +73,7 @@ export const DELIVERY_FINALIZE_TIMEOUT_XHIGH_MS = DELIVERY_SINGLE_CALL_TIMEOUT_M
 /**
  * Delivery `callLLM` completion ceiling (SSOT · 铁律锁).
  * Hard stop only — models do not aim at a lower soft target. Lower caps (8k/12k)
- * cause `finish_reason=length` mid-JSON while the 285s wall is still open.
+ * cause `finish_reason=length` mid-JSON while the 280s wall is still open.
  * Do not lower without an iron-rule change.
  */
 export const DELIVERY_LLM_MAX_TOKENS = 20_000;

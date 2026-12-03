@@ -36,6 +36,36 @@ async function main() {
     const panel = readSrc("components/poju/ReasoningSummaryPanel.tsx");
     assert.match(panel, /正在分析你提供的信息……/);
     assert.match(panel, /data-state=\{body \? "streaming" : "waiting"\}/);
+    assert.match(panel, /data-testid="reasoning-summary-spin"/);
+    assert.match(panel, /poju-reasoning-summary__wait-row/);
+    // Live wait row has caption + spin; yellow title stays on completed <details> only.
+    const liveStart = panel.indexOf('if (mode === "live")');
+    const liveEnd = panel.indexOf("if (!body)", liveStart);
+    assert.ok(liveStart >= 0 && liveEnd > liveStart);
+    const liveBlock = panel.slice(liveStart, liveEnd);
+    assert.doesNotMatch(liveBlock, /poju-reasoning-summary__title/);
+    assert.match(liveBlock, /poju-reasoning-summary__waiting/);
+  });
+
+  await check("A1b: Understanding / Answer Interpretation use 280s SSOT", async () => {
+    const understanding = readSrc(
+      "lib/poju/decision-intake/understanding-response-model.ts",
+    );
+    const answer = readSrc(
+      "lib/poju/decision-intake/answer-interpretation-model.ts",
+    );
+    const openrouter = readSrc("lib/llm/openrouter-shared.ts");
+    assert.match(openrouter, /OPENROUTER_DEFAULT_TIMEOUT_MS = 280_000/);
+    assert.match(
+      understanding,
+      /UNDERSTANDING_RESPONSE_TIMEOUT_MS = OPENROUTER_DEFAULT_TIMEOUT_MS/,
+    );
+    assert.match(
+      answer,
+      /ANSWER_INTERPRETATION_MODEL_TIMEOUT_MS = OPENROUTER_DEFAULT_TIMEOUT_MS/,
+    );
+    assert.doesNotMatch(understanding, /UNDERSTANDING_RESPONSE_TIMEOUT_MS = 90_000/);
+    assert.doesNotMatch(answer, /ANSWER_INTERPRETATION_MODEL_TIMEOUT_MS = 60_000/);
   });
 
   await check("A2: UI uses single-active live summary reducer (no call_id join)", async () => {

@@ -19,6 +19,7 @@ import {
   buildPersonalProfileContext,
   type PersonalProfileContext,
 } from "./personal-profile-context";
+import { OPENROUTER_DEFAULT_TIMEOUT_MS } from "@/lib/llm/openrouter-shared";
 import {
   buildUnderstandingUserPayload,
   logUnderstandingInputAudit,
@@ -26,7 +27,8 @@ import {
 
 export const UNDERSTANDING_RESPONSE_MODEL_VERSION =
   "understanding_response_report_driven_r1" as const;
-export const UNDERSTANDING_RESPONSE_TIMEOUT_MS = 90_000;
+/** One independent model call — same 280s ceiling as OpenRouter / delivery SSOT. */
+export const UNDERSTANDING_RESPONSE_TIMEOUT_MS = OPENROUTER_DEFAULT_TIMEOUT_MS;
 
 export type SuggestedReply = { label: string; value: string };
 

@@ -30,7 +30,7 @@ function main(): void {
   const types = read("lib/poju/types.ts");
 
   assert("route maxDuration 300", route.includes("maxDuration = 300"));
-  assert("runner timeout 270s", runner.includes("SEGMENT2_XHIGH_TIMEOUT_MS = 270_000"));
+  assert("runner timeout 280s", runner.includes("SEGMENT2_XHIGH_TIMEOUT_MS = 280_000"));
   assert("runner max_tokens 26000", runner.includes("SEGMENT2_XHIGH_MAX_TOKENS = 26_000"));
   assert("runner max_attempts 1", runner.includes("max_attempts: 1"));
   assert("route async job create", route.includes("createXhighJob"));

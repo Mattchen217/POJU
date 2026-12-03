@@ -25,8 +25,8 @@ import {
 export { SIMP_RE, TIME_ANCHOR_RE };
 
 /** 单次 fetch 超时；硬重试共用总墙 270s（对齐 phase 300s）。 */
-const COMPUTE_TOTAL_TIMEOUT_MS = 270_000;
-const COMPUTE_FETCH_TIMEOUT_MS = 240_000;
+const COMPUTE_TOTAL_TIMEOUT_MS = 280_000;
+const COMPUTE_FETCH_TIMEOUT_MS = 280_000;
 
 function readSegment(rc: ReportComputed, path: string): SegmentComputed | undefined {
   const parts = path.split(".");

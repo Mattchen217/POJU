@@ -1163,6 +1163,7 @@ export default function PojuChat(props: PojuChatProps) {
                     <PojuActivityIndicator
                       lines={pendingActivityLines ?? []}
                       thinkingLine={thinkingLiveLine}
+                      showSpinner={false}
                     />
                     <ReasoningSummaryPanel
                       text={liveReasoningSummary}
@@ -1268,6 +1269,7 @@ export default function PojuChat(props: PojuChatProps) {
                     <PojuActivityIndicator
                       lines={pendingActivityLines ?? []}
                       thinkingLine={thinkingLiveLine}
+                      showSpinner={false}
                     />
                     <ReasoningSummaryPanel
                       text={liveReasoningSummary}

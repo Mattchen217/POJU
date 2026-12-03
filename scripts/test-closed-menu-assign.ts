@@ -340,7 +340,7 @@ path=why_cards[4] cite=期望面 claim=冲且守底线
 {
   assert.equal(ASSIGN_CLOSED_MENU_MAX_TOKENS, 8_000);
   assert.equal(ASSIGN_FREE_SELECT_MAX_TOKENS, 20_000);
-  assert.equal(PAGE_SCHEMA_DEEP_ASSIGN_TIMEOUT_MS, 270_000);
+  assert.equal(PAGE_SCHEMA_DEEP_ASSIGN_TIMEOUT_MS, 280_000);
 
   const sciencePaths = deepEvidenceUnitSpec("execution_guidance").paths;
   assert.equal(sciencePaths.length, 6);

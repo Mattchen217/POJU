@@ -10,8 +10,8 @@ import { SEGMENT_DEEP_WRITE_MIN_INVOKE_MS } from "../lib/llm/pro/delivery/run-se
 import { isDeliverySoftWallRetryableFail } from "../lib/llm/pro/delivery/delivery-retry-policy";
 
 assert.equal(PAGE_SCHEMA_DEEP_WRITE_TIMEOUT_MS, DELIVERY_SINGLE_CALL_TIMEOUT_MS);
-assert.equal(PAGE_SCHEMA_DEEP_WRITE_TIMEOUT_MS, 270_000);
-assert.equal(SEGMENT_DEEP_WRITE_MIN_INVOKE_MS, 270_000);
+assert.equal(PAGE_SCHEMA_DEEP_WRITE_TIMEOUT_MS, 280_000);
+assert.equal(SEGMENT_DEEP_WRITE_MIN_INVOKE_MS, 280_000);
 assert.ok(isDeliverySoftWallRetryableFail("deep_evidence:write_chunk:llm_timeout:chunk1"));
 assert.ok(isDeliverySoftWallRetryableFail("deep_evidence:insufficient_budget_for_write"));
 

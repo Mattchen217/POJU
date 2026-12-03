@@ -70,7 +70,7 @@ export interface CallLLMInput {
   thinking_effort?: ReasoningEffort;
   response_format?: "json" | "text";
   temperature?: number;
-  /** OpenRouter HTTP timeout (ms). Default ~285s (under Vercel 300). */
+  /** OpenRouter HTTP timeout (ms). Default ~280s (under Vercel 300). */
   timeout_ms?: number;
   /** OpenRouter transport retries per slug (default OPENROUTER_MAX_ATTEMPTS). Segment-2 xhigh uses 1. */
   max_attempts?: number;
@@ -250,7 +250,7 @@ export async function callLLM(input: CallLLMInput): Promise<CallLLMResult> {
   ];
 
   const startTime = Date.now();
-  // Default ~285s (under Vercel 300). Explicit input.timeout_ms still wins
+  // Default ~280s (under Vercel 300). Explicit input.timeout_ms still wins
   // (delivery / segment2 / synthesis already pass their own ceilings).
   const timeout_ms = input.timeout_ms ?? OPENROUTER_DEFAULT_TIMEOUT_MS;
 

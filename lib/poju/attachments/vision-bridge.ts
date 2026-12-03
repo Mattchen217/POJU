@@ -4,6 +4,7 @@
  */
 
 import {
+  OPENROUTER_DEFAULT_TIMEOUT_MS,
   openRouterChatCompletion,
   type OpenRouterChatMessage,
   type OpenRouterMultimodalContent,
@@ -45,7 +46,7 @@ export async function generateVisionTaskBrief(input: {
     route_path: "once",
     provider: { allow_fallbacks: true },
     signal: input.signal,
-    timeout_ms: 285_000,
+    timeout_ms: OPENROUTER_DEFAULT_TIMEOUT_MS,
   });
 
   const brief = result.text?.trim();
@@ -81,7 +82,7 @@ export async function extractVisionReport(input: {
     route_path: "once",
     provider: { allow_fallbacks: true },
     signal: input.signal,
-    timeout_ms: 285_000,
+    timeout_ms: OPENROUTER_DEFAULT_TIMEOUT_MS,
   });
 
   const report = result.text?.trim();

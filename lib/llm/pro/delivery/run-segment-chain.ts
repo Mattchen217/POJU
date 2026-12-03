@@ -278,7 +278,7 @@ export function segmentAdmitMinMs(
     case "deep_assigned":
       return SEGMENT_DEEP_WRITE_MIN_INVOKE_MS;
     case "evidence_done":
-      // Heavy fills use client ceiling ≈ 270s. Admit must be ≥ that ceiling —
+      // Heavy fills use client ceiling ≈ 280s. Admit must be ≥ that ceiling —
       // starting with only 120s remaining aborts mid-stream → OpenRouter cancelled.
       return SEGMENT_HEAVY_FILL_KEYS.has(key)
         ? SEGMENT_HEAVY_MIN_INVOKE_MS

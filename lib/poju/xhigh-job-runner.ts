@@ -78,14 +78,14 @@ import type { LabCallTrace } from "@/lib/llm/pro/delivery/lab/call-trace";
 export const SEGMENT2_XHIGH_MAX_TOKENS = 26_000;
 /**
  * Call A stream timeout (legacy single-shot path / config). Parallel A uses SEGMENT2_A_* below.
- * maxDuration 300s → leave ~30s to write terminal.
+ * maxDuration 300s → leave ~20s to write terminal (same 280s single-call SSOT).
  */
-export const SEGMENT2_XHIGH_TIMEOUT_MS = 270_000;
+export const SEGMENT2_XHIGH_TIMEOUT_MS = 280_000;
 
 /**
- * Per-leg invoke ceiling = same 270s as other POJU xhigh calls.
+ * Per-leg invoke ceiling = same 280s as other POJU model calls.
  * Actual timeout is always min(this, remaining wall − write headroom) — one
- * serverless invocation cannot host 3×270s sequential; early legs finishing
+ * serverless invocation cannot host 3×280s sequential; early legs finishing
  * early leave the rest of the wall to later legs (voice).
  */
 export const SEGMENT2_A_PARALLEL_LEG_TIMEOUT_MS = SEGMENT2_XHIGH_TIMEOUT_MS;
@@ -94,14 +94,14 @@ export const SEGMENT2_A_VOICE_TIMEOUT_MS = SEGMENT2_XHIGH_TIMEOUT_MS;
 export const SEGMENT2_A_VOICE_MAX_TOKENS = 20_000;
 /** @deprecated Voice always runs on a dedicated second invoke (full wall). */
 export const SEGMENT2_A_VOICE_MIN_WALL_MS = 25_000;
-/** Park dims∥spine here → caller re-enters for a fresh 270s voice invoke. */
+/** Park dims∥spine here → caller re-enters for a fresh 280s voice invoke. */
 export const SEGMENT2_A_VOICE_QUEUED_STAGE = "voice_queued";
 
 /** Call A0 — relevance plan before parallel dims/spine. */
 export const SEGMENT2_A0_TIMEOUT_MS = SEGMENT2_XHIGH_TIMEOUT_MS;
 export const SEGMENT2_A0_MAX_TOKENS = 20_000;
 
-/** Call B (high) — same 270s ceiling; wallLeft still binds. */
+/** Call B (high) — same 280s ceiling; wallLeft still binds. */
 export const SEGMENT2_AGENDA_MAX_TOKENS = 20_000;
 export const SEGMENT2_AGENDA_TIMEOUT_MS = SEGMENT2_XHIGH_TIMEOUT_MS;
 
@@ -112,7 +112,7 @@ export const SEGMENT2_AGENDA_TIMEOUT_MS = SEGMENT2_XHIGH_TIMEOUT_MS;
 export const JOB_RETRY_BUDGET_MS = 90_000;
 
 /** Leave spare before Vercel kill so we can always write terminal status. */
-export const INVOCATION_WRITE_HEADROOM_MS = 30_000;
+export const INVOCATION_WRITE_HEADROOM_MS = 20_000;
 /** Align with Vercel maxDuration so attemptTimeout can reach SEGMENT2_XHIGH_TIMEOUT_MS. */
 export const INVOCATION_HARD_DEADLINE_MS = 300_000;
 
@@ -344,7 +344,7 @@ export const SEGMENT2_AGENDA_RUNNER_CONFIG: XhighJobRunnerConfig = {
 
 /** Synthesis (high) — converge multi_dim + covered_agenda → primary/backup. */
 export const SYNTHESIS_MAX_TOKENS = 20_000;
-export const SYNTHESIS_TIMEOUT_MS = 270_000;
+export const SYNTHESIS_TIMEOUT_MS = 280_000;
 
 export const SYNTHESIS_RUNNER_CONFIG: XhighJobRunnerConfig = {
   phase: "synthesis",

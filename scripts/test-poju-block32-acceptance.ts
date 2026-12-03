@@ -31,7 +31,16 @@ function main(): void {
   console.log("=== Fix 1 · final delivery timeout ===\n");
   const route = read("app/api/poju/final-delivery/route.ts");
   assert("maxDuration 300", route.includes("export const maxDuration = 300"));
-  assert("delivery timeout_ms 270s", route.includes("timeout_ms: 270_000"));
+  const deliveryTasks = read("lib/llm/pro/delivery/delivery-tasks.ts");
+  assert(
+    "single-call timeout 280s under Vercel 300",
+    deliveryTasks.includes("DELIVERY_SINGLE_CALL_TIMEOUT_MS = 280_000"),
+  );
+  const openrouter = read("lib/llm/openrouter-shared.ts");
+  assert(
+    "openrouter default 280s",
+    openrouter.includes("OPENROUTER_DEFAULT_TIMEOUT_MS = 280_000"),
+  );
 
   console.log("\n=== Fix 2 · one focus per turn ===\n");
   const sm = read("lib/poju/state-machine.ts");

@@ -32,7 +32,7 @@ function main(): void {
   assert("runner fail log content_len", runner.includes("content_len"));
   assert("runner fail log prompt_tokens", runner.includes("prompt_tokens: out"));
   assert("runner fail log finish_reason", runner.includes("finish_reason"));
-  assert("timeout stays 270s", runner.includes("SEGMENT2_XHIGH_TIMEOUT_MS = 270_000"));
+  assert("timeout stays 280s", runner.includes("SEGMENT2_XHIGH_TIMEOUT_MS = 280_000"));
 
   // Quality: full marking injection, no compact mode wired into breakthrough.
   assert("breakthrough uses full marking block", core.includes("buildTermMarkingPromptBlock(locale)"));

@@ -93,9 +93,10 @@
 
 /* GPT-6 Luna reasoning_summary_text — distinct from final assistant reply */
 .poju-reasoning-summary {
-  margin: 0.35rem 0 0.5rem;
+  margin: 0;
   min-width: 0;
   max-width: 36rem;
+  width: 100%;
 }
 
 .poju-reasoning-summary__title {
@@ -118,6 +119,43 @@
   display: none;
 }
 
+/* Live wait: caption + compact spinner share the avatar mid-line */
+.poju-reasoning-summary--live {
+  margin: 0;
+}
+
+.poju-reasoning-summary__wait-row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 2.5rem; /* match .pchat__ai-avatar */
+}
+
+.poju-reasoning-summary__waiting {
+  margin: 0;
+  font-size: 0.875rem;
+  line-height: 1.45;
+  color: var(--ws-text, #e0e2e8);
+}
+
+.poju-reasoning-summary__spin {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.14);
+  border-top-color: var(--ws-gold, #f2ca50);
+  border-right-color: rgba(242, 202, 80, 0.4);
+  animation: poju-activity-spin 0.85s linear infinite;
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .poju-reasoning-summary__spin {
+    animation: none;
+    border-top-color: rgba(242, 202, 80, 0.55);
+  }
+}
+
 .poju-reasoning-summary__body {
   margin: 0.35rem 0 0;
   font-size: 0.8125rem;
@@ -130,6 +168,7 @@
 
 .poju-reasoning-summary--live .poju-reasoning-summary__body {
   color: rgba(224, 226, 232, 0.88);
+  margin-top: 0.15rem;
 }
 
 .poju-reasoning-summary--done {
@@ -137,6 +176,7 @@
   border-radius: 0.65rem;
   background: rgba(255, 255, 255, 0.03);
   padding: 0.45rem 0.7rem 0.55rem;
+  margin: 0.35rem 0 0.5rem;
 }
 
 .pchat__ai-col > .poju-reasoning-summary--done {

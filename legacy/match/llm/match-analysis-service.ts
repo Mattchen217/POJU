@@ -348,7 +348,7 @@ export async function generateMatchAnalysis(
   const startTime = Date.now();
   /** Leave headroom under Vercel maxDuration=300s; never start a 2nd LLM past this. */
   const SECOND_LLM_BUDGET_MS = 100_000;
-  const MATCH_LLM_TIMEOUT_MS = 270_000;
+  const MATCH_LLM_TIMEOUT_MS = 280_000;
 
   const cacheSessionId =
     input.cache_session_id?.trim() ||

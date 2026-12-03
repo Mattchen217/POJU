@@ -442,6 +442,7 @@ async function main() {
     assert.match(panel, /正在分析你提供的信息……/);
     assert.match(panel, /data-testid="reasoning-summary-waiting"/);
     assert.match(panel, /data-testid="reasoning-summary-live-body"/);
+    assert.match(panel, /data-testid="reasoning-summary-spin"/);
     assert.doesNotMatch(panel, /\{body \|\| waitingCaption/);
   });
 

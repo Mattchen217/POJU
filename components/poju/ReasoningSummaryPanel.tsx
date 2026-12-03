@@ -4,8 +4,9 @@
  * Display-only GPT-6 Luna reasoning_summary_text.
  * Never shows fallback fake steps or raw chain-of-thought.
  *
- * Live mode: fixed waiting caption stays for the whole model wait;
- * real summary appears underneath when the model emits it.
+ * Live mode: fixed waiting caption (+ small trailing spinner) stays for the
+ * whole model wait; real summary appears underneath when the model emits it.
+ * No yellow "model work summary" title in live mode.
  */
 
 type Props = {
@@ -22,9 +23,14 @@ type Props = {
   showWaitingState?: boolean;
   /**
    * Optional label for a real backend model-call phase that has already started.
-   * Never used as fake summary body.
+   * Live mode no longer paints this as a yellow title (kept for data attrs / completed).
    */
   phaseLabel?: string | null;
+  /**
+   * Live mode: show a compact spinner after the waiting caption.
+   * Defaults true for live so PojuActivityIndicator need not duplicate it.
+   */
+  showInlineSpinner?: boolean;
 };
 
 function titleFor(locale?: string): string {
@@ -58,6 +64,7 @@ export function ReasoningSummaryPanel({
   className = "",
   showWaitingState = true,
   phaseLabel = null,
+  showInlineSpinner = true,
 }: Props) {
   const body = text?.trim() ?? "";
   const title = titleFor(locale);
@@ -73,19 +80,22 @@ export function ReasoningSummaryPanel({
         data-state={body ? "streaming" : "waiting"}
         data-phase={phase || undefined}
       >
-        <div className="poju-reasoning-summary__title">
-          {title}
-          {phase ? (
-            <span className="poju-reasoning-summary__phase"> · {phase}</span>
-          ) : null}
-        </div>
         {showWaitingState ? (
-          <p
-            className="poju-reasoning-summary__waiting"
+          <div
+            className="poju-reasoning-summary__wait-row"
             data-testid="reasoning-summary-waiting"
           >
-            {waitingCaption(locale)}
-          </p>
+            <p className="poju-reasoning-summary__waiting">
+              {waitingCaption(locale)}
+            </p>
+            {showInlineSpinner ? (
+              <span
+                className="poju-reasoning-summary__spin"
+                aria-hidden
+                data-testid="reasoning-summary-spin"
+              />
+            ) : null}
+          </div>
         ) : null}
         {body ? (
           <p

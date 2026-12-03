@@ -14,6 +14,7 @@ import {
   buildGlossaryAppendix,
   collectUsedTermIdsFromEvidence,
 } from "@/lib/llm/pro/delivery/decision-report-v2/glossary-appendix";
+import { OPENROUTER_DEFAULT_TIMEOUT_MS } from "@/lib/llm/openrouter-shared";
 import { DELIVERY_LLM_MAX_TOKENS } from "@/lib/llm/pro/delivery/delivery-tasks";
 import type { DecisionPageId } from "@/lib/llm/pro/delivery/page-feed-matrix";
 import { DECISION_PAGE_SCHEMAS } from "@/lib/llm/pro/delivery/page-schema/decision-pages";
@@ -836,7 +837,7 @@ export async function runDecisionReportPageModel(input: {
         thinking_effort: "high",
         response_format: "json",
         temperature: 0.45,
-        timeout_ms: input.timeout_ms ?? 230_000,
+        timeout_ms: input.timeout_ms ?? OPENROUTER_DEFAULT_TIMEOUT_MS,
         max_attempts: 1,
         session_id: input.session_id,
         phase_name: `di2_report_page_${input.pageId}`,

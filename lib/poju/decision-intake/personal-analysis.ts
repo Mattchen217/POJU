@@ -15,6 +15,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 
 import type { ProfileStructured } from "@/lib/calculations/build-profile-structured";
 import { buildChartFactPack } from "@/lib/llm/pro/delivery/page-schema/chart-fact-pack";
+import { OPENROUTER_DEFAULT_TIMEOUT_MS } from "@/lib/llm/openrouter-shared";
 import { DELIVERY_LLM_MAX_TOKENS } from "@/lib/llm/pro/delivery/delivery-tasks";
 import { buildUserFacingExpressionContractBlock } from "@/lib/llm/prompts/user-facing-expression-contract";
 import { bareMingliWordInPlain } from "@/lib/llm/sanitize/term-marking";
@@ -700,7 +701,7 @@ export async function runPersonalAnalysisModel(input: {
         thinking_effort: "high",
         response_format: "json",
         temperature: 0.4,
-        timeout_ms: input.timeout_ms ?? 240_000,
+        timeout_ms: input.timeout_ms ?? OPENROUTER_DEFAULT_TIMEOUT_MS,
         max_attempts: 1,
         session_id: input.session_id,
         phase_name: "di2_personal_analysis",
