@@ -104,6 +104,45 @@ async function main() {
     assert.equal(resolveLunaProProviderActual("Azure"), "azure");
   });
 
+  await check("C0: json_object seeds input with json when system-only mentions JSON", async () => {
+    const { buildOpenRouterResponsesBody } = await import("@/lib/llm/openrouter-responses");
+    // Mirrors DI2: "JSON" lives in system → instructions; user payload has no "json".
+    const body = buildOpenRouterResponsesBody({
+      model: "openai/gpt-6-luna-pro",
+      messages: [
+        {
+          role: "system",
+          content: "只输出一个 JSON 对象，不要 markdown 围栏。",
+        },
+        {
+          role: "user",
+          content: "更新理解并选题。decision_question: 换工作吗",
+        },
+      ],
+      reasoning: { effort: "high", summary: "auto" },
+      json_mode: true,
+    });
+    assert.deepEqual(body.text, { format: { type: "json_object" } });
+    assert.match(String(body.instructions ?? ""), /JSON/);
+    const input = body.input as Array<{ role: string; content: string }>;
+    assert.ok(Array.isArray(input) && input.length >= 2);
+    assert.ok(
+      input.some((m) => /json/i.test(m.content)),
+      "input must contain the word json for Responses json_object",
+    );
+    // Without json_mode, do not inject.
+    const plain = buildOpenRouterResponsesBody({
+      model: "openai/gpt-6-luna-pro",
+      messages: [{ role: "user", content: "hello" }],
+      reasoning: { effort: "high", summary: "auto" },
+      json_mode: false,
+    });
+    assert.equal(plain.text, undefined);
+    const plainInput = plain.input as Array<{ content: string }>;
+    assert.equal(plainInput.length, 1);
+    assert.equal(plainInput[0]?.content, "hello");
+  });
+
   await check("C1: Responses request body Luna Pro + summary auto + store false", async () => {
     const { openRouterResponsesCompletionStream } = await import(
       "@/lib/llm/openrouter-responses"

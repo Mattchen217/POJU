@@ -104,6 +104,65 @@ function splitSystemAndInput(messages: OpenRouterChatMessage[]): {
   return { instructions, input };
 }
 
+/**
+ * OpenAI / Azure Responses reject `text.format=json_object` unless the word
+ * "json" appears in `input` (instructions alone do not count). System prompts
+ * that say "只输出一个 JSON 对象" are moved into `instructions` by
+ * splitSystemAndInput — so DI2 JSON calls 400 unless we seed input.
+ */
+function ensureJsonWordInInput(
+  input: Array<{ role: "user" | "assistant" | "system"; content: string }>,
+): Array<{ role: "user" | "assistant" | "system"; content: string }> {
+  const hasJson = input.some((m) => /json/i.test(m.content));
+  if (hasJson) return input;
+  return [
+    { role: "system", content: "Respond with a JSON object only." },
+    ...input,
+  ];
+}
+
+/** Build the Responses request body (exported for unit tests). */
+export function buildOpenRouterResponsesBody(
+  options: Pick<
+    OpenRouterResponsesOptions,
+    | "model"
+    | "messages"
+    | "max_output_tokens"
+    | "temperature"
+    | "json_mode"
+    | "reasoning"
+    | "provider"
+    | "session_id"
+  >,
+): Record<string, unknown> {
+  const model = options.model.trim();
+  const { instructions, input: rawInput } = splitSystemAndInput(options.messages);
+  const input = options.json_mode ? ensureJsonWordInInput(rawInput) : rawInput;
+  const body: Record<string, unknown> = {
+    model,
+    stream: true,
+    store: false,
+    input,
+    reasoning: {
+      effort: options.reasoning.effort,
+      ...(options.reasoning.summary
+        ? { summary: options.reasoning.summary }
+        : {}),
+    },
+    max_output_tokens: options.max_output_tokens ?? 8192,
+  };
+  if (typeof options.temperature === "number") {
+    body.temperature = options.temperature;
+  }
+  if (instructions) body.instructions = instructions;
+  if (options.json_mode) {
+    body.text = { format: { type: "json_object" } };
+  }
+  if (options.provider) body.provider = options.provider;
+  if (options.session_id?.trim()) body.session_id = options.session_id.trim();
+  return body;
+}
+
 function parseSseChunkBuffer(buffer: string): { frames: SseFrame[]; rest: string } {
   const frames: SseFrame[] = [];
   let rest = buffer;
@@ -249,29 +308,7 @@ export async function openRouterResponsesCompletionStream(
   const model = options.model.trim();
   if (!model) throw new Error("openrouter_responses_missing_model");
 
-  const { instructions, input } = splitSystemAndInput(options.messages);
-  const body: Record<string, unknown> = {
-    model,
-    stream: true,
-    store: false,
-    input,
-    reasoning: {
-      effort: options.reasoning.effort,
-      ...(options.reasoning.summary
-        ? { summary: options.reasoning.summary }
-        : {}),
-    },
-    max_output_tokens: options.max_output_tokens ?? 8192,
-  };
-  if (typeof options.temperature === "number") {
-    body.temperature = options.temperature;
-  }
-  if (instructions) body.instructions = instructions;
-  if (options.json_mode) {
-    body.text = { format: { type: "json_object" } };
-  }
-  if (options.provider) body.provider = options.provider;
-  if (options.session_id?.trim()) body.session_id = options.session_id.trim();
+  const body = buildOpenRouterResponsesBody(options);
 
   console.info(
     "[openrouter-responses] request",
@@ -587,4 +624,6 @@ export const __openRouterResponsesTest = {
   parseSseChunkBuffer,
   extractOutputTextFromResponse,
   splitSystemAndInput,
+  ensureJsonWordInInput,
+  buildOpenRouterResponsesBody,
 };
