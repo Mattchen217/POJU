@@ -49,6 +49,11 @@ export type QaReasoningSummarySink = {
   onReset?: (event: QaReasoningSummaryCallMeta) => void;
   /** Real model-call lifecycle (not invented UI stages). */
   onModelCall?: (event: QaModelCallLifecycle) => void;
+  /**
+   * First Responses `output_text.delta` for this call — real final-output start.
+   * Never invent when the provider only returns a completed blob with no deltas.
+   */
+  onModelOutputStarted?: (event: QaReasoningSummaryCallMeta) => void;
   /** Layer-1 backend execution status (real phase only). */
   onWaitStatus?: (event: QaWaitStatusSinkEvent) => void;
 };
@@ -269,6 +274,10 @@ export function emitQaReasoningSummaryReset(event: QaReasoningSummaryCallMeta): 
 
 export function emitQaModelCallLifecycle(event: QaModelCallLifecycle): void {
   getSharedStore().getStore()?.sink.onModelCall?.(event);
+}
+
+export function emitQaModelOutputStarted(event: QaReasoningSummaryCallMeta): void {
+  getSharedStore().getStore()?.sink.onModelOutputStarted?.(event);
 }
 
 export function emitQaWaitStatus(event: QaWaitStatusSinkEvent): void {

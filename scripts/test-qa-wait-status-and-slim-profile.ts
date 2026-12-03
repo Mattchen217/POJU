@@ -36,17 +36,44 @@ async function main() {
   const t2 = buildQaWaitStatusText({ stage: "building_context", locale: "zh" });
   assert.match(t2, /现实条件/);
 
-  assert.equal(filterReasoningSummaryForUi("Avoiding jargon in contracts"), null);
-  assert.equal(filterReasoningSummaryForUi('{"a":1}'), null);
-  assert.ok(filterReasoningSummaryForUi("正在梳理你对工作的期待……"));
+  const t3 = buildQaWaitStatusText({
+    stage: "model_output_started",
+    locale: "zh",
+  });
+  assert.match(t3, /整理本轮回复/);
 
-  let s = createLiveReasoningSummaryState();
+  // Filter: internal / meta / locale-mismatched → drop
+  assert.equal(filterReasoningSummaryForUi("Avoiding jargon in contracts", "zh"), null);
+  assert.equal(
+    filterReasoningSummaryForUi(
+      "I should avoid using traditional terminology here",
+      "zh",
+    ),
+    null,
+  );
+  assert.equal(filterReasoningSummaryForUi('{"a":1}', "zh"), null);
+  assert.equal(
+    filterReasoningSummaryForUi("Checking the schema and prompt fields", "zh"),
+    null,
+  );
+  // Latin-only on zh session → drop even if not in keyword list
+  assert.equal(
+    filterReasoningSummaryForUi("Looking over the decision constraints carefully", "zh"),
+    null,
+  );
+  assert.ok(filterReasoningSummaryForUi("正在梳理你对工作的期待……", "zh"));
+
+  let s = createLiveReasoningSummaryState("zh");
   s = reduceLiveReasoningSummary(s, {
     type: "wait_status",
     stage: "message_received",
     text: t1,
+    locale: "zh",
   });
   assert.equal(s.display_text, t1);
+  assert.equal(s.ui_locale, "zh");
+
+  // Usable zh summary replaces Layer-1 line
   s = reduceLiveReasoningSummary(s, {
     type: "summary_delta",
     call_id: "c1",
@@ -56,6 +83,27 @@ async function main() {
     summary_index: 0,
   });
   assert.match(s.display_text ?? "", /信息缺口/);
+
+  // Unusable English meta → keep last good Layer-1 / summary line
+  const beforeBad = s.display_text;
+  s = reduceLiveReasoningSummary(s, {
+    type: "summary_delta",
+    call_id: "c1",
+    phase_name: "Decision Intake Understanding Response",
+    delta: "I should avoid jargon in the response_text",
+    item_id: "rs2",
+    summary_index: 1,
+  });
+  assert.equal(s.display_text, beforeBad);
+
+  // Real output start must not clobber an already-visible filtered summary
+  s = reduceLiveReasoningSummary(s, {
+    type: "wait_status",
+    stage: "model_output_started",
+    text: t3,
+    locale: "zh",
+  });
+  assert.equal(s.display_text, beforeBad);
 
   const traits = buildQaRelevantTraits({
     structured: {
@@ -69,6 +117,10 @@ async function main() {
   });
   assert.ok(traits.length >= 1);
   assert.ok(traits.every((x) => x.basis_ref.startsWith("structured.")));
+  // Speculative yong_shen / pattern behavioral gloss must not appear
+  assert.ok(traits.every((x) => x.basis_ref === "structured.strength"));
+  assert.match(traits[0]!.trait, /身旺|结构标签/);
+  assert.doesNotMatch(traits[0]!.trait, /可恢复的节奏|主动\/被动/);
 
   const incomplete = personalProfileContextForPrompt({
     profile_id: "p",
@@ -98,16 +150,41 @@ async function main() {
   assert.match(stream, /wait_status/);
   assert.match(stream, /message_received/);
   assert.match(stream, /model_submitted/);
-  assert.match(stream, /model_responding/);
+  assert.match(stream, /model_output_started/);
+  assert.doesNotMatch(stream, /model_responding/);
   assert.doesNotMatch(stream, /publish_progress/);
+
+  const callJson = read("lib/poju/qa-gpt-luna/call-json.ts");
+  assert.match(callJson, /onOutputTextDelta/);
+  assert.match(callJson, /emitQaModelOutputStarted/);
+
+  const openrouter = read("lib/llm/openrouter-responses.ts");
+  assert.match(openrouter, /onOutputTextDelta/);
+
+  const prompt = read("lib/poju/decision-intake/understanding-response-model.ts");
+  assert.match(prompt, /个人资料边界/);
+  assert.match(prompt, /只能使用本轮 User Payload 中实际提供的 personal_profile/);
+  assert.doesNotMatch(
+    prompt,
+    /全部合法候选、本地个人命理数据/,
+  );
 
   const profileSrc = read("lib/poju/decision-intake/personal-profile-context.ts");
   assert.match(profileSrc, /relevant_traits/);
   assert.match(profileSrc, /Q&A slim traits only/);
+  assert.match(profileSrc, /Audited mapping only/);
   assert.doesNotMatch(
     profileSrc,
     /personal_analysis_ready: true,\s*structured: ctx\.structured/,
   );
+  assert.doesNotMatch(profileSrc, /可恢复的节奏与清晰边界/);
+  assert.doesNotMatch(profileSrc, /主动\/被动位置是否对等/);
+
+  // Out-of-scope 3s cached wait must remain reverted to 10s
+  const prepTiming = read("lib/poju/preparing-spline-timing.ts");
+  assert.match(prepTiming, /PREPARING_MIN_SPLINE_CACHE_MS = 10_000/);
+  const waitConst = read("lib/wait-ritual/constants.ts");
+  assert.match(waitConst, /WAIT_BAZI_CACHED_MIN_MS = 10_000/);
 
   console.log("ok: wait_status + slim personal_profile contracts\n");
 }

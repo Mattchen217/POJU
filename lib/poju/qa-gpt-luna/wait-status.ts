@@ -1,13 +1,23 @@
 /**
  * Layer-1 wait status for Q&A turns.
  * Every stage must map to a real backend phase — never time-based carousel.
+ *
+ * Event semantics (strict):
+ * - message_received: invoke accepted the user message
+ * - building_context: backend started assembling Understanding context
+ * - model_submitted: model call started (request submitted to provider)
+ * - model_output_started: first real Responses `output_text.delta` arrived
+ *
+ * Reasoning-summary deltas are NOT a Layer-1 stage. They may replace the
+ * single-line UI body only after filterReasoningSummaryForUi accepts them.
+ * Do not label summary arrival as “final answer started”.
  */
 
 export const QA_WAIT_STAGES = [
   "message_received",
   "building_context",
   "model_submitted",
-  "model_responding",
+  "model_output_started",
 ] as const;
 
 export type QaWaitStage = (typeof QA_WAIT_STAGES)[number];
@@ -70,21 +80,44 @@ export function buildQaWaitStatusText(input: {
       return zh
         ? "正在分析你提供的信息……"
         : "Analyzing the information you provided…";
-    case "model_responding":
+    case "model_output_started":
+      // Real first output_text.delta only — not reasoning-summary arrival.
       return zh
-        ? "正在形成本轮分析结果……"
-        : "Forming this turn’s analysis…";
+        ? "正在整理本轮回复……"
+        : "Assembling this turn’s reply…";
     default:
       return zh ? "正在分析……" : "Analyzing…";
   }
 }
 
+function countScriptClasses(text: string): {
+  cjk: number;
+  latin: number;
+  other: number;
+} {
+  let cjk = 0;
+  let latin = 0;
+  let other = 0;
+  for (const ch of text) {
+    if (/[\u3400-\u9fff\uf900-\ufaff]/.test(ch)) cjk += 1;
+    else if (/[A-Za-z]/.test(ch)) latin += 1;
+    else if (/\s|[0-9.,;:!?'"()\-—…、，。！？：；]/.test(ch)) continue;
+    else other += 1;
+  }
+  return { cjk, latin, other };
+}
+
 /**
  * Safety filter for model reasoning_summary before UI.
- * Returns null when the chunk is empty, technical, or unrelated boilerplate.
+ * Returns null when the chunk is empty, technical, meta-reflective,
+ * locale-mismatched, or otherwise unsuitable for ordinary users.
+ *
+ * When unsure → drop (keep last Layer-1 wait_status line).
+ * Never treat reasoning summary as a public interface for hidden reasoning.
  */
 export function filterReasoningSummaryForUi(
   text: string | null | undefined,
+  locale?: string | null,
 ): string | null {
   const raw = (text ?? "").replace(/\s+/g, " ").trim();
   if (!raw) return null;
@@ -93,26 +126,30 @@ export function filterReasoningSummaryForUi(
 
   const lower = raw.toLowerCase();
   if (/^[\{\[]/.test(raw)) return null;
-  const banned = [
-    "avoiding jargon",
-    "json",
-    "schema",
-    "prompt",
-    "tool_call",
-    "function_call",
-    "system prompt",
-    "response_format",
-    "candidate_id",
-    "dir_id",
-    "ddr",
-    "realityfact",
-    "openrouter",
-    "max_tokens",
-    "reasoning_effort",
-    "⟦t:",
-    "⟦w:",
-  ];
-  if (banned.some((b) => lower.includes(b))) return null;
+
+  // Internal / engineering / schema talk — category drops, not a growing phrase table.
+  const internalCategory =
+    /\bjson\b|\bschema\b|\bprompt\b|system prompt|tool_call|function_call|response_format|candidate_id|\bdir_id\b|\bddr\b|realityfact|openrouter|max_tokens|reasoning_effort|⟦t:|⟦w:|glossar|closed.?set|ziwei|八字原盘|紫微闭集|术语闭集|字段|payload|response_text|suggested_replies/i;
+  if (internalCategory.test(raw)) return null;
+
+  // Model self-talk / meta-instruction — not user-facing work content.
+  const metaReflection =
+    /\bi should\b|\bi need to\b|\bi'm going to\b|\bi will\b|\blet me\b|\bthe user\b|\bmy response\b|\bavoid(?:ing)?\b.{0,40}\b(?:jargon|terminology|traditional)\b|\blooking at the (?:prompt|schema|json|instructions)\b|\bchecking the (?:schema|format|json)\b|避免使用传统|避免行话|我需要先|我应该先|让我先|用户说的是|按照提示词|按 schema|按 JSON/i;
+  if (metaReflection.test(raw)) return null;
+
+  const lang = (locale ?? "").toLowerCase();
+  const preferZh = !lang || lang.startsWith("zh");
+  const { cjk, latin } = countScriptClasses(raw);
+  const letters = cjk + latin;
+
+  // Locale consistency: zh sessions must not show Latin-only model self-summary.
+  if (preferZh && letters > 0 && cjk === 0 && latin >= 8) {
+    return null;
+  }
+  // en sessions: drop CJK-only crumbs (rare) that are unrelated to EN UI.
+  if (lang.startsWith("en") && letters > 0 && latin === 0 && cjk >= 4) {
+    return null;
+  }
 
   // Prefer the latest sentence-ish unit for single-line display.
   const parts = raw
@@ -121,6 +158,20 @@ export function filterReasoningSummaryForUi(
     .filter(Boolean);
   const line = (parts[parts.length - 1] ?? raw).trim();
   if ([...line].length < 2) return null;
+
+  // Re-check the chosen line (accumulated fragment may end on a bad sentence).
+  if (internalCategory.test(line) || metaReflection.test(line)) return null;
+  const lineScripts = countScriptClasses(line);
+  const lineLetters = lineScripts.cjk + lineScripts.latin;
+  if (
+    preferZh &&
+    lineLetters > 0 &&
+    lineScripts.cjk === 0 &&
+    lineScripts.latin >= 8
+  ) {
+    return null;
+  }
+
   const max = 72;
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
 }

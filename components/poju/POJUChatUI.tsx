@@ -1016,10 +1016,10 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   );
 
   const resetReasoningSummaryStream = useCallback(() => {
-    liveSummaryStateRef.current = createLiveReasoningSummaryState();
+    liveSummaryStateRef.current = createLiveReasoningSummaryState(locale);
     setLiveReasoningSummary(null);
     setLiveModelPhaseLabel(null);
-  }, []);
+  }, [locale]);
 
   const reasoningSummaryStreamHandlers = useMemo(
     () => ({
@@ -1099,10 +1099,11 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           request_id: event.request_id,
           call_id: event.call_id,
           phase_name: event.phase_name,
+          locale,
         });
       },
     }),
-    [applyLiveSummaryEvent],
+    [applyLiveSummaryEvent, locale],
   );
 
   /** End live panel with the reply — do not re-attach collapsed summary history. */

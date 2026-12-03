@@ -40,6 +40,8 @@ export type LiveReasoningSummaryState = {
   active_fragment_key: string | null;
   /** Null → UI shows fixed waiting caption; never invent copy here. */
   display_text: string | null;
+  /** Session UI locale for summary filter (zh drops Latin-only meta crumbs). */
+  ui_locale: string | null;
   /** Real backend phases that have started (in order). */
   phases_started: string[];
   call_status: LiveModelCallStatus | "idle";
@@ -96,17 +98,25 @@ export type LiveSummaryEvent =
       phase_name?: string | null;
       stage: string;
       text: string;
+      locale?: string | null;
+    }
+  | {
+      type: "set_ui_locale";
+      locale: string | null;
     }
   | { type: "turn_reset" }
   | { type: "turn_complete" };
 
-export function createLiveReasoningSummaryState(): LiveReasoningSummaryState {
+export function createLiveReasoningSummaryState(
+  ui_locale?: string | null,
+): LiveReasoningSummaryState {
   return {
     request_id: null,
     active_call_id: null,
     active_phase_name: null,
     active_fragment_key: null,
     display_text: null,
+    ui_locale: ui_locale ?? null,
     phases_started: [],
     call_status: "idle",
     calls: new Map(),
@@ -164,8 +174,8 @@ function refreshDisplay(state: LiveReasoningSummaryState): void {
   if (!key) return;
   const frag = call.fragments.get(key);
   const text = frag?.text?.trim() ?? "";
-  const filtered = filterReasoningSummaryForUi(text);
-  // Keep prior wait_status / last good line when filter rejects boilerplate.
+  const filtered = filterReasoningSummaryForUi(text, state.ui_locale);
+  // Keep prior wait_status / last good line when filter rejects or is unsure.
   if (filtered) state.display_text = filtered;
 }
 
@@ -185,7 +195,11 @@ export function reduceLiveReasoningSummary(
 
   switch (event.type) {
     case "turn_reset": {
-      return createLiveReasoningSummaryState();
+      return createLiveReasoningSummaryState(prev.ui_locale);
+    }
+    case "set_ui_locale": {
+      state.ui_locale = event.locale;
+      return state;
     }
     case "turn_complete": {
       state.active_call_id = null;
@@ -236,6 +250,19 @@ export function reduceLiveReasoningSummary(
       }
       if (event.phase_name?.trim()) {
         state.active_phase_name = event.phase_name.trim();
+      }
+      if (typeof event.locale === "string" && event.locale.trim()) {
+        state.ui_locale = event.locale.trim();
+      }
+      // model_output_started is a real backend stage, but must not clobber a
+      // filtered reasoning-summary line the user already sees as work content.
+      if (
+        event.stage === "model_output_started" &&
+        state.active_fragment_key &&
+        state.display_text
+      ) {
+        if (state.call_status === "idle") state.call_status = "started";
+        return state;
       }
       state.display_text = text.length > 72 ? `${text.slice(0, 71)}…` : text;
       if (state.call_status === "idle") state.call_status = "started";

@@ -37,6 +37,12 @@ export type OpenRouterResponsesStreamHooks = {
   /** Only reasoning_summary_text — never raw reasoning_text. */
   onReasoningSummaryDelta?: (event: OpenRouterReasoningSummaryHookEvent) => void;
   onReasoningSummaryDone?: () => void;
+  /**
+   * First (and subsequent) Responses `output_text.delta` chunks.
+   * Callers may treat the first non-empty delta as real final-output start.
+   * Never invent this event when the provider only returns a completed blob.
+   */
+  onOutputTextDelta?: (event: { delta: string }) => void;
 };
 
 export type OpenRouterResponsesOptions = {
@@ -639,6 +645,7 @@ export async function openRouterResponsesCompletionStream(
               time_to_first_text_ms = Date.now() - wallStarted;
             }
             outputText += delta;
+            options.stream_hooks?.onOutputTextDelta?.({ delta });
           }
           continue;
         }

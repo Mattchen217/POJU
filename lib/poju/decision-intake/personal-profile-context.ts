@@ -295,6 +295,12 @@ function decisionRelevanceBucket(question: string): string {
 /**
  * Q&A-only slim personal features from local authority fields.
  * Never dumps full ProfileStructured / full Ziwei closed-set / glossary SSOT.
+ *
+ * Mapping discipline (independent review):
+ * - Source fields may be locally true without making behavioral gloss authoritative.
+ * - Only emit traits with an explicit, auditable traditional-structure reading.
+ * - No reliable mapping → omit the trait (prefer status:none over speculative psychology).
+ * - Never infer the user's real-world job / relationship / emotion / behavior from chart fields.
  */
 export function buildQaRelevantTraits(input: {
   structured: ProfileStructured | null;
@@ -307,58 +313,40 @@ export function buildQaRelevantTraits(input: {
   const relevance = decisionRelevanceBucket(input.decision_question);
   const traits: QaRelevantTrait[] = [];
 
-  const strength = String(s.strength ?? "").toLowerCase();
+  // Audited mapping only: local day-master strength → traditional 身旺/身弱/中和 label.
+  // Framed as a structural tag from local calc — not a verified life-behavior claim.
+  // yong_shen / pattern → vernacular behavior mappings are NOT emitted here until
+  // separately audited against traditional interpretation rules.
+  const strengthRaw = String(s.strength ?? "").trim();
+  const strength = strengthRaw.toLowerCase();
   if (strength.includes("strong") || strength.includes("旺") || strength === "strong") {
     traits.push({
       trait: zh
-        ? "精力与主见偏强，自主推进时更顺手，但容易把节奏拉满"
-        : "Strong drive and agency — thrives when leading, but can over-pace",
+        ? "本地结构标签：日主身旺（传统强弱判断；不是已确认的现实行为）"
+        : "Local structural tag: day-master strong (traditional strength label; not verified real-world behavior)",
       basis_ref: "structured.strength",
       relevance,
     });
   } else if (strength.includes("weak") || strength.includes("弱") || strength === "weak") {
     traits.push({
       trait: zh
-        ? "需要更稳的缓冲与外部支撑，硬扛高压时更容易耗竭"
-        : "Needs steadier buffers and support; hard-forcing under pressure drains faster",
+        ? "本地结构标签：日主身弱（传统强弱判断；不是已确认的现实行为）"
+        : "Local structural tag: day-master weak (traditional strength label; not verified real-world behavior)",
       basis_ref: "structured.strength",
       relevance,
     });
-  } else if (strength) {
+  } else if (strengthRaw) {
     traits.push({
       trait: zh
-        ? "精力大体平衡，适合用可验证的小步决策而不是极端摆动"
-        : "Relatively balanced energy — prefer verifiable small steps over extremes",
+        ? "本地结构标签：日主强弱大致中和（传统结构标签；不是已确认的现实行为）"
+        : "Local structural tag: day-master roughly balanced (traditional label; not verified real-world behavior)",
       basis_ref: "structured.strength",
-      relevance,
-    });
-  }
-
-  if (relevance === "career_decision" || relevance === "personal_development") {
-    const yong = (s.yong_shen ?? "").trim();
-    if (yong) {
-      traits.push({
-        trait: zh
-          ? "做选择时更需要「可恢复的节奏与清晰边界」，而不是持续透支注意力"
-          : "Choices work better with recoverable pace and clear boundaries, not constant overdraw",
-        basis_ref: "structured.yong_shen",
-        relevance,
-      });
-    }
-  }
-
-  if (relevance === "relationship_decision" && s.pattern?.trim()) {
-    traits.push({
-      trait: zh
-        ? "关系议题上更敏感于主动/被动位置是否对等，宜先核对现实互动而非抽象标签"
-        : "In relationship topics, sensitivity to agency balance matters — verify real interaction first",
-      basis_ref: "structured.pattern",
       relevance,
     });
   }
 
   // Hard cap — Q&A needs a few decision-relevant traits, not a chart dump.
-  return traits.slice(0, 4);
+  return traits.slice(0, 2);
 }
 
 /**

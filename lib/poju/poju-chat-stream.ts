@@ -73,26 +73,14 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
           call_id: null,
           phase_name: "chat_turn",
         });
-        let emittedModelResponding = false;
+        let emittedModelOutputStarted = false;
         const turn = await executeAuthoritativeChatTurn(body, {
           signal: reqSignal,
           reasoning_summary: {
             onDelta: (event) => {
-              if (!emittedModelResponding) {
-                emittedModelResponding = true;
-                send({
-                  type: "wait_status",
-                  stage: "model_responding",
-                  text: buildQaWaitStatusText({
-                    stage: "model_responding",
-                    locale: sessionLang,
-                    user_statement: userStatement,
-                  }),
-                  request_id: event.request_id ?? null,
-                  call_id: event.call_id,
-                  phase_name: event.phase_name,
-                });
-              }
+              // Summary deltas update the single-line UI only after client-side
+              // filter accepts them. Do NOT emit a Layer-1 stage that claims
+              // "final answer started" — that belongs to model_output_started.
               send({
                 type: "reasoning_summary_delta",
                 call_id: event.call_id,
@@ -150,6 +138,22 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
                   phase_name: event.phase_name,
                 });
               }
+            },
+            onModelOutputStarted: (event) => {
+              if (emittedModelOutputStarted) return;
+              emittedModelOutputStarted = true;
+              send({
+                type: "wait_status",
+                stage: "model_output_started",
+                text: buildQaWaitStatusText({
+                  stage: "model_output_started",
+                  locale: sessionLang,
+                  user_statement: userStatement,
+                }),
+                request_id: event.request_id ?? null,
+                call_id: event.call_id,
+                phase_name: event.phase_name,
+              });
             },
             onWaitStatus: (event) => {
               send({

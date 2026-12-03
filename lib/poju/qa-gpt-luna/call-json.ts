@@ -19,6 +19,7 @@ import { resolvePojuQaGptLunaModel } from "@/lib/poju/qa-gpt-luna/config";
 import { openRouterQaProviderExtras } from "@/lib/poju/qa-gpt-luna/provider-routing";
 import {
   emitQaModelCallLifecycle,
+  emitQaModelOutputStarted,
   emitQaReasoningSummaryDelta,
   emitQaReasoningSummaryDone,
   emitQaReasoningSummaryReset,
@@ -155,6 +156,7 @@ export async function callQaGptLunaJson(
     beginTurnSpan(lunaSpan);
     markTurnTiming(`${lunaSpan}_start`);
     let out: Awaited<ReturnType<typeof openRouterResponsesCompletionStream>>;
+    let emittedOutputStarted = false;
     try {
       out = await openRouterResponsesCompletionStream({
         model: policy.model,
@@ -188,6 +190,12 @@ export async function callQaGptLunaJson(
               },
               onReasoningSummaryDone: () => {
                 emitQaReasoningSummaryDone({ call_id, phase_name, request_id });
+              },
+              onOutputTextDelta: () => {
+                // Real Responses output_text.delta only — never invent if absent.
+                if (emittedOutputStarted) return;
+                emittedOutputStarted = true;
+                emitQaModelOutputStarted({ call_id, phase_name, request_id });
               },
             }
           : undefined,

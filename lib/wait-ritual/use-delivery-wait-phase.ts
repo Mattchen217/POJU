@@ -21,14 +21,14 @@ export type UseDeliveryWaitPhaseOptions = {
   product: DeliveryWaitProduct;
   /** Syncro default: skip bazi P1 */
   skipBazi?: boolean;
-  /** Cached profile — enforce short bazi display without LLM (see WAIT_BAZI_CACHED_MIN_MS) */
+  /** Cached profile — enforce 10s bazi display without LLM */
   isReturningUser?: boolean;
   /** Depth-① stream finished (or returning user timer elapsed) */
   baziComplete: boolean;
   /** Depth-② finished */
   productComplete: boolean;
   enabled?: boolean;
-  /** Profile-select prep: bazi scene only (cached min), no bridge/product */
+  /** Profile-select prep: bazi scene only (10s min), no bridge/product */
   baziOnly?: boolean;
   onBaziRitualComplete?: () => void;
   onExitComplete?: () => void;
