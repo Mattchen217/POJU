@@ -37,7 +37,7 @@ async function main() {
     assert.match(panel, /liveAnalyzingTitle/);
     assert.match(panel, /data-state=\{body \? "streaming" : "waiting"\}/);
     assert.match(panel, /data-testid="reasoning-summary-spin"/);
-    assert.match(panel, /poju-reasoning-summary__wait-row/);
+    assert.match(panel, /poju-reasoning-summary__live-head/);
     assert.match(panel, /waitStartedAtMs/);
     const liveStart = panel.indexOf('if (mode === "live")');
     const liveEnd = panel.indexOf("if (!body)", liveStart);
@@ -45,6 +45,11 @@ async function main() {
     const liveBlock = panel.slice(liveStart, liveEnd);
     assert.doesNotMatch(liveBlock, /poju-reasoning-summary__title/);
     assert.match(liveBlock, /poju-reasoning-summary__waiting/);
+    // Spinner sits on the analyzing/elapsed row; fixed wait-copy is the next line.
+    const headIdx = liveBlock.indexOf("poju-reasoning-summary__live-head");
+    const spinIdx = liveBlock.indexOf("reasoning-summary-spin");
+    const waitIdx = liveBlock.indexOf("poju-reasoning-summary__waiting");
+    assert.ok(headIdx >= 0 && spinIdx > headIdx && waitIdx > spinIdx);
     const wait = readSrc("lib/poju/qa-gpt-luna/wait-status.ts");
     assert.match(wait, /message_received/);
     assert.match(wait, /filterReasoningSummaryForUi/);

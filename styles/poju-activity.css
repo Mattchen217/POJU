@@ -119,58 +119,54 @@
   display: none;
 }
 
-/* Live wait: stable title + single-line status + compact spinner */
+/* Live wait: title + elapsed + spin on one row; fixed wait-copy on the next */
 .poju-reasoning-summary--live {
   margin: 0;
   display: flex;
   flex-direction: column;
   justify-content: center;
   min-height: 2.5rem;
-  gap: 0.15rem;
+  gap: 0.35rem;
 }
 
 .poju-reasoning-summary__live-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 0.5rem;
   min-width: 0;
 }
 
 .poju-reasoning-summary__live-title {
-  font-size: 0.75rem;
-  letter-spacing: 0.04em;
-  color: var(--ws-text-dim, #9aa3ad);
+  font-size: var(--pchat-body-size, 18px);
+  line-height: var(--pchat-line, 1.55);
+  letter-spacing: 0.01em;
+  font-weight: 400;
+  color: var(--ws-text, #e0e2e8);
 }
 
 .poju-reasoning-summary__elapsed {
-  font-size: 0.6875rem;
-  color: rgba(154, 163, 173, 0.85);
+  font-size: var(--pchat-body-size, 18px);
+  line-height: var(--pchat-line, 1.55);
+  color: rgba(224, 226, 232, 0.78);
   font-variant-numeric: tabular-nums;
-}
-
-.poju-reasoning-summary__wait-row {
-  display: flex;
-  align-items: center;
-  gap: 0.45rem;
-  min-width: 0;
 }
 
 .poju-reasoning-summary__waiting {
   margin: 0;
-  font-size: 0.875rem;
-  line-height: 1.45;
+  font-size: var(--pchat-body-size, 18px);
+  line-height: var(--pchat-line, 1.55);
+  font-weight: 400;
   color: var(--ws-text, #e0e2e8);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   min-width: 0;
-  flex: 1;
   animation: poju-activity-caption-in 0.28s ease-out;
 }
 
 .poju-reasoning-summary__spin {
-  width: 12px;
-  height: 12px;
+  width: 1em;
+  height: 1em;
   border-radius: 50%;
   border: 1.5px solid rgba(255, 255, 255, 0.14);
   border-top-color: var(--ws-gold, #f2ca50);

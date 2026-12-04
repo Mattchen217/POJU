@@ -77,26 +77,16 @@ export function ReasoningSummaryPanel({
         data-state={body ? "streaming" : "waiting"}
         data-phase={phase || undefined}
       >
-        <div className="poju-reasoning-summary__live-head">
+        <div
+          className="poju-reasoning-summary__live-head"
+          data-testid="reasoning-summary-waiting"
+        >
           <span className="poju-reasoning-summary__live-title">{title}</span>
           {elapsedLabel ? (
             <span className="poju-reasoning-summary__elapsed" data-testid="reasoning-summary-elapsed">
               {elapsedLabel}
             </span>
           ) : null}
-        </div>
-        <div
-          className="poju-reasoning-summary__wait-row"
-          data-testid="reasoning-summary-waiting"
-        >
-          <p
-            key={line}
-            className="poju-reasoning-summary__waiting"
-            data-testid="reasoning-summary-live-body"
-            title={line}
-          >
-            {line}
-          </p>
           {showInlineSpinner ? (
             <span
               className="poju-reasoning-summary__spin"
@@ -105,6 +95,14 @@ export function ReasoningSummaryPanel({
             />
           ) : null}
         </div>
+        <p
+          key={line}
+          className="poju-reasoning-summary__waiting"
+          data-testid="reasoning-summary-live-body"
+          title={line}
+        >
+          {line}
+        </p>
       </div>
     );
   }
