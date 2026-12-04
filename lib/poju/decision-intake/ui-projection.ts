@@ -526,17 +526,49 @@ export type DecisionUnderstandingBoxView = {
 };
 
 /**
+ * Display percent from the single backend readiness_progress source.
+ * Hide when there is no substantive weighted coverage (avoid fake 0%).
+ */
+export function displayReadinessProgressPercent(
+  progress:
+    | {
+        percent?: number | null;
+        complete?: boolean | null;
+        substantive_coverage_started?: boolean | null;
+      }
+    | null
+    | undefined,
+): number | null {
+  if (!progress) return null;
+  if (progress.complete === true) return 100;
+  const started =
+    progress.substantive_coverage_started === true ||
+    (typeof progress.percent === "number" && progress.percent > 0);
+  if (!started) return null;
+  const raw = progress.percent;
+  if (raw == null || !Number.isFinite(raw) || raw <= 0) return null;
+  return Math.min(99, Math.max(1, Math.round(raw)));
+}
+
+/**
  * User-facing 7.2 box projection. No DIR / DDR / field IDs or debug labels.
  * Progress is never 100% until completion conditions are met.
- * Hide percent when Fresh and no asserted/known progress yet (avoid fake 0%).
+ * Percent visibility comes only from computeReadinessProgress — UI does not
+ * re-infer RealityFacts / constraints coverage.
  */
 export function projectDecisionUnderstandingBox(
   session: POJUSessionState,
 ): DecisionUnderstandingBoxView {
   const ui = projectAdaptiveQuestionForUi(session);
   const isZh = localeIsZh(session);
-  const complete = ui.readiness_progress_complete === true;
-  let percent = ui.readiness_progress_percent;
+  const progress = session.decision_understanding?.readiness_progress;
+  const complete = progress?.complete === true || ui.readiness_progress_complete === true;
+  const percent = displayReadinessProgressPercent(
+    progress ?? {
+      percent: ui.readiness_progress_percent,
+      complete: ui.readiness_progress_complete,
+    },
+  );
   const already = mergeUnderstood(
     mergeUnderstood(
       projectDecisionIntentItems(session),
@@ -544,31 +576,6 @@ export function projectDecisionUnderstandingBox(
     ),
     projectUserAssertedFacts(session),
   );
-  const substantiveCoverageStarted =
-    (session.decision_context?.dirs ?? []).some((d) => {
-      // Match computeReadinessProgress: only active (or unset) DIRs count.
-      if (d.id_lifecycle != null && d.id_lifecycle !== "active") return false;
-      return d.current_state === "known" || d.current_state === "n_a";
-    }) ||
-    (session.decision_context?.reality_facts ?? []).some((f) => {
-      if ((f.fact_roles ?? []).includes("decision_question")) return false;
-      if (f.fact_id.startsWith("fact_dq_")) return false;
-      if (f.fact_id.startsWith("fact_open_considering_")) return false;
-      if (f.fact_id.startsWith("fact_open_subjective_")) return false;
-      return (
-        f.user_confirmed === true ||
-        (f.verification_level === "user_asserted" &&
-          f.status !== "declined" &&
-          f.status !== "unknown")
-      );
-    });
-  if (percent != null && Number.isFinite(percent)) {
-    percent = complete ? 100 : Math.min(99, Math.max(0, Math.round(percent)));
-    // No substantive investigation yet → hide percent (avoid fake 0%/18%).
-    if (!substantiveCoverageStarted && !complete) percent = null;
-  } else {
-    percent = null;
-  }
   const stillNeed = Array.from(
     new Set(ui.need_labels.map(sanitizeNeedLabel).filter(Boolean)),
   );

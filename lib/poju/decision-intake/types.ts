@@ -722,6 +722,12 @@ export type UnderstandingState = {
     percent: number;
     complete: boolean;
     basis: "ddr_dir_gate";
+    /**
+     * True only when at least one weighted progress contributor is non-zero
+     * (P0/P1 DIR coverage, effective constraints, problem/desired gates).
+     * UI must hide percent when this is false (no fake 0%).
+     */
+    substantive_coverage_started: boolean;
     components: {
       ddr: number;
       p0_dir: number;

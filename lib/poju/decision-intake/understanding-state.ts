@@ -223,11 +223,6 @@ export function computeReadinessProgress(input: {
         /希望|想要|期望|prefer|hope|want|待遇|收入|稳定/i.test(f.statement ?? ""),
     );
   const desiredCoverage = desiredGate === 1 ? 1 : hasDesiredStatement ? 0.55 : 0;
-  const investigationStarted =
-    activeDirs.some((d) => dirCoverageScore(d) > 0) ||
-    facts.some(isSubstantiveFact) ||
-    problemGate === 1 ||
-    desiredCoverage > 0;
   // Empty conflict list ≠ conflict work done. Only score when conflicts exist or were resolved.
   const resolvedConflicts = (dc.conflicts ?? []).filter(
     (c) => c.state === "clarified" || c.state === "unresolved_in_final",
@@ -249,12 +244,25 @@ export function computeReadinessProgress(input: {
           const s = dirCoverageScore(d);
           return s > 0 && s < 1;
         }).length / activeDirs.length;
-  // Before any substantive coverage, do not invent a non-zero weighted percent.
+  /**
+   * Align "started" with weighted contributors only.
+   * P2-only / opening-seed facts must not flip this on and then show a fake 0%.
+   * Effective constraints (confirmed / user_asserted) do start progress.
+   */
+  const investigationStarted =
+    (ddr != null && ddr > 0) ||
+    (p0 != null && p0 > 0) ||
+    (p1 != null && p1 > 0) ||
+    (constraintsScore != null && constraintsScore > 0) ||
+    problemGate === 1 ||
+    desiredCoverage > 0;
+  // Before any weighted substantive coverage, do not invent a non-zero percent.
   if (!investigationStarted) {
     return {
       percent: 0,
       complete: false,
       basis: "ddr_dir_gate",
+      substantive_coverage_started: false,
       components: {
         ddr: 0,
         p0_dir: 0,
@@ -289,13 +297,16 @@ export function computeReadinessProgress(input: {
     (sufficiency.verdict === "sufficient" || sufficiency.verdict === "sufficient_with_boundaries") &&
     Boolean(sufficiency.canStop) &&
     investigationStarted;
-  // Visible readiness can rise with partial asserted coverage / gates, but 100%
+  // Visible readiness can rise with partial asserted/estimate coverage / gates, but 100%
   // still requires full DIR known/n_a + sufficiency + Freeze-grade gates.
-  const percent = complete ? 100 : Math.min(99, Math.round(percentRaw * 100));
+  // Min display 1% when raw > 0 but rounds to 0 — never show a fake 0% after real coverage.
+  let percent = complete ? 100 : Math.min(99, Math.round(percentRaw * 100));
+  if (!complete && percentRaw > 0 && percent === 0) percent = 1;
   return {
     percent,
     complete,
     basis: "ddr_dir_gate",
+    substantive_coverage_started: true,
     components: {
       ddr: Math.round((ddr ?? 0) * 100),
       p0_dir: Math.round((p0 ?? 0) * 100),

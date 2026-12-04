@@ -78,6 +78,11 @@ async function main() {
   const { buildUnderstandingState } = await import(
     "../lib/poju/decision-intake/understanding-state"
   );
+  const {
+    projectDecisionUnderstandingBox,
+    findLatestDecisionUnderstandingBox,
+    findLatestDecisionUnderstandingOwnerId,
+  } = await import("../lib/poju/decision-intake/ui-projection");
   const { generateQuestionText, buildAdaptiveQuestionPlan } = await import(
     "../lib/poju/decision-intake/question-generation"
   );
@@ -294,6 +299,9 @@ async function main() {
     // M1-02 / M1-03
     let q1 = "";
     let sidTurn = "";
+    let round1BackendPercent = 0;
+    let round1UiPercent = 0;
+    let round1UserMsgId: string | null = null;
     await check("M1-02/03 first answer updates DC+Understanding; next Q from Need", async () => {
       sidTurn = await seedSession("02", jobDirs, {
         decision_question: "要不要离职去创业？",
@@ -338,6 +346,34 @@ async function main() {
       for (const d of out.adaptive_ask_plan!.dir_ids) {
         assert.ok(needDirs.has(d) || out.decision_context!.dirs.some((x) => x.dir_id === d));
       }
+
+      // Progress: first effective answer → backend + UI + stamped snapshot sync, non-zero.
+      const rp1 = out.decision_understanding!.readiness_progress;
+      assert.ok(rp1, "readiness_progress required after effective answer");
+      assert.equal(rp1!.substantive_coverage_started, true);
+      assert.ok(
+        (rp1!.percent ?? 0) > 0,
+        `round1 backend percent must be > 0, got ${rp1!.percent}`,
+      );
+      assert.equal(rp1!.complete, false);
+      const boxLive1 = projectDecisionUnderstandingBox(out);
+      assert.ok(
+        boxLive1.progress_percent != null && boxLive1.progress_percent > 0,
+        `round1 UI percent must be > 0, got ${boxLive1.progress_percent}`,
+      );
+      assert.equal(boxLive1.progress_percent, rp1!.percent);
+      const stamped1 = findLatestDecisionUnderstandingBox(out.messages);
+      assert.ok(stamped1, "round1 stamped DU box required");
+      assert.equal(stamped1!.progress_percent, rp1!.percent);
+      round1UserMsgId = findLatestDecisionUnderstandingOwnerId(out.messages);
+      assert.ok(round1UserMsgId);
+      assert.equal(round1UserMsgId, lastUserId(out));
+      round1BackendPercent = rp1!.percent;
+      round1UiPercent = boxLive1.progress_percent!;
+      console.log(
+        `    [progress] round1 backend=${round1BackendPercent} ui=${round1UiPercent} stamped=${stamped1!.progress_percent}`,
+      );
+
       // Persist via CAS mutate so revision mirrors from C1 are respected.
       await mutatePOJUSession(sidTurn, {
         operation_id: "op_m1_02_save",
@@ -389,6 +425,45 @@ async function main() {
       } else {
         assert.notEqual(q2, q1);
       }
+
+      // Progress: second effective answer → latest backend/UI/snapshot from round-2 user turn.
+      const rp2 = out.decision_understanding!.readiness_progress;
+      assert.ok(rp2);
+      assert.equal(rp2!.substantive_coverage_started, true);
+      assert.ok(
+        (rp2!.percent ?? 0) > 0,
+        `round2 backend percent must be > 0, got ${rp2!.percent}`,
+      );
+      assert.equal(rp2!.complete, false);
+      const boxLive2 = projectDecisionUnderstandingBox(out);
+      assert.ok(
+        boxLive2.progress_percent != null && boxLive2.progress_percent > 0,
+        `round2 UI percent must be > 0, got ${boxLive2.progress_percent}`,
+      );
+      assert.equal(boxLive2.progress_percent, rp2!.percent);
+      const stamped2 = findLatestDecisionUnderstandingBox(out.messages);
+      assert.ok(stamped2);
+      assert.equal(stamped2!.progress_percent, rp2!.percent);
+      const owner2 = findLatestDecisionUnderstandingOwnerId(out.messages);
+      assert.ok(owner2);
+      assert.equal(owner2, lastUserId(out));
+      assert.notEqual(
+        owner2,
+        round1UserMsgId,
+        "latest DU snapshot must belong to round-2 user message, not round-1",
+      );
+      // With stable Blueprint/required set, second effective supplement should move progress.
+      assert.ok(
+        rp2!.percent !== round1BackendPercent ||
+          (rp2!.components.constraints ?? 0) > (before.decision_understanding?.readiness_progress?.components.constraints ?? 0) ||
+          out.decision_context!.constraints.length >
+            before.decision_context!.constraints.length,
+        "second supplement must update progress components or DC constraints",
+      );
+      console.log(
+        `    [progress] round2 backend=${rp2!.percent} ui=${boxLive2.progress_percent} stamped=${stamped2!.progress_percent} (round1 was ${round1BackendPercent})`,
+      );
+
       await mutatePOJUSession(sidTurn, {
         operation_id: "op_m1_04_save",
         kind: "session_patch",

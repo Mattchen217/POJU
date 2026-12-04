@@ -88,6 +88,7 @@ export {
 export {
   projectAdaptiveQuestionForUi,
   projectDecisionUnderstandingBox,
+  displayReadinessProgressPercent,
   stampDecisionUnderstandingBoxOnLastUser,
   findLatestDecisionUnderstandingBox,
   findLatestDecisionUnderstandingOwnerId,
