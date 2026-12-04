@@ -12,7 +12,8 @@ import {
 } from "@/lib/poju/tool-suggestion";
 import { parseTopicDriftFromParsed } from "@/lib/poju/topic-drift";
 
-function buildTrackingTaskBlock(input: PhaseLLMInput): string {
+/** V5 tracking 动态 taskBlock — 供生产调用与静态审计直接构建 */
+export function buildTrackingTaskBlock(input: PhaseLLMInput): string {
   const agent = input.agent_state;
   const spineBlock = buildSpineBlock(agent);
   const actions = agent?.actions ?? [];
@@ -47,8 +48,7 @@ ${actionLines}${archiveBlock}
 # 你在追踪门诊里只做这四件事，按用户这句话的意图择一：
 1. **追问现方案** → 在【已交付的那条行动】上精修：为什么这样、怎么调、下一小步。不重做分析、不复述命盘。
 2. **进展汇报**（做了/没做/有效/没效）→ 针对反馈把对应行动【微调一格】，给出可立刻执行的下一步。response 自主组织；禁止固定「先接住→再肯定/校准→再调整」顺序模板。
-3. **全新的局**（与原问题"${input.session.original_question}"不是同一件事）→ 认出来，温和说明"这是另一个值得专门破的局，我们可以为它单独开一程"，
-   设 \`topic_drift_signal: "off_topic"\`（系统会弹开新 Session）。**绝不**在这里重跑收集、绝不再出一份大交付。
+3. **全新的局**（与原问题"${input.session.original_question}"不是同一件事）→ 识别与原问题的范围差异；设 \`topic_drift_signal: "off_topic"\`，交由系统处理新 Session；不要提供可照抄的用户可见说明句。**绝不**在这里重跑收集、绝不再出一份大交付。
 4. **收尾/暂别** → 开放结尾，说明可随时回来、Session 仍有效；不设复诊日。禁止提供可照抄的固定告别台词。
 判不准是"追问现方案"还是"新局"时，先问一句确认，别擅自当新局。
 

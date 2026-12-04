@@ -21,6 +21,7 @@ import { buildConfirmationTaskBlockV6 } from "../lib/llm/phases/confirmation-pha
 import { buildDeliveryTaskBlockV6 } from "../lib/llm/phases/delivery-phase-v6";
 import { buildTrackingTaskBlockV6 } from "../lib/llm/phases/tracking-phase-v6";
 import { buildCollectingTaskBlock } from "../lib/llm/phases/collecting-phase";
+import { buildTrackingTaskBlock } from "../lib/llm/phases/tracking-phase";
 import { buildPojuChatCoreSections, POJU_STATEMACHINE_NODES } from "../lib/llm/prompts/poju-base";
 import { EASTERN_OS_PERSONA } from "../lib/llm/prompts/eastern-os-persona";
 import { DECISION_REPORT_V2_SYSTEM_PROMPT } from "../lib/llm/pro/delivery/decision-report-v2/system-prompt";
@@ -48,6 +49,7 @@ const BANS: Array<[RegExp, string]> = [
   [/给出必要判断并立刻问下一项/, "forced judge\+ask on pick"],
   [/先接住与肯定\/校准，再针对反馈/, "fixed tracking catch order"],
   [/先去做，有进展或新情况随时回来，这个 Session 30 天都活着/, "fixed goodbye script"],
+  [/这是另一个值得专门破的局，我们可以为它单独开一程/, "tracking new-topic reply sample"],
   [/①1–3 句接住本轮答案/, "forced wrap catch length"],
   [/开篇 1–3 句：先把【本轮用户刚答的】织进一句结构判断/, "forced wrap judgment opener"],
 ];
@@ -226,6 +228,18 @@ async function main() {
   assertClean(
     "V5 collecting transport",
     flattenTransport(v5Tx.system, v5Tx.messages as Array<{ role: string; content: string }>),
+  );
+  const v5TrackingInput = minimalInput("tracking");
+  const v5TrackingTask = buildTrackingTaskBlock(v5TrackingInput);
+  assertClean("V5 buildTrackingTaskBlock", v5TrackingTask);
+  assert.doesNotMatch(v5TrackingTask, /这是另一个值得专门破的局，我们可以为它单独开一程/);
+  const v5TrackingTx = await buildPhaseTransportInput(v5TrackingInput, v5TrackingTask);
+  assertClean(
+    "V5 tracking transport",
+    flattenTransport(
+      v5TrackingTx.system,
+      v5TrackingTx.messages as Array<{ role: string; content: string }>,
+    ),
   );
 
   // Report pages: task builders + architecture sources (no chat-style reply samples)

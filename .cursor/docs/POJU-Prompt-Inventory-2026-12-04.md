@@ -28,7 +28,7 @@
 | `lib/llm/phases/collecting-phase-v6.ts` | `buildLastAgendaItemDirectiveV6` + wrap 纠错 | taskBlock / retry | user task | 间接 | Task+CTA | **重构** | 保留 ###+CTA；去 1–3 句接住 |
 | `lib/llm/phases/confirmation-phase-v6.ts` | wrap/follow rules + `buildConfirmationTaskBlockV6` | confirmation caller | user task | 间接 | Task+CTA | **保留** | 产品确认流程 |
 | `lib/llm/phases/delivery-phase-v6.ts` | post-delivery rules + `buildDeliveryTaskBlockV6` | delivery caller | user task | 间接 | Task | **保留** | |
-| `lib/llm/phases/tracking-phase-v6.ts` | `POJU_V6_TRACKING_PHASE_RULES` / `buildTrackingTaskBlockV6` | tracking caller | user task | 间接 | Task | **重构** | 去接住→肯定→调整顺序与告别台词 |
+| `lib/llm/phases/tracking-phase-v6.ts` | `POJU_V6_TRACKING_PHASE_RULES` / `buildTrackingTaskBlockV6` | tracking caller | user task | 间接 | Task | **重构** | 去接住顺序/告别台词/新局正面范例 |
 
 ### C. V5 回退（`ENABLE_POJU_V6=false`）
 
@@ -38,7 +38,7 @@
 | `lib/llm/prompts/poju-base.ts` | `POJU_STATEMACHINE_NODES` | `buildPojuChatCoreSections` → V5 system | system | 间接 | Process | **重构** | 状态义务≠固定回复组合 |
 | `lib/llm/phases/oriental-prompt-context.ts` | `buildPojuSystemPrompt` / `buildPhaseTransportInput` | V5 phase callers | system+user | 否（拼装） | Process | **保留** | |
 | `lib/llm/phases/collecting-phase.ts` | `buildCollectingTaskBlock` / first-insight | V5 collecting | user task | 间接 | Task | **重构** | 同步去先洞见再提问 |
-| `lib/llm/phases/tracking-phase.ts` | tracking task 意图块 | V5 tracking | user task | 间接 | Task | **重构** | 与 V6 同清顺序/告别台词 |
+| `lib/llm/phases/tracking-phase.ts` | `buildTrackingTaskBlock` | V5 tracking | user task | 间接 | Task | **重构** | 与 V6 同清；已导出供审计直调 |
 | V5 opening/confirmation/delivery | task builders | V5 callers | user | 间接 | Task | **保留** | 无新增正例台词 |
 
 ### D. 报告 decision-report-v2（按页拆列）
@@ -64,13 +64,14 @@
 
 - V5 NODES：强制「承接+一两句结构张力」；每轮必出结构判断；「结论+议程第一问」固定组合；collecting 首轮「先点透再提问」
 - V6 Collecting：静态首轮/动态 first-insight 固定洞见→提问；picked 分支「判断+提问」；末项开篇 1–3 句接住/织判断；纠错重写同款
-- V6/V5 Tracking：进展「先接住→肯定/校准→微调」顺序；可照抄告别台词
+- V6/V5 Tracking：进展「先接住→肯定/校准→微调」顺序；可照抄告别台词；新局正面回复范例（「这是另一个值得专门破的局…」）
 
 ## 测试
 
 - `scripts/test-di2-prompt-production-builders-no-samples.ts`
-  - 真实调用 V6/V5 transport + taskBlock
+  - 真实调用 V6/V5 transport + taskBlock（含 V5 `buildTrackingTaskBlock`）
   - **picked 路径**：assistant `options` + 用户点选原文 → 进入硬事实分支
   - Face02：`buildPage02ArchitecturePromptBundle` 实装进 `buildFace02PromptPair`
   - 报告扫描：`prompt.ts` / `prompt-templates.ts` / `content-specs.ts` / `sections.ts` / `tasks.ts`
+  - BANS 覆盖 Tracking 新局正面范例句
 - 真实多轮 GPT：**未执行**，不标体验 PASS。
