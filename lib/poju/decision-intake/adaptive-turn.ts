@@ -872,15 +872,12 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     session: result.session,
     understanding,
     plan: result.plan,
-    previous_plan: understanding.last_sent_question
-      ? result.session.adaptive_ask_plan ?? result.plan
-      : null,
-    code_rank_hint_candidate_id: result.plan?.candidate_id ?? null,
     legal_candidate_ids,
     legal_candidates,
     locale: input.locale,
     init_only: Boolean(input.init_only),
     user_statement: input.statement,
+    source_turn_id: input.source_turn_id,
     signal: input.signal,
     testHook: input.test_hooks?.understandingResponseModel,
   });

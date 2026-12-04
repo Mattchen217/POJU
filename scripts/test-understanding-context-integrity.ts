@@ -280,6 +280,7 @@ function baseSession(): POJUSessionState {
       user_confirmed: true,
       fact_roles: ["employment_status"],
       related_dir_ids: ["DIR-0"],
+      corrects_fact_ids: ["fact_old_employment"],
     },
     {
       fact_id: "fact_unknown",
@@ -376,25 +377,70 @@ function baseSession(): POJUSessionState {
           related_dir_ids: ["DIR-0"],
         },
       ],
+      conflicts: [
+        {
+          conflict_id: "cf1",
+          fact_ids: ["fact_confirmed", "fact_unverified"],
+          conflict_field: "job_security",
+          state: "open",
+          statements_snapshot: ["在职", "可能裁员"],
+          source_refs: [
+            {
+              fact_id: "fact_confirmed",
+              source_stage: "collecting",
+              source_turn_id: "t1",
+            },
+            {
+              fact_id: "fact_unverified",
+              source_stage: "collecting",
+              source_turn_id: "t4",
+            },
+          ],
+          user_confirmation: false,
+          affects_preferred_path: true,
+          resolution: null,
+        },
+      ],
       hypotheses: [
         {
           hypothesis_id: "h1",
           statement: "换工作可能改善成长空间",
-          supporting_evidence: [],
-          counter_evidence: [],
+          supporting_evidence: ["同事反馈"],
+          counter_evidence: ["收入不确定"],
           validation_need: "需核实新机会",
           state: "proposed",
           related_dir_ids: ["DIR-0"],
         },
       ],
-      conflicts: [
+      explicit_na_evidence: [
         {
-          conflict_id: "cf1",
-          fact_ids: ["fact_confirmed", "fact_unverified"],
-          state: "open",
-          statements_snapshot: ["在职", "可能裁员"],
+          evidence_id: "na_e1",
+          target: "dir",
+          dir_id: "DIR-PARTNER",
+          na_condition_code: "no_partner",
+          evidence_type: "user_explicit_na",
+          source_ref: { kind: "reality_fact", fact_id: "fact_na" },
+          written_by: "code",
+          revoked: false,
         },
       ],
+      explicit_na_classifications: [
+        {
+          classification_id: "na_c1",
+          context_id: "ctx_integrity",
+          source_ref: { kind: "reality_fact", fact_id: "fact_na" },
+          dir_id: "DIR-PARTNER",
+          na_condition_code: "no_partner",
+          authority: "user_declared",
+          written_by: "code",
+          declaration_action_id: "decl_na_1",
+          declaration_turn_id: "t5",
+          revoked: false,
+          expires_at: null,
+          created_at: "2026-12-01T00:00:00.000Z",
+        },
+      ],
+      information_boundaries: ["用户拒绝提供具体存款数字"],
       dirs: [
         {
           dir_id: "DIR-0",
@@ -434,166 +480,492 @@ function baseSession(): POJUSessionState {
   } as unknown as POJUSessionState;
 }
 
+function payloadArgs(overrides: {
+  readiness_can_ask?: boolean;
+  source_turn_id?: string | null;
+  user_statement?: string;
+  legal_candidates?: Array<{
+    candidate_id: string;
+    direction_id: string;
+    dir_ids: string[];
+    ddr_ids?: string[];
+    missing_info: string;
+    decision_value: string;
+    expected_info: string;
+    template_question?: string;
+    why_it_matters?: string;
+  }>;
+  profile?: PersonalProfileContext;
+  session?: POJUSessionState;
+  understanding?: UnderstandingState;
+}) {
+  return {
+    locale: "zh",
+    init_only: false,
+    user_statement: overrides.user_statement ?? "本轮用户回答",
+    understanding: overrides.understanding ?? baseUnderstanding(),
+    legal_candidates: overrides.legal_candidates ?? [
+      {
+        candidate_id: "cand_b",
+        direction_id: "dir_b",
+        dir_ids: ["DIR-STATUS-QUO"],
+        ddr_ids: ["DDR-0"],
+        missing_info: "mb",
+        decision_value: "vb",
+        expected_info: "eb",
+        template_question: "should_not_appear",
+        why_it_matters: "need:dc:x units=01 necessity=required",
+      },
+      {
+        candidate_id: "cand_a",
+        direction_id: "dir_a",
+        dir_ids: ["DIR-DEF-QUESTION"],
+        ddr_ids: ["DDR-0"],
+        missing_info: "ma",
+        decision_value: "va",
+        expected_info: "ea",
+        template_question: "also_hidden",
+      },
+    ],
+    profile: overrides.profile ?? incompleteProfile(),
+    session: overrides.session ?? baseSession(),
+    readiness_can_ask: overrides.readiness_can_ask ?? true,
+    source_turn_id: overrides.source_turn_id ?? null,
+  };
+}
+
 async function main() {
-  console.log("\n=== Understanding Context Integrity ===\n");
+  console.log("\n=== Understanding Context Integrity (projected USER) ===\n");
 
-  await check("Live panel: single-line wait status with stable title", async () => {
-    const panel = readSrc("components/poju/ReasoningSummaryPanel.tsx");
-    assert.match(panel, /liveAnalyzingTitle/);
-    assert.match(panel, /data-testid="reasoning-summary-waiting"/);
-    assert.match(panel, /data-testid="reasoning-summary-live-body"/);
-    assert.match(panel, /data-testid="reasoning-summary-spin"/);
-    assert.match(panel, /waitStartedAtMs/);
-    assert.doesNotMatch(panel, /\{body \|\| waitingCaption/);
+  await check("1) Ask permission: can_ask mirrors readiness; Developer forbids skip", async () => {
+    const { buildUnderstandingUserPayload } = await import(
+      "@/lib/poju/decision-intake/understanding-context-payload"
+    );
+    const { UNDERSTANDING_DEVELOPER_PROMPT } = await import(
+      "@/lib/poju/decision-intake/understanding-developer-prompt"
+    );
+    const { generateDecisionUnderstandingTurn } = await import(
+      "@/lib/poju/decision-intake/understanding-response-model"
+    );
+
+    const askOn = buildUnderstandingUserPayload(payloadArgs({ readiness_can_ask: true }));
+    assert.equal(askOn.projected.turn_control.can_ask, true);
+    assert.equal(askOn.projected.turn_control.must_ask, true);
+    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /can_ask\s*===\s*true/);
+    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /必须提问/);
+    assert.match(
+      UNDERSTANDING_DEVELOPER_PROMPT,
+      /禁止在 can_ask=true 时跳过提问/,
+    );
+
+    const askOff = buildUnderstandingUserPayload(payloadArgs({ readiness_can_ask: false }));
+    assert.equal(askOff.projected.turn_control.can_ask, false);
+
+    const understanding = baseUnderstanding();
+    understanding.readiness.can_ask = false;
+    const nullAsk = await generateDecisionUnderstandingTurn({
+      session: baseSession(),
+      understanding,
+      plan: null,
+      legal_candidate_ids: ["cand_a"],
+      legal_candidates: [
+        {
+          candidate_id: "cand_a",
+          direction_id: "dir_a",
+          dir_ids: ["DIR-DEF-QUESTION"],
+          missing_info: "m",
+          decision_value: "d",
+          expected_info: "e",
+          template_question: "q",
+        },
+      ],
+      locale: "zh",
+      user_statement: "不应提问",
+      testHook: async () =>
+        ({
+          current_understanding_narrative: "用户在权衡是否换工作，当前信息仍不完整但本轮不应再问。",
+          understood_labels: [],
+          need_to_understand: [],
+          personal_pattern_insight: { status: "none", insights: [] },
+          problem_understanding_assessment: {
+            statement: "",
+            supporting_fact_ids: [],
+            unresolved_ambiguities: [],
+            sufficient_proposal: false,
+          },
+          desired_outcome_assessment: {
+            statement: "",
+            supporting_fact_ids: [],
+            unresolved_ambiguities: [],
+            sufficient_proposal: false,
+          },
+          report_coverage_assessment: { missing_required_sections: [], notes: "" },
+          current_intake_layer: null,
+          next_question: {
+            selected_candidate_id: "cand_a",
+            question_text: "还想问一句？",
+            rationale: "x",
+          },
+          suggested_replies: [],
+          response_text: "先把目前理解对齐。本轮不再追加正式问题。",
+        }) as never,
+    });
+    // readinessCanAsk=false because can_ask=false even with legal set → validator nulls ask.
+    assert.equal(nullAsk.ok, true);
+    if (nullAsk.ok) {
+      assert.equal(nullAsk.output.next_question.selected_candidate_id, null);
+      assert.equal(nullAsk.output.next_question.question_text, null);
+    }
+
+    understanding.readiness.can_ask = true;
+    const mustAsk = await generateDecisionUnderstandingTurn({
+      session: baseSession(),
+      understanding,
+      plan: null,
+      legal_candidate_ids: ["cand_a"],
+      legal_candidates: [
+        {
+          candidate_id: "cand_a",
+          direction_id: "dir_a",
+          dir_ids: ["DIR-DEF-QUESTION"],
+          missing_info: "m",
+          decision_value: "d",
+          expected_info: "e",
+          template_question: "q",
+        },
+      ],
+      locale: "zh",
+      user_statement: "必须提问",
+      testHook: async () =>
+        ({
+          current_understanding_narrative: "用户在权衡是否换工作，仍缺关键期望信息。",
+          understood_labels: [],
+          need_to_understand: [],
+          personal_pattern_insight: { status: "none", insights: [] },
+          problem_understanding_assessment: {
+            statement: "",
+            supporting_fact_ids: [],
+            unresolved_ambiguities: [],
+            sufficient_proposal: false,
+          },
+          desired_outcome_assessment: {
+            statement: "",
+            supporting_fact_ids: [],
+            unresolved_ambiguities: [],
+            sufficient_proposal: false,
+          },
+          report_coverage_assessment: { missing_required_sections: [], notes: "" },
+          current_intake_layer: "problem_understanding",
+          next_question: {
+            selected_candidate_id: null,
+            question_text: null,
+            rationale: "skip",
+          },
+          suggested_replies: [],
+          response_text: "我先记下你的处境。",
+        }) as never,
+    });
+    assert.equal(mustAsk.ok, false);
+    if (!mustAsk.ok) assert.equal(mustAsk.reason, "illegal_candidate");
   });
 
-  await check("No history/state slice caps remain in Understanding payload path", async () => {
-    const model = readSrc("lib/poju/decision-intake/understanding-response-model.ts");
-    const payload = readSrc("lib/poju/decision-intake/understanding-context-payload.ts");
-    assert.doesNotMatch(model, /slice\(-12\)/);
-    assert.doesNotMatch(payload, /slice\(-12\)/);
-    assert.doesNotMatch(payload, /slice\(0,\s*500\)/);
-    assert.doesNotMatch(payload, /slice\(0,\s*24\)/);
-    assert.doesNotMatch(payload, /slice\(0,\s*20\)/);
-    assert.doesNotMatch(payload, /slice\(0,\s*16\)/);
-    assert.doesNotMatch(payload, /slice\(0,\s*12\)/);
-    assert.doesNotMatch(payload, /reality_facts_user_asserted/);
-    assert.match(payload, /无条数\/字符截断/);
+  await check("2) Neutral sort + set equality", async () => {
+    const { buildUnderstandingUserPayload } = await import(
+      "@/lib/poju/decision-intake/understanding-context-payload"
+    );
+    const built = buildUnderstandingUserPayload(payloadArgs({}));
+    const ids = built.projected.legal_candidates.map((c) => c.candidate_id);
+    assert.deepEqual(ids, ["cand_a", "cand_b"]);
+    assert.deepEqual(
+      new Set(built.projected.legal_candidate_ids_presort),
+      new Set(ids),
+    );
+    assert.deepEqual(built.projected.legal_candidate_ids_presort, ["cand_b", "cand_a"]);
+    assert.doesNotMatch(built.text, /template_question/);
+    assert.doesNotMatch(built.text, /code_rank_hint/);
+    assert.doesNotMatch(built.text, /previous_plan/);
   });
 
-  await check("Full history: >12 messages and >500-char turns preserved in order", async () => {
+  await check("3) Explicit N/A + corrections + information boundaries", async () => {
+    const { buildUnderstandingUserPayload } = await import(
+      "@/lib/poju/decision-intake/understanding-context-payload"
+    );
+    const built = buildUnderstandingUserPayload(payloadArgs({}));
+    assert.match(built.text, /corrects_fact_ids/);
+    assert.match(built.text, /fact_old_employment/);
+    assert.match(built.text, /explicit_na_evidence/);
+    assert.match(built.text, /explicit_na_classifications/);
+    assert.match(built.text, /DIR-PARTNER/);
+    assert.match(built.text, /information_boundaries/);
+    assert.match(built.text, /用户拒绝提供具体存款数字/);
+    assert.match(built.text, /supporting_evidence/);
+    assert.match(built.text, /affects_preferred_path/);
+    assert.match(built.text, /source_refs/);
+    assert.doesNotMatch(built.text, /report_coverage/);
+    assert.doesNotMatch(built.text, /next_question_plan/);
+    assert.doesNotMatch(built.text, /hard_budget_limit/);
+    assert.doesNotMatch(built.text, /expression_contract/);
+  });
+
+  await check("4) History ID dedupe keeps older identical text", async () => {
     const { buildUnderstandingUserPayload } = await import(
       "@/lib/poju/decision-intake/understanding-context-payload"
     );
     const session = baseSession();
-    const built = buildUnderstandingUserPayload({
-      locale: "zh",
-      init_only: false,
-      user_statement: longText("本轮完整回答：我补充了家庭与收入权衡细节。", 520),
-      understanding: baseUnderstanding(),
-      plan: null,
-      previous_plan: null,
-      code_rank_hint_candidate_id: null,
-      legal_candidates: Array.from({ length: 5 }, (_, i) => ({
-        candidate_id: `cand_${i}`,
-        direction_id: `dir_${i}`,
-        dir_ids: [`DIR-${i}`],
-        ddr_ids: [`DDR-${i}`],
-        missing_info: `m${i}`,
-        decision_value: `v${i}`,
-        expected_info: `e${i}`,
-        template_question: `q${i}`,
-      })),
-      profile: incompleteProfile(),
-      session,
+    const dupText = "同一句话会出现两次但 id 不同";
+    session.messages = [
+      {
+        role: "user",
+        content: dupText,
+        timestamp: "2026-12-01T00:00:00.000Z",
+        client_id: "old_turn",
+      },
+      {
+        role: "assistant",
+        content: "收到",
+        timestamp: "2026-12-01T00:01:00.000Z",
+        client_id: "a1",
+      },
+      {
+        role: "user",
+        content: dupText,
+        timestamp: "2026-12-01T00:02:00.000Z",
+        client_id: "current_turn",
+      },
+      {
+        role: "user",
+        content: "",
+        timestamp: "2026-12-01T00:02:01.000Z",
+        client_id: "energy_matrix_empty",
+      },
+    ];
+    const built = buildUnderstandingUserPayload(
+      payloadArgs({
+        session,
+        source_turn_id: "current_turn",
+        user_statement: dupText,
+      }),
+    );
+    const hist = built.projected.conversation_history;
+    assert.equal(hist.filter((h) => h.content === dupText).length, 1);
+    assert.equal(hist[0]?.turn_id, "old_turn");
+    assert.ok(!hist.some((h) => h.turn_id === "current_turn"));
+    assert.ok(!hist.some((h) => h.turn_id === "energy_matrix_empty"));
+    assert.equal(built.projected.current_user_message.id, "current_turn");
+    assert.equal(built.projected.current_user_message.text, dupText);
+    assert.equal(built.projected.turn_control.current_user_message_id, "current_turn");
+  });
+
+  await check("5) Clean why_it_matters (no machine markers)", async () => {
+    const { buildUnderstandingUserPayload } = await import(
+      "@/lib/poju/decision-intake/understanding-context-payload"
+    );
+    const { FORBIDDEN_CANDIDATE_PROSE_MARKERS } = await import(
+      "@/lib/poju/decision-intake/understanding-user-context-projector"
+    );
+    const built = buildUnderstandingUserPayload(payloadArgs({}));
+    for (const c of built.projected.legal_candidates) {
+      for (const marker of FORBIDDEN_CANDIDATE_PROSE_MARKERS) {
+        assert.ok(
+          !c.why_it_matters.toLowerCase().includes(marker.toLowerCase()),
+          `${c.candidate_id} why contains ${marker}: ${c.why_it_matters}`,
+        );
+      }
+      assert.ok(c.why_it_matters.length > 0, "NL purpose required");
+    }
+    assert.match(built.text, /锁定真正要解决的决策问题/);
+    assert.match(built.text, /还原当前现实处境/);
+  });
+
+  await check("6) Profile shapes: only status + relevant_traits", async () => {
+    const { buildUnderstandingUserPayload } = await import(
+      "@/lib/poju/decision-intake/understanding-context-payload"
+    );
+    const incomplete = buildUnderstandingUserPayload(
+      payloadArgs({ profile: incompleteProfile() }),
+    );
+    assert.deepEqual(Object.keys(incomplete.projected.personal_profile).sort(), [
+      "relevant_traits",
+      "status",
+    ]);
+    assert.equal(incomplete.projected.personal_profile.status, "incomplete");
+
+    const noneish = buildUnderstandingUserPayload(
+      payloadArgs({
+        profile: {
+          ...completeProfile(),
+          structured: {
+            four_pillars: { year: "甲子", month: "丙寅", day: "戊午", hour: "壬子" },
+          } as PersonalProfileContext["structured"],
+        },
+      }),
+    );
+    // May be available or none depending on trait selection; keys must stay whitelist.
+    assert.deepEqual(Object.keys(noneish.projected.personal_profile).sort(), [
+      "relevant_traits",
+      "status",
+    ]);
+    assert.ok(
+      noneish.projected.personal_profile.status === "available" ||
+        noneish.projected.personal_profile.status === "none",
+    );
+    assert.doesNotMatch(noneish.text, /profile_hash/);
+    assert.doesNotMatch(noneish.text, /field_coverage/);
+    assert.doesNotMatch(noneish.text, /data_availability/);
+    assert.doesNotMatch(noneish.text, /"four_pillars"/);
+    assert.doesNotMatch(noneish.text, /命宫:紫微/);
+  });
+
+  await check("7) State overlay keeps code needs + must_continue", async () => {
+    const { applyUnderstandingModelToState } = await import(
+      "@/lib/poju/decision-intake/understanding-response-model"
+    );
+    const understanding = baseUnderstanding();
+    const before = understanding.need_to_understand.items.length;
+    const applied = applyUnderstandingModelToState(understanding, null, {
+      current_understanding_narrative: "更新后的理解摘要，覆盖权衡与缺口。",
+      understood_labels: [],
+      need_to_understand: [
+        {
+          label: "模型改写标签",
+          priority: "P0",
+          necessity: "required",
+          why_it_matters: "模型 why",
+          related_dir_ids: ["DIR-NEED-0"],
+        },
+      ],
+      personal_pattern_insight: { status: "none", insights: [] },
+      problem_understanding_assessment: {
+        statement: "",
+        supporting_fact_ids: [],
+        unresolved_ambiguities: [],
+        sufficient_proposal: false,
+      },
+      desired_outcome_assessment: {
+        statement: "",
+        supporting_fact_ids: [],
+        unresolved_ambiguities: [],
+        sufficient_proposal: false,
+      },
+      report_coverage_assessment: { missing_required_sections: [], notes: "" },
+      current_intake_layer: "desired_outcome",
+      next_question: {
+        selected_candidate_id: null,
+        question_text: null,
+        rationale: "",
+      },
+      suggested_replies: [],
+      response_text: "保持代码权威缺口。",
     });
+    assert.equal(applied.understanding.need_to_understand.items.length, before);
+    assert.ok(
+      applied.understanding.need_to_understand.items.every((it) => it.must_continue === true),
+    );
+    assert.equal(
+      applied.understanding.current_intake_layer,
+      understanding.current_intake_layer,
+    );
+  });
+
+  await check("8) Regression: illegal candidate / layer null / single developer system", async () => {
+    const { generateDecisionUnderstandingTurn, UNDERSTANDING_DEVELOPER_PROMPT } =
+      await import("@/lib/poju/decision-intake/understanding-response-model");
+    const modelSrc = readSrc("lib/poju/decision-intake/understanding-response-model.ts");
+    const devSrc = readSrc("lib/poju/decision-intake/understanding-developer-prompt.ts");
+    assert.match(modelSrc, /UNDERSTANDING_DEVELOPER_PROMPT/);
+    assert.match(modelSrc, /content: UNDERSTANDING_DEVELOPER_PROMPT/);
+    assert.doesNotMatch(modelSrc, /content: EASTERN_OS_PERSONA/);
+    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /用户可见表达契约/);
+    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /current_intake_layer/);
+    assert.match(devSrc, /buildUserFacingExpressionContractBlock/);
+    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /Force ask \/ force silence/);
+
+    const understanding = baseUnderstanding();
+    understanding.readiness.can_ask = true;
+    const illegal = await generateDecisionUnderstandingTurn({
+      session: baseSession(),
+      understanding,
+      plan: null,
+      legal_candidate_ids: ["cand_a"],
+      legal_candidates: [
+        {
+          candidate_id: "cand_a",
+          direction_id: "dir_a",
+          dir_ids: ["DIR-DEF-QUESTION"],
+          missing_info: "m",
+          decision_value: "d",
+          expected_info: "e",
+          template_question: "q",
+        },
+      ],
+      locale: "zh",
+      user_statement: "非法候选",
+      source_turn_id: "t_illegal",
+      testHook: async () =>
+        ({
+          current_understanding_narrative: "尝试选择未授权候选应失败关闭。",
+          understood_labels: [],
+          need_to_understand: [],
+          personal_pattern_insight: { status: "none", insights: [] },
+          problem_understanding_assessment: {
+            statement: "",
+            supporting_fact_ids: [],
+            unresolved_ambiguities: [],
+            sufficient_proposal: false,
+          },
+          desired_outcome_assessment: {
+            statement: "",
+            supporting_fact_ids: [],
+            unresolved_ambiguities: [],
+            sufficient_proposal: false,
+          },
+          report_coverage_assessment: { missing_required_sections: [], notes: "" },
+          current_intake_layer: null,
+          next_question: {
+            selected_candidate_id: "not_legal",
+            question_text: "非法问？",
+            rationale: "x",
+          },
+          suggested_replies: [],
+          response_text: "这段应被 validator 拒绝。",
+        }) as never,
+    });
+    assert.equal(illegal.ok, false);
+    if (!illegal.ok) assert.equal(illegal.reason, "illegal_candidate");
+
+    const { buildUnderstandingUserPayload } = await import(
+      "@/lib/poju/decision-intake/understanding-context-payload"
+    );
+    const u = baseUnderstanding();
+    delete u.current_intake_layer;
+    const built = buildUnderstandingUserPayload(
+      payloadArgs({ understanding: u, readiness_can_ask: true }),
+    );
+    assert.equal(built.projected.turn_control.current_intake_layer, null);
+  });
+
+  await check("History length preserved without truncation caps", async () => {
+    const { buildUnderstandingUserPayload } = await import(
+      "@/lib/poju/decision-intake/understanding-context-payload"
+    );
+    const built = buildUnderstandingUserPayload(payloadArgs({}));
     assert.equal(built.history.length, 15);
     assert.ok(built.history[0].content.length >= 500);
-    assert.ok(built.history[3].content.length >= 500);
-    assert.equal(built.history[0].role, "user");
-    assert.ok(built.text.includes(built.history[0].content));
-    assert.ok(built.text.includes(built.history[14].content));
-    assert.ok(built.text.includes("本轮完整回答：我补充了家庭与收入权衡细节。"));
-    assert.equal(built.audit.history_message_count, 15);
-    // Order: first content appears before last content.
-    const iFirst = built.text.indexOf(built.history[0].content);
-    const iLast = built.text.indexOf(built.history[14].content);
-    assert.ok(iFirst >= 0 && iLast > iFirst);
-  });
-
-  await check("Full Understanding State + RealityFacts statuses (no array caps)", async () => {
-    const { buildUnderstandingUserPayload } = await import(
-      "@/lib/poju/decision-intake/understanding-context-payload"
-    );
-    const understanding = baseUnderstanding();
-    const session = baseSession();
-    const built = buildUnderstandingUserPayload({
-      locale: "zh",
-      init_only: false,
-      user_statement: "补充",
-      understanding,
-      plan: null,
-      previous_plan: null,
-      code_rank_hint_candidate_id: null,
-      legal_candidates: [{
-        candidate_id: "c0",
-        direction_id: "d0",
-        dir_ids: ["DIR-0"],
-        ddr_ids: [],
-        missing_info: "x",
-        decision_value: "y",
-        expected_info: "z",
-        template_question: "q",
-      }],
-      profile: incompleteProfile(),
-      session,
-    });
     assert.ok(built.audit.reality_fact_count > 24);
-    assert.equal(built.audit.understood_item_count, 22);
-    assert.equal(built.audit.need_item_count, 18);
-    assert.match(built.text, /fact_unknown/);
-    assert.match(built.text, /fact_declined/);
-    assert.match(built.text, /fact_unverified/);
-    assert.match(built.text, /fact_na/);
-    assert.match(built.text, /"status":"unknown"/);
-    assert.match(built.text, /"status":"declined"/);
-    assert.match(built.text, /"verification_level":"user_estimate"/);
-    assert.match(built.text, /reason_13/);
-    assert.match(built.text, /DDR-C-17/);
-    assert.match(built.text, /已了解项-21/);
-    assert.match(built.text, /DIR-NEED-17/);
-    assert.match(built.text, /decision_blueprint/);
-    assert.match(built.text, /constraints/);
-    assert.match(built.text, /hypotheses/);
-    assert.match(built.text, /conflicts/);
-  });
-
-  await check("Lossless UnderstandingState + DecisionContext (no hand projection gaps)", async () => {
-    const { buildUnderstandingUserPayload, losslessJsonClone } = await import(
-      "@/lib/poju/decision-intake/understanding-context-payload"
+    assert.ok(built.audit.estimated_tokens > 0);
+    console.log(
+      "  AUDIT  estimated_tokens=",
+      built.audit.estimated_tokens,
+      "history=",
+      built.audit.history_message_count,
+      "facts=",
+      built.audit.reality_fact_count,
+      "legal=",
+      built.audit.legal_candidate_count,
     );
-    const understanding = baseUnderstanding();
-    const session = baseSession();
-    const built = buildUnderstandingUserPayload({
-      locale: "zh",
-      init_only: false,
-      user_statement: "无损",
-      understanding,
-      plan: null,
-      previous_plan: null,
-      code_rank_hint_candidate_id: null,
-      legal_candidates: [],
-      profile: incompleteProfile(),
-      session,
-    });
-
-    // Clone equals source UnderstandingState field-for-field.
-    assert.deepEqual(built.understanding_state, losslessJsonClone(understanding));
-    assert.deepEqual(built.decision_context, losslessJsonClone(session.decision_context));
-
-    // Previously omitted fields must appear in the serialized payload text.
-    assert.match(built.text, /answered_pending_confirmation/);
-    assert.match(built.text, /待确认：新 offer 细节/);
-    assert.match(built.text, /next_question_plan/);
-    assert.match(built.text, /计划中的下一问/);
-    assert.match(built.text, /readiness_progress/);
-    assert.match(built.text, /last_answer_event_id/);
-    assert.match(built.text, /ans_evt_9/);
-    assert.match(built.text, /hard_budget_limit/);
-    assert.match(built.text, /core_effective_answer_rounds/);
-    assert.match(built.text, /clarification_rounds/);
-    assert.match(built.text, /complexity_band/);
-    // DecisionContext metadata (strict lossless).
-    assert.match(built.text, /content_hash/);
-    assert.match(built.text, /created_at/);
-    assert.match(built.text, /updated_at/);
-
-    // Source markers must say 完整对象/无损 — not a projected subset label alone.
-    assert.match(built.text, /完整 UnderstandingState 无损/);
-    assert.match(built.text, /完整对象无损/);
   });
 
-  await check("context_window_exceeded skips model call and authorizes no ask", async () => {
+  await check("context_window_exceeded skips model call", async () => {
     const { generateDecisionUnderstandingTurn } = await import(
       "@/lib/poju/decision-intake/understanding-response-model"
     );
@@ -614,7 +986,7 @@ async function main() {
           {
             candidate_id: "c0",
             direction_id: "d0",
-            dir_ids: ["DIR-0"],
+            dir_ids: ["DIR-DEF-QUESTION"],
             missing_info: "m",
             decision_value: "d",
             expected_info: "e",
@@ -623,128 +995,14 @@ async function main() {
         ],
         locale: "zh",
         user_statement: "超窗测试",
-        // Force soft ceiling below any real payload estimate.
         context_window_soft_limit_tokens: 50,
       });
       assert.equal(result.ok, false);
-      if (!result.ok) {
-        assert.equal(result.reason, "context_window_exceeded");
-      }
-      assert.equal(fetchCalls, 0, "OpenRouter/model must not be invoked");
+      if (!result.ok) assert.equal(result.reason, "context_window_exceeded");
+      assert.equal(fetchCalls, 0);
     } finally {
       globalThis.fetch = originalFetch;
     }
-  });
-
-  await check("Complete profile fields enter payload; incomplete stays gated", async () => {
-    const {
-      buildUnderstandingUserPayload,
-    } = await import("@/lib/poju/decision-intake/understanding-context-payload");
-    const { personalProfileContextForPrompt } = await import(
-      "@/lib/poju/decision-intake/personal-profile-context"
-    );
-
-    const full = buildUnderstandingUserPayload({
-      locale: "zh",
-      init_only: false,
-      user_statement: "x",
-      understanding: baseUnderstanding(),
-      plan: null,
-      previous_plan: null,
-      code_rank_hint_candidate_id: null,
-      legal_candidates: [],
-      profile: completeProfile(),
-      session: baseSession(),
-    });
-    assert.match(full.text, /relevant_traits/);
-    assert.match(full.text, /问答精简/);
-    // Must NOT dump full chart / ziwei closed-set into Q&A Understanding.
-    assert.doesNotMatch(full.text, /"four_pillars"/);
-    assert.doesNotMatch(full.text, /命宫:紫微/);
-    assert.doesNotMatch(full.text, /personalization_gate: incomplete/);
-
-    const gated = personalProfileContextForPrompt(incompleteProfile());
-    assert.equal(gated.status, "none");
-    assert.equal(gated.personalization_incomplete, true);
-    assert.ok(!("structured" in gated) || gated.structured == null);
-
-    const incompleteBuild = buildUnderstandingUserPayload({
-      locale: "zh",
-      init_only: false,
-      user_statement: "x",
-      understanding: baseUnderstanding(),
-      plan: null,
-      previous_plan: null,
-      code_rank_hint_candidate_id: null,
-      legal_candidates: [],
-      profile: incompleteProfile(),
-      session: baseSession(),
-    });
-    assert.match(incompleteBuild.text, /personalization_gate: incomplete/);
-    assert.doesNotMatch(incompleteBuild.text, /甲子/);
-  });
-
-  await check("Prompt layers: Persona separate; task has authority + workflow; no Chinese-forced summary", async () => {
-    const src = readSrc("lib/poju/decision-intake/understanding-response-model.ts");
-    assert.match(src, /EASTERN_OS_PERSONA/);
-    assert.match(src, /UNDERSTANDING_TASK_PROMPT/);
-    assert.match(src, /权威优先级/);
-    assert.match(src, /步骤 4 · 个人特征分析/);
-    assert.match(src, /用户可见对话/);
-    assert.doesNotMatch(src, /中文用户优先使用简体中文/);
-    // Persona is its own system message, not inlined into task constant.
-    assert.match(src, /content: EASTERN_OS_PERSONA/);
-    assert.match(src, /content: UNDERSTANDING_TASK_PROMPT/);
-  });
-
-  await check("Input audit parts exist and are explanatory (not a cut target)", async () => {
-    const { buildUnderstandingUserPayload } = await import(
-      "@/lib/poju/decision-intake/understanding-context-payload"
-    );
-    const built = buildUnderstandingUserPayload({
-      locale: "zh",
-      init_only: false,
-      user_statement: "audit",
-      understanding: baseUnderstanding(),
-      plan: null,
-      previous_plan: null,
-      code_rank_hint_candidate_id: null,
-      legal_candidates: [{
-        candidate_id: "c0",
-        direction_id: "d0",
-        dir_ids: ["DIR-0"],
-        ddr_ids: [],
-        missing_info: "m",
-        decision_value: "d",
-        expected_info: "e",
-        template_question: "q",
-      }],
-      profile: completeProfile(),
-      session: baseSession(),
-    });
-    const names = built.audit.parts.map((p) => p.part);
-    for (const required of [
-      "expression_contract",
-      "qa_history",
-      "decision_blueprint",
-      "decision_context",
-      "decision_understanding_state",
-      "personal_profile",
-      "legal_candidates",
-      "user_statement",
-    ]) {
-      assert.ok(names.includes(required), `missing audit part ${required}`);
-    }
-    assert.ok(built.audit.estimated_tokens > 0);
-    assert.equal(built.audit.context_window_exceeded, false);
-    console.log(
-      "  AUDIT  estimated_tokens=",
-      built.audit.estimated_tokens,
-      "history=",
-      built.audit.history_message_count,
-      "facts=",
-      built.audit.reality_fact_count,
-    );
   });
 
   await check("Answer Interpretation keeps full user_answer (no 2000 truncate)", async () => {

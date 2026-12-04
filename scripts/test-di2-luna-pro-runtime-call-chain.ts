@@ -517,52 +517,49 @@ async function main() {
           .filter((m) => m?.role === "user")
           .map((m) => String(m.content ?? ""))
           .join("\n");
-        const profileMarkerMatch = /personal_profile \([^)]+\):\n/.exec(userContent);
-        assert.ok(profileMarkerMatch, "personal_profile block missing from user payload");
-        const profileIdx = profileMarkerMatch.index;
-        const afterProfile = userContent.slice(profileIdx + profileMarkerMatch[0].length);
-        const gateIdx = afterProfile.indexOf("\npersonalization_gate:");
-        const profileJsonText =
-          gateIdx >= 0 ? afterProfile.slice(0, gateIdx).trim() : afterProfile.split("\n\n")[0] ?? "";
-        const profilePrompt = JSON.parse(profileJsonText) as Record<string, unknown>;
-        assert.equal(profilePrompt.personalization_incomplete, true);
-        assert.equal(profilePrompt.personal_analysis_ready, false);
-        assert.equal(profilePrompt.structured, null);
-        assert.equal(profilePrompt.ziwei_closed_set, null);
+        const userPayload = JSON.parse(userContent) as {
+          personal_profile?: { status?: string; relevant_traits?: unknown[] };
+        };
+        assert.ok(userPayload.personal_profile, "personal_profile missing from USER JSON");
+        assert.equal(userPayload.personal_profile?.status, "incomplete");
+        assert.deepEqual(userPayload.personal_profile?.relevant_traits, []);
         assert.equal(
-          Object.prototype.hasOwnProperty.call(profilePrompt, "profile_id"),
-          false,
-          "incomplete prompt must not include profile_id",
+          Object.keys(userPayload.personal_profile ?? {}).sort().join(","),
+          "relevant_traits,status",
         );
         assert.match(
           `${instructions}\n${userContent}`,
-          /personal analysis not ready|personalization_gate:\s*incomplete/i,
+          /incomplete|personal_pattern_insight\.status 必须为 none/i,
         );
         // No chart object / day_master value should leak into the prompt payload.
         assert.doesNotMatch(userContent, /"structured"\s*:\s*\{/);
         assert.doesNotMatch(userContent, /"day_master"\s*:\s*"[A-Za-z\u4e00-\u9fff]+"/);
         assert.doesNotMatch(userContent, /"ziwei_closed_set"\s*:\s*"[^"]+/);
+        assert.doesNotMatch(userContent, /profile_hash|field_coverage|data_availability/);
       },
     );
   });
 
-  await check("Eastern OS persona is active; POJU engine title absent from system prompt", async () => {
+  await check("Understanding uses single Developer prompt; POJU engine title absent", async () => {
     const src = await import("node:fs").then((fs) =>
       fs.readFileSync(
         new URL("../lib/poju/decision-intake/understanding-response-model.ts", import.meta.url),
         "utf8",
       ),
     );
-    assert.match(src, /EASTERN_OS_PERSONA/);
+    assert.match(src, /UNDERSTANDING_DEVELOPER_PROMPT/);
+    assert.match(src, /content: UNDERSTANDING_DEVELOPER_PROMPT/);
+    assert.doesNotMatch(src, /content: EASTERN_OS_PERSONA/);
     assert.doesNotMatch(src, /你是 POJU 的个性化决策理解引擎/);
+    const { UNDERSTANDING_DEVELOPER_PROMPT } = await import(
+      "@/lib/poju/decision-intake/understanding-developer-prompt"
+    );
+    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /Eastern OS/);
+    assert.doesNotMatch(UNDERSTANDING_DEVELOPER_PROMPT, /你是\s*\*?POJU/);
     const { EASTERN_OS_PERSONA } = await import("@/lib/llm/prompts/eastern-os-persona");
     assert.match(EASTERN_OS_PERSONA, /Eastern OS/);
     assert.doesNotMatch(EASTERN_OS_PERSONA, /你是\s*\*?POJU/);
-    assert.doesNotMatch(EASTERN_OS_PERSONA, /\bPOJU\b/);
-    assert.match(EASTERN_OS_PERSONA, /个性化决策报告/);
-    assert.match(EASTERN_OS_PERSONA, /八字（四柱）/);
-    assert.match(EASTERN_OS_PERSONA, /紫微斗数/);
-    assert.match(EASTERN_OS_PERSONA, /本地计算模块/);
+    assert.match(EASTERN_OS_PERSONA, /东方决策模型/);
   });
 
   await check("Understanding / Answer Interpretation use 20000 Luna output budget", async () => {

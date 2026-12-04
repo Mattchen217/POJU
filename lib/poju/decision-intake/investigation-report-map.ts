@@ -282,6 +282,25 @@ export function candidateAllowedForIntakeLayer(
   return dirIds.some((id) => BY_DIR.get(id)?.intake_layer === layer);
 }
 
+/**
+ * Pure natural-language report purpose for model USER projection.
+ * Never concatenates need_ssot_lines / units= / necessity= machine maps.
+ */
+export function naturalLanguageReportPurposeForDirs(
+  dirIds: string[],
+  locale: string,
+): string {
+  const hits = dirIds
+    .map((id) => BY_DIR.get(id))
+    .filter((m): m is InvestigationReportMapping => Boolean(m));
+  if (!hits.length) return "";
+  const isZh = locale.toLowerCase().startsWith("zh");
+  return hits
+    .map((h) => (isZh ? h.report_purpose_zh : h.report_purpose_en))
+    .filter((s) => s.trim().length > 0)
+    .join(" · ");
+}
+
 export function formatReportPurposeForPrompt(
   dirIds: string[],
   locale: string,

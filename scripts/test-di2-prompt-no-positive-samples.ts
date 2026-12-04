@@ -41,20 +41,25 @@ function main() {
   const understandingSrc = read(
     "lib/poju/decision-intake/understanding-response-model.ts",
   );
-  assert.match(understandingSrc, /EASTERN_OS_PERSONA/);
+  const developerSrc = read(
+    "lib/poju/decision-intake/understanding-developer-prompt.ts",
+  );
+  assert.match(understandingSrc, /UNDERSTANDING_DEVELOPER_PROMPT/);
   assert.match(understandingSrc, /UNDERSTANDING_TASK_PROMPT/);
   assert.match(understandingSrc, /understanding_response_autonomous_guide_r3/);
+  assert.doesNotMatch(understandingSrc, /content: EASTERN_OS_PERSONA/);
 
   bannedPositivePatterns("EASTERN_OS_PERSONA", EASTERN_OS_PERSONA);
-  bannedPositivePatterns("UNDERSTANDING_TASK source", understandingSrc);
+  bannedPositivePatterns("UNDERSTANDING_DEVELOPER source", developerSrc);
+  bannedPositivePatterns("UNDERSTANDING_RESPONSE_MODEL source", understandingSrc);
   bannedPositivePatterns("POJU_V6 system", buildPojuSystemPromptV6());
   bannedPositivePatterns("collecting-phase-v6 rules", POJU_V6_COLLECTING_PHASE_RULES);
   bannedPositivePatterns("opening-phase-v6 rules", POJU_V6_OPENING_PHASE_RULES);
 
-  // Assembled Understanding system = persona + task source text.
+  // Assembled Understanding system = single Developer prompt (no separate persona msg).
   bannedPositivePatterns(
-    "assembled DI2 system-ish",
-    `${EASTERN_OS_PERSONA}\n${understandingSrc}`,
+    "assembled DI2 developer",
+    developerSrc,
   );
 
   // Keep required product CTAs for terminal/pause (operational copy, not style teaching).
