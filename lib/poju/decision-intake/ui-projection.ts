@@ -519,7 +519,7 @@ export type DecisionUnderstandingBoxView = {
   current_focus_label: string | null;
   conflicts: string[];
   personal_pattern_insights: string[];
-  /** Always false in the DU box — personal profile stays a separate surface. */
+  /** True only when status=available and at least one non-empty insight text exists. */
   show_personal_pattern: boolean;
   current_question: string | null;
   current_intake_layer: string | null;
@@ -598,6 +598,13 @@ export function projectDecisionUnderstandingBox(
   const conflicts = ui.open_conflicts
     .map((c) => userFacingText(c.statements.filter(Boolean).join(" \u2194 ")))
     .filter((text) => text && !stillNeedFiltered.includes(text));
+  // Personal pattern is an analysis lens from local traditional data — never RealityFacts.
+  const insights =
+    ui.personal_pattern_status === "available"
+      ? ui.personal_pattern_insights
+          .map((item) => userFacingText(item.text))
+          .filter(Boolean)
+      : [];
   return {
     progress_percent: percent,
     progress_complete: complete,
@@ -607,9 +614,8 @@ export function projectDecisionUnderstandingBox(
     still_need_groups: stillNeedGroups,
     current_focus_label: currentFocusLabel,
     conflicts,
-    // Keep insights out of the Decision Understanding box UI (separate surface).
-    personal_pattern_insights: [],
-    show_personal_pattern: false,
+    personal_pattern_insights: insights,
+    show_personal_pattern: insights.length > 0,
     current_question: userFacingText(ui.current_question) || null,
     current_intake_layer: ui.current_intake_layer,
   };

@@ -221,9 +221,19 @@ async function main() {
   assert.match(UNDERSTANDING_TASK_PROMPT, /report_coverage_assessment[\s\S]*missing_required_sections/);
   assert.match(UNDERSTANDING_TASK_PROMPT, /next_question[\s\S]*selected_candidate_id/);
   assert.match(UNDERSTANDING_TASK_PROMPT, /response_text/);
+  // Emotion / cognition result-layer (no fixed scripts).
+  assert.match(UNDERSTANDING_TASK_PROMPT, /必须理解并自然回应这一情绪/);
+  assert.match(UNDERSTANDING_TASK_PROMPT, /不得机械跳过后直接进入字段收集/);
+  assert.match(UNDERSTANDING_TASK_PROMPT, /必须提供至少一项有实际价值的认知推进/);
+  assert.match(UNDERSTANDING_TASK_PROMPT, /不得把用户直接报告的主观感受写成「未经核实的自述」/);
+  assert.match(UNDERSTANDING_TASK_PROMPT, /区分的是感受本身与造成该感受的现实原因/);
+  assert.doesNotMatch(UNDERSTANDING_TASK_PROMPT, /是否进行显式情绪回应由本轮实际需要决定/);
+  assert.doesNotMatch(UNDERSTANDING_TASK_PROMPT, /不要求每轮都共情、都给洞察、都提问/);
   assert.doesNotMatch(UNDERSTANDING_TASK_PROMPT, /你说的X我清楚了/);
   assert.doesNotMatch(UNDERSTANDING_TASK_PROMPT, /我是 Eastern OS。我们以东方决策模型为基础/);
   assert.doesNotMatch(UNDERSTANDING_TASK_PROMPT, /先自然接住有效信息与已表达情绪，再给/);
+  assert.doesNotMatch(UNDERSTANDING_TASK_PROMPT, /我理解你的感受/);
+  assert.doesNotMatch(UNDERSTANDING_TASK_PROMPT, /复述用户—表达共情—分析缺口—提出问题」必须/);
 
   // --- normalizeSuggestedReplies unit ---
   {

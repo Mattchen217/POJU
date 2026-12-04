@@ -196,12 +196,12 @@ function main() {
     const needIdx = panel.indexOf("Still need to understand");
     assert.ok(titleIdx < currentIdx && currentIdx < alreadyIdx && alreadyIdx < needIdx);
     assert.match(panel, /Report information readiness|\\u62a5\\u544a\\u4fe1\\u606f\\u51c6\\u5907\\u5ea6/);
-    assert.match(panel, /Personal profile \/ traditional structure stays outside/);
+    assert.match(panel, /Personal trait analysis|\\u4e2a\\u4eba\\u7279\\u5f81\\u5206\\u6790/);
+    assert.match(panel, /show_personal_pattern/);
     assert.match(panel, /Current question lives in the chat bubble/);
     assert.match(panel, /projectDecisionUnderstandingBox/);
     assert.match(panel, /Show details|Hide details|\\u5c55\\u5f00\\u8be6\\u60c5|\\u6536\\u8d77\\u8be6\\u60c5/);
     assert.match(panel, /defaultExpanded = false/);
-    assert.doesNotMatch(panel, /Personal trait analysis/);
     assert.doesNotMatch(panel, /dir_id|direction_id|ddr_id|readiness_verdict|budget_asked|readiness_can_ask|investigation_directions|personal_pattern_status/);
   });
 
@@ -454,7 +454,7 @@ function main() {
     assert.equal(boxes[0]?.client_id, "u2");
   });
 
-  wrap("C/data: progress never shows 100% before completion; personal insights stay out of DU box", () => {
+  wrap("C/data: progress never shows 100% before completion; personal insights show only when available", () => {
     const incomplete = projectDecisionUnderstandingBox(
       readySession({
         decision_understanding: readyUnderstanding({
@@ -481,9 +481,31 @@ function main() {
         } as Partial<UnderstandingState>),
       }),
     );
-    assert.equal(withInsight.show_personal_pattern, false);
-    assert.deepEqual(withInsight.personal_pattern_insights, []);
-    assert.doesNotMatch(JSON.stringify(withInsight), /bazi_dir_primary|A helpful career pattern/);
+    assert.equal(withInsight.show_personal_pattern, true);
+    assert.deepEqual(withInsight.personal_pattern_insights, ["A helpful career pattern"]);
+    // Source / internal ids stay out of the user-facing box strings.
+    assert.doesNotMatch(JSON.stringify(withInsight.personal_pattern_insights), /bazi_dir_primary/);
+    const noneInsight = projectDecisionUnderstandingBox(
+      readySession({
+        decision_understanding: readyUnderstanding({
+          personal_pattern_insight: { status: "none", insights: [] },
+        } as Partial<UnderstandingState>),
+      }),
+    );
+    assert.equal(noneInsight.show_personal_pattern, false);
+    assert.deepEqual(noneInsight.personal_pattern_insights, []);
+    const unavailableInsight = projectDecisionUnderstandingBox(
+      readySession({
+        decision_understanding: readyUnderstanding({
+          personal_pattern_insight: {
+            status: "unavailable",
+            insights: [{ text: "Should not render", source: "x", related_dir_ids: [] }],
+          },
+        } as Partial<UnderstandingState>),
+      }),
+    );
+    assert.equal(unavailableInsight.show_personal_pattern, false);
+    assert.deepEqual(unavailableInsight.personal_pattern_insights, []);
   });
 
   wrap("D/confirm: official in-input confirm labels enter the existing Freeze path", () => {
@@ -679,9 +701,61 @@ function main() {
     assert.ok(box.conflicts.some((item) => item.includes("May") && item.includes("August")));
     assert.equal(box.progress_percent, 91);
     assert.equal(box.progress_complete, false);
-    assert.equal(box.show_personal_pattern, false);
-    assert.deepEqual(box.personal_pattern_insights, []);
+    assert.equal(box.show_personal_pattern, true);
+    assert.deepEqual(box.personal_pattern_insights, ["A helpful career pattern"]);
     assert.equal(box.current_question, "What is the latest date you must decide?");
+  });
+
+  wrap("H/render: panel shows personal trait analysis when insights available", () => {
+    const base = sessionWithUnderstoodItems([
+      { dir_id: "DIR_TIME", label: "Has a written offer", fact_ids: ["f1"], status: "known", user_confirmed_any: true },
+    ]);
+    const session = {
+      ...base,
+      messages: [
+        {
+          role: "user",
+          content: "Considering a job change",
+          timestamp: "2026-11-18T12:00:00.000Z",
+          client_id: "u_insight",
+        },
+      ],
+    } as POJUSessionState;
+    const stamped = stampDecisionUnderstandingBoxOnLastUser(session);
+    const snap = stamped.messages.find((m) => m.client_id === "u_insight")?.meta
+      ?.decision_understanding_box as
+      | ReturnType<typeof projectDecisionUnderstandingBox>
+      | undefined;
+    assert.equal(snap?.show_personal_pattern, true);
+    assert.deepEqual(snap?.personal_pattern_insights, ["A helpful career pattern"]);
+    const zhMarkup = renderToStaticMarkup(
+      createElement(DecisionUnderstandingPanel, {
+        box: snap,
+        locale: "zh",
+        defaultExpanded: true,
+      }),
+    );
+    assert.match(zhMarkup, /个人特征分析/);
+    assert.match(zhMarkup, /A helpful career pattern/);
+    assert.match(zhMarkup, /不等同于已确认的现实事实/);
+    // Insights must not be projected into RealityFacts by the DU box path.
+    assert.doesNotMatch(
+      JSON.stringify(stamped.decision_context?.reality_facts ?? []),
+      /A helpful career pattern|bazi_dir_primary/,
+    );
+    const noneSession = readySession({
+      decision_understanding: readyUnderstanding({
+        personal_pattern_insight: { status: "none", insights: [] },
+      } as Partial<UnderstandingState>),
+    });
+    const noneMarkup = renderToStaticMarkup(
+      createElement(DecisionUnderstandingPanel, {
+        session: noneSession,
+        locale: "zh",
+        defaultExpanded: true,
+      }),
+    );
+    assert.doesNotMatch(noneMarkup, /个人特征分析/);
   });
 
   wrap("H/render: panel shows not-applicable marker for n_a only, not for known", () => {
@@ -728,11 +802,13 @@ function main() {
     assert.doesNotMatch(enItems[1] ?? "", new RegExp(zhNa));
     assert.match(zhMarkup, /The latest date a decision must be made/);
     assert.match(zhMarkup, /Wants to move in May/);
-    assert.doesNotMatch(zhMarkup, /A helpful career pattern/);
+    assert.match(zhMarkup, /个人特征分析/);
+    assert.match(zhMarkup, /A helpful career pattern/);
     // Current question lives in the chat bubble / composer replies, not the Understanding box.
     assert.doesNotMatch(zhMarkup, /What is the latest date you must decide\?/);
     assert.match(enMarkup, /Still need to understand/);
-    assert.doesNotMatch(enMarkup, /Personal trait analysis/);
+    assert.match(enMarkup, /Personal trait analysis/);
+    assert.match(enMarkup, /A helpful career pattern/);
     assert.match(enMarkup, /Decision information already clear/);
   });
 
