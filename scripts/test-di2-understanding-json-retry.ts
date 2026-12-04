@@ -1,8 +1,8 @@
 /**
  * Unit coverage for Understanding Response JSON parse harden + invalid_json retry.
- * Uses a stubbed openRouter path via temporary module monkeypatch is not available;
- * instead we exercise exported generateDecisionUnderstandingTurn with a controlled
- * openrouter mock by injecting through dynamic import after stubbing global fetch.
+ * Stubs OpenRouter Responses SSE (no live GPT / no spend).
+ *
+ * Run: pnpm exec tsx scripts/test-di2-understanding-json-retry.ts
  */
 import assert from "node:assert/strict";
 
@@ -11,6 +11,82 @@ type CallLog = {
   max_tokens: number;
   reasoning?: unknown;
 };
+
+function sseCompleted(text: string, id: string): Response {
+  const payload = {
+    type: "response.completed",
+    response: {
+      id,
+      model: "openai/gpt-6-luna-pro",
+      status: "completed",
+      provider: "Azure",
+      output: [
+        {
+          type: "message",
+          content: [{ type: "output_text", text }],
+        },
+      ],
+      usage: { input_tokens: 10, output_tokens: 20, total_tokens: 30 },
+    },
+  };
+  const body =
+    `data: ${JSON.stringify({ type: "response.output_text.delta", delta: text.slice(0, 8) })}\n\n` +
+    `data: ${JSON.stringify(payload)}\n\n`;
+  return new Response(body, {
+    status: 200,
+    headers: { "Content-Type": "text/event-stream" },
+  });
+}
+
+function validUnderstandingJson(): string {
+  return JSON.stringify({
+    current_understanding_narrative:
+      "用户在两个创业方向之间做选择，且高度厌恶再次失败。",
+    understood_labels: [
+      { label: "两项目择一", fact_ids: [] },
+      { label: "不能再失败", fact_ids: [] },
+    ],
+    need_to_understand: [
+      {
+        label: "期望成功标准",
+        priority: "P0",
+        necessity: "required",
+        why_it_matters: "决定评价路径",
+        related_dir_ids: [],
+      },
+    ],
+    personal_pattern_insight: { status: "none", insights: [] },
+    problem_understanding_assessment: {
+      statement: "问题边界基本清楚：二选一创业路径",
+      supporting_fact_ids: [],
+      unresolved_ambiguities: ["约束与资源未明"],
+      sufficient_proposal: false,
+    },
+    desired_outcome_assessment: {
+      statement: "期望结果尚未明确",
+      supporting_fact_ids: [],
+      unresolved_ambiguities: ["成功标准"],
+      sufficient_proposal: false,
+    },
+    report_coverage_assessment: {
+      missing_required_sections: ["01:A"],
+      notes: "缺期望层",
+    },
+    current_intake_layer: "desired_outcome",
+    next_question: {
+      selected_candidate_id: "cand_expect_1",
+      question_text: "如果这次必须成功，你更在意收入稳定、成长空间，还是影响力？",
+      rationale: "期望层优先",
+    },
+    suggested_replies: [
+      { label: "收入稳定", value: "我更在意收入稳定，不能再亏。" },
+      { label: "成长空间", value: "我更在意成长空间与长期能力。" },
+      { label: "影响力", value: "我更在意影响力与组织形态创新。" },
+    ],
+    response_text:
+      "你现在卡在两项目择一，而且对失败的容忍度已经很低。先把「成功」的评价标准钉住——你更在意收入稳定、成长空间，还是影响力？",
+  });
+}
 
 async function main() {
   const calls: CallLog[] = [];
@@ -23,7 +99,6 @@ async function main() {
       max_tokens?: number;
       max_output_tokens?: number;
       reasoning?: { effort?: string };
-      messages?: Array<{ role: string; content: string }>;
     };
     calls.push({
       attempt: fetchRound,
@@ -34,72 +109,13 @@ async function main() {
     // Attempt 1: unparseable prose (invalid_json → retry)
     // Attempt 2: valid JSON object matching report-driven schema
     const content =
-      fetchRound === 1
-        ? "thinking... not json yet"
-        : JSON.stringify({
-            current_understanding_narrative:
-              "用户在两个创业方向之间做选择，且高度厌恶再次失败。",
-            understood_labels: [
-              { label: "两项目择一", fact_ids: [] },
-              { label: "不能再失败", fact_ids: [] },
-            ],
-            need_to_understand: [
-              {
-                label: "期望成功标准",
-                priority: "P0",
-                necessity: "required",
-                why_it_matters: "决定评价路径",
-                related_dir_ids: [],
-              },
-            ],
-            personal_pattern_insight: { status: "none", insights: [] },
-            problem_understanding_assessment: {
-              statement: "问题边界基本清楚：二选一创业路径",
-              supporting_fact_ids: [],
-              unresolved_ambiguities: ["约束与资源未明"],
-              sufficient_proposal: false,
-            },
-            desired_outcome_assessment: {
-              statement: "期望结果尚未明确",
-              supporting_fact_ids: [],
-              unresolved_ambiguities: ["成功标准"],
-              sufficient_proposal: false,
-            },
-            report_coverage_assessment: {
-              missing_required_sections: ["01:A"],
-              notes: "缺期望层",
-            },
-            current_intake_layer: "desired_outcome",
-            next_question: {
-              selected_candidate_id: "cand_expect_1",
-              question_text: "如果这次必须成功，你更在意收入稳定、成长空间，还是影响力？",
-              rationale: "期望层优先",
-            },
-            suggested_replies: [
-              { label: "收入稳定", value: "我更在意收入稳定，不能再亏。" },
-              { label: "成长空间", value: "我更在意成长空间与长期能力。" },
-              { label: "影响力", value: "我更在意影响力与组织形态创新。" },
-            ],
-            response_text:
-              "你现在卡在两项目择一，而且对失败的容忍度已经很低。先把「成功」的评价标准钉住——你更在意收入稳定、成长空间，还是影响力？",
-          });
-
-    return new Response(
-      JSON.stringify({
-        id: `gen_test_${fetchRound}`,
-        provider: "test-provider",
-        model: "test/model",
-        choices: [{ message: { content }, finish_reason: "stop" }],
-        usage: { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 },
-      }),
-      { status: 200, headers: { "Content-Type": "application/json" } },
-    );
+      fetchRound === 1 ? "thinking... not json yet" : validUnderstandingJson();
+    return sseCompleted(content, `gen_test_${fetchRound}`);
   }) as typeof fetch;
 
   process.env.OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY || "test-key-for-retry";
 
   try {
-    // Fresh import after fetch stub.
     const mod = await import("../lib/poju/decision-intake/understanding-response-model");
     const { generateDecisionUnderstandingTurn } = mod;
 
@@ -209,7 +225,7 @@ async function main() {
     assert.ok(result.output.desired_outcome_assessment);
     assert.ok(result.output.report_coverage_assessment);
 
-    // Fence + balanced extract: second call returns fenced JSON
+    // Fence + balanced extract: first call returns fenced JSON inside SSE text
     fetchRound = 0;
     calls.length = 0;
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -257,19 +273,9 @@ async function main() {
         fetchRound === 1
           ? "Here is the JSON:\n```json\n" + JSON.stringify(inner) + "\n```\nthanks"
           : JSON.stringify(inner);
-      return new Response(
-        JSON.stringify({
-          id: `gen_fence_${fetchRound}`,
-          provider: "test-provider",
-          model: "test/model",
-          choices: [{ message: { content }, finish_reason: "stop" }],
-          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
+      return sseCompleted(content, `gen_fence_${fetchRound}`);
     }) as typeof fetch;
 
-    // Clear module cache so generate uses new fetch? Same fetch global is fine.
     const fence = await generateDecisionUnderstandingTurn({
       session,
       understanding,

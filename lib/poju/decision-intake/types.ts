@@ -795,12 +795,11 @@ export type AdaptiveTurnResult = {
    * When set, agent must use this instead of plan.question_text alone.
    */
   model_response_text?: string;
-  /** Exactly three suggested replies from the Understanding model (ordinary turns). */
-  suggested_replies?: [
-    AdaptiveTurnSuggestedReply,
-    AdaptiveTurnSuggestedReply,
-    AdaptiveTurnSuggestedReply,
-  ];
+  /**
+   * Suggested replies from the Understanding model (ordinary turns).
+   * Agent renders options only when exactly three non-empty values are present.
+   */
+  suggested_replies?: AdaptiveTurnSuggestedReply[];
   /** Profile hash fed into the Understanding model this turn (audit). */
   profile_hash?: string | null;
   /**

@@ -70,11 +70,7 @@ export type CollectingDcTurnResult = {
   user_visible_message?: string;
   /** Model-authored chat reply for ordinary investigation turns. */
   model_response_text?: string;
-  suggested_replies?: [
-    AdaptiveTurnSuggestedReply,
-    AdaptiveTurnSuggestedReply,
-    AdaptiveTurnSuggestedReply,
-  ];
+  suggested_replies?: AdaptiveTurnSuggestedReply[];
   profile_hash?: string | null;
   understanding_model_status?:
     | "model_success"
@@ -94,11 +90,7 @@ function mapAdaptiveOutcome(turn: {
   bootstrapped?: boolean;
   user_visible_message?: string;
   model_response_text?: string;
-  suggested_replies?: [
-    AdaptiveTurnSuggestedReply,
-    AdaptiveTurnSuggestedReply,
-    AdaptiveTurnSuggestedReply,
-  ];
+  suggested_replies?: AdaptiveTurnSuggestedReply[];
   profile_hash?: string | null;
   understanding_model_status?:
     | "model_success"

@@ -139,7 +139,9 @@ export {
 export {
   generateDecisionUnderstandingTurn,
   applyUnderstandingModelToState,
+  normalizeSuggestedReplies,
   UNDERSTANDING_RESPONSE_MODEL_VERSION,
+  UNDERSTANDING_TASK_PROMPT,
 } from "./understanding-response-model";
 export { computeReadinessProgress } from "./understanding-state";
 export {

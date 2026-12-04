@@ -54,6 +54,8 @@ export type DecisionUnderstandingModelOutput = {
     priority: "P0" | "P1" | "P2";
     necessity: "required" | "optional";
     why_it_matters: string;
+    /** Optional model note; never treated as DIR/DDR authorization. */
+    report_use?: string;
     related_dir_ids: string[];
   }>;
   personal_pattern_insight: {
@@ -73,7 +75,11 @@ export type DecisionUnderstandingModelOutput = {
     question_text: string | null;
     rationale: string;
   };
-  suggested_replies: [SuggestedReply, SuggestedReply, SuggestedReply];
+  /**
+   * UI helper chip answers. Exactly 3 distinct items when usable;
+   * empty array when absent/malformed — never fail-closes the whole turn.
+   */
+  suggested_replies: SuggestedReply[];
   response_text: string;
 };
 
@@ -142,7 +148,8 @@ export type UnderstandingModelTestHook = (input: {
  * Hard rule: no positive reply samples, empathy scripts, fixed speech templates,
  * or fixed per-turn paragraph skeletons for response_text.
  */
-const UNDERSTANDING_TASK_PROMPT = [
+/** Exported for protocol-integrity regression tests (structure only; no reply samples). */
+export const UNDERSTANDING_TASK_PROMPT = [
   "## 权威优先级（硬）",
   "1) 程序权威状态与 Schema：User Payload 中的 RealityFacts / Blueprint / Decision Context / DIR·DDR /",
   "   合法候选 / Gate / Readiness / 输出 Schema —— 只读分析，不得创造现实事实、改 Gate、授权新候选。",
@@ -177,7 +184,7 @@ const UNDERSTANDING_TASK_PROMPT = [
   "- status=none / incomplete → personal_pattern_insight.status=none；仍完成理解与选题。",
   "- 禁止索取完整命盘 / 紫微闭集 / 术语表；不得自行补算；不得把 traits 写成 RealityFacts。",
   "步骤 5 · 更新理解与报告缺口：遵守 current_intake_layer、Readiness Gate、合法候选；不得越权授权 DIR/DDR。",
-  "步骤 6 · 形成用户可见输出：response_text；至多一个正式问题；恰好三个实质不同 suggested_replies；勿泄露内部术语。",
+  "步骤 6 · 形成用户可见输出：response_text；至多一个正式问题；可选三个实质不同 suggested_replies（UI 辅助）；勿泄露内部术语。",
   "",
   "## 实时工作摘要（reasoning summary）",
   "- 用简洁自然语句概括当前正在处理的工作；随重点变化，勿反复同一句。",
@@ -194,6 +201,13 @@ const UNDERSTANDING_TASK_PROMPT = [
   "有分寸地指出认知矛盾、解释某选项代价、了解必要经历、阶段性整理核对。",
   "禁止把每轮固定成「复述用户—表达共情—分析缺口—提出问题」。",
   "不要求每轮都共情、都给洞察、都提问；按实际需要选择。",
+  "",
+  "### 情绪与复杂经历（结果层原则；无固定句式）",
+  "- 用户明确表达与决策相关的情绪时，不应机械跳过；应理解其与实际处境之间的关系；",
+  "  是否进行显式情绪回应由本轮实际需要决定——禁止固定共情开场或固定段落顺序。",
+  "- 用户提供复杂、多因素或重要经历时，不能只把回答机械映射到字段；在证据充分时，",
+  "  必须形成至少一项真实认知推进（例如厘清影响、权衡、前提或尚待验证的判断）。",
+  "  禁止规定固定字数/句数；禁止提供可照抄回复示范。",
   "",
   "### 复述与共情",
   "- 用户已说过的内容不要近义复读；复述只用于核对、澄清矛盾、确认纠正、或阶段性整理。",
@@ -227,21 +241,64 @@ const UNDERSTANDING_TASK_PROMPT = [
   "  这是内部工作完整性要求，不代表 response_text 必须逐项展示这些维度。",
   "  禁止只复述缺口清单或 Decision:/Open needs: 统计摘要；禁止写入传统结构标签。",
   "- need_to_understand.label：写成用户能懂的探索方向，勿写字段状态句或内部代号。",
+  "- 模型不得通过文字标签新建、改变或授权 RealityFacts / DIR / DDR；related_dir_ids 仅引用已有 id。",
   "- understood_labels 来自明确现实信息并尽量引用 fact_ids；须尊重 fact status / verification_level",
   "  （confirmed / unknown / declined / unverified / not_applicable 等），不得把未核实当已确认；",
   "  不得把模型假设、仅提问过、或选项点击本身记为已了解。",
-  "- suggested_replies 恰好 3 个、实质不同；它们是 UI 辅助入口，不是把正文改成选择题。",
+  "- suggested_replies 是可选 UI 辅助入口（目标恰好 3 个实质不同对象）；不是把正文改成选择题；",
+  "  缺省或不合规时程序可省略按钮，不得因此丢弃合格正文。",
   "- 用户可见字段遵守 User Payload 表达契约；传统依据只放 traditional_basis。",
   "- Page 03 非问答采集任务；Page 07 仅在适用时追问。",
   "",
-  "## 输出",
-  "只输出一个 JSON 对象，不要 markdown 围栏。字段与类型以 Schema 为准：",
-  "current_understanding_narrative, understood_labels, need_to_understand,",
-  "personal_pattern_insight, problem_understanding_assessment, desired_outcome_assessment,",
-  "report_coverage_assessment, current_intake_layer, next_question, suggested_replies(恰好3),",
-  "response_text。",
-  "若本轮已达充分性、不应再问：next_question.question_text=null 且 selected_candidate_id=null，",
-  "response_text 做理解确认。",
+  "## 输出（机器接口契约 · 结构定义；非用户可见回复示范）",
+  "只输出一个 JSON 对象，不要 markdown 围栏。嵌套字段与类型必须如下：",
+  "{",
+  '  "current_understanding_narrative": "string",',
+  '  "understood_labels": [{"label":"string","fact_ids":["fact_id"]}],',
+  '  "need_to_understand": [{',
+  '    "label":"string",',
+  '    "priority":"P0|P1|P2",',
+  '    "necessity":"required|optional",',
+  '    "why_it_matters":"string",',
+  '    "related_dir_ids":["dir_id"]',
+  "  }],",
+  '  "personal_pattern_insight": {',
+  '    "status":"available|none|unavailable",',
+  '    "insights":[{"text":"string","traditional_basis":"string","source_fields":["field"]}]',
+  "  },",
+  '  "problem_understanding_assessment": {',
+  '    "statement":"string",',
+  '    "supporting_fact_ids":["fact_id"],',
+  '    "unresolved_ambiguities":["string"],',
+  '    "sufficient_proposal": false',
+  "  },",
+  '  "desired_outcome_assessment": {',
+  '    "statement":"string",',
+  '    "supporting_fact_ids":["fact_id"],',
+  '    "unresolved_ambiguities":["string"],',
+  '    "sufficient_proposal": false',
+  "  },",
+  '  "report_coverage_assessment": {',
+  '    "missing_required_sections":["01:A"],',
+  '    "notes":"string"',
+  "  },",
+  '  "current_intake_layer": "problem_understanding|desired_outcome|report_details|final_understanding_review",',
+  '  "next_question": {',
+  '    "selected_candidate_id":"candidate_id_or_null",',
+  '    "question_text":"string_or_null",',
+  '    "rationale":"string"',
+  "  },",
+  '  "suggested_replies": [',
+  '    {"label":"短标签","value":"完整可发送回答"},',
+  '    {"label":"短标签","value":"完整可发送回答"},',
+  '    {"label":"短标签","value":"完整可发送回答"}',
+  "  ],",
+  '  "response_text": "string"',
+  "}",
+  "suggested_replies 说明（机器字段，非示范台词）：数组目标为三项；每项对象含 label（UI 短标签）与 value",
+  "（用户可直接提交的完整回答）；三项内容须实质不同。personal_pattern_insight.insights 在 status=none|unavailable",
+  "时不得伪造个人分析。若本轮已达充分性、不应再问：next_question.question_text=null 且",
+  "selected_candidate_id=null，response_text 做理解确认。",
 ].join("\n");
 
 function stripJsonFences(text: string): string {
@@ -323,7 +380,8 @@ function parseLayerAssessment(raw: unknown): LayerAssessmentProposal {
       ? (raw as Record<string, unknown>)
       : {};
   return {
-    statement: asString(o.statement, 800),
+    // Compat: rationale → statement only when statement missing.
+    statement: asString(o.statement, 800) || asString(o.rationale, 800),
     supporting_fact_ids: asStringArray(o.supporting_fact_ids, 16, 120),
     unresolved_ambiguities: asStringArray(o.unresolved_ambiguities, 12, 200),
     sufficient_proposal: o.sufficient_proposal === true,
@@ -338,6 +396,51 @@ function validateFactIdsExist(
     (session.decision_context?.reality_facts ?? []).map((f) => f.fact_id),
   );
   return ids.filter((id) => known.has(id));
+}
+
+/**
+ * Normalize suggested_replies into 0 or 3 usable {label,value} items.
+ * Optional UI helper — never fail-closes the Understanding turn.
+ */
+export function normalizeSuggestedReplies(raw: unknown): {
+  replies: SuggestedReply[];
+  degraded: boolean;
+  reason?: string;
+} {
+  if (raw == null) {
+    return { replies: [], degraded: true, reason: "missing" };
+  }
+  if (!Array.isArray(raw)) {
+    return { replies: [], degraded: true, reason: "not_array" };
+  }
+  const mapped: SuggestedReply[] = [];
+  for (const item of raw) {
+    if (typeof item === "string") {
+      const value = item.trim().slice(0, 500);
+      if (!value) continue;
+      mapped.push({ label: value.slice(0, 24), value });
+      continue;
+    }
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      const o = item as Record<string, unknown>;
+      const fromValueOrText = asString(o.value, 500) || asString(o.text, 500);
+      // Only fall back to label when value/text keys are absent — explicit empty value = empty slot.
+      const value =
+        fromValueOrText ||
+        (!("value" in o) && !("text" in o) ? asString(o.label, 500) : "");
+      if (!value) continue;
+      const label = asString(o.label, 80) || value.slice(0, 24);
+      mapped.push({ label, value });
+    }
+  }
+  if (mapped.length !== 3) {
+    return { replies: [], degraded: true, reason: `count_${mapped.length}` };
+  }
+  const uniq = new Set(mapped.map((r) => r.value.toLowerCase()));
+  if (uniq.size < 3) {
+    return { replies: [], degraded: true, reason: "duplicate" };
+  }
+  return { replies: mapped, degraded: false };
 }
 
 function validateOutput(
@@ -360,26 +463,14 @@ function validateOutput(
     return { ok: false, reason: "empty_response_text" };
   }
 
-  const repliesRaw = raw.suggested_replies;
-  if (!Array.isArray(repliesRaw) || repliesRaw.length !== 3) {
-    return { ok: false, reason: "suggested_replies_count" };
+  const normalizedReplies = normalizeSuggestedReplies(raw.suggested_replies);
+  if (normalizedReplies.degraded) {
+    console.info(
+      "[di2-understanding] suggested_replies unavailable; keeping body without option chips",
+      normalizedReplies.reason ?? "degraded",
+    );
   }
-  const suggested_replies = repliesRaw.map((item) => {
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
-      return { label: "", value: "" };
-    }
-    const o = item as Record<string, unknown>;
-    const value = asString(o.value ?? o.text ?? o.label, 500);
-    const label = asString(o.label, 80) || value.slice(0, 24);
-    return { label, value };
-  }) as [SuggestedReply, SuggestedReply, SuggestedReply];
-  if (suggested_replies.some((r) => !r.value)) {
-    return { ok: false, reason: "suggested_replies_empty" };
-  }
-  const uniq = new Set(suggested_replies.map((r) => r.value.toLowerCase()));
-  if (uniq.size < 3) {
-    return { ok: false, reason: "suggested_replies_duplicate" };
-  }
+  const suggested_replies = normalizedReplies.replies;
 
   const nq = (raw.next_question && typeof raw.next_question === "object"
     ? (raw.next_question as Record<string, unknown>)
@@ -423,6 +514,7 @@ function validateOutput(
           const o = item as Record<string, unknown>;
           const label = asString(o.label, 200);
           if (!label) return null;
+          // Model status / verification_level / user_confirmed are ignored — DC is authority.
           const fact_ids = validateFactIdsExist(asStringArray(o.fact_ids, 8, 120), session);
           return { label, fact_ids };
         })
@@ -440,9 +532,19 @@ function validateOutput(
           const priority =
             o.priority === "P0" || o.priority === "P1" || o.priority === "P2" ? o.priority : "P1";
           const necessity = o.necessity === "optional" ? "optional" : "required";
-          const why_it_matters = asString(o.why_it_matters, 300);
+          // Compat: why → why_it_matters; report_use kept separate (never invent DIR ids).
+          const why_it_matters =
+            asString(o.why_it_matters, 300) || asString(o.why, 300);
+          const report_use = asString(o.report_use, 300);
           const related_dir_ids = asStringArray(o.related_dir_ids, 6, 64);
-          return { label, priority, necessity, why_it_matters, related_dir_ids };
+          return {
+            label,
+            priority,
+            necessity,
+            why_it_matters,
+            ...(report_use ? { report_use } : {}),
+            related_dir_ids,
+          };
         })
         .filter(
           (
@@ -452,6 +554,7 @@ function validateOutput(
             priority: "P0" | "P1" | "P2";
             necessity: "required" | "optional";
             why_it_matters: string;
+            report_use?: string;
             related_dir_ids: string[];
           } => Boolean(x),
         )
@@ -466,7 +569,7 @@ function validateOutput(
     ppiRaw.status === "available" || ppiRaw.status === "unavailable" || ppiRaw.status === "none"
       ? ppiRaw.status
       : "none";
-  const insights = Array.isArray(ppiRaw.insights)
+  let insights = Array.isArray(ppiRaw.insights)
     ? ppiRaw.insights
         .map((item) => {
           if (!item || typeof item !== "object") return null;
@@ -485,6 +588,19 @@ function validateOutput(
         )
         .slice(0, 3)
     : [];
+  // Compat: single-form { text } → insights[].
+  if (insights.length === 0) {
+    const singleText = asString(ppiRaw.text, 400);
+    if (singleText) {
+      insights = [
+        {
+          text: singleText,
+          traditional_basis: asString(ppiRaw.traditional_basis, 500),
+          source_fields: asStringArray(ppiRaw.source_fields, 8, 80),
+        },
+      ];
+    }
+  }
 
   const problem = parseLayerAssessment(raw.problem_understanding_assessment);
   problem.supporting_fact_ids = validateFactIdsExist(problem.supporting_fact_ids, session);
@@ -496,7 +612,8 @@ function validateOutput(
       : {};
   const report_coverage_assessment: ReportCoverageAssessmentProposal = {
     missing_required_sections: asStringArray(covRaw.missing_required_sections, 20, 40),
-    notes: asString(covRaw.notes, 600),
+    // Compat: rationale → notes only when notes missing.
+    notes: asString(covRaw.notes, 600) || asString(covRaw.rationale, 600),
   };
 
   let current_intake_layer: IntakeLayerFocus | null = codeLayer;
