@@ -2,16 +2,21 @@
  * Layer-1 wait status for Q&A turns.
  * Every stage must map to a real backend phase — never time-based carousel.
  *
+ * User-visible wait body is driven by the fixed wait-copy library carousel
+ * (see wait-copy-library.ts). Layer-1 SSE stages remain for diagnostics /
+ * lifecycle; they must not invent fake progress.
+ *
  * Event semantics (strict):
  * - message_received: invoke accepted the user message
  * - building_context: backend started assembling Understanding context
  * - model_submitted: model call started (request submitted to provider)
  * - model_output_started: first real Responses `output_text.delta` arrived
  *
- * Reasoning-summary deltas are NOT a Layer-1 stage. They may replace the
- * single-line UI body only after filterReasoningSummaryForUi accepts them.
- * Do not label summary arrival as “final answer started”.
+ * Reasoning-summary deltas are NOT a Layer-1 stage and must not interrupt
+ * the fixed wait-copy carousel in the user-visible wait panel.
  */
+
+import { waitCopyAnalyzingTitle } from "@/lib/poju/qa-gpt-luna/wait-copy-library";
 
 export const QA_WAIT_STAGES = [
   "message_received",
@@ -177,9 +182,5 @@ export function filterReasoningSummaryForUi(
 }
 
 export function liveAnalyzingTitle(locale?: string): string {
-  const lang = (locale ?? "en").toLowerCase();
-  if (lang.startsWith("zh")) return "正在分析";
-  if (lang.startsWith("ja")) return "分析中";
-  if (lang.startsWith("ko")) return "분석 중";
-  return "Analyzing";
+  return waitCopyAnalyzingTitle(locale);
 }
