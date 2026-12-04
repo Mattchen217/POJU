@@ -31,9 +31,13 @@ const CONFLICT_RE =
 const GOAL_RE =
   /改主意|改变目标|换方向|换个方向|不是这个目标|重新定目标|change(?:d)?\s+(?:my\s+)?(?:mind|goal|direction)|different\s+(?:goal|direction)|new\s+goal|cambiar(?:\s+de)?\s+(?:idea|objetivo|direcci[oó]n)|changer\s+d[''](?:avis|objectif)|nouvelle?\s+direction/i;
 
-/** Confirm / decline of an already-pending goal_change ask — not a fresh F intent. */
+/**
+ * Confirm / decline of an already-pending goal_change ask (zh/en/es/fr).
+ * Must cover polarity + agreement that still contains GOAL_RE stems
+ * (e.g. "Sí, vamos a cambiar de objetivo", "Oui, prenons la nouvelle direction").
+ */
 const GOAL_CONFIRM_OR_DECLINE_RE =
-  /确认更换|确认修改|确认改|同意更换|同意修改|可以更换|更换决策目标|改决策目标|保持原来|维持原|不改|不要改|拒绝更换|不用改|仍用原来|还是原来|不更换|\byes\b|\bno\b|confirm|keep\s+(?:the\s+)?(?:original|same)|don'?t\s+change|mantener(?:\s+el)?\s+original|no\s+cambiar|confirmer|garder\s+l[''](?:objectif\s+)?origine|ne\s+pas\s+changer/i;
+  /确认更换|确认修改|确认改|同意更换|同意修改|可以更换|更换决策目标|改决策目标|保持原来|维持原|不改|不要改|拒绝更换|不用改|仍用原来|还是原来|不更换|\byes\b|\bno\b|confirm(?:ed|ing)?|keep\s+(?:the\s+)?(?:original|same|new)|don'?t\s+change|let'?s\s+change|\bs[ií]\b|de acuerdo|confirmo|vamos a cambiar|acepto(?:\s+el\s+cambio)?|mantener(?:\s+el)?(?:\s+objetivo)?(?:\s+original)?|no\s+cambiar|qued(?:é|e)monos con|\boui\b|\bnon\b|d['']accord|je confirme|confirmons|prenons(?:\s+la)?\s+nouvelle|changeons|gardons|garder(?:\s+l[''](?:objectif|ancienne))|ne\s+pas\s+changer/i;
 
 const CONSTRAINT_RE =
   /限制条件|新增限制|但是必须|只能在|不能超过|预算有限|截止日期|deadline|budget\s+cap|constraint|must\s+(?:also|only)|only\s+if|hard\s+limit|restricci[oó]n(?:es)?\s+(?:nuev|clave|importante)|presupuesto\s+limit|plazo\s+(?:fijo|l[ií]mite)|contrainte(?:s)?\s+(?:suppl[eé]ment|nouvelle|importante)|d[eé]lai\s+imp[eé]ratif/i;
@@ -54,6 +58,35 @@ function hasDir(ids: string[] | undefined, dirId: string): boolean {
 function isCorrectionIntent(msg: string): boolean {
   if (CORRECTION_RE.test(msg)) return true;
   return classifyIntakeInput(msg) === "valid_correction";
+}
+
+/** True when the user is answering a pending goal_change confirm/decline ask. */
+function isGoalChangeConfirmOrDeclineReply(msg: string): boolean {
+  const trimmed = msg.trim();
+  if (!trimmed) return false;
+  if (GOAL_CONFIRM_OR_DECLINE_RE.test(trimmed)) return true;
+  // Leading polarity alone is enough while the system already posed the confirm.
+  return /^(?:确认|同意|保持|不要|拒绝|是的?|好的?|yes|no|s[ií]|oui|non)\b/i.test(
+    trimmed,
+  );
+}
+
+/**
+ * Fresh goal-change intent (F), not a reply to an already-open confirm ask.
+ * Pending goal_change + confirm/decline (any locale) → not F → falls to B.
+ */
+function isFreshGoalChangeIntent(
+  input: WaitCopySelectInput,
+  msg: string,
+): boolean {
+  if (!GOAL_RE.test(msg)) return false;
+  if (
+    input.pending_intake_control_kind === "goal_change" &&
+    isGoalChangeConfirmOrDeclineReply(msg)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function isDeepSynthesisContext(input: WaitCopySelectInput): boolean {
@@ -89,9 +122,9 @@ export function selectWaitCopyGroup(
     return "information_conflict";
   }
 
-  // 4 F — user restates / initiates a goal change. Confirm/decline of a pending
-  // goal_change ask is B (below), not F.
-  if (GOAL_RE.test(msg) && !GOAL_CONFIRM_OR_DECLINE_RE.test(msg)) {
+  // 4 F — propose / restate a new decision goal.
+  // Pending goal_change confirm/decline replies (zh/en/es/fr) are B, not F.
+  if (isFreshGoalChangeIntent(input, msg)) {
     return "change_goal";
   }
 

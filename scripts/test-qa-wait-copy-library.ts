@@ -167,6 +167,64 @@ async function main() {
   assert.equal(
     selectWaitCopyGroup({
       is_first_decision_turn: false,
+      user_message: "Sí, vamos a cambiar de objetivo",
+      picked_suggested_option: false,
+      answering_clarification: true,
+      pending_intake_control: true,
+      pending_intake_control_kind: "goal_change",
+    }),
+    "clarification_answer",
+    "Spanish confirm with GOAL_RE stems is B, not F",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "Oui, prenons la nouvelle direction",
+      picked_suggested_option: false,
+      answering_clarification: true,
+      pending_intake_control: true,
+      pending_intake_control_kind: "goal_change",
+    }),
+    "clarification_answer",
+    "French confirm with GOAL_RE stems is B, not F",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "Non, gardons la nouvelle direction",
+      picked_suggested_option: false,
+      answering_clarification: true,
+      pending_intake_control: true,
+      pending_intake_control_kind: "goal_change",
+    }),
+    "clarification_answer",
+    "French polarity + direction stems is B, not F",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "Quiero cambiar de objetivo hacia otra carrera",
+      picked_suggested_option: false,
+      answering_clarification: false,
+      pending_intake_control: false,
+    }),
+    "change_goal",
+    "Spanish fresh goal restatement without pending confirm stays F",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "Je veux une nouvelle direction pour ma carrière",
+      picked_suggested_option: false,
+      answering_clarification: false,
+      pending_intake_control: false,
+    }),
+    "change_goal",
+    "French fresh goal restatement without pending confirm stays F",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
       user_message: "好的",
       picked_suggested_option: false,
       answering_clarification: false,
