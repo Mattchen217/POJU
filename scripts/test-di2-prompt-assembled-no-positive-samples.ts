@@ -43,6 +43,12 @@ const POSITIVE_REPLY_BANS: Array<[RegExp, string]> = [
   [/不靠"暖"|不靠「暖」|不安抚——\*\*靠/, "anti-empathy style conflict"],
   [/承接\+洞察\+一个提问|判断\/点破 \+ 一个提问/, "fixed reply skeleton"],
   [/接住→洞察→提问/, "fixed three-step reply skeleton"],
+  [/通常要 1–2 轮/, "round-count expectation"],
+  [/目前信息太少、Pivot 还无法看清这个局/, "fixed insufficient-info reply"],
+  [/简短接住 → 抽出它与原问题的关联 → 立刻拐回原问题/, "fixed reply step skeleton"],
+  [/2–4 句第一阶段洞见|2–4 句点透|2–4 句承接/, "fixed length"],
+  [/先自然接住有效信息与已表达情绪，再给/, "fixed catch-then-ask order"],
+  [/欢迎回来、我们继续推进/, "fixed welcome script"],
 ];
 
 function assertClean(label: string, text: string) {

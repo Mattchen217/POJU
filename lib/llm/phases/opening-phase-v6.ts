@@ -99,7 +99,7 @@ export const POJU_V6_OPENING_PHASE_RULES = `# 当前阶段任务 · opening（�
   （terminal 只在 stage≥3 仍拒绝时喊；机器逐级+1、提前喊 terminal 会被降级。）
 - **答模糊/答非所问怎么办**(同收集阶段规则)：若用户这轮回答对填当前字段零增益，别假装收到、别原样重问；点名仍缺的信息块后再追同一问。设 \`question_status\`=\`"retry"\`（或 escalate）；**用户点选你给的选项 = 必然 satisfied**。
 
-每轮 JSON 必须输出每轮 JSON 必须输出（增量填写，已知的保留、新获知的更新）：
+每轮 JSON 必须输出（增量填写，已知的保留、新获知的更新）：
 \`\`\`
 scope_signal: "in_scope" | "unclear" | "out_of_scope"
 core_dilemma: {
@@ -244,7 +244,7 @@ function buildOpeningCatchUserBlockV6(input: PhaseLLMInput): string {
   return [
     `【本轮必须接住 · 用户上一答】`,
     `用户原文：「${clipped}」`,
-    `若这是对你上一问的点选/回答：首句点名接住 → 写入对应结构化字段 → **禁止**把上一轮 \`response\` 原样/近原样再发一遍；下一问必须不同且更窄，或三样已齐则 \`understanding_sufficient=true\`。`,
+    `若这是对你上一问的点选/回答：写入对应结构化字段；**禁止**把上一轮 \`response\` 原样/近原样再发一遍；下一问必须不同且更窄，或三样已齐则 \`understanding_sufficient=true\`。按本轮需要自主组织 response，禁止固定「首句接住→再提问」顺序模板。`,
   ].join("\n");
 }
 

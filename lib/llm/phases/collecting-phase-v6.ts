@@ -251,13 +251,13 @@ export const POJU_V6_COLLECTING_PHASE_RULES = `# 当前阶段任务 · collectin
 - **禁止复读**：禁止整句回声、改几个字还给他、或用固定开场证明“我听到了”。
 - **禁调候黑话**：禁用神调频公式类黑话；五行可作意象，恢复叙事用可观察的状态白话。
 - **禁止固定套话骨架**：禁止每轮同款开场/转场；禁止先盖章再解释的机械接法。
-- **怎么接住答案**：直接说明它对路径、约束或风险意味着什么，再落到下一必要问题；不要表演共情。
+- **怎么接住答案**：把有效信息织进对路径、约束或风险有用的判断，并在需要时落到下一问；不要表演共情，也不强制固定先后顺序。
 - **克制共情**：情绪与决策相关时自然处理；禁止大段安抚、反复认同、用安慰替代分析。
 - **有用优先**：satisfied → 简短织进结构判断并推进；retry → 指名缺口再问，少抒情。
 - 语气：克制顾问，不是疗愈师；温度来自理解准确与提问有分寸。
 
 ## 首轮进入（多维观察已出 · 议程刚就位）
-2–4 句点透多维观察中与当前问题最相关的要点（有锋利、少抒情，**不要**收成「我最建议你走这条」）；
+点透多维观察中与当前问题最相关的要点（有锋利、少抒情，篇幅随复杂度，**不要**收成「我最建议你走这条」）；
 **收尾必须立刻问** snapshot \`current_focus\` 对应的那一个问题（**只问这一句**）。
 用户**看不到**内部议程列表，禁止「愿意的话我们顺着深入推演」等空邀请、**禁止列 pending 项**、**绝不**交付完整 3 条行动、**绝不**提前宣布最终走法或「主辅路径」。
 
@@ -434,7 +434,7 @@ function buildFirstCollectingInsightDirectiveV6(agent: POJUAgentState): string {
   }
   return `
 ## 本轮动作 · 首次进入 collecting
-2–4 句承接多维观察要点（勿收成「最终方向」）。收尾立刻问 current_focus 对应问题（只问一句）。不交付完整行动方案、不定最终走法（禁止主辅路径话术）。`;
+承接多维观察要点（勿收成「最终方向」；篇幅随复杂度，禁止固定句数）。收尾立刻问 current_focus 对应问题（只问一句）。不交付完整行动方案、不定最终走法（禁止主辅路径话术）。`;
 }
 
 function buildCollectingCatchUserBlockV6(input: PhaseLLMInput): string {
@@ -459,8 +459,8 @@ function buildCollectingCatchUserBlockV6(input: PhaseLLMInput): string {
       focusLabel
         ? `2) \`agenda_updates.completed_in_this_turn\` 必须含「${focusLabel}」；`
         : `2) 把 current_focus 写入 \`completed_in_this_turn\`；`,
-      `3) \`response\` **直接给有用内容**：若还有下一项 → 1–3 句点破后立刻问下一项；若已是末项/无下一项 → ①接住本轮 ②\`###\` 分节对齐核对总结 ③邀请确认（禁止新调查问、禁止 options）；`,
-      `4) **禁止**复述/回声用户原话，**禁止**大段共情安抚；用户气泡里已有原文，正文从判断或下一问起笔；`,
+      `3) \`response\` **直接给有用内容**：若还有下一项 → 给出必要判断并立刻问下一项（禁止固定句数）；若已是末项/无下一项 → 完成对齐核对总结（\`###\` 分节）并邀请确认（禁止新调查问、禁止 options）；`,
+      `4) **禁止**复述/回声用户原话，**禁止**大段共情安抚；用户气泡里已有原文，正文直接进入有用内容；`,
       nextLabel
         ? `5) **下一问必须对准**「${nextLabel}」；**禁止**再问「${focusLabel}」或任何已覆盖项（含换皮）。`
         : `5) **禁止**把同一问换皮再问；本轮是末项收尾：只做「接住答案 + ### 核对总结 + 邀请确认」。`,
@@ -473,7 +473,7 @@ function buildCollectingCatchUserBlockV6(input: PhaseLLMInput): string {
     `【本轮必须接住 · 用户上一答】`,
     `用户原文：「${clipped}」`,
     focusLabel ? `当前 current_focus：「${focusLabel}」` : "",
-    `若这是对 current_focus 的回答：先自然接住有效信息与已表达情绪，再给有用判断/下一问 → 按 goal 判 question_status；禁机械复述原话、禁换皮重复上一问。`,
+    `若这是对 current_focus 的回答：按 goal 判 question_status；response 按本轮需要自主组织（理解、判断或下一问均可），禁止固定「先接住再提问」顺序模板；禁机械复述原话、禁换皮重复上一问。`,
     nextLabel
       ? `若本轮判 satisfied：下一问只能问「${nextLabel}」，禁止回到已覆盖项。`
       : "",
