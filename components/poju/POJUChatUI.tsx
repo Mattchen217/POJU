@@ -1040,14 +1040,18 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
       );
       gateSupplementAtSendRef.current = false;
       const script = getWaitCopyScript(group_id, uiLocale);
+      const turnId = input.turn_id;
       waitCopyOwnsDisplayRef.current = true;
+      // First onLine fires synchronously inside schedule — accept when ref is
+      // still null (this start) or already bound to this turn_id.
       const handle = scheduleWaitCopyCarousel({
-        turn_id: input.turn_id,
+        turn_id: turnId,
         group_id,
         lines: script.lines,
         onLine: (text) => {
           if (!waitCopyOwnsDisplayRef.current) return;
-          if (waitCopyCarouselRef.current?.turn_id !== input.turn_id) return;
+          const active = waitCopyCarouselRef.current;
+          if (active && active.turn_id !== turnId) return;
           setLiveReasoningSummary(text);
         },
       });
@@ -1078,12 +1082,18 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     [publishLiveSummaryState],
   );
 
+  /**
+   * Reset SSE/reducer diagnostics only.
+   * Must NOT stop the fixed wait-copy carousel — runUserTurn starts the
+   * carousel before profile load, then calls this right before submit.
+   */
   const resetReasoningSummaryStream = useCallback(() => {
-    stopWaitCopyCarousel();
     liveSummaryStateRef.current = createLiveReasoningSummaryState(locale);
-    setLiveReasoningSummary(null);
+    if (!waitCopyOwnsDisplayRef.current) {
+      setLiveReasoningSummary(null);
+    }
     setLiveModelPhaseLabel(null);
-  }, [locale, stopWaitCopyCarousel]);
+  }, [locale]);
 
   const reasoningSummaryStreamHandlers = useMemo(
     () => ({

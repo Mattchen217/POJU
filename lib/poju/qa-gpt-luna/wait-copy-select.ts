@@ -2,6 +2,10 @@
  * Deterministic wait-copy group selection from real turn signals.
  * Prefer DI2 / DC / AQE session fields; regex only as weak fallback.
  * No second model call. No randomness.
+ *
+ * Important: pending semantic_kind describes the *clarification target type*,
+ * not the user's intent. Do not map reality_fact → correct_information or
+ * constraint → add_constraint solely from pending type.
  */
 
 import { classifyIntakeInput } from "@/lib/poju/decision-intake/intake-protection";
@@ -15,6 +19,10 @@ import type {
   WaitCopyGroupId,
   WaitCopySelectInput,
 } from "@/lib/poju/qa-gpt-luna/wait-copy-types";
+
+/** Explicit correction intent — zh/en/es/fr (not pending data type). */
+const CORRECTION_RE =
+  /纠正|更正|搞错|说错|不对[，,]?\s*应|其实是|更准确|correction|correct(?:ed|ing)?|i meant|actually(?:\s+it)?\s+is|corrijo|me equivoqu|en realidad(?:\s+es)?|corriger|je me suis tromp|en fait(?:\s+c['']est)?/i;
 
 /** Strong contradiction language only — bare “不确定” is too weak without DI2 conflict. */
 const CONFLICT_RE =
@@ -39,6 +47,11 @@ function hasDir(ids: string[] | undefined, dirId: string): boolean {
   return Array.isArray(ids) && ids.includes(dirId);
 }
 
+function isCorrectionIntent(msg: string): boolean {
+  if (CORRECTION_RE.test(msg)) return true;
+  return classifyIntakeInput(msg) === "valid_correction";
+}
+
 function isDeepSynthesisContext(input: WaitCopySelectInput): boolean {
   const verdict = (input.readiness_verdict ?? "").toLowerCase();
   if (verdict === "ready_for_final_confirm") return true;
@@ -56,7 +69,6 @@ function isDeepSynthesisContext(input: WaitCopySelectInput): boolean {
 
 /**
  * Priority table from product instruction (lower number = higher priority).
- * DI2 pending / last_sent fields beat weak regex of the same family.
  */
 export function selectWaitCopyGroup(
   input: WaitCopySelectInput,
@@ -64,15 +76,9 @@ export function selectWaitCopyGroup(
   if (input.is_first_decision_turn) return "initial";
 
   const msg = input.user_message ?? "";
-  const intakeKind = classifyIntakeInput(msg);
 
-  // 2 E — correct prior fact
-  if (
-    input.pending_answer_semantic_kind === "reality_fact" ||
-    intakeKind === "valid_correction"
-  ) {
-    return "correct_information";
-  }
+  // 2 E — user is correcting prior information (intent), not merely answering a reality_fact clarify
+  if (isCorrectionIntent(msg)) return "correct_information";
 
   // 3 H — information conflict (DI2 conflict target first)
   if (input.conflict_clarification || CONFLICT_RE.test(msg)) {
@@ -84,14 +90,8 @@ export function selectWaitCopyGroup(
     return "change_goal";
   }
 
-  // 5 D — add constraint
-  if (
-    input.pending_answer_semantic_kind === "constraint" ||
-    hasDir(input.last_sent_dir_ids, "DIR-OPT-CONSTRAINTS") ||
-    CONSTRAINT_RE.test(msg)
-  ) {
-    return "add_constraint";
-  }
+  // 5 D — user adds a constraint (intent). Pending constraint clarify ≠ add_constraint.
+  if (CONSTRAINT_RE.test(msg)) return "add_constraint";
 
   // 6 I — challenge previous analysis
   if (
@@ -101,10 +101,14 @@ export function selectWaitCopyGroup(
     return "challenge_previous_analysis";
   }
 
-  // 7 G — compare options
+  // 7 G — compare options (explicit compare language, or last ask was options DIR
+  // without an active clarification/control pending that should take B).
+  if (COMPARE_RE.test(msg)) return "compare_options";
   if (
-    hasDir(input.last_sent_dir_ids, "DIR-OPT-ON-TABLE") ||
-    COMPARE_RE.test(msg)
+    hasDir(input.last_sent_dir_ids, "DIR-OPT-ON-TABLE") &&
+    !input.pending_answer_resolution &&
+    !input.pending_intake_control &&
+    !input.clarification_collection_mode
   ) {
     return "compare_options";
   }
@@ -112,8 +116,9 @@ export function selectWaitCopyGroup(
   // 8 K — deep synthesis from real readiness / layer + volume
   if (isDeepSynthesisContext(input)) return "deep_synthesis";
 
-  // 9 B — answering clarification (pending resolution / clarification mode / posed question)
+  // 9 B — answering clarification / unresolved aspect control / posed question
   if (
+    input.pending_intake_control_kind === "unresolved_aspect" ||
     input.pending_answer_resolution ||
     input.clarification_collection_mode ||
     input.answering_clarification
@@ -128,7 +133,6 @@ export function selectWaitCopyGroup(
   if (EXPAND_RE.test(msg)) return "expand_previous_analysis";
 
   // 12 C — free supplement (including gate-supplement cue)
-  if (input.gate_supplement) return "free_input";
   return "free_input";
 }
 

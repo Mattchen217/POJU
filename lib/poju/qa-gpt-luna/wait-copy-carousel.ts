@@ -82,23 +82,8 @@ export function scheduleWaitCopyCarousel(
       ));
 
   let stopped = false;
-  let call_id: string | null = null;
   let index = 0;
   const timers: Array<number | ReturnType<typeof setTimeout>> = [];
-
-  input.onLine(lines[0]!.text, 0);
-
-  let acc = 0;
-  for (let i = 1; i < lines.length; i++) {
-    acc += lines[i - 1]!.duration_ms;
-    const nextIndex = i;
-    const id = setT(() => {
-      if (stopped) return;
-      index = nextIndex;
-      input.onLine(lines[nextIndex]!.text, nextIndex);
-    }, acc);
-    timers.push(id);
-  }
 
   const handle: WaitCopyCarouselHandle = {
     turn_id: input.turn_id,
@@ -117,10 +102,27 @@ export function scheduleWaitCopyCarousel(
       // Bind once — same call_id keeps the script; do not reselect.
       if (handle.call_id && handle.call_id !== trimmed) return;
       handle.call_id = trimmed;
-      call_id = trimmed;
     },
     isActive: () => !stopped,
     currentIndex: () => index,
   };
+
+  // Emit first line after handle exists so callers can assign the ref first
+  // when they capture the return value before awaiting anything async.
+  // Callers that check ref inside onLine must tolerate null→this-turn.
+  input.onLine(lines[0]!.text, 0);
+
+  let acc = 0;
+  for (let i = 1; i < lines.length; i++) {
+    acc += lines[i - 1]!.duration_ms;
+    const nextIndex = i;
+    const id = setT(() => {
+      if (stopped) return;
+      index = nextIndex;
+      input.onLine(lines[nextIndex]!.text, nextIndex);
+    }, acc);
+    timers.push(id);
+  }
+
   return handle;
 }

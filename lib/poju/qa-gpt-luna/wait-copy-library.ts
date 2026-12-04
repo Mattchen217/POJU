@@ -688,7 +688,7 @@ export function getWaitCopyScript(
   const complexity = GROUP_COMPLEXITY[group_id];
   const texts = GROUP_TEXTS[group_id][locale] ?? GROUP_TEXTS[group_id].en;
 
-  if (group_id === "initial") {
+  if (group_id === "initial" || complexity === "initial") {
     if (texts.length !== 8) {
       throw new Error(`wait_copy_initial_count:${locale}:${texts.length}`);
     }
@@ -697,13 +697,14 @@ export function getWaitCopyScript(
     return { group_id, complexity, lines };
   }
 
-  const expected = FOLLOWUP_ANALYSIS_COUNT[complexity];
+  const followup = complexity as Exclude<WaitCopyComplexity, "initial">;
+  const expected = FOLLOWUP_ANALYSIS_COUNT[followup];
   if (texts.length !== expected) {
     throw new Error(
       `wait_copy_followup_count:${group_id}:${locale}: expected ${expected}, got ${texts.length}`,
     );
   }
-  const lineMs = FOLLOWUP_LINE_MS[complexity];
+  const lineMs = FOLLOWUP_LINE_MS[followup];
   const lines: WaitCopyLine[] = [
     { text: waitCopyRecordPrompt(locale), duration_ms: QA_WAIT_COPY_RECORD_MS },
     ...buildLines(texts, lineMs),

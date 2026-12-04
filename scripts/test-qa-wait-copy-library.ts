@@ -26,6 +26,7 @@ async function main() {
   } = await import("@/lib/poju/qa-gpt-luna/wait-copy-library");
   const {
     selectWaitCopyGroup,
+    buildWaitCopySelectInput,
     isFirstDecisionTurn,
     countSubstantiveUserTurns,
     assistantPosedClarification,
@@ -163,9 +164,23 @@ async function main() {
       user_message: "好的",
       picked_suggested_option: false,
       answering_clarification: false,
+      pending_answer_resolution: true,
       pending_answer_semantic_kind: "constraint",
     }),
-    "add_constraint",
+    "clarification_answer",
+    "pending constraint type alone is not add_constraint",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "我不确定",
+      picked_suggested_option: false,
+      answering_clarification: false,
+      pending_answer_resolution: true,
+      pending_answer_semantic_kind: "reality_fact",
+    }),
+    "clarification_answer",
+    "reality_fact pending clarify is B, not E",
   );
   assert.equal(
     selectWaitCopyGroup({
@@ -177,6 +192,50 @@ async function main() {
       pending_answer_semantic_kind: "definition_patch",
     }),
     "clarification_answer",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "大概是这样",
+      picked_suggested_option: false,
+      answering_clarification: false,
+      pending_intake_control: true,
+      pending_intake_control_kind: "unresolved_aspect",
+    }),
+    "clarification_answer",
+    "unresolved_aspect maps to B",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "Me equivoqué, en realidad es el presupuesto",
+      picked_suggested_option: false,
+      answering_clarification: false,
+    }),
+    "correct_information",
+    "Spanish correction intent → E",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "Je me suis trompé, en fait c'est autre chose",
+      picked_suggested_option: false,
+      answering_clarification: false,
+    }),
+    "correct_information",
+    "French correction intent → E",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "好的",
+      picked_suggested_option: false,
+      answering_clarification: true,
+      last_sent_dir_ids: ["DIR-OPT-ON-TABLE"],
+      pending_answer_resolution: true,
+    }),
+    "clarification_answer",
+    "active clarify beats DIR-OPT-ON-TABLE compare",
   );
   assert.equal(
     selectWaitCopyGroup({
@@ -387,6 +446,145 @@ async function main() {
   }
   assert.equal(fired2.length, 1, "early stop must freeze on first line");
   console.log("ok: early model output stops carousel");
+
+  // --- UI lifecycle integration: ref race + reset must not kill carousel ---
+  {
+    type CarouselHandle = ReturnType<typeof scheduleWaitCopyCarousel>;
+    let carouselRef: CarouselHandle | null = null;
+    let ownsDisplay = false;
+    let liveText: string | null = null;
+    const turnId = "ui-turn-1";
+    const lines = getWaitCopyScript("free_input", "zh").lines;
+
+    const stopCarousel = () => {
+      carouselRef?.stop();
+      carouselRef = null;
+      ownsDisplay = false;
+    };
+
+    // Mirrors POJUChatUI.startWaitCopyCarousel onLine gate
+    const startCarousel = () => {
+      stopCarousel();
+      ownsDisplay = true;
+      const handle = scheduleWaitCopyCarousel({
+        turn_id: turnId,
+        group_id: "free_input",
+        lines,
+        onLine: (text) => {
+          if (!ownsDisplay) return;
+          const active = carouselRef;
+          if (active && active.turn_id !== turnId) return;
+          liveText = text;
+        },
+        setTimeoutFn: (fn, ms) => {
+          const id = tid++;
+          timers.set(id, { fn, due: now + ms });
+          return id;
+        },
+        clearTimeoutFn: (id) => {
+          timers.delete(id as number);
+        },
+      });
+      carouselRef = handle;
+    };
+
+    // Mirrors resetReasoningSummaryStream — must NOT stop carousel
+    const resetReasoningSummaryStream = () => {
+      if (!ownsDisplay) liveText = null;
+    };
+
+    now = 0;
+    timers.clear();
+    tid = 1;
+    startCarousel();
+    assert.equal(
+      liveText,
+      lines[0]!.text,
+      "first line must show even while ref was null during sync onLine",
+    );
+    assert.equal(carouselRef?.isActive(), true);
+
+    // runUserTurn order: start → load profile → reset → submit
+    resetReasoningSummaryStream();
+    assert.equal(carouselRef?.isActive(), true, "reset must keep carousel alive");
+    assert.equal(liveText, lines[0]!.text, "reset must not clear wait copy text");
+
+    now = 2000;
+    for (const [id, job] of [...timers.entries()]) {
+      if (job.due <= now) {
+        timers.delete(id);
+        job.fn();
+      }
+    }
+    assert.equal(
+      liveText,
+      lines[1]!.text,
+      "2s record prompt / next line must still advance after reset",
+    );
+    stopCarousel();
+  }
+  console.log("ok: UI carousel lifecycle (ref race + reset decoupling)");
+
+  // Source-level: resetReasoningSummaryStream must not call stopWaitCopyCarousel
+  {
+    const uiSrc = read("components/poju/POJUChatUI.tsx");
+    const resetBlock = uiSrc.match(
+      /const resetReasoningSummaryStream = useCallback\(\(\) => \{[\s\S]*?\}, \[locale\]\);/,
+    );
+    assert.ok(resetBlock, "resetReasoningSummaryStream block present");
+    assert.doesNotMatch(
+      resetBlock![0],
+      /stopWaitCopyCarousel/,
+      "resetReasoningSummaryStream must not stop the wait-copy carousel",
+    );
+    assert.match(
+      uiSrc,
+      /active && active\.turn_id !== turnId/,
+      "onLine must tolerate null ref before assign",
+    );
+  }
+
+  // buildWaitCopySelectInput maps unresolved_aspect from session control
+  {
+    const mapped = buildWaitCopySelectInput({
+      session: {
+        session_id: "s1",
+        messages: [
+          { role: "user", content: "我想做职业选择" },
+          { role: "assistant", content: "哪一块还没说清？" },
+          { role: "user", content: "时间压力" },
+        ],
+        pending_intake_control: {
+          status: "pending",
+          source_turn_id: "t0",
+          original_statement: "还有一块没讲清",
+          original_classification: "supplement",
+          resolving_item_id: "u1",
+          clarification_plan: null,
+          clarification_plan_id: null,
+          items: [
+            {
+              item_id: "u1",
+              kind: "unresolved_aspect",
+              source_turn_id: "t0",
+              text: "哪一块还没说清？",
+              sent_question_id: "q1",
+              authorized_role_codes: [],
+              authorized_dir_ids: [],
+              status: "pending",
+            },
+          ],
+        },
+      } as never,
+      user_message: "时间压力",
+      picked_suggested_option: false,
+      answering_clarification: true,
+    });
+    assert.equal(mapped.pending_intake_control, true);
+    assert.equal(mapped.pending_intake_control_kind, "unresolved_aspect");
+    assert.equal(selectWaitCopyGroup(mapped), "clarification_answer");
+  }
+  console.log("ok: buildWaitCopySelectInput unresolved_aspect mapping");
 
   // --- UI wiring smoke ---
   const ui = read("components/poju/POJUChatUI.tsx");
