@@ -31,6 +31,10 @@ const CONFLICT_RE =
 const GOAL_RE =
   /改主意|改变目标|换方向|换个方向|不是这个目标|重新定目标|change(?:d)?\s+(?:my\s+)?(?:mind|goal|direction)|different\s+(?:goal|direction)|new\s+goal|cambiar(?:\s+de)?\s+(?:idea|objetivo|direcci[oó]n)|changer\s+d[''](?:avis|objectif)|nouvelle?\s+direction/i;
 
+/** Confirm / decline of an already-pending goal_change ask — not a fresh F intent. */
+const GOAL_CONFIRM_OR_DECLINE_RE =
+  /确认更换|确认修改|确认改|同意更换|同意修改|可以更换|更换决策目标|改决策目标|保持原来|维持原|不改|不要改|拒绝更换|不用改|仍用原来|还是原来|不更换|\byes\b|\bno\b|confirm|keep\s+(?:the\s+)?(?:original|same)|don'?t\s+change|mantener(?:\s+el)?\s+original|no\s+cambiar|confirmer|garder\s+l[''](?:objectif\s+)?origine|ne\s+pas\s+changer/i;
+
 const CONSTRAINT_RE =
   /限制条件|新增限制|但是必须|只能在|不能超过|预算有限|截止日期|deadline|budget\s+cap|constraint|must\s+(?:also|only)|only\s+if|hard\s+limit|restricci[oó]n(?:es)?\s+(?:nuev|clave|importante)|presupuesto\s+limit|plazo\s+(?:fijo|l[ií]mite)|contrainte(?:s)?\s+(?:suppl[eé]ment|nouvelle|importante)|d[eé]lai\s+imp[eé]ratif/i;
 
@@ -85,8 +89,9 @@ export function selectWaitCopyGroup(
     return "information_conflict";
   }
 
-  // 4 F — change goal
-  if (input.pending_intake_control_kind === "goal_change" || GOAL_RE.test(msg)) {
+  // 4 F — user restates / initiates a goal change. Confirm/decline of a pending
+  // goal_change ask is B (below), not F.
+  if (GOAL_RE.test(msg) && !GOAL_CONFIRM_OR_DECLINE_RE.test(msg)) {
     return "change_goal";
   }
 
@@ -101,14 +106,16 @@ export function selectWaitCopyGroup(
     return "challenge_previous_analysis";
   }
 
-  // 7 G — compare options (explicit compare language, or last ask was options DIR
-  // without an active clarification/control pending that should take B).
+  // 7 G — explicit compare language always wins; DIR-OPT-ON-TABLE is a weak
+  // fallback only (must not cover chip pick A or clarification answer B).
   if (COMPARE_RE.test(msg)) return "compare_options";
   if (
     hasDir(input.last_sent_dir_ids, "DIR-OPT-ON-TABLE") &&
     !input.pending_answer_resolution &&
     !input.pending_intake_control &&
-    !input.clarification_collection_mode
+    !input.clarification_collection_mode &&
+    !input.answering_clarification &&
+    !input.picked_suggested_option
   ) {
     return "compare_options";
   }
@@ -116,9 +123,10 @@ export function selectWaitCopyGroup(
   // 8 K — deep synthesis from real readiness / layer + volume
   if (isDeepSynthesisContext(input)) return "deep_synthesis";
 
-  // 9 B — answering clarification / unresolved aspect control / posed question
+  // 9 B — answering clarification / unresolved aspect / pending goal_change confirm
   if (
     input.pending_intake_control_kind === "unresolved_aspect" ||
+    input.pending_intake_control_kind === "goal_change" ||
     input.pending_answer_resolution ||
     input.clarification_collection_mode ||
     input.answering_clarification

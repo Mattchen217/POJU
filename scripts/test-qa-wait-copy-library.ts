@@ -131,12 +131,38 @@ async function main() {
   assert.equal(
     selectWaitCopyGroup({
       is_first_decision_turn: false,
-      user_message: "继续补充",
+      user_message: "我改主意了，换个方向",
       picked_suggested_option: false,
       answering_clarification: false,
+      pending_intake_control: true,
       pending_intake_control_kind: "goal_change",
     }),
     "change_goal",
+    "restating a new goal while control is open stays F",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "保持原来的目标",
+      picked_suggested_option: false,
+      answering_clarification: false,
+      pending_intake_control: true,
+      pending_intake_control_kind: "goal_change",
+    }),
+    "clarification_answer",
+    "decline pending goal_change is B, not F",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "确认更换",
+      picked_suggested_option: false,
+      answering_clarification: true,
+      pending_intake_control: true,
+      pending_intake_control_kind: "goal_change",
+    }),
+    "clarification_answer",
+    "confirm pending goal_change is B, not F",
   );
   assert.equal(
     selectWaitCopyGroup({
@@ -157,6 +183,28 @@ async function main() {
       last_sent_dir_ids: ["DIR-OPT-ON-TABLE"],
     }),
     "compare_options",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "选项 A 更稳妥",
+      picked_suggested_option: true,
+      answering_clarification: false,
+      last_sent_dir_ids: ["DIR-OPT-ON-TABLE"],
+    }),
+    "choice_selection",
+    "chip pick beats weak DIR-OPT-ON-TABLE compare fallback",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "我更在意稳定性",
+      picked_suggested_option: false,
+      answering_clarification: true,
+      last_sent_dir_ids: ["DIR-OPT-ON-TABLE"],
+    }),
+    "clarification_answer",
+    "posed clarification answer beats weak DIR-OPT-ON-TABLE compare fallback",
   );
   assert.equal(
     selectWaitCopyGroup({
