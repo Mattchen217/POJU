@@ -16,7 +16,11 @@ async function main() {
   const {
     assertWaitCopyLibraryIntegrity,
     getWaitCopyScript,
+    waitCopyAnalyzingTitle,
+    waitCopyCompletedTitle,
+    waitCopyEmptyCompletedCaption,
     waitCopyRecordPrompt,
+    waitCopyWaitingFallback,
     WAIT_COPY_GROUP_IDS,
     WAIT_COPY_LOCALES,
   } = await import("@/lib/poju/qa-gpt-luna/wait-copy-library");
@@ -55,7 +59,24 @@ async function main() {
       if (script.complexity === "complex") assert.equal(script.lines.length, 11);
     }
   }
-  console.log("ok: four-locale integrity + 60s totals");
+  // Panel chrome must not silently fall back es/fr → English.
+  for (const locale of ["es", "fr"] as const) {
+    assert.notEqual(waitCopyAnalyzingTitle(locale), "Analyzing");
+    assert.notEqual(
+      waitCopyWaitingFallback(locale),
+      "Organizing the question you just shared…",
+    );
+    assert.notEqual(waitCopyCompletedTitle(locale), "Model work summary");
+    assert.notEqual(
+      waitCopyEmptyCompletedCaption(locale),
+      "No analysis summary was provided for this turn",
+    );
+  }
+  const panel = read("components/poju/ReasoningSummaryPanel.tsx");
+  assert.match(panel, /waitCopyWaitingFallback/);
+  assert.match(panel, /waitCopyCompletedTitle/);
+  assert.match(panel, /waitCopyEmptyCompletedCaption/);
+  console.log("ok: four-locale integrity + 60s totals + panel chrome");
 
   // --- Selection priority ---
   assert.equal(

@@ -636,6 +636,31 @@ export function waitCopyAnalyzingTitle(locale?: string | null): string {
   return "Analyzing";
 }
 
+/** Live panel empty-body fallback before first carousel line paints. */
+export function waitCopyWaitingFallback(locale?: string | null): string {
+  const lang = (locale ?? "en").toLowerCase();
+  if (lang.startsWith("zh")) return "正在整理你这次提出的问题……";
+  if (lang.startsWith("es")) return "Organizando la pregunta que acabas de plantear…";
+  if (lang.startsWith("fr")) return "Organisation de la question que vous venez de poser…";
+  return "Organizing the question you just shared…";
+}
+
+export function waitCopyCompletedTitle(locale?: string | null): string {
+  const lang = (locale ?? "en").toLowerCase();
+  if (lang.startsWith("zh")) return "模型工作摘要";
+  if (lang.startsWith("es")) return "Resumen del trabajo del modelo";
+  if (lang.startsWith("fr")) return "Résumé du travail du modèle";
+  return "Model work summary";
+}
+
+export function waitCopyEmptyCompletedCaption(locale?: string | null): string {
+  const lang = (locale ?? "en").toLowerCase();
+  if (lang.startsWith("zh")) return "本次未提供分析摘要";
+  if (lang.startsWith("es")) return "No se proporcionó un resumen de análisis en este turno";
+  if (lang.startsWith("fr")) return "Aucun résumé d’analyse n’a été fourni pour ce tour";
+  return "No analysis summary was provided for this turn";
+}
+
 function buildLines(
   texts: GroupTexts,
   duration_ms: number,

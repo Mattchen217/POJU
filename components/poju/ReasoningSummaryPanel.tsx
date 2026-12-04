@@ -8,6 +8,11 @@
 
 import { useEffect, useState } from "react";
 import { liveAnalyzingTitle } from "@/lib/poju/qa-gpt-luna/wait-status";
+import {
+  waitCopyCompletedTitle,
+  waitCopyEmptyCompletedCaption,
+  waitCopyWaitingFallback,
+} from "@/lib/poju/qa-gpt-luna/wait-copy-library";
 
 type Props = {
   /** Latest single-line status (wait_status or filtered summary). */
@@ -23,26 +28,10 @@ type Props = {
   waitStartedAtMs?: number | null;
 };
 
-function waitingFallback(locale?: string): string {
-  const lang = (locale ?? "en").toLowerCase();
-  if (lang.startsWith("zh")) return "正在整理你这次提出的问题……";
-  if (lang.startsWith("ja")) return "今回の質問を整理しています…";
-  if (lang.startsWith("ko")) return "이번 질문을 정리하는 중…";
-  return "Organizing the question you just shared…";
-}
-
-function emptyCompletedCaption(locale?: string): string {
-  const lang = (locale ?? "en").toLowerCase();
-  if (lang.startsWith("zh")) return "本次未提供分析摘要";
-  if (lang.startsWith("ja")) return "今回の分析サマリーはありません";
-  if (lang.startsWith("ko")) return "이번 분석 요약이 제공되지 않았습니다";
-  return "No analysis summary was provided for this turn";
-}
-
 function formatElapsed(ms: number, locale?: string): string {
   const sec = Math.max(0, Math.floor(ms / 1000));
   const zh = (locale ?? "en").toLowerCase().startsWith("zh");
-  if (sec < 60) return zh ? `${sec}s` : `${sec}s`;
+  if (sec < 60) return `${sec}s`;
   const m = Math.floor(sec / 60);
   const s = sec % 60;
   return zh ? `${m}分${s}秒` : `${m}m ${s}s`;
@@ -60,13 +49,7 @@ export function ReasoningSummaryPanel({
 }: Props) {
   const body = text?.trim() ?? "";
   const title = liveAnalyzingTitle(locale);
-  const completedTitle = (() => {
-    const lang = (locale ?? "en").toLowerCase();
-    if (lang.startsWith("zh")) return "模型工作摘要";
-    if (lang.startsWith("ja")) return "モデル作業サマリー";
-    if (lang.startsWith("ko")) return "모델 작업 요약";
-    return "Model work summary";
-  })();
+  const completedTitle = waitCopyCompletedTitle(locale);
   const phase = phaseLabel?.trim() || "";
   const [elapsedLabel, setElapsedLabel] = useState<string | null>(null);
 
@@ -84,7 +67,7 @@ export function ReasoningSummaryPanel({
   }, [mode, waitStartedAtMs, locale]);
 
   if (mode === "live") {
-    const line = body || (showWaitingState ? waitingFallback(locale) : "");
+    const line = body || (showWaitingState ? waitCopyWaitingFallback(locale) : "");
     if (!line) return null;
     return (
       <div
@@ -136,7 +119,7 @@ export function ReasoningSummaryPanel({
         <summary className="poju-reasoning-summary__summary">
           <span className="poju-reasoning-summary__title">{completedTitle}</span>
         </summary>
-        <p className="poju-reasoning-summary__body">{emptyCompletedCaption(locale)}</p>
+        <p className="poju-reasoning-summary__body">{waitCopyEmptyCompletedCaption(locale)}</p>
       </details>
     );
   }
