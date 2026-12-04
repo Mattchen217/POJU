@@ -27,6 +27,10 @@ function bannedPositivePatterns(label: string, text: string) {
     [/食伤旺、遇挫易内耗/, "option design sample answers"],
     [/这八年里，最让你觉得卡住的是什么时候/, "sample follow-up question"],
     [/先共情、给一点点拨，再/, "fixed empathy-then-ask skeleton"],
+    [/你说的X我清楚了，为了Y我还想确认一下Z/, "retry sentence template"],
+    [/你把链条说清楚了/, "continuation stem sample"],
+    [/一针见血/, "forced sharpness style"],
+    [/承接\+洞察\+一个提问|判断\/点破 \+ 一个提问/, "fixed reply skeleton"],
   ];
   for (const [re, why] of bans) {
     assert.doesNotMatch(text, re, `${label} still contains ${why}: ${re}`);

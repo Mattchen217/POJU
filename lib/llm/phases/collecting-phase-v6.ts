@@ -1,11 +1,11 @@
 /**
- * POJU v6 Shadow — collecting 阶段控制面解耦。
+ * POJU v6 collecting phase (production default)
  *
  * - 流程 Gate / 阶段跳转 100% 由后端 Node.js 判定（复用既有 gate 模块）
  * - LLM 专注对话提取与 agenda_updates 信号
  * - 阶段专属任务规则通过 buildCollectingTaskBlockV6 → buildPhaseTurnContextV6 注入 user 侧
  *
- * ⚠️ 影子实现，不替换 collecting-phase.ts。
+ * Production default when ENABLE_POJU_V6 is unset/true; V5 remains the ENABLE_POJU_V6=false fallback.
  */
 
 import {
@@ -268,8 +268,8 @@ export const POJU_V6_COLLECTING_PHASE_RULES = `# 当前阶段任务 · collectin
   - \`question_status\` 是【放行唯一准绳】：\`satisfied\`=满足即放行；\`retry\`=没答清、还值得再问；\`escalate\`=漂移/不耐烦/要提前交付、仍可挽回；\`terminal\`=彻底不配合（安抚+退PASS都拒、也不认真答）。
   （\`reply_quality\` 过渡期镜像：satisfied→clear，其余→vague，仅兼容，判断以 question_status 为准。）
   - **满足 goal（拿到 goal 要的信息 / 明确否定 / 问题不适用 / 用户给不出 / 用户点选了你给的选项）** → \`question_status\`=\`"satisfied"\`（reply_quality 镜像 clear），把该项写进 \`agenda_updates.completed_in_this_turn\`，顺势问下一项。**只要 goal 达成就够，勿缠着要更「理想」的答案**；否定与「还没到那一步」都是有效信息——记下来、推进。**用户点选你给的选项 = 必然 satisfied（他选的就是有效答案，绝不可判没答清）。**
-  - **没满足 goal（答案还缺 goal 要的某块关键信息，且不属于"给不出/不适用"）** → \`question_status\`=\`"retry"\`（或 escalate，若漂移/不耐烦；reply_quality 镜像 vague），\`completed_in_this_turn\` 必须为空。追问要【指名缺的那一块】(如"你说的X我清楚了，为了Y我还想确认一下Z")，**不是泛泛"再说清楚一点"**。**不要**假装听懂、**不要**把该项标完成。仍可为**同一问**给更具体的 options。禁止编造退款/锁会话话术（终局只走 session_action）。
-  - **【第三类】问题前提不适用 / 用户已到不了这一步** → 【算 \`satisfied\`，绝不算 retry】。当用户明确说"我现在还在 X 阶段，不存在你问的 Y"（如"项目还在开发、还没上线，不存在你说的变现/失败/收钱"），这【就是】对这一项的有效回答——它告诉你：这一项在他当前状态下没有更多数据可给。**把该项写进 completed_in_this_turn（并在思考里记下事实：用户当前处于 X 阶段、此项暂无数据），顺势推进下一项。绝不换个说法再追同一件事。**（这类"答不出来"本身就是第4段要用的信息，不是必须逼出一个答案。）
+  - **没满足 goal（答案还缺 goal 要的某块关键信息，且不属于"给不出/不适用"）** → \`question_status\`=\`"retry"\`（或 escalate，若漂移/不耐烦；reply_quality 镜像 vague），\`completed_in_this_turn\` 必须为空。追问要【指名缺的那一块】，**不是泛泛再说清楚一点**。**不要**假装听懂、**不要**把该项标完成。仍可为**同一问**给更具体的 options。禁止编造退款/锁会话话术（终局只走 session_action）。
+  - **【第三类】问题前提不适用 / 用户已到不了这一步** → 【算 \`satisfied\`，绝不算 retry】。当用户明确说明当前阶段尚不具备该问题的前提时，这【就是】对这一项的有效回答——它告诉你：这一项在他当前状态下没有更多数据可给。**把该项写进 completed_in_this_turn（并在思考里记下事实：用户当前处于 X 阶段、此项暂无数据），顺势推进下一项。绝不换个说法再追同一件事。**（这类"答不出来"本身就是第4段要用的信息，不是必须逼出一个答案。）
 · **【硬止损】同一项，用户已【两次】表明"答不了/不适用/还没到那一步"** → 立即 \`question_status\`=\`"satisfied"\`、标完成、推进，**禁止第三次追问**。反复追一个用户明确给不出的答案，是这一阶段最伤体验的错。
 · **禁止假装没听懂逼重答**：用户答得清楚（哪怕不合你预期），就是清楚。【绝不】用"我没太理解，请再说一次"逼他重答——不合你预期 ≠ 没听懂。只有真的答非所问/乱码才可标 retry。
 · **禁止机械重复**：用户已答清（含否定/不适用）后，把同一项换皮再问一遍；也【禁止】几乎一字不差重复上一轮的整段话（换个开头、内核照抄，也是复读）。
@@ -329,7 +329,7 @@ export const POJU_V6_COLLECTING_PHASE_RULES = `# 当前阶段任务 · collectin
 
 # 额外产出:给用户2-3个选项(基于命理真算,帮他回答+印证假设)
 
-你的 response 是【有温度、有用的正文】(判断/点破 + 一个提问),不是共情散文。
+你的 response 是有用的用户可见正文：按本轮需要组织判断或提问，不是共情散文，也不强制每轮「判断+提问」。
 额外产出2-3个 options——但这一阶段的选项【必须从命理+骨架假设真算出来】,
 贴合这个人,给他"很准、被看穿"的感觉。这是印证命理假设的关键。
 

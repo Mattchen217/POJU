@@ -1,10 +1,10 @@
 /**
- * POJU v6 Shadow — 纯净 System + 完整 User 侧控制面。
+ * POJU v6 system + user control plane (production default)
  *
  * System（字节恒定）：POJU_IDENTITY_V6 + 硬合规红线
  * User turn（动态）：控制面契约（无交付向打标/金字/润色——那些只在八页交付层）
  *
- * ⚠️ 影子实现，不替换 poju-base.ts。
+ * Production default when ENABLE_POJU_V6 is unset/true; V5 remains the ENABLE_POJU_V6=false fallback.
  */
 
 import {

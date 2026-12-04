@@ -69,15 +69,14 @@ function main(): void {
   assert(
     "opening closes by info not round quota",
     POJU_V6_OPENING_PHASE_RULES.includes("收口判据") &&
-      POJU_V6_OPENING_PHASE_RULES.includes("按信息是否够用") &&
+      POJU_V6_OPENING_PHASE_RULES.includes("轮数 KPI") &&
       POJU_V6_OPENING_PHASE_RULES.includes("禁止") &&
-      POJU_V6_OPENING_PHASE_RULES.includes("硬性轮数") &&
-      POJU_V6_OPENING_PHASE_RULES.includes("禁止模型替他敲定"),
+      POJU_V6_OPENING_PHASE_RULES.includes("不是替他敲定"),
   );
   assert(
     "opening multi-issue response thickness",
     POJU_V6_OPENING_PHASE_RULES.includes("多议题首包") &&
-      POJU_V6_OPENING_PHASE_RULES.includes("分面点名") &&
+      POJU_V6_OPENING_PHASE_RULES.includes("听全多面") &&
       POJU_V6_OPENING_PHASE_RULES.includes("不上屏"),
   );
   assert(
@@ -90,7 +89,7 @@ function main(): void {
     "anchor principle (structure-grounded)",
     POJU_V6_OPENING_PHASE_RULES.includes("真实的结构") ||
       POJU_V6_OPENING_PHASE_RULES.includes("结构化个人底色") ||
-      read("lib/llm/prompts/poju-base-v6.ts").includes("真实的结构数据上"),
+      read("lib/llm/prompts/poju-base-v6.ts").includes("真实结构数据"),
   );
 
   assert("OPENING_MAX = 5", OPENING_MAX_SUBSTANTIVE_TURNS === 5);

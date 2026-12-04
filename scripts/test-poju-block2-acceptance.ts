@@ -242,12 +242,12 @@ function understandingGateTests(): void {
 function soulAndCacheTests(): void {
   console.log("\n=== 5. 灵魂 + 前缀缓存 ===\n");
 
-  assert("POJU_IDENTITY warm + tracking", POJU_IDENTITY.includes("欢迎回来"));
+  assert("POJU_IDENTITY uses Eastern OS", POJU_IDENTITY.includes("Eastern OS"));
   assert("POJU_IDENTITY no spine mechanism leak", !POJU_IDENTITY.includes("独立深推理脊柱"));
 
   const chatCore = buildPojuChatCoreSections("en").join("\n");
   assert("chat core has KNOWLEDGE_ROOTS", chatCore.includes("知识根基"));
-  assert("chat core has warm identity", chatCore.includes("我是 Pivot"));
+  assert("chat core has Eastern OS identity", chatCore.includes("Eastern OS"));
 
   const { system } = buildBreakthroughCorePrompt({
     base_analysis: {

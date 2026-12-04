@@ -1,10 +1,10 @@
 /**
- * POJU v6 Shadow — delivered 阶段（交付后简短对话 · taskBlock 注入 user 侧）。
+ * POJU v6 delivery-chat phase (production default)
  *
  * 主交付四段正文由 `final-delivery` 模块生成；本阶段只做短承接。
  * 【不】再塞整份深度解读法/行动设计/打标契约——那些是八页交付层的事；软译交 autoMark。
  *
- * ⚠️ 影子实现，不替换 delivery-phase.ts。
+ * Production default when ENABLE_POJU_V6 is unset/true; V5 remains the ENABLE_POJU_V6=false fallback.
  */
 
 import type { AgentPhase } from "@/lib/poju/agent-state";

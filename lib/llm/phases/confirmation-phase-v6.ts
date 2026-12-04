@@ -1,7 +1,7 @@
 /**
- * POJU v6 Shadow — awaiting_confirmation 阶段（核对 · taskBlock 注入 user 侧）。
+ * POJU v6 confirmation phase (production default)
  *
- * ⚠️ 影子实现，不替换 confirmation-phase.ts。
+ * Production default when ENABLE_POJU_V6 is unset/true; V5 remains the ENABLE_POJU_V6=false fallback.
  */
 
 import { formatContextForPrompt } from "@/lib/poju/context-extractor";

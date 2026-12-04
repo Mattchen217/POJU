@@ -1,10 +1,10 @@
 /**
- * POJU v6 Shadow — 动静分离拼装器。
+ * POJU v6 prompt assembly (production default)
  *
  * System：仅 poju-base-v6 人设 + 红线（字节恒定）
  * User turn prepend：语言/日期 → 命盘数据 → 术语规则 → 控制面 → 快照 → taskBlock
  *
- * ⚠️ 影子实现，不替换 oriental-prompt-context.ts。
+ * Production default when ENABLE_POJU_V6 is unset/true; V5 remains the ENABLE_POJU_V6=false fallback.
  */
 
 import { getStoredProfile } from "@/lib/profile/stored-profiles-service";

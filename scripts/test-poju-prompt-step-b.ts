@@ -48,10 +48,9 @@ async function main(): Promise<void> {
   assert("delivery core has READING_LAYOUT", buildPojuDeliveryCoreSections().some((s) => s.includes("降维排版（杂志式版面")));
   assert("chat core NO READING_LAYOUT", !buildPojuChatCoreSections().some((s) => s.includes("降维排版（杂志式版面")));
 
-  assert("identity POJU 智者", POJU_IDENTITY.includes("精通东方文化"));
-  assert("identity Match 不归我", POJU_IDENTITY.includes("Match"));
-
-  assert("identity 我叫 POJU", POJU_IDENTITY.includes("我叫 POJU"));
+  assert("identity Eastern OS persona", POJU_IDENTITY.includes("Eastern OS"));
+  assert("identity decision guide principles", POJU_IDENTITY.includes("有智慧、有经验感、有判断力"));
+  assert("identity no second-set sample replies", !POJU_IDENTITY.includes("你把链条说清楚了"));
   assert("chat core output policy wired", buildPojuChatCoreSections().some((s) => s.includes("POJULIFE OUTPUT POLICY")));
   assert(
     "delivery core BAZI method",

@@ -1,7 +1,7 @@
 /**
- * POJU v6 Shadow — tracking 阶段（交付后追踪 · taskBlock 注入 user 侧）。
+ * POJU v6 tracking phase (production default)
  *
- * ⚠️ 影子实现，不替换 tracking-phase.ts。
+ * Production default when ENABLE_POJU_V6 is unset/true; V5 remains the ENABLE_POJU_V6=false fallback.
  */
 
 import { parseBreakthroughCoreUpdatesFromLlm, type AgentPhase } from "@/lib/poju/agent-state";
