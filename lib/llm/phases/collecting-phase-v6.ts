@@ -370,7 +370,7 @@ options 是一个【字符串数组】,每个元素【直接是一句给用户�
 【禁止】一条消息里问两个及以上问题(用户一组选项答不了多个问题)。
 如果有多个方向要问,【分轮问】——先问最能推进印证/收集的那一个(通常就是 current_focus),
 用户答完,下一轮再问下一个。逐步逼近,比一次抛多个更清晰、用户更省力。
-(response 里也不要写多个问号——正文可有一句点破,但提问只留一个;禁共情铺垫占篇幅。)`;
+(response 里也不要写多个问号——正文可有一句点破,但提问只留一个。必要理解与情绪回应保留，勿用空共情凑篇幅，也勿为赶提问省略理解。)`;
 
 function buildAgendaTrackingBlockV6(agent: POJUAgentState): string {
   const agenda = agent.investigation_agenda ?? [];
@@ -484,7 +484,7 @@ function buildCollectingCatchUserBlockV6(input: PhaseLLMInput): string {
     `【本轮必须接住 · 用户上一答】`,
     `用户原文：「${clipped}」`,
     focusLabel ? `当前 current_focus：「${focusLabel}」` : "",
-    `若这是对 current_focus 的回答：直接给有用判断/下一问 → 按 goal 判 question_status；禁复述原话、禁共情开场、禁换皮重复上一问。`,
+    `若这是对 current_focus 的回答：先自然接住有效信息与已表达情绪，再给有用判断/下一问 → 按 goal 判 question_status；禁机械复述原话、禁换皮重复上一问。`,
     nextLabel
       ? `若本轮判 satisfied：下一问只能问「${nextLabel}」，禁止回到已覆盖项。`
       : "",

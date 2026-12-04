@@ -43,22 +43,25 @@ export function DecisionUnderstandingPanel({
 
   const isZh = locale.toLowerCase().startsWith("zh");
   const title = isZh ? "\u51b3\u7b56\u7406\u89e3" : "DECISION UNDERSTANDING";
-  const readinessTitle = isZh ? "\u4fe1\u606f\u51c6\u5907\u7a0b\u5ea6" : "Information readiness";
+  const readinessTitle = isZh
+    ? "\u62a5\u544a\u4fe1\u606f\u8986\u76d6\u5ea6"
+    : "Report information coverage";
   const currentTitle = isZh ? "\u5f53\u524d\u7406\u89e3" : "Current understanding";
-  const understoodTitle = isZh ? "\u5df2\u7ecf\u4e86\u89e3" : "Already understood";
+  const understoodTitle = isZh
+    ? "\u5df2\u7ecf\u660e\u786e\u7684\u51b3\u7b56\u4fe1\u606f"
+    : "Decision information already clear";
   const needTitle = isZh ? "\u8fd8\u9700\u8981\u4e86\u89e3" : "Still need to understand";
-  const insightTitle = isZh ? "\u4e2a\u4eba\u7279\u5f81\u5206\u6790" : "Personal trait analysis";
-  const insightNature = isZh
-    ? "\u57fa\u4e8e\u4e2a\u4eba\u4f20\u7edf\u547d\u7406\u6570\u636e\u7684\u5206\u6790\u89c6\u89d2\uff0c\u4e0d\u7b49\u540c\u4e8e\u5df2\u786e\u8ba4\u7684\u73b0\u5b9e\u4e8b\u5b9e"
-    : "An analysis perspective based on personal traditional chart data — not a confirmed real-world fact";
+  const focusTitle = isZh ? "\u5f53\u524d\u7126\u70b9" : "Current focus";
   const conflictTitle = isZh ? "\u5c1a\u5f85\u6f84\u6e05\u7684\u77db\u76fe" : "Open conflicts";
   const naMarker = isZh ? "\u5df2\u786e\u8ba4\u4e0d\u9002\u7528" : "Not applicable";
   const progressHint = isZh
-    ? "\u57fa\u4e8e\u62a5\u544a\u6240\u9700\u4fe1\u606f\u8986\u76d6\u3001\u5173\u952e\u7f3a\u53e3\u4e0e\u5145\u5206\u6027\u5224\u65ad\uff0c\u4e0d\u6309\u63d0\u95ee\u6b21\u6570\u8ba1\u7b97\u3002"
-    : "Based on report information coverage, critical gaps, and sufficiency — not question count.";
+    ? "\u53cd\u6620\u5f53\u524d\u5df2\u638c\u63e1\u7684\u4fe1\u606f\u4e0e\u6700\u7ec8\u51b3\u7b56\u62a5\u544a\u6240\u9700\u4fe1\u606f\u4e4b\u95f4\u7684\u8986\u76d6\u7a0b\u5ea6\uff0c\u4e0d\u4ee3\u8868\u4f60\u56de\u7b54\u4e86\u591a\u5c11\u95ee\u9898\u3002"
+    : "Shows how much of the information needed for the final decision report is already in hand — not how many questions you answered.";
   const expandLabel = isZh ? "\u5c55\u5f00\u8be6\u60c5" : "Show details";
   const collapseLabel = isZh ? "\u6536\u8d77\u8be6\u60c5" : "Hide details";
   const layerHint = (() => {
+    const focus = box.current_focus_label?.trim();
+    if (focus) return `${focusTitle}\uff1a${focus}`;
     const layer = box.current_intake_layer;
     if (!layer) return null;
     if (isZh) {
@@ -81,9 +84,32 @@ export function DecisionUnderstandingPanel({
         ? "\u82e5\u5f53\u524d\u7406\u89e3\u51c6\u786e\uff0c\u8bf7\u5728\u4e0b\u65b9\u8f93\u5165\u6846\u5185\u9009\u62e9\u786e\u8ba4\uff1b\u82e5\u6709\u9057\u6f0f\u6216\u9700\u8981\u8865\u5145\uff0c\u8bf7\u76f4\u63a5\u5728\u8f93\u5165\u6846\u91cc\u8bf4\u660e\u3002"
         : "If this understanding is accurate, choose confirm in the input box below. To point out a gap or add something, type it directly in the input box."
       : null;
-  // Information readiness is separate from "decision understanding" narrative.
-  // Opening-only turns project null — never dress readiness as "理解 0%".
+  // Coverage meter is separate from the understanding narrative.
+  // Opening-only turns project null — never dress coverage as "理解 0%".
   const percent = box.progress_percent;
+  const needGroups =
+    box.still_need_groups?.length > 0
+      ? box.still_need_groups
+      : box.still_need.length > 0
+        ? [{ id: "face" as const, title: needTitle, items: box.still_need }]
+        : [];
+  const formatUnderstood = (item: DecisionUnderstandingBoxView["already_understood"][number]) => {
+    const kind = item.kind;
+    if (kind === "decision_theme") {
+      return isZh ? `\u51b3\u7b56\u4e3b\u9898\uff1a${item.label}` : `Decision theme: ${item.label}`;
+    }
+    if (kind === "subjective") {
+      return isZh
+        ? `\u7528\u6237\u8868\u8fbe\u7684\u4e3b\u89c2\u72b6\u6001\uff1a${item.label}`
+        : `User-stated feeling: ${item.label}`;
+    }
+    if (kind === "reality") {
+      return isZh
+        ? `\u5df2\u638c\u63e1\u7684\u73b0\u5b9e\u4fe1\u606f\uff1a${item.label}`
+        : `Known reality: ${item.label}`;
+    }
+    return item.label;
+  };
 
   return (
     <section
@@ -133,7 +159,7 @@ export function DecisionUnderstandingPanel({
               <ul>
                 {box.already_understood.map((item) => (
                   <li key={`${item.status}:${item.label}`}>
-                    {item.label}
+                    {formatUnderstood(item)}
                     {item.status === "n_a" ? (
                       <span className="pchat__understanding-box__hint"> {naMarker}</span>
                     ) : null}
@@ -144,32 +170,38 @@ export function DecisionUnderstandingPanel({
               <div className="pchat__understanding-box__text">{"\u2014"}</div>
             )}
           </div>
-          {box.still_need.length > 0 || box.conflicts.length > 0 ? (
+          {needGroups.length > 0 || box.conflicts.length > 0 ? (
             <div>
               <div className="pchat__understanding-box__label">{needTitle}</div>
-              <ul>
-                {box.still_need.map((item) => (
-                  <li key={item}>{item}</li>
-                ))}
-                {box.conflicts.map((item) => (
-                  <li key={`conflict:${item}`}>
-                    {conflictTitle}: {item}
-                  </li>
-                ))}
-              </ul>
+              {box.current_focus_label ? (
+                <div className="pchat__understanding-box__text">
+                  <strong>{focusTitle}</strong>
+                  {"\uff1a"}
+                  {box.current_focus_label}
+                </div>
+              ) : null}
+              {needGroups.map((group) => (
+                <div key={group.id} className="pchat__understanding-box__need-group">
+                  <div className="pchat__understanding-box__hint">{group.title}</div>
+                  <ul>
+                    {group.items.map((item) => (
+                      <li key={`${group.id}:${item}`}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+              {box.conflicts.length > 0 ? (
+                <ul>
+                  {box.conflicts.map((item) => (
+                    <li key={`conflict:${item}`}>
+                      {conflictTitle}: {item}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
             </div>
           ) : null}
-          {box.show_personal_pattern ? (
-            <div>
-              <div className="pchat__understanding-box__label">{insightTitle}</div>
-              <div className="pchat__understanding-box__hint">{insightNature}</div>
-              <ul>
-                {box.personal_pattern_insights.map((item) => (
-                  <li key={item}>{item}</li>
-                ))}
-              </ul>
-            </div>
-          ) : null}
+          {/* Personal profile / traditional structure stays outside this box. */}
           {/* Current question lives in the chat bubble (model response), not duplicated here. */}
           {confirmHint ? <div className="pchat__understanding-box__hint">{confirmHint}</div> : null}
         </div>

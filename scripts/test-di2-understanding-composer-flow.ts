@@ -187,21 +187,27 @@ function main() {
       : panel.indexOf("DECISION UNDERSTANDING");
     assert.ok(titleIdx >= 0, "title must be DECISION UNDERSTANDING / Chinese equivalent");
     const currentIdx = panel.indexOf("Current understanding");
-    const alreadyIdx = panel.indexOf("Already understood");
+    const alreadyIdx = panel.indexOf("Decision information already clear");
     const needIdx = panel.indexOf("Still need to understand");
-    const insightIdx = panel.indexOf("Personal trait analysis");
-    assert.ok(titleIdx < currentIdx && currentIdx < alreadyIdx && alreadyIdx < needIdx && needIdx < insightIdx);
+    assert.ok(titleIdx < currentIdx && currentIdx < alreadyIdx && alreadyIdx < needIdx);
+    assert.match(panel, /Report information coverage|\\u62a5\\u544a\\u4fe1\\u606f\\u8986\\u76d6\\u5ea6/);
+    assert.match(panel, /Personal profile \/ traditional structure stays outside/);
     assert.match(panel, /Current question lives in the chat bubble/);
     assert.match(panel, /projectDecisionUnderstandingBox/);
     assert.match(panel, /Show details|Hide details|\\u5c55\\u5f00\\u8be6\\u60c5|\\u6536\\u8d77\\u8be6\\u60c5/);
     assert.match(panel, /defaultExpanded = false/);
+    assert.doesNotMatch(panel, /Personal trait analysis/);
     assert.doesNotMatch(panel, /dir_id|direction_id|ddr_id|readiness_verdict|budget_asked|readiness_can_ask|investigation_directions|personal_pattern_status/);
   });
 
   wrap("C/data: confirmed facts only; unknown/declined/unverified stay out of already understood", () => {
     const box = projectDecisionUnderstandingBox(readySession());
-    assert.deepEqual(box.already_understood, [{ label: "Has a written offer", status: "known" }]);
+    assert.deepEqual(box.already_understood, [
+      { label: "Has a written offer", status: "known", kind: "reality" },
+    ]);
     assert.ok(box.still_need.some((item) => item.includes("latest date")));
+    assert.ok(box.still_need_groups.length > 0);
+    assert.ok(box.current_focus_label);
     assert.ok(box.conflicts.some((item) => item.includes("May") && item.includes("August")));
     assert.equal(box.progress_percent, 91);
     assert.equal(box.progress_complete, false);
@@ -211,7 +217,7 @@ function main() {
     assert.doesNotMatch(leaked, /DIR_TIME|dir_primary|bp_test|move_date|c1|f2|f3/);
   });
 
-  wrap("C/data: progress never shows 100% before completion; insights only when substantive", () => {
+  wrap("C/data: progress never shows 100% before completion; personal insights stay out of DU box", () => {
     const incomplete = projectDecisionUnderstandingBox(
       readySession({
         decision_understanding: readyUnderstanding({
@@ -238,9 +244,9 @@ function main() {
         } as Partial<UnderstandingState>),
       }),
     );
-    assert.equal(withInsight.show_personal_pattern, true);
-    assert.deepEqual(withInsight.personal_pattern_insights, ["A helpful career pattern"]);
-    assert.doesNotMatch(JSON.stringify(withInsight), /bazi_dir_primary|DIR_TIME|related_dir_ids/);
+    assert.equal(withInsight.show_personal_pattern, false);
+    assert.deepEqual(withInsight.personal_pattern_insights, []);
+    assert.doesNotMatch(JSON.stringify(withInsight), /bazi_dir_primary|A helpful career pattern/);
   });
 
   wrap("D/confirm: official in-input confirm labels enter the existing Freeze path", () => {
@@ -321,7 +327,9 @@ function main() {
         { dir_id: "DIR_TIME", label: "Has a written offer", fact_ids: ["f1"], status: "known", user_confirmed_any: true },
       ]),
     );
-    assert.deepEqual(box.already_understood, [{ label: "Has a written offer", status: "known" }]);
+    assert.deepEqual(box.already_understood, [
+      { label: "Has a written offer", status: "known", kind: "reality" },
+    ]);
   });
 
   wrap("H/filter: known + user_confirmed_any false must not enter already_understood", () => {
@@ -340,7 +348,9 @@ function main() {
         { dir_id: "DIR_VISA", label: "Visa requirement", fact_ids: ["f_na"], status: "n_a", user_confirmed_any: true },
       ]),
     );
-    assert.deepEqual(box.already_understood, [{ label: "Visa requirement", status: "n_a" }]);
+    assert.deepEqual(box.already_understood, [
+      { label: "Visa requirement", status: "n_a", kind: "reality" },
+    ]);
     assert.equal(box.already_understood[0]?.status, "n_a");
     assert.ok(!itemLabels(box.already_understood).includes("Has a written offer"));
     assert.ok(!itemLabels(box.already_understood).includes("Might relocate"));
@@ -370,7 +380,9 @@ function main() {
         { dir_id: "DIR_TIME", label: "Has a written offer", fact_ids: ["f1"], status: "known", user_confirmed_any: true },
       ]),
     );
-    assert.deepEqual(box.already_understood, [{ label: "Has a written offer", status: "known" }]);
+    assert.deepEqual(box.already_understood, [
+      { label: "Has a written offer", status: "known", kind: "reality" },
+    ]);
     assert.ok(!itemLabels(box.already_understood).includes("Covered without a legal status"));
     assert.ok(!itemLabels(box.already_understood).includes("Empty illegal status"));
     assert.ok(!itemLabels(box.already_understood).includes("Hypothetical conflict status"));
@@ -383,7 +395,9 @@ function main() {
         { dir_id: "DIR_TIME", label: "Has a written offer", fact_ids: ["f1"], status: "known", user_confirmed_any: true },
       ]),
     );
-    assert.deepEqual(box.already_understood, [{ label: "Has a written offer", status: "known" }]);
+    assert.deepEqual(box.already_understood, [
+      { label: "Has a written offer", status: "known", kind: "reality" },
+    ]);
   });
 
   wrap("H/filter: mixed items keep one-to-one label and status correspondence", () => {
@@ -398,8 +412,8 @@ function main() {
       ]),
     );
     assert.deepEqual(box.already_understood, [
-      { label: "Has a written offer", status: "known" },
-      { label: "Visa requirement", status: "n_a" },
+      { label: "Has a written offer", status: "known", kind: "reality" },
+      { label: "Visa requirement", status: "n_a", kind: "reality" },
     ]);
     assert.equal(box.already_understood[0]?.label, "Has a written offer");
     assert.equal(box.already_understood[0]?.status, "known");
@@ -420,15 +434,15 @@ function main() {
       ]),
     );
     assert.deepEqual(box.already_understood, [
-      { label: "Has a written offer", status: "known" },
-      { label: "Visa requirement", status: "n_a" },
+      { label: "Has a written offer", status: "known", kind: "reality" },
+      { label: "Visa requirement", status: "n_a", kind: "reality" },
     ]);
     assert.ok(box.still_need.some((item) => item.includes("latest date")));
     assert.ok(box.conflicts.some((item) => item.includes("May") && item.includes("August")));
     assert.equal(box.progress_percent, 91);
     assert.equal(box.progress_complete, false);
-    assert.equal(box.show_personal_pattern, true);
-    assert.deepEqual(box.personal_pattern_insights, ["A helpful career pattern"]);
+    assert.equal(box.show_personal_pattern, false);
+    assert.deepEqual(box.personal_pattern_insights, []);
     assert.equal(box.current_question, "What is the latest date you must decide?");
   });
 
@@ -456,12 +470,12 @@ function main() {
     );
     assert.match(collapsedMarkup, /Show details/);
     assert.doesNotMatch(collapsedMarkup, /Personal trait analysis/);
-    assert.doesNotMatch(collapsedMarkup, /Already understood/);
-    assert.match(collapsedMarkup, /Information readiness/);
+    assert.doesNotMatch(collapsedMarkup, /Decision information already clear|Already understood/);
+    assert.match(collapsedMarkup, /Report information coverage/);
     const zhNa = "\u5df2\u786e\u8ba4\u4e0d\u9002\u7528";
-    const zhAlready = "\u5df2\u7ecf\u4e86\u89e3";
+    const zhAlready = "\u5df2\u7ecf\u660e\u786e\u7684\u51b3\u7b56\u4fe1\u606f";
     const zhItems = listItemsAfterHeading(zhMarkup, zhAlready);
-    const enItems = listItemsAfterHeading(enMarkup, "Already understood");
+    const enItems = listItemsAfterHeading(enMarkup, "Decision information already clear");
     assert.equal(zhItems.length, 2, zhMarkup);
     assert.match(zhItems[0] ?? "", /Has a written offer/);
     assert.doesNotMatch(zhItems[0] ?? "", new RegExp(`${zhNa}|Not applicable`));
@@ -476,12 +490,12 @@ function main() {
     assert.doesNotMatch(enItems[1] ?? "", new RegExp(zhNa));
     assert.match(zhMarkup, /The latest date a decision must be made/);
     assert.match(zhMarkup, /Wants to move in May/);
-    assert.match(zhMarkup, /A helpful career pattern/);
+    assert.doesNotMatch(zhMarkup, /A helpful career pattern/);
     // Current question lives in the chat bubble / composer replies, not the Understanding box.
     assert.doesNotMatch(zhMarkup, /What is the latest date you must decide\?/);
     assert.match(enMarkup, /Still need to understand/);
-    assert.match(enMarkup, /Personal trait analysis/);
-    assert.match(enMarkup, /Already understood/);
+    assert.doesNotMatch(enMarkup, /Personal trait analysis/);
+    assert.match(enMarkup, /Decision information already clear/);
   });
 
   console.log(`Passed ${passed} checks`);

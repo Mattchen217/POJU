@@ -978,6 +978,14 @@
   opacity: 0.82;
 }
 
+.pchat__understanding-box__need-group {
+  margin-top: 8px;
+}
+
+.pchat__understanding-box__need-group ul {
+  margin-top: 4px;
+}
+
 /* ---------- 支付弹层（输入框上方，非消息流） ---------- */
 .pchat__paywall-dock {
   flex: 0 0 auto;

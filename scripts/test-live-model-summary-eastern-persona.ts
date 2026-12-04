@@ -419,7 +419,9 @@ async function main() {
     assert.match(src, /步骤 4 · 个人特征分析/);
     assert.match(src, /步骤 6 · 形成回复/);
     assert.match(src, /实时工作摘要/);
-    assert.match(src, /用户可见表达风格/);
+    assert.match(src, /用户可见对话定位/);
+    assert.match(src, /决策同行者/);
+    assert.match(src, /120–220/);
     assert.match(src, /不得声称已完成未执行任务/);
   });
 
@@ -438,26 +440,21 @@ async function main() {
     assert.doesNotMatch(EASTERN_OS_PERSONA, /\bPOJU\b/);
   });
 
-  await check("E: personal insight panel uses 个人特征分析 + disclaimer", async () => {
+  await check("E: Decision Understanding box keeps personal profile outside RealityFacts UI", async () => {
     const panel = readSrc("components/poju/DecisionUnderstandingPanel.tsx");
-    // Source may use Unicode escapes; accept either form.
+    assert.match(panel, /Personal profile \/ traditional structure stays outside/);
+    assert.doesNotMatch(panel, /Personal trait analysis/);
     assert.ok(
-      panel.includes("个人特征分析") ||
-        panel.includes("\\u4e2a\\u4eba\\u7279\\u5f81\\u5206\\u6790") ||
-        panel.includes("\u4e2a\u4eba\u7279\u5f81\u5206\u6790"),
-      "expected 个人特征分析 title",
-    );
-    assert.ok(
-      panel.includes("基于个人传统命理数据的分析视角") ||
-        panel.includes("\\u57fa\\u4e8e\\u4e2a\\u4eba\\u4f20\\u7edf\\u547d\\u7406\\u6570\\u636e"),
-      "expected traditional-perspective disclaimer",
+      !panel.includes("个人特征分析") &&
+        !panel.includes("\\u4e2a\\u4eba\\u7279\\u5f81\\u5206\\u6790"),
+      "personal trait analysis must not live inside DU box",
     );
     assert.ok(
       !panel.includes("个人模式洞察") &&
         !panel.includes("\\u4e2a\\u4eba\\u6a21\\u5f0f\\u6d1e\\u5bdf"),
       "old 个人模式洞察 title must be gone",
     );
-    assert.match(panel, /Personal trait analysis/);
+    assert.match(panel, /Report information coverage|\\u62a5\\u544a\\u4fe1\\u606f\\u8986\\u76d6\\u5ea6/);
   });
 
   await check("G: constraints — Luna Pro + 20k + no sw.js touch in this task files", async () => {

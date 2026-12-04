@@ -5,9 +5,25 @@
 
 import type { POJUSessionState } from "@/lib/poju/types";
 
+export type AlreadyUnderstoodKind =
+  | "decision_theme"
+  | "subjective"
+  | "reality"
+  | "other";
+
 export type AlreadyUnderstoodItem = {
   label: string;
   status: "known" | "n_a" | "asserted";
+  /** Presentation-only category — does not change DC verification. */
+  kind?: AlreadyUnderstoodKind;
+};
+
+export type StillNeedGroupId = "want" | "face" | "bear";
+
+export type StillNeedGroupView = {
+  id: StillNeedGroupId;
+  title: string;
+  items: string[];
 };
 
 export type AdaptiveQuestionUiProjection = {
@@ -69,6 +85,10 @@ function sanitizeNeedLabel(value: string | null | undefined): string {
   return text;
 }
 
+function localeIsZh(session: POJUSessionState): boolean {
+  return (session.locked_output_locale ?? "zh").toLowerCase().startsWith("zh");
+}
+
 /** Decision intent from definition / original question — user-asserted, not verified fact. */
 function projectDecisionIntentItems(
   session: POJUSessionState,
@@ -79,7 +99,6 @@ function projectDecisionIntentItems(
       "",
   );
   if (!raw) return [];
-  const isZh = (session.locked_output_locale ?? "zh").toLowerCase().startsWith("zh");
   // Prefer discrete opening claim labels when bootstrap already extracted them.
   const openIntent = (session.decision_context?.reality_facts ?? []).find(
     (f) =>
@@ -87,12 +106,16 @@ function projectDecisionIntentItems(
       f.verification_level === "user_asserted",
   );
   if (openIntent?.statement?.trim()) {
-    return [{ label: userFacingText(openIntent.statement), status: "asserted" }];
+    return [
+      {
+        label: userFacingText(openIntent.statement),
+        status: "asserted",
+        kind: "decision_theme",
+      },
+    ];
   }
-  const label = isZh
-    ? `你正在判断：${raw.length > 80 ? `${raw.slice(0, 80)}…` : raw}`
-    : `You are deciding: ${raw.length > 80 ? `${raw.slice(0, 80)}…` : raw}`;
-  return [{ label, status: "asserted" }];
+  const label = raw.length > 80 ? `${raw.slice(0, 80)}…` : raw;
+  return [{ label, status: "asserted", kind: "decision_theme" }];
 }
 
 function projectAlreadyUnderstoodItems(
@@ -114,6 +137,7 @@ function projectAlreadyUnderstoodItems(
     result.push({
       label,
       status: item.status,
+      kind: "reality",
     });
   }
   return result;
@@ -139,13 +163,20 @@ function projectUserAssertedFacts(
       continue;
     }
     if (f.fact_id.startsWith("fact_dq_")) continue;
+    if (f.fact_id.startsWith("fact_open_considering_")) continue;
     const label = userFacingText(f.statement);
     if (!label || seen.has(label)) continue;
     if (dq && label.toLowerCase() === dq) continue;
     seen.add(label);
+    const kind: AlreadyUnderstoodKind = f.fact_id.startsWith("fact_open_subjective_")
+      ? "subjective"
+      : f.status === "confirmed" || f.user_confirmed
+        ? "reality"
+        : "subjective";
     out.push({
       label,
       status: f.status === "confirmed" || f.user_confirmed ? "known" : "asserted",
+      kind,
     });
   }
   return out;
@@ -171,9 +202,92 @@ function mergeUnderstood(
           : prev.status === "n_a" || item.status === "n_a"
             ? "n_a"
             : "asserted",
+      kind: prev.kind ?? item.kind,
     });
   }
   return [...byLabel.values()];
+}
+
+/** Presentation grouping only — backend need inventory stays unchanged. */
+function classifyStillNeedGroup(label: string): StillNeedGroupId {
+  const t = label.toLowerCase();
+  if (
+    /期望|目标|想要|希望改变|长期|未来|outcome|goal|want|hope|aspir|expect|resultado|objectif|souhait/i.test(
+      t,
+    )
+  ) {
+    return "want";
+  }
+  if (
+    /约束|承受|损失|最差|不可接受|风险|时间窗口|房贷|预算|deadline|constraint|risk|worst|unaccept|stake|plazo|presupuesto|contrainte|risque/i.test(
+      t,
+    )
+  ) {
+    return "bear";
+  }
+  return "face";
+}
+
+function stillNeedGroupTitle(id: StillNeedGroupId, isZh: boolean): string {
+  if (id === "want") return isZh ? "你真正想要什么" : "What you really want";
+  if (id === "bear") return isZh ? "你能够承受什么" : "What you can bear";
+  return isZh ? "你目前面临什么" : "What you are facing";
+}
+
+function buildStillNeedGroups(
+  labels: string[],
+  isZh: boolean,
+): StillNeedGroupView[] {
+  const buckets: Record<StillNeedGroupId, string[]> = {
+    want: [],
+    face: [],
+    bear: [],
+  };
+  for (const label of labels) {
+    buckets[classifyStillNeedGroup(label)].push(label);
+  }
+  const order: StillNeedGroupId[] = ["want", "face", "bear"];
+  return order
+    .filter((id) => buckets[id].length > 0)
+    .map((id) => ({
+      id,
+      title: stillNeedGroupTitle(id, isZh),
+      items: buckets[id],
+    }));
+}
+
+function projectCurrentFocusLabel(
+  session: POJUSessionState,
+  stillNeed: string[],
+): string | null {
+  const isZh = localeIsZh(session);
+  const u = session.decision_understanding;
+  const plan = session.adaptive_ask_plan ?? u?.next_question_plan ?? null;
+  const topNeed = stillNeed[0] ?? null;
+  if (topNeed) {
+    return isZh ? `了解${topNeed.replace(/^了解/, "")}` : `Explore: ${topNeed}`;
+  }
+  const layer = u?.current_intake_layer;
+  if (layer === "desired_outcome") {
+    return isZh
+      ? "了解你希望通过这次选择改变什么"
+      : "Clarify what you most want this decision to change";
+  }
+  if (layer === "problem_understanding") {
+    return isZh
+      ? "弄清你真正面对的问题"
+      : "Clarify the real problem you are facing";
+  }
+  if (layer === "report_details") {
+    return isZh
+      ? "补齐影响判断的关键现实细节"
+      : "Fill in the reality details that change the judgment";
+  }
+  const missing = userFacingText(plan?.missing_info ?? "");
+  if (missing) {
+    return isZh ? `了解${missing}` : `Explore: ${missing}`;
+  }
+  return null;
 }
 
 export function projectAdaptiveQuestionForUi(
@@ -273,8 +387,11 @@ export type DecisionUnderstandingBoxView = {
   current_understanding: string | null;
   already_understood: AlreadyUnderstoodItem[];
   still_need: string[];
+  still_need_groups: StillNeedGroupView[];
+  current_focus_label: string | null;
   conflicts: string[];
   personal_pattern_insights: string[];
+  /** Always false in the DU box — personal profile stays a separate surface. */
   show_personal_pattern: boolean;
   current_question: string | null;
   current_intake_layer: string | null;
@@ -289,6 +406,7 @@ export function projectDecisionUnderstandingBox(
   session: POJUSessionState,
 ): DecisionUnderstandingBoxView {
   const ui = projectAdaptiveQuestionForUi(session);
+  const isZh = localeIsZh(session);
   const complete = ui.readiness_progress_complete === true;
   let percent = ui.readiness_progress_percent;
   const already = mergeUnderstood(
@@ -332,22 +450,23 @@ export function projectDecisionUnderstandingBox(
     .filter((label) => !understoodSet.has(label.toLowerCase()))
     // Cap inventory dump — prioritize earlier (already P0/P1 sorted) items.
     .slice(0, 8);
+  const stillNeedGroups = buildStillNeedGroups(stillNeedFiltered, isZh);
+  const currentFocusLabel = projectCurrentFocusLabel(session, stillNeedFiltered);
   const conflicts = ui.open_conflicts
     .map((c) => userFacingText(c.statements.filter(Boolean).join(" \u2194 ")))
     .filter((text) => text && !stillNeedFiltered.includes(text));
-  const insights =
-    ui.personal_pattern_status === "available"
-      ? ui.personal_pattern_insights.map((item) => userFacingText(item.text)).filter(Boolean)
-      : [];
   return {
     progress_percent: percent,
     progress_complete: complete,
     current_understanding: userFacingText(ui.understanding_summary) || null,
     already_understood: already,
     still_need: stillNeedFiltered,
+    still_need_groups: stillNeedGroups,
+    current_focus_label: currentFocusLabel,
     conflicts,
-    personal_pattern_insights: insights,
-    show_personal_pattern: insights.length > 0,
+    // Keep insights out of the Decision Understanding box UI (separate surface).
+    personal_pattern_insights: [],
+    show_personal_pattern: false,
     current_question: userFacingText(ui.current_question) || null,
     current_intake_layer: ui.current_intake_layer,
   };
