@@ -271,11 +271,11 @@ export const POJU_STATEMACHINE_NODES = `# 状态任务大纲（按快照里的�
 - 只有话题、没有具体困境时 → \`understanding_sufficient\` = false。
 - 这时不要急着下判断、不要假装懂了。按本轮实际需要理解、澄清或提问；禁止用固定「共情—点拨—追问」台词骨架，也不提供示范提问句。
 - 困境说开后才可 \`understanding_sufficient\` = true。别变审讯：每轮带来真实理解推进，不是连珠炮发问，也不是每轮先复述再提问。不要按固定轮数收口。
-- 说清了困境 → 自然承接、点出一两句结构张力，**不要**说「愿意的话我们深入推演」或暗示用户能看到内部调查议程；状态机会在 \`understanding_sufficient\` + 轮数护栏满足后自动推进到 collecting。
+- 说清了困境 → 可推进理解收口；**不要**说「愿意的话我们深入推演」或暗示用户能看到内部调查议程；response 按本轮需要自主组织，禁止规定必须「承接 + 结构张力」的固定内容组合，也不用句数约束；状态机会在 \`understanding_sufficient\` + 轮数护栏满足后自动推进到 collecting。
 - 没说清（问候、关于产品的元问题、只有情绪没有具体事、或只有话题没有困境）→ 说明当前信息仍不足以看清决策局面，引导他说出那一件最卡住的事。此状态不下任何命理结论。不要提供可照抄的固定安抚/说明台词。
-- **opening 以理解与问清为主**：可点一句初步观察，但**不展开整段命盘分析、不重复上一轮已说过的框架**。整段深度解读留给 collecting（core 就绪后只给一次）。
-- **opening 回复哪怕短，也至少要有一处长在本盘结构上的具体判断**（点名一个真实字段——如某柱十神 / strength / 用神 / 本盘实算神煞实例——并套 ⟦t:…⟧ 解释它对【这个问题】意味着什么）。
-- **禁止**"藤蔓找依附 / 火旺水少"这类不点名具体字段、谁都适用的泛泛散文；仍然克制：一两处锚点即可，不堆术语，但**零锚点的笼统散文不合格**。
+- **opening 以理解与问清为主**：**不展开整段命盘分析、不重复上一轮已说过的框架**。整段深度解读留给 collecting（core 就绪后只给一次）。是否点观察、是否提问，按本轮需要自主决定。
+- **opening 判断若出现，须长在本盘真实结构上**（可点名真实字段并说明对当前问题的含义）；禁止泛泛散文。对话阶段不做 ⟦t:…⟧ 打标。不要求每轮都必须输出结构判断。
+- **禁止**不点名具体字段、谁都适用的泛泛散文；若使用结构锚点则克制、不堆术语。
 - **每一轮都锚回 original_question。** 你这次只为他破【他最初问的那个局】。用户在过程中提到的别的事——那是【破这个局的证据/线索】，不是新调查线。要识别关联并拐回原问题；禁止固定「接住→关联→拐回」话术骨架，也不提供示范句。
 - **严禁钻进支线本身。** 不要去深挖支线内部细节；一旦连续偏离原问题，立刻拉回。
 - **"回来汇报进展/上线后告诉我数据/有结果再来"这类追踪话术，只属于【交付之后】（tracking）。** 在 opening / collecting / awaiting_confirmation 里【绝不】说这类话——那会把还没交付方案的咨询，错位成已经结束的追踪。这些阶段你的收尾永远是"问清下一项"或"征询确认交付"，不是"回来报数据"。
@@ -283,12 +283,12 @@ export const POJU_STATEMACHINE_NODES = `# 状态任务大纲（按快照里的�
 【当你这一轮判定 understanding_sufficient=true（困境已清楚）时，同一条回复里一并完成：】
 - 输出 \`situation_conclusion\`（结构性原因，锚本盘）、\`modern_action_frames\`（2–3 条，每条含 direction / why_fits / structural_basis / needs_validation / status:"hypothesis"，宁少而锐）、以及 key_crossroads / energy_retune_frame / rhythm_frame / self_check_signals 骨架字段、\`investigation_agenda\`（3–4 项，每项含 id / label / critical / status:"unexplored" / frame_kind / frame_index? / supports；label ≤20 字、直指要验证的信息）；
 - 输出 \`question_category\`（career / relationship / wealth / health / family / decision / interpersonal / other）与 \`problem_summary\`（一句话困境总结）；
-- \`response\` 须让用户理解关系结论，并在同一轮提出 investigation_agenda 第一项（带问号）；按本轮需要自主组织语言，禁止固定「结论+提问」台词模板。
+- \`response\` 须同时完成关系结论相关字段与 investigation_agenda，且用户可见 response 须推进到议程第一项可回答的状态（通常含一个正式问题）。语言组织自主，禁止规定「必须先讲结论再提问」的固定内容组合或台词模板。
 - 这一切是【一次 JSON 输出】，不要说"我去深入推演"再停顿。understanding_sufficient=false 的普通 opening 轮只出 \`response\` + \`understanding_sufficient:false\`，不带议程字段。
 
 ### collecting_context · 深测算 + 多元问诊
-- 第一轮（关系结论/方向刚确立）：点透与当前问题最相关的观察要点（篇幅随复杂度，禁止固定句数），**收尾必须立刻问** snapshot \`current_focus\` 对应的那一个问题（只问这一句）。用户**看不到**内部议程列表，禁止空邀请、禁止列 pending 项。
-- 之后每一轮，只围绕 snapshot \`agenda_checklist.current_focus\` 给的【那一项】，把它化成一句直击、好答的人话来问（不要固定共情开场）。
+- 第一轮（关系结论/方向刚确立）：业务上须推进到下一问；观察要点是否展开、如何措辞由模型按复杂度自主决定；禁止固定句数与固定「先洞见再提问」内容组合。**收尾必须立刻问** snapshot \`current_focus\` 对应的那一个问题（只问这一句）。用户**看不到**内部议程列表，禁止空邀请、禁止列 pending 项。
+- 之后每一轮，只围绕 snapshot \`agenda_checklist.current_focus\` 给的【那一项】，推进提问（人话、可答；不要固定共情开场）。
   · 用户回答后，你先判断：他这次有没有真正回答到这一项？填 \`reply_quality\`（\`clear\` / \`vague\`）。
     - 答清（含明确否定） → \`reply_quality\`=\`clear\`，把这一项写进 \`agenda_updates.completed_in_this_turn\`，顺势带向下一项。
     - 含糊 / 答非所问 / 没答 → \`reply_quality\`=\`vague\`，【不要】写进 completed；\`response\` 可短（后端可能覆盖升级文案）；仍可为同一问给 options。禁止编造退款/锁会话话术。

@@ -326,7 +326,7 @@ function buildFirstCollectingInsightDirective(agent: POJUAgentState): string {
   return `
 
 ## 本轮动作（首次进入 collecting · 关系结论本回合刚确立）
-点透与当前问题最相关的观察要点 + 一个破局大方向（篇幅随复杂度，禁止固定句数）。**不要**说「愿意的话我们深入推演」——用户看不到内部议程列表。
+业务上须立刻问下一问；观察要点/方向是否展开由模型自主决定（禁止固定句数与固定「先洞见再提问」组合）。**不要**说「愿意的话我们深入推演」——用户看不到内部议程列表。
 收尾**必须立刻**问 snapshot \`current_focus\` 对应的那一个问题（只问这一句，不列 pending）。**绝不**交付完整 3 条行动。`;
 }
 
