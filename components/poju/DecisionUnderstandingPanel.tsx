@@ -103,10 +103,15 @@ export function DecisionUnderstandingPanel({
         ? `\u7528\u6237\u8868\u8fbe\u7684\u4e3b\u89c2\u72b6\u6001\uff1a${item.label}`
         : `User-stated feeling: ${item.label}`;
     }
+    if (kind === "desired_outcome") {
+      return isZh
+        ? `\u7528\u6237\u5e0c\u671b\u8fbe\u6210\u7684\u7ed3\u679c\uff1a${item.label}`
+        : `Desired outcome: ${item.label}`;
+    }
     if (kind === "user_asserted") {
       return isZh
-        ? `\u7528\u6237\u9648\u8ff0\u7684\u4fe1\u606f\uff1a${item.label}`
-        : `User-stated information: ${item.label}`;
+        ? `\u7528\u6237\u9648\u8ff0\u7684\u73b0\u5b9e\u4fe1\u606f\uff1a${item.label}`
+        : `User-stated reality (unverified): ${item.label}`;
     }
     if (kind === "reality") {
       return isZh

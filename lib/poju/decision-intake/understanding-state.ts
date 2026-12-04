@@ -123,14 +123,38 @@ export function computeReadinessProgress(input: {
   dc: NonNullable<POJUSessionState["decision_context"]>;
   blueprint: DecisionBlueprint;
   sufficiency: ReturnType<typeof evaluateDecisionSufficiency>;
+  intake_layer_gates?: {
+    problem_understanding?: { passed?: boolean } | null;
+    desired_outcome?: { passed?: boolean } | null;
+  } | null;
 }): NonNullable<UnderstandingState["readiness_progress"]> {
   const { dc, blueprint, sufficiency } = input;
   const dirPriority = (dirId: string): "P0" | "P1" | "P2" => {
     const hit = (blueprint.directions ?? []).find((d) => d.dir_ids.includes(dirId));
     return hit?.priority === "P0" || hit?.priority === "P1" ? hit.priority : "P2";
   };
-  const roleScore = (state: string | undefined): number => {
-    if (state === "known" || state === "n_a") return 1;
+  const facts = dc.reality_facts ?? [];
+  /** Full credit for known/n_a; partial credit for related user_asserted (unverified) coverage. */
+  const dirCoverageScore = (dir: {
+    dir_id: string;
+    current_state?: string;
+  }): number => {
+    if (dir.current_state === "known" || dir.current_state === "n_a") return 1;
+    const related = facts.filter((f) => {
+      if (f.status === "declined" || f.status === "unknown") return false;
+      if ((f.fact_roles ?? []).includes("decision_question")) return false;
+      if (f.fact_id.startsWith("fact_dq_")) return false;
+      if (f.fact_id.startsWith("fact_open_considering_")) return false;
+      if (f.fact_id.startsWith("fact_open_subjective_")) return false;
+      if (!(f.related_dir_ids ?? []).includes(dir.dir_id)) return false;
+      return (
+        f.user_confirmed === true ||
+        f.verification_level === "user_asserted" ||
+        f.verification_level === "user_estimate"
+      );
+    });
+    if (related.some((f) => f.user_confirmed || f.status === "confirmed")) return 1;
+    if (related.length > 0) return 0.45;
     return 0;
   };
   const activeDirs = (dc.dirs ?? []).filter((d) => d.id_lifecycle === "active" || d.id_lifecycle == null);
@@ -138,7 +162,7 @@ export function computeReadinessProgress(input: {
     const list = activeDirs.filter((d) => dirPriority(d.dir_id) === priority);
     // Empty priority band is absent from the weighted average (not full credit).
     if (!list.length) return null;
-    return list.reduce((sum, d) => sum + roleScore(d.current_state), 0) / list.length;
+    return list.reduce((sum, d) => sum + dirCoverageScore(d), 0) / list.length;
   };
   const ddrTargets = (blueprint.directions ?? []).flatMap((d) =>
     (d.dir_ids ?? []).map((dirId) => ({ priority: d.priority, dirId })),
@@ -147,12 +171,23 @@ export function computeReadinessProgress(input: {
   const ddr: number | null = requiredDdrDirs.length
     ? requiredDdrDirs.reduce((sum, item) => {
         const dir = activeDirs.find((d) => d.dir_id === item.dirId);
-        return sum + roleScore(dir?.current_state);
+        return sum + (dir ? dirCoverageScore(dir) : 0);
       }, 0) / requiredDdrDirs.length
     : null;
   // Empty constraint list is "not yet surveyed", not "all constraints satisfied".
+  // User-asserted constraints count as partial; confirmed as full.
   const constraintsScore: number | null = (dc.constraints ?? []).length
-    ? dc.constraints.filter((c) => c.status === "confirmed").length / dc.constraints.length
+    ? dc.constraints.reduce((sum, c) => {
+        if (c.status === "confirmed") return sum + 1;
+        if (
+          c.verification_level === "user_asserted" &&
+          c.status !== "declined" &&
+          c.status !== "unknown"
+        ) {
+          return sum + 0.45;
+        }
+        return sum;
+      }, 0) / dc.constraints.length
     : null;
   const openConflicts = (dc.conflicts ?? []).filter((c) => c.state !== "clarified" && c.state !== "unresolved_in_final");
   /** Decision-question / opening intent seeds are not substantive investigation coverage. */
@@ -162,6 +197,7 @@ export function computeReadinessProgress(input: {
     user_confirmed?: boolean;
     verification_level?: string;
     status?: string;
+    statement?: string;
   }): boolean => {
     if ((f.fact_roles ?? []).includes("decision_question")) return false;
     if (f.fact_id.startsWith("fact_dq_")) return false;
@@ -171,12 +207,27 @@ export function computeReadinessProgress(input: {
       f.user_confirmed === true ||
       (f.verification_level === "user_asserted" &&
         f.status !== "declined" &&
+        f.status !== "unknown") ||
+      (f.verification_level === "user_estimate" &&
+        f.status !== "declined" &&
         f.status !== "unknown")
     );
   };
+  const problemGate = input.intake_layer_gates?.problem_understanding?.passed === true ? 1 : 0;
+  const desiredGate = input.intake_layer_gates?.desired_outcome?.passed === true ? 1 : 0;
+  const hasDesiredStatement =
+    Boolean(dc.definition?.desired_outcome?.trim()) ||
+    facts.some(
+      (f) =>
+        isSubstantiveFact(f) &&
+        /希望|想要|期望|prefer|hope|want|待遇|收入|稳定/i.test(f.statement ?? ""),
+    );
+  const desiredCoverage = desiredGate === 1 ? 1 : hasDesiredStatement ? 0.55 : 0;
   const investigationStarted =
-    activeDirs.some((d) => roleScore(d.current_state) > 0) ||
-    (dc.reality_facts ?? []).some(isSubstantiveFact);
+    activeDirs.some((d) => dirCoverageScore(d) > 0) ||
+    facts.some(isSubstantiveFact) ||
+    problemGate === 1 ||
+    desiredCoverage > 0;
   // Empty conflict list ≠ conflict work done. Only score when conflicts exist or were resolved.
   const resolvedConflicts = (dc.conflicts ?? []).filter(
     (c) => c.state === "clarified" || c.state === "unresolved_in_final",
@@ -191,6 +242,13 @@ export function computeReadinessProgress(input: {
     sufficiency.verdict === "sufficient" ? 1 : sufficiency.verdict === "sufficient_with_boundaries" ? 0.85 : 0;
   const p0 = scoredOrNull("P0");
   const p1 = scoredOrNull("P1");
+  const assertedPartialShare =
+    activeDirs.length === 0
+      ? 0
+      : activeDirs.filter((d) => {
+          const s = dirCoverageScore(d);
+          return s > 0 && s < 1;
+        }).length / activeDirs.length;
   // Before any substantive coverage, do not invent a non-zero weighted percent.
   if (!investigationStarted) {
     return {
@@ -204,6 +262,9 @@ export function computeReadinessProgress(input: {
         constraints: 0,
         conflicts: 0,
         sufficiency: 0,
+        problem_gate: 0,
+        desired_gate: 0,
+        asserted_partial: 0,
       },
     };
   }
@@ -213,6 +274,8 @@ export function computeReadinessProgress(input: {
   if (p1 != null) parts.push({ w: 2, v: p1 });
   if (constraintsScore != null) parts.push({ w: 1, v: constraintsScore });
   if (conflictsScore != null) parts.push({ w: 2, v: conflictsScore });
+  parts.push({ w: 2, v: problemGate });
+  parts.push({ w: 2, v: desiredCoverage });
   parts.push({ w: 3, v: sufficiencyScore });
   const weightSum = parts.reduce((s, p) => s + p.w, 0) || 1;
   const percentRaw = parts.reduce((s, p) => s + p.w * p.v, 0) / weightSum;
@@ -221,9 +284,13 @@ export function computeReadinessProgress(input: {
     (p0 == null || p0 >= 1) &&
     (p1 == null || p1 >= 1) &&
     (conflictsScore == null || conflictsScore >= 1) &&
+    problemGate === 1 &&
+    desiredGate === 1 &&
     (sufficiency.verdict === "sufficient" || sufficiency.verdict === "sufficient_with_boundaries") &&
     Boolean(sufficiency.canStop) &&
     investigationStarted;
+  // Visible readiness can rise with partial asserted coverage / gates, but 100%
+  // still requires full DIR known/n_a + sufficiency + Freeze-grade gates.
   const percent = complete ? 100 : Math.min(99, Math.round(percentRaw * 100));
   return {
     percent,
@@ -236,6 +303,9 @@ export function computeReadinessProgress(input: {
       constraints: Math.round((constraintsScore ?? 0) * 100),
       conflicts: Math.round((conflictsScore ?? 0) * 100),
       sufficiency: Math.round(sufficiencyScore * 100),
+      problem_gate: Math.round(problemGate * 100),
+      desired_gate: Math.round(desiredCoverage * 100),
+      asserted_partial: Math.round(assertedPartialShare * 100),
     },
   };
 }
@@ -738,6 +808,7 @@ export function buildUnderstandingState(input: {
       dc,
       blueprint: input.blueprint,
       sufficiency,
+      intake_layer_gates: layerGates,
     }),
     budget,
     last_answer_event_id: input.last_answer_event_id ?? null,

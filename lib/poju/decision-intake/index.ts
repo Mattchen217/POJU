@@ -89,6 +89,8 @@ export {
   projectAdaptiveQuestionForUi,
   projectDecisionUnderstandingBox,
   stampDecisionUnderstandingBoxOnLastUser,
+  findLatestDecisionUnderstandingBox,
+  findLatestDecisionUnderstandingOwnerId,
 } from "./ui-projection";
 export {
   reportMappingForDir,

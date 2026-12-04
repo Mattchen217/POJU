@@ -132,6 +132,7 @@ import {
 } from "@/lib/poju/chat-bootstrap";
 import { AgendaProgressPanel } from "@/components/poju/AgendaProgressPanel";
 import { DecisionUnderstandingPanel } from "@/components/poju/DecisionUnderstandingPanel";
+import { findLatestDecisionUnderstandingOwnerId } from "@/lib/poju/decision-intake/ui-projection";
 import {
   createLiveReasoningSummaryState,
   phaseNameToUiLabel,
@@ -4618,44 +4619,56 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           );
         }
       }
-      if (m.role === "user" && !m.is_rejected && showUnderstandingDock) {
-        const snap = m.meta?.decision_understanding_box;
-        if (snap) {
-          afterUser[mid] = (
-            <DecisionUnderstandingPanel key={`du:${mid}`} box={snap} locale={sessionLang} />
-          );
-        } else if (mid === lastUserKey) {
-          afterUser[mid] = !session.decision_understanding ? (
-            <AgendaProgressPanel key={`ag:${mid}`} agent={session.agent_v2} locale={sessionLang} />
-          ) : (
+      // Decision Understanding: single latest stamped box only.
+      // Never live-project old session understanding onto a pending/new user turn.
+    }
+
+    if (showUnderstandingDock) {
+      const ownerId = findLatestDecisionUnderstandingOwnerId(
+        visibleMessages.map((m) => ({
+          id: m.client_id ?? m.timestamp,
+          client_id: m.client_id,
+          timestamp: m.timestamp,
+          role: m.role,
+          is_rejected: m.is_rejected,
+          meta: m.meta as
+            | { decision_understanding_box?: import("@/lib/poju/decision-intake/ui-projection").DecisionUnderstandingBoxView }
+            | undefined,
+        })),
+      );
+      if (ownerId) {
+        const ownerMsg = visibleMessages.find(
+          (m) =>
+            m.role === "user" &&
+            !m.is_rejected &&
+            (m.client_id === ownerId || m.timestamp === ownerId || (m.client_id ?? m.timestamp) === ownerId),
+        );
+        const snap = ownerMsg?.meta?.decision_understanding_box;
+        if (snap && ownerMsg) {
+          const ownerKey = ownerMsg.client_id ?? ownerMsg.timestamp;
+          afterUser[ownerKey] = (
             <DecisionUnderstandingPanel
-              key={`du-live:${mid}`}
-              session={session}
+              key={`du:latest:${ownerKey}`}
+              box={snap}
               locale={sessionLang}
             />
           );
         }
+      } else if (
+        !paintPendingUser &&
+        lastUserKey &&
+        !session.decision_understanding &&
+        session.agent_v2
+      ) {
+        // Legacy agenda fallback only when no Understanding state exists yet.
+        afterUser[lastUserKey] = (
+          <AgendaProgressPanel
+            key={`ag:${lastUserKey}`}
+            agent={session.agent_v2}
+            locale={sessionLang}
+          />
+        );
       }
-    }
-
-    if (
-      paintPendingUser &&
-      showUnderstandingDock &&
-      !afterUser[paintPendingUser.id]
-    ) {
-      afterUser[paintPendingUser.id] = !session.decision_understanding ? (
-        <AgendaProgressPanel
-          key={`ag:${paintPendingUser.id}`}
-          agent={session.agent_v2}
-          locale={sessionLang}
-        />
-      ) : (
-        <DecisionUnderstandingPanel
-          key={`du-live:${paintPendingUser.id}`}
-          session={session}
-          locale={sessionLang}
-        />
-      );
     }
 
     return {

@@ -8,6 +8,7 @@ import type { POJUSessionState } from "@/lib/poju/types";
 export type AlreadyUnderstoodKind =
   | "decision_theme"
   | "subjective"
+  | "desired_outcome"
   | "user_asserted"
   | "reality"
   | "other";
@@ -62,10 +63,33 @@ function userFacingText(value: string | null | undefined): string {
 const INTERNAL_ROLE_TOKEN_RE =
   /\b(option|stakes|unacceptable|constraint|constraints|status_quo|hard_constraint|soft_constraint|risk_tolerance|past_attempt|decision_question|ddr|dir|p0|p1|p2)\b/gi;
 
+/** Internal / engine placeholders that must never reach the DU box. */
+const NEED_PLACEHOLDER_RE =
+  /^(?:unknown|undefined|null|n\/?a|none|tbd|not\s+(?:available|specified|applicable)|sin\s+especificar|non\s+sp[eé]cifi[eé]|未知|未指定|不适用)$/i;
+
+function isDisplayableNeedLabel(value: string | null | undefined): boolean {
+  const text = userFacingText(value);
+  if (!text) return false;
+  if (NEED_PLACEHOLDER_RE.test(text)) return false;
+  if (/^unknown\b/i.test(text)) return false;
+  return true;
+}
+
+function firstDisplayableLabel(
+  ...candidates: Array<string | null | undefined>
+): string {
+  for (const c of candidates) {
+    const cleaned = sanitizeNeedLabel(c);
+    if (cleaned) return cleaned;
+  }
+  return "";
+}
+
 /** Strip internal role/DIR debug prefixes from user-facing need labels. */
 function sanitizeNeedLabel(value: string | null | undefined): string {
   let text = userFacingText(value);
   if (!text) return "";
+  if (NEED_PLACEHOLDER_RE.test(text)) return "";
   // Prefer human need after missing_roles:role1,role2; <need>
   const afterRoles = /^missing_roles:[^;]*;\s*(.+)$/i.exec(text);
   if (afterRoles?.[1]) text = afterRoles[1];
@@ -83,7 +107,22 @@ function sanitizeNeedLabel(value: string | null | undefined): string {
     .replace(/^\s*·\s*|\s*·\s*$/g, "")
     .replace(/\s+/g, " ")
     .trim();
+  if (!text || NEED_PLACEHOLDER_RE.test(text)) return "";
   return text;
+}
+
+function looksLikeDesiredOutcome(statement: string, factRoles?: string[] | null): boolean {
+  const roles = factRoles ?? [];
+  if (
+    roles.some((r) =>
+      /desired_outcome|goal|preference|priority|expect/i.test(r),
+    )
+  ) {
+    return true;
+  }
+  return /希望|想要|期望|最希望|目标是|prefer|hope|want(?:\s+to)?|期望达成|souhait|quiero|espero/i.test(
+    statement,
+  );
 }
 
 function localeIsZh(session: POJUSessionState): boolean {
@@ -169,13 +208,18 @@ function projectUserAssertedFacts(
     if (!label || seen.has(label)) continue;
     if (dq && label.toLowerCase() === dq) continue;
     seen.add(label);
-    // Only opening subjective seeds are feelings; other user_asserted claims are
-    // reality statements not yet independently verified — not "subjective".
-    const kind: AlreadyUnderstoodKind = f.fact_id.startsWith("fact_open_subjective_")
-      ? "subjective"
-      : f.status === "confirmed" || f.user_confirmed
-        ? "reality"
-        : "user_asserted";
+    // Opening subjective = feeling; goal/preference language = desired_outcome;
+    // other user_asserted = unverified reality statement; confirmed = reality.
+    let kind: AlreadyUnderstoodKind;
+    if (f.fact_id.startsWith("fact_open_subjective_")) {
+      kind = "subjective";
+    } else if (f.status === "confirmed" || f.user_confirmed) {
+      kind = "reality";
+    } else if (looksLikeDesiredOutcome(label, f.fact_roles)) {
+      kind = "desired_outcome";
+    } else {
+      kind = "user_asserted";
+    }
     out.push({
       label,
       status: f.status === "confirmed" || f.user_confirmed ? "known" : "asserted",
@@ -267,16 +311,20 @@ function focusLabelFromPlanLike(
   session: POJUSessionState,
   plan: {
     missing_info?: string | null;
+    expected_info?: string | null;
     decision_value?: string | null;
+    question_text?: string | null;
     dir_ids?: string[] | null;
     need_ids?: string[] | null;
   } | null,
 ): string | null {
   if (!plan) return null;
-  const fromMissing = sanitizeNeedLabel(plan.missing_info ?? "");
-  if (fromMissing) return fromMissing;
-  const fromValue = sanitizeNeedLabel(plan.decision_value ?? "");
-  if (fromValue) return fromValue;
+  const fromFields = firstDisplayableLabel(
+    plan.missing_info,
+    plan.expected_info,
+    plan.decision_value,
+  );
+  if (fromFields) return fromFields;
   const u = session.decision_understanding;
   const dc = session.decision_context;
   const needItems = u?.need_to_understand?.items ?? [];
@@ -289,7 +337,7 @@ function focusLabelFromPlanLike(
       typeof item.need_id === "string" &&
       needIds.includes(item.need_id)
     ) {
-      const label = sanitizeNeedLabel(
+      const label = firstDisplayableLabel(
         item.kind === "dir_based" ? item.missing_content : item.why,
       );
       if (label) return label;
@@ -300,9 +348,14 @@ function focusLabelFromPlanLike(
       dirIds.includes(item.dir_id)
     ) {
       const dirNeed = (dc?.dirs ?? []).find((d) => d.dir_id === item.dir_id)?.need;
-      const label = sanitizeNeedLabel(dirNeed || item.missing_content || "");
+      // Check each candidate — a placeholder "unknown" must not block missing_content.
+      const label = firstDisplayableLabel(dirNeed, item.missing_content, item.why);
       if (label) return label;
     }
+  }
+  const q = userFacingText(plan.question_text);
+  if (isDisplayableNeedLabel(q) && q.length >= 8 && q.length <= 120) {
+    return q.replace(/[?？]\s*$/, "").trim();
   }
   return null;
 }
@@ -332,6 +385,7 @@ function projectCurrentFocusLabel(
       focusLabelFromPlanLike(session, sentPlan) ??
       focusLabelFromPlanLike(session, {
         dir_ids: lastSent.dir_ids,
+        question_text: lastSent.question_text,
         missing_info: null,
         decision_value: null,
       });
@@ -339,9 +393,9 @@ function projectCurrentFocusLabel(
 
   // 3) Only then fall back to sorted open needs / layer defaults.
   if (!focusSource) {
-    focusSource = stillNeed[0] ?? null;
+    focusSource = firstDisplayableLabel(...stillNeed) || null;
   }
-  if (focusSource) {
+  if (focusSource && isDisplayableNeedLabel(focusSource)) {
     return isZh
       ? `了解${focusSource.replace(/^了解/, "")}`
       : `Explore: ${focusSource}`;
@@ -387,10 +441,9 @@ export function projectAdaptiveQuestionForUi(
         i.kind === "dir_based"
           ? (dc?.dirs ?? []).find((d) => d.dir_id === i.dir_id)?.need
           : null;
-      const label = sanitizeNeedLabel(
-        dirNeed ||
-          (i.kind === "dir_based" ? i.missing_content : i.why) ||
-          "",
+      const label = firstDisplayableLabel(
+        dirNeed,
+        i.kind === "dir_based" ? i.missing_content : i.why,
       );
       return {
         label,
@@ -521,8 +574,16 @@ export function projectDecisionUnderstandingBox(
   );
   // Drop need labels that duplicate already-understood wording.
   const understoodSet = new Set(already.map((i) => i.label.toLowerCase()));
+  const hasDesiredOutcome = already.some((i) => i.kind === "desired_outcome");
   const stillNeedFiltered = stillNeed
     .filter((label) => !understoodSet.has(label.toLowerCase()))
+    .filter((label) => {
+      if (!hasDesiredOutcome) return true;
+      // Do not keep generic "desired outcome" gaps once the user stated a goal.
+      return !/期望达成|目标优先级|希望改变|desired\s+outcome|goal\s+priorit/i.test(
+        label,
+      );
+    })
     // Cap inventory dump — prioritize earlier (already P0/P1 sorted) items.
     .slice(0, 8);
   const stillNeedGroups = buildStillNeedGroups(stillNeedFiltered, isZh);
@@ -548,8 +609,9 @@ export function projectDecisionUnderstandingBox(
 }
 
 /**
- * Freeze the user-facing Understanding box onto the latest user turn so the
- * chat transcript can show one box per Q&A (not a single docked panel).
+ * Stamp the latest Decision Understanding box onto the newest user turn only.
+ * Clears older decision_understanding_box snapshots so the chat keeps a
+ * single visible instance (UI also only renders the latest stamped box).
  */
 export function stampDecisionUnderstandingBoxOnLastUser(
   session: POJUSessionState,
@@ -557,17 +619,68 @@ export function stampDecisionUnderstandingBoxOnLastUser(
   if (!session.decision_understanding) return session;
   const box = projectDecisionUnderstandingBox(session);
   const messages = session.messages.slice();
+  let stampedIndex = -1;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i];
     if (!m || m.role !== "user" || m.is_rejected) continue;
-    messages[i] = {
-      ...m,
-      meta: {
-        ...m.meta,
-        decision_understanding_box: box,
-      },
-    };
-    return { ...session, messages };
+    stampedIndex = i;
+    break;
   }
-  return session;
+  if (stampedIndex < 0) return session;
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (!m) continue;
+    if (i === stampedIndex) {
+      messages[i] = {
+        ...m,
+        meta: {
+          ...m.meta,
+          decision_understanding_box: box,
+        },
+      };
+      continue;
+    }
+    if (m.meta?.decision_understanding_box) {
+      const { decision_understanding_box: _removed, ...restMeta } = m.meta;
+      messages[i] = { ...m, meta: restMeta };
+    }
+  }
+  return { ...session, messages };
+}
+
+/** Find the newest stamped Decision Understanding box (at most one). */
+export function findLatestDecisionUnderstandingBox(
+  messages: Array<{
+    role: string;
+    is_rejected?: boolean;
+    meta?: { decision_understanding_box?: DecisionUnderstandingBoxView };
+  }>,
+): DecisionUnderstandingBoxView | null {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (!m || m.role !== "user" || m.is_rejected) continue;
+    const box = m.meta?.decision_understanding_box;
+    if (box) return box;
+  }
+  return null;
+}
+
+/** Message id of the user turn that owns the latest stamped DU box. */
+export function findLatestDecisionUnderstandingOwnerId(
+  messages: Array<{
+    id?: string;
+    client_id?: string;
+    timestamp?: string;
+    role: string;
+    is_rejected?: boolean;
+    meta?: { decision_understanding_box?: DecisionUnderstandingBoxView };
+  }>,
+): string | null {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (!m || m.role !== "user" || m.is_rejected) continue;
+    if (!m.meta?.decision_understanding_box) continue;
+    return m.id || m.client_id || m.timestamp || null;
+  }
+  return null;
 }

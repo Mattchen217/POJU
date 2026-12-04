@@ -11,7 +11,10 @@ import {
   sessionEligibleForFinalConfirm,
   sessionReadyForFinalConfirm,
 } from "../lib/poju/decision-intake/confirm-and-freeze";
-import { projectDecisionUnderstandingBox } from "../lib/poju/decision-intake/ui-projection";
+import {
+  projectDecisionUnderstandingBox,
+  stampDecisionUnderstandingBoxOnLastUser,
+} from "../lib/poju/decision-intake/ui-projection";
 import type { AlreadyUnderstoodItem } from "../lib/poju/decision-intake/ui-projection";
 import type { POJUSessionState } from "../lib/poju/types";
 import type { DecisionContext } from "../lib/poju/decision-context/types";
@@ -159,7 +162,9 @@ function main() {
   wrap("A/layout: Understanding is under each user turn, not crowding suggested replies", () => {
     assert.match(ui, /scrollHeader=\{deliveryPageActive \? undefined : scrollHeaderNode\}/);
     assert.match(ui, /messageAfterUser=\{messageAfterUser\}/);
-    assert.match(ui, /afterUser\[mid\][\s\S]*DecisionUnderstandingPanel/);
+    assert.match(ui, /findLatestDecisionUnderstandingOwnerId/);
+    assert.match(ui, /DecisionUnderstandingPanel/);
+    assert.doesNotMatch(ui, /du-live/);
     assert.doesNotMatch(
       ui.slice(ui.indexOf("const scrollHeaderNode"), ui.indexOf("const scrollHeaderNode") + 900),
       /DecisionUnderstandingPanel/,
@@ -310,6 +315,13 @@ function main() {
               user_confirmed: false,
             },
             {
+              fact_id: "fact_user_goal_1",
+              statement: "I most hope income or overall compensation improves",
+              status: "unverified",
+              verification_level: "user_asserted",
+              user_confirmed: false,
+            },
+            {
               fact_id: "fact_user_salary_1",
               statement: "Monthly salary is about 8000 USD",
               status: "unverified",
@@ -336,8 +348,110 @@ function main() {
     );
     const byLabel = new Map(box.already_understood.map((i) => [i.label, i]));
     assert.equal(byLabel.get("Recently feeling lost")?.kind, "subjective");
+    assert.equal(
+      byLabel.get("I most hope income or overall compensation improves")?.kind,
+      "desired_outcome",
+    );
     assert.equal(byLabel.get("Monthly salary is about 8000 USD")?.kind, "user_asserted");
     assert.equal(byLabel.get("Worked at the current company for five years")?.kind, "user_asserted");
+  });
+
+  wrap("C/focus: placeholder unknown never surfaces as current focus", () => {
+    const box = projectDecisionUnderstandingBox(
+      readySession({
+        adaptive_ask_plan: {
+          plan_id: "plan_opts",
+          candidate_id: "cand_opts",
+          direction_id: "dir_opts",
+          ddr_ids: [],
+          dir_ids: ["DIR_OPTS"],
+          fact_role_codes: [],
+          missing_info: "unknown",
+          decision_value: "unknown",
+          expected_info: "Which real options you currently have",
+          ask_now_reason: "options",
+          depth: 1,
+          budget_cost: 1,
+          remaining_hard_budget: 5,
+          gate_class: "P1",
+          scope_boundary: "options",
+          rationale: "ask options",
+          question_text: "What real options do you currently have on the table?",
+          built_at: "2026-11-18T12:00:00.000Z",
+          scoring_path: "test",
+        },
+        decision_understanding: readyUnderstanding({
+          need_to_understand: {
+            items: [
+              {
+                kind: "dir_based",
+                missing_content: "Which real options you currently have",
+                why: "options unknown",
+                priority: "P1",
+                direction_id: "dir_opts",
+                dir_ids: ["DIR_OPTS"],
+                gap_type: "unknown",
+              },
+            ],
+          },
+        }),
+        decision_context: {
+          context_id: "dc_1",
+          version: 3,
+          status: "draft",
+          content_hash: "hash",
+          reality_facts: [],
+          dirs: [
+            {
+              dir_id: "DIR_OPTS",
+              need: "unknown",
+              current_state: "unknown",
+              id_lifecycle: "active",
+            },
+          ],
+          conflicts: [],
+        } as DecisionContext,
+      }),
+    );
+    assert.ok(box.current_focus_label);
+    assert.doesNotMatch(box.current_focus_label ?? "", /unknown/i);
+    assert.match(box.current_focus_label ?? "", /options|选择|现实/i);
+  });
+
+  wrap("C/stamp: only one decision_understanding_box remains after restamp", () => {
+    const base = readySession();
+    const withOld = {
+      ...base,
+      messages: [
+        {
+          role: "user",
+          content: "first",
+          timestamp: "2026-11-18T12:00:00.000Z",
+          client_id: "u1",
+          meta: {
+            decision_understanding_box: projectDecisionUnderstandingBox(base),
+          },
+        },
+        {
+          role: "assistant",
+          content: "ok",
+          timestamp: "2026-11-18T12:01:00.000Z",
+          client_id: "a1",
+        },
+        {
+          role: "user",
+          content: "second",
+          timestamp: "2026-11-18T12:02:00.000Z",
+          client_id: "u2",
+        },
+      ],
+    } as POJUSessionState;
+    const stamped = stampDecisionUnderstandingBoxOnLastUser(withOld);
+    const boxes = stamped.messages.filter(
+      (m) => m.role === "user" && m.meta?.decision_understanding_box,
+    );
+    assert.equal(boxes.length, 1);
+    assert.equal(boxes[0]?.client_id, "u2");
   });
 
   wrap("C/data: progress never shows 100% before completion; personal insights stay out of DU box", () => {
@@ -416,7 +530,8 @@ function main() {
     assert.match(ui, /di2ReportSurfaceActive/);
     assert.match(ui, /pending_decision_report_job_id/);
     assert.match(ui, /showUnderstandingDock = Boolean\(session\.agent_v2\) && !di2ReportSurfaceActive/);
-    assert.match(ui, /!session\.decision_understanding \? \(/);
+    assert.match(ui, /findLatestDecisionUnderstandingOwnerId/);
+    assert.match(ui, /Never live-project old session understanding/);
     assert.match(ui, /<AgendaProgressPanel/);
   });
 

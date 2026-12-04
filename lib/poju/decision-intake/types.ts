@@ -729,6 +729,12 @@ export type UnderstandingState = {
       constraints: number;
       conflicts: number;
       sufficiency: number;
+      /** 0–100 audit: problem_understanding intake gate. */
+      problem_gate?: number;
+      /** 0–100 audit: desired_outcome intake gate. */
+      desired_gate?: number;
+      /** 0–100 audit: share of active DIRs with partial user_asserted coverage. */
+      asserted_partial?: number;
     };
   };
   budget: SessionBudgetSnapshot;
