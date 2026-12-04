@@ -690,7 +690,7 @@ async function main() {
     assert.match(src, /UNDERSTANDING_TASK_PROMPT/);
     assert.match(src, /权威优先级/);
     assert.match(src, /步骤 4 · 个人特征分析/);
-    assert.match(src, /用户可见表达风格/);
+    assert.match(src, /用户可见对话/);
     assert.doesNotMatch(src, /中文用户优先使用简体中文/);
     // Persona is its own system message, not inlined into task constant.
     assert.match(src, /content: EASTERN_OS_PERSONA/);

@@ -422,11 +422,12 @@ async function main() {
     assert.match(src, /强制工作流程/);
     assert.match(src, /步骤 1 · 理解本轮输入/);
     assert.match(src, /步骤 4 · 个人特征分析/);
-    assert.match(src, /步骤 6 · 形成回复/);
+    assert.match(src, /步骤 6 · 形成用户可见输出/);
     assert.match(src, /实时工作摘要/);
-    assert.match(src, /用户可见对话定位/);
-    assert.match(src, /决策同行者/);
-    assert.match(src, /120–220/);
+    assert.match(src, /用户可见对话/);
+    assert.match(src, /行为选择（每轮自主/);
+    assert.doesNotMatch(src, /120–220/);
+    assert.doesNotMatch(src, /有一种可能是…仍需结合你的经历确认/);
     assert.match(src, /不得声称已完成未执行任务/);
   });
 
