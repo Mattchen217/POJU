@@ -454,7 +454,7 @@ async function main() {
         !panel.includes("\\u4e2a\\u4eba\\u6a21\\u5f0f\\u6d1e\\u5bdf"),
       "old 个人模式洞察 title must be gone",
     );
-    assert.match(panel, /Report information coverage|\\u62a5\\u544a\\u4fe1\\u606f\\u8986\\u76d6\\u5ea6/);
+    assert.match(panel, /Report information readiness|\\u62a5\\u544a\\u4fe1\\u606f\\u51c6\\u5907\\u5ea6/);
   });
 
   await check("G: constraints — Luna Pro + 20k + no sw.js touch in this task files", async () => {

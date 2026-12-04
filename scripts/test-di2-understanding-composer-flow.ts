@@ -190,7 +190,7 @@ function main() {
     const alreadyIdx = panel.indexOf("Decision information already clear");
     const needIdx = panel.indexOf("Still need to understand");
     assert.ok(titleIdx < currentIdx && currentIdx < alreadyIdx && alreadyIdx < needIdx);
-    assert.match(panel, /Report information coverage|\\u62a5\\u544a\\u4fe1\\u606f\\u8986\\u76d6\\u5ea6/);
+    assert.match(panel, /Report information readiness|\\u62a5\\u544a\\u4fe1\\u606f\\u51c6\\u5907\\u5ea6/);
     assert.match(panel, /Personal profile \/ traditional structure stays outside/);
     assert.match(panel, /Current question lives in the chat bubble/);
     assert.match(panel, /projectDecisionUnderstandingBox/);
@@ -215,6 +215,129 @@ function main() {
     assert.equal(box.current_question, "What is the latest date you must decide?");
     const leaked = JSON.stringify(box);
     assert.doesNotMatch(leaked, /DIR_TIME|dir_primary|bp_test|move_date|c1|f2|f3/);
+  });
+
+  wrap("C/focus: authorized plan beats higher-priority open need", () => {
+    const box = projectDecisionUnderstandingBox(
+      readySession({
+        adaptive_ask_plan: {
+          plan_id: "plan_career",
+          candidate_id: "cand_career",
+          direction_id: "dir_career",
+          ddr_ids: [],
+          dir_ids: ["DIR_CAREER"],
+          fact_role_codes: [],
+          missing_info: "What career growth you hope for",
+          decision_value: "career expectation",
+          ask_now_reason: "clarifying desired outcome",
+          expected_info: "growth hope",
+          depth: 1,
+          budget_cost: 1,
+          remaining_hard_budget: 5,
+          gate_class: "P1",
+          scope_boundary: "career",
+          rationale: "ask growth hope now",
+          question_text: "What kind of growth do you hope work can give you?",
+          built_at: "2026-11-18T12:00:00.000Z",
+          scoring_path: "test",
+        },
+        decision_understanding: readyUnderstanding({
+          need_to_understand: {
+            items: [
+              {
+                kind: "dir_based",
+                missing_content: "Current job income to verify",
+                why: "income unknown",
+                priority: "P0",
+                direction_id: "dir_income",
+                dir_ids: ["DIR_INCOME"],
+                gap_type: "unknown",
+              },
+              {
+                kind: "dir_based",
+                missing_content: "What career growth you hope for",
+                why: "growth hope",
+                priority: "P1",
+                direction_id: "dir_career",
+                dir_ids: ["DIR_CAREER"],
+                gap_type: "unknown",
+              },
+            ],
+          },
+          next_question_plan: null,
+          last_sent_question: {
+            question_text: "What kind of growth do you hope work can give you?",
+            plan_id: "plan_career",
+            direction_id: "dir_career",
+            dir_ids: ["DIR_CAREER"],
+            ddr_ids: [],
+            turn_id: "t_career",
+          },
+        }),
+        decision_context: {
+          context_id: "dc_1",
+          version: 3,
+          status: "draft",
+          content_hash: "hash",
+          reality_facts: [],
+          dirs: [
+            { dir_id: "DIR_INCOME", need: "Current job income to verify", current_state: "unknown", id_lifecycle: "active" },
+            { dir_id: "DIR_CAREER", need: "What career growth you hope for", current_state: "unknown", id_lifecycle: "active" },
+          ],
+          conflicts: [],
+        } as DecisionContext,
+      }),
+    );
+    assert.match(box.current_focus_label ?? "", /career growth|growth you hope/i);
+    assert.doesNotMatch(box.current_focus_label ?? "", /income/i);
+    assert.ok(box.still_need[0]?.includes("income") || box.still_need.some((i) => /income/i.test(i)));
+  });
+
+  wrap("C/kind: unverified user reality statements are user_asserted, not subjective", () => {
+    const box = projectDecisionUnderstandingBox(
+      readySession({
+        decision_context: {
+          context_id: "dc_1",
+          version: 3,
+          status: "draft",
+          content_hash: "hash",
+          reality_facts: [
+            {
+              fact_id: "fact_open_subjective_1",
+              statement: "Recently feeling lost",
+              status: "unverified",
+              verification_level: "user_asserted",
+              user_confirmed: false,
+            },
+            {
+              fact_id: "fact_user_salary_1",
+              statement: "Monthly salary is about 8000 USD",
+              status: "unverified",
+              verification_level: "user_asserted",
+              user_confirmed: false,
+            },
+            {
+              fact_id: "fact_user_tenure_1",
+              statement: "Worked at the current company for five years",
+              status: "unverified",
+              verification_level: "user_asserted",
+              user_confirmed: false,
+            },
+          ],
+          dirs: [],
+          conflicts: [],
+        } as DecisionContext,
+        decision_understanding: readyUnderstanding({
+          understood: { items: [] },
+          need_to_understand: { items: [] },
+          readiness_progress: { percent: 0, complete: false, weights_version: "1" },
+        }),
+      }),
+    );
+    const byLabel = new Map(box.already_understood.map((i) => [i.label, i]));
+    assert.equal(byLabel.get("Recently feeling lost")?.kind, "subjective");
+    assert.equal(byLabel.get("Monthly salary is about 8000 USD")?.kind, "user_asserted");
+    assert.equal(byLabel.get("Worked at the current company for five years")?.kind, "user_asserted");
   });
 
   wrap("C/data: progress never shows 100% before completion; personal insights stay out of DU box", () => {
@@ -471,7 +594,7 @@ function main() {
     assert.match(collapsedMarkup, /Show details/);
     assert.doesNotMatch(collapsedMarkup, /Personal trait analysis/);
     assert.doesNotMatch(collapsedMarkup, /Decision information already clear|Already understood/);
-    assert.match(collapsedMarkup, /Report information coverage/);
+    assert.match(collapsedMarkup, /Report information readiness/);
     const zhNa = "\u5df2\u786e\u8ba4\u4e0d\u9002\u7528";
     const zhAlready = "\u5df2\u7ecf\u660e\u786e\u7684\u51b3\u7b56\u4fe1\u606f";
     const zhItems = listItemsAfterHeading(zhMarkup, zhAlready);

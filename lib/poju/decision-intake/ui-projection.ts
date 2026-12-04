@@ -8,6 +8,7 @@ import type { POJUSessionState } from "@/lib/poju/types";
 export type AlreadyUnderstoodKind =
   | "decision_theme"
   | "subjective"
+  | "user_asserted"
   | "reality"
   | "other";
 
@@ -168,11 +169,13 @@ function projectUserAssertedFacts(
     if (!label || seen.has(label)) continue;
     if (dq && label.toLowerCase() === dq) continue;
     seen.add(label);
+    // Only opening subjective seeds are feelings; other user_asserted claims are
+    // reality statements not yet independently verified — not "subjective".
     const kind: AlreadyUnderstoodKind = f.fact_id.startsWith("fact_open_subjective_")
       ? "subjective"
       : f.status === "confirmed" || f.user_confirmed
         ? "reality"
-        : "subjective";
+        : "user_asserted";
     out.push({
       label,
       status: f.status === "confirmed" || f.user_confirmed ? "known" : "asserted",
@@ -256,6 +259,54 @@ function buildStillNeedGroups(
     }));
 }
 
+/**
+ * Current focus must match the authorized / actually-sent ask plan — not merely
+ * the highest-priority open need (which may differ from this turn's question).
+ */
+function focusLabelFromPlanLike(
+  session: POJUSessionState,
+  plan: {
+    missing_info?: string | null;
+    decision_value?: string | null;
+    dir_ids?: string[] | null;
+    need_ids?: string[] | null;
+  } | null,
+): string | null {
+  if (!plan) return null;
+  const fromMissing = sanitizeNeedLabel(plan.missing_info ?? "");
+  if (fromMissing) return fromMissing;
+  const fromValue = sanitizeNeedLabel(plan.decision_value ?? "");
+  if (fromValue) return fromValue;
+  const u = session.decision_understanding;
+  const dc = session.decision_context;
+  const needItems = u?.need_to_understand?.items ?? [];
+  const dirIds = plan.dir_ids ?? [];
+  const needIds = plan.need_ids ?? [];
+  for (const item of needItems) {
+    if (
+      needIds.length > 0 &&
+      "need_id" in item &&
+      typeof item.need_id === "string" &&
+      needIds.includes(item.need_id)
+    ) {
+      const label = sanitizeNeedLabel(
+        item.kind === "dir_based" ? item.missing_content : item.why,
+      );
+      if (label) return label;
+    }
+    if (
+      item.kind === "dir_based" &&
+      item.dir_id &&
+      dirIds.includes(item.dir_id)
+    ) {
+      const dirNeed = (dc?.dirs ?? []).find((d) => d.dir_id === item.dir_id)?.need;
+      const label = sanitizeNeedLabel(dirNeed || item.missing_content || "");
+      if (label) return label;
+    }
+  }
+  return null;
+}
+
 function projectCurrentFocusLabel(
   session: POJUSessionState,
   stillNeed: string[],
@@ -263,9 +314,37 @@ function projectCurrentFocusLabel(
   const isZh = localeIsZh(session);
   const u = session.decision_understanding;
   const plan = session.adaptive_ask_plan ?? u?.next_question_plan ?? null;
-  const topNeed = stillNeed[0] ?? null;
-  if (topNeed) {
-    return isZh ? `了解${topNeed.replace(/^了解/, "")}` : `Explore: ${topNeed}`;
+  const lastSent = u?.last_sent_question;
+
+  // 1) Live authorized plan for this turn.
+  let focusSource = focusLabelFromPlanLike(session, plan);
+
+  // 2) Actually-sent question (when plan text is empty / historical stamp).
+  if (!focusSource && lastSent) {
+    const sentPlan =
+      plan && plan.plan_id && lastSent.plan_id && plan.plan_id === lastSent.plan_id
+        ? plan
+        : u?.next_question_plan &&
+            u.next_question_plan.plan_id === lastSent.plan_id
+          ? u.next_question_plan
+          : null;
+    focusSource =
+      focusLabelFromPlanLike(session, sentPlan) ??
+      focusLabelFromPlanLike(session, {
+        dir_ids: lastSent.dir_ids,
+        missing_info: null,
+        decision_value: null,
+      });
+  }
+
+  // 3) Only then fall back to sorted open needs / layer defaults.
+  if (!focusSource) {
+    focusSource = stillNeed[0] ?? null;
+  }
+  if (focusSource) {
+    return isZh
+      ? `了解${focusSource.replace(/^了解/, "")}`
+      : `Explore: ${focusSource}`;
   }
   const layer = u?.current_intake_layer;
   if (layer === "desired_outcome") {
@@ -282,10 +361,6 @@ function projectCurrentFocusLabel(
     return isZh
       ? "补齐影响判断的关键现实细节"
       : "Fill in the reality details that change the judgment";
-  }
-  const missing = userFacingText(plan?.missing_info ?? "");
-  if (missing) {
-    return isZh ? `了解${missing}` : `Explore: ${missing}`;
   }
   return null;
 }

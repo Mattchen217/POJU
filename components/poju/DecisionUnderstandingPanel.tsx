@@ -44,8 +44,8 @@ export function DecisionUnderstandingPanel({
   const isZh = locale.toLowerCase().startsWith("zh");
   const title = isZh ? "\u51b3\u7b56\u7406\u89e3" : "DECISION UNDERSTANDING";
   const readinessTitle = isZh
-    ? "\u62a5\u544a\u4fe1\u606f\u8986\u76d6\u5ea6"
-    : "Report information coverage";
+    ? "\u62a5\u544a\u4fe1\u606f\u51c6\u5907\u5ea6"
+    : "Report information readiness";
   const currentTitle = isZh ? "\u5f53\u524d\u7406\u89e3" : "Current understanding";
   const understoodTitle = isZh
     ? "\u5df2\u7ecf\u660e\u786e\u7684\u51b3\u7b56\u4fe1\u606f"
@@ -55,8 +55,8 @@ export function DecisionUnderstandingPanel({
   const conflictTitle = isZh ? "\u5c1a\u5f85\u6f84\u6e05\u7684\u77db\u76fe" : "Open conflicts";
   const naMarker = isZh ? "\u5df2\u786e\u8ba4\u4e0d\u9002\u7528" : "Not applicable";
   const progressHint = isZh
-    ? "\u53cd\u6620\u5f53\u524d\u5df2\u638c\u63e1\u7684\u4fe1\u606f\u4e0e\u6700\u7ec8\u51b3\u7b56\u62a5\u544a\u6240\u9700\u4fe1\u606f\u4e4b\u95f4\u7684\u8986\u76d6\u7a0b\u5ea6\uff0c\u4e0d\u4ee3\u8868\u4f60\u56de\u7b54\u4e86\u591a\u5c11\u95ee\u9898\u3002"
-    : "Shows how much of the information needed for the final decision report is already in hand — not how many questions you answered.";
+    ? "\u6839\u636e\u62a5\u544a\u6240\u9700\u7684\u5173\u952e\u51b3\u7b56\u4fe1\u606f\u3001\u73b0\u5b9e\u7ea6\u675f\u3001\u5f85\u6f84\u6e05\u51b2\u7a81\u548c\u51b3\u7b56\u5145\u5206\u6027\u7efc\u5408\u8bc4\u4f30\uff0c\u4e0d\u4ee3\u8868\u5df2\u7ecf\u56de\u7b54\u7684\u95ee\u9898\u6570\u91cf\u3002"
+    : "A weighted readiness score from report-critical decision info, real-world constraints, open conflicts, and decision sufficiency — not the number of questions answered.";
   const expandLabel = isZh ? "\u5c55\u5f00\u8be6\u60c5" : "Show details";
   const collapseLabel = isZh ? "\u6536\u8d77\u8be6\u60c5" : "Hide details";
   const layerHint = (() => {
@@ -103,10 +103,15 @@ export function DecisionUnderstandingPanel({
         ? `\u7528\u6237\u8868\u8fbe\u7684\u4e3b\u89c2\u72b6\u6001\uff1a${item.label}`
         : `User-stated feeling: ${item.label}`;
     }
+    if (kind === "user_asserted") {
+      return isZh
+        ? `\u7528\u6237\u9648\u8ff0\u7684\u4fe1\u606f\uff1a${item.label}`
+        : `User-stated information: ${item.label}`;
+    }
     if (kind === "reality") {
       return isZh
-        ? `\u5df2\u638c\u63e1\u7684\u73b0\u5b9e\u4fe1\u606f\uff1a${item.label}`
-        : `Known reality: ${item.label}`;
+        ? `\u5df2\u786e\u8ba4\u7684\u73b0\u5b9e\u4fe1\u606f\uff1a${item.label}`
+        : `Confirmed reality: ${item.label}`;
     }
     return item.label;
   };
