@@ -100,11 +100,83 @@ async function main() {
   assert.equal(
     selectWaitCopyGroup({
       is_first_decision_turn: false,
-      user_message: "这些说法互相矛盾，我不确定",
+      user_message: "这些说法互相矛盾",
       picked_suggested_option: false,
       answering_clarification: false,
     }),
     "information_conflict",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "大概是这样",
+      picked_suggested_option: false,
+      answering_clarification: false,
+      conflict_clarification: true,
+    }),
+    "information_conflict",
+    "DI2 conflict_clarification beats free text",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "我不确定",
+      picked_suggested_option: false,
+      answering_clarification: true,
+    }),
+    "clarification_answer",
+    "bare uncertainty without DI2 conflict is not H",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "继续补充",
+      picked_suggested_option: false,
+      answering_clarification: false,
+      pending_intake_control_kind: "goal_change",
+    }),
+    "change_goal",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "好的",
+      picked_suggested_option: false,
+      answering_clarification: false,
+      pending_intake_control_kind: "insight_mismatch",
+    }),
+    "challenge_previous_analysis",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "好的",
+      picked_suggested_option: false,
+      answering_clarification: false,
+      last_sent_dir_ids: ["DIR-OPT-ON-TABLE"],
+    }),
+    "compare_options",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "好的",
+      picked_suggested_option: false,
+      answering_clarification: false,
+      pending_answer_semantic_kind: "constraint",
+    }),
+    "add_constraint",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "好的",
+      picked_suggested_option: false,
+      answering_clarification: false,
+      pending_answer_resolution: true,
+      pending_answer_semantic_kind: "definition_patch",
+    }),
+    "clarification_answer",
   );
   assert.equal(
     selectWaitCopyGroup({
@@ -150,6 +222,16 @@ async function main() {
       answering_clarification: false,
       intake_layer: "report_details",
       reality_fact_count: 12,
+    }),
+    "deep_synthesis",
+  );
+  assert.equal(
+    selectWaitCopyGroup({
+      is_first_decision_turn: false,
+      user_message: "继续",
+      picked_suggested_option: false,
+      answering_clarification: false,
+      readiness_verdict: "ready_for_final_confirm",
     }),
     "deep_synthesis",
   );

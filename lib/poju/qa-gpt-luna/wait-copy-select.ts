@@ -1,18 +1,24 @@
 /**
  * Deterministic wait-copy group selection from real turn signals.
+ * Prefer DI2 / DC / AQE session fields; regex only as weak fallback.
  * No second model call. No randomness.
  */
 
+import { classifyIntakeInput } from "@/lib/poju/decision-intake/intake-protection";
+import { isActivePendingAnswerResolution } from "@/lib/poju/decision-intake/pending-answer-resolution";
+import {
+  isActivePendingIntakeControl,
+  nextPendingControlItem,
+} from "@/lib/poju/decision-intake/pending-intake-control";
+import type { POJUSessionState } from "@/lib/poju/types";
 import type {
   WaitCopyGroupId,
   WaitCopySelectInput,
 } from "@/lib/poju/qa-gpt-luna/wait-copy-types";
 
-const CORRECT_RE =
-  /纠正|更正|搞错|说错|不对[，,]?\s*应|其实是|更准确|correction|correct(?:ed|ing)?|i meant|actually(?:\s+it)?\s+is|corrijo|me equivoqu|en realidad(?:\s+es)?|corriger|je me suis tromp|en fait(?:\s+c['']est)?/i;
-
+/** Strong contradiction language only — bare “不确定” is too weak without DI2 conflict. */
 const CONFLICT_RE =
-  /矛盾|冲突|互相矛盾|不清楚|不确定|说不清|前后不一|contradict|conflict|unclear|inconsisten|不确定|contradic|conflicto|no (?:est[aá]|queda) claro|incierto|contradictoire|conflit|pas clair|incertain/i;
+  /互相矛盾|存在矛盾|前后矛盾|自相矛盾|信息冲突|contradict|inconsisten|conflicto|contradicci[oó]n|contradictoire/i;
 
 const GOAL_RE =
   /改主意|改变目标|换方向|换个方向|不是这个目标|重新定目标|change(?:d)?\s+(?:my\s+)?(?:mind|goal|direction)|different\s+(?:goal|direction)|new\s+goal|cambiar(?:\s+de)?\s+(?:idea|objetivo|direcci[oó]n)|changer\s+d[''](?:avis|objectif)|nouvelle?\s+direction/i;
@@ -29,26 +35,28 @@ const COMPARE_RE =
 const EXPAND_RE =
   /解释一下|展开说说|为什么这么说|详细说明|再讲讲|explain|elaborate|why\s+did\s+you|tell\s+me\s+more|explica|desarrolla|por\s+qu[eé]\s+dijiste|expliquer|d[eé]velopper|pourquoi\s+as-tu/i;
 
-/**
- * Deep synthesis is for accumulated multi-turn context — not mere turn count.
- * Prefer intake layer + accumulated DC/understanding volume.
- */
+function hasDir(ids: string[] | undefined, dirId: string): boolean {
+  return Array.isArray(ids) && ids.includes(dirId);
+}
+
 function isDeepSynthesisContext(input: WaitCopySelectInput): boolean {
+  const verdict = (input.readiness_verdict ?? "").toLowerCase();
+  if (verdict === "ready_for_final_confirm") return true;
   const layer = (input.intake_layer ?? "").toLowerCase();
-  if (
-    layer === "report_details" ||
-    layer === "final_understanding_review"
-  ) {
-    return true;
+  if (layer === "final_understanding_review") return true;
+  if (layer === "report_details") {
+    const facts = input.reality_fact_count ?? 0;
+    const understood = input.understood_item_count ?? 0;
+    return facts >= 6 || understood >= 5 || facts + understood >= 8;
   }
   const facts = input.reality_fact_count ?? 0;
   const understood = input.understood_item_count ?? 0;
-  // Substantial accumulated local decision context — not turn-number alone.
   return facts >= 8 || understood >= 6 || facts + understood >= 10;
 }
 
 /**
  * Priority table from product instruction (lower number = higher priority).
+ * DI2 pending / last_sent fields beat weak regex of the same family.
  */
 export function selectWaitCopyGroup(
   input: WaitCopySelectInput,
@@ -56,18 +64,121 @@ export function selectWaitCopyGroup(
   if (input.is_first_decision_turn) return "initial";
 
   const msg = input.user_message ?? "";
+  const intakeKind = classifyIntakeInput(msg);
 
-  if (CORRECT_RE.test(msg)) return "correct_information";
-  if (CONFLICT_RE.test(msg)) return "information_conflict";
-  if (GOAL_RE.test(msg)) return "change_goal";
-  if (CONSTRAINT_RE.test(msg)) return "add_constraint";
-  if (CHALLENGE_RE.test(msg)) return "challenge_previous_analysis";
-  if (COMPARE_RE.test(msg)) return "compare_options";
+  // 2 E — correct prior fact
+  if (
+    input.pending_answer_semantic_kind === "reality_fact" ||
+    intakeKind === "valid_correction"
+  ) {
+    return "correct_information";
+  }
+
+  // 3 H — information conflict (DI2 conflict target first)
+  if (input.conflict_clarification || CONFLICT_RE.test(msg)) {
+    return "information_conflict";
+  }
+
+  // 4 F — change goal
+  if (input.pending_intake_control_kind === "goal_change" || GOAL_RE.test(msg)) {
+    return "change_goal";
+  }
+
+  // 5 D — add constraint
+  if (
+    input.pending_answer_semantic_kind === "constraint" ||
+    hasDir(input.last_sent_dir_ids, "DIR-OPT-CONSTRAINTS") ||
+    CONSTRAINT_RE.test(msg)
+  ) {
+    return "add_constraint";
+  }
+
+  // 6 I — challenge previous analysis
+  if (
+    input.pending_intake_control_kind === "insight_mismatch" ||
+    CHALLENGE_RE.test(msg)
+  ) {
+    return "challenge_previous_analysis";
+  }
+
+  // 7 G — compare options
+  if (
+    hasDir(input.last_sent_dir_ids, "DIR-OPT-ON-TABLE") ||
+    COMPARE_RE.test(msg)
+  ) {
+    return "compare_options";
+  }
+
+  // 8 K — deep synthesis from real readiness / layer + volume
   if (isDeepSynthesisContext(input)) return "deep_synthesis";
-  if (input.answering_clarification) return "clarification_answer";
+
+  // 9 B — answering clarification (pending resolution / clarification mode / posed question)
+  if (
+    input.pending_answer_resolution ||
+    input.clarification_collection_mode ||
+    input.answering_clarification
+  ) {
+    return "clarification_answer";
+  }
+
+  // 10 A — 3-choose-1 chip
   if (input.picked_suggested_option) return "choice_selection";
+
+  // 11 J — expand previous analysis
   if (EXPAND_RE.test(msg)) return "expand_previous_analysis";
+
+  // 12 C — free supplement (including gate-supplement cue)
+  if (input.gate_supplement) return "free_input";
   return "free_input";
+}
+
+/** Build select input from the live session + send-time UI flags. */
+export function buildWaitCopySelectInput(input: {
+  session: POJUSessionState;
+  user_message: string;
+  picked_suggested_option: boolean;
+  answering_clarification: boolean;
+  gate_supplement?: boolean;
+}): WaitCopySelectInput {
+  const session = input.session;
+  const understanding = session.decision_understanding;
+  const lastSent = understanding?.last_sent_question ?? null;
+  const pendingAnswer = session.pending_answer_resolution;
+  const pendingControl = session.pending_intake_control;
+  const answerActive = isActivePendingAnswerResolution(pendingAnswer);
+  const controlActive = isActivePendingIntakeControl(pendingControl);
+  const controlItem =
+    controlActive && pendingControl
+      ? nextPendingControlItem(pendingControl)
+      : null;
+  const answerItem =
+    answerActive && pendingAnswer
+      ? pendingAnswer.unresolved_items.find(
+          (item) => item.item_id === pendingAnswer.resolving_item_id,
+        ) ?? pendingAnswer.unresolved_items[0]
+      : null;
+  const plan =
+    session.adaptive_ask_plan ?? understanding?.next_question_plan ?? null;
+  const userTurns = countSubstantiveUserTurns(session.messages);
+
+  return {
+    is_first_decision_turn: isFirstDecisionTurn(userTurns),
+    user_message: input.user_message,
+    picked_suggested_option: input.picked_suggested_option,
+    answering_clarification: input.answering_clarification,
+    gate_supplement: Boolean(input.gate_supplement),
+    intake_layer: understanding?.current_intake_layer ?? null,
+    readiness_verdict: understanding?.readiness?.verdict ?? null,
+    reality_fact_count: session.decision_context?.reality_facts?.length ?? 0,
+    understood_item_count: understanding?.understood?.items?.length ?? 0,
+    pending_answer_resolution: answerActive,
+    pending_answer_semantic_kind: answerItem?.semantic_kind ?? null,
+    pending_intake_control: controlActive,
+    pending_intake_control_kind: controlItem?.kind ?? null,
+    conflict_clarification: Boolean(lastSent?.conflict_clarification),
+    last_sent_dir_ids: lastSent?.dir_ids ?? [],
+    clarification_collection_mode: plan?.collection_mode === "clarification",
+  };
 }
 
 /** Count substantive prior user turns (excluding rejected / system fillers). */
@@ -108,8 +219,6 @@ export function assistantPosedClarification(
     if (m.role === "assistant" && !m.is_rejected) {
       const content = (m.content ?? "").trim();
       if (!content) return false;
-      // Explicit question mark in last sentence-ish unit, or offered options
-      // that accompany an investigative question.
       if (/[?？]\s*$/.test(content) || /[?？]/.test(content.slice(-80))) {
         return true;
       }

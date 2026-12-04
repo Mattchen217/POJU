@@ -143,8 +143,7 @@ import type { WaitCopyCarouselHandle } from "@/lib/poju/qa-gpt-luna/wait-copy-ca
 import { getWaitCopyScript } from "@/lib/poju/qa-gpt-luna/wait-copy-library";
 import {
   assistantPosedClarification,
-  countSubstantiveUserTurns,
-  isFirstDecisionTurn,
+  buildWaitCopySelectInput,
   selectWaitCopyGroup,
 } from "@/lib/poju/qa-gpt-luna/wait-copy-select";
 import { userPickedProvidedOption } from "@/lib/poju/question-status";
@@ -357,6 +356,8 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   /** Fixed wait-copy carousel — sole user-visible wait body while a turn is in flight. */
   const waitCopyCarouselRef = useRef<WaitCopyCarouselHandle | null>(null);
   const waitCopyOwnsDisplayRef = useRef(false);
+  /** Captured before gateSupplementPrompt is cleared on send. */
+  const gateSupplementAtSendRef = useRef(false);
   /** Active real model-call phase label (not invented stage copy). */
   const [liveModelPhaseLabel, setLiveModelPhaseLabel] = useState<string | null>(null);
   /**
@@ -1023,24 +1024,21 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     }) => {
       stopWaitCopyCarousel();
       const uiLocale = parseAppLocale(locale);
-      const userTurns = countSubstantiveUserTurns(input.session.messages);
-      const group_id = selectWaitCopyGroup({
-        is_first_decision_turn: isFirstDecisionTurn(userTurns),
-        user_message: input.user_message,
-        picked_suggested_option: userPickedProvidedOption(
-          input.session,
-          input.user_message,
-        ),
-        answering_clarification: assistantPosedClarification(
-          input.session.messages,
-        ),
-        intake_layer:
-          input.session.decision_understanding?.current_intake_layer ?? null,
-        reality_fact_count:
-          input.session.decision_context?.reality_facts?.length ?? 0,
-        understood_item_count:
-          input.session.decision_understanding?.understood?.items?.length ?? 0,
-      });
+      const group_id = selectWaitCopyGroup(
+        buildWaitCopySelectInput({
+          session: input.session,
+          user_message: input.user_message,
+          picked_suggested_option: userPickedProvidedOption(
+            input.session,
+            input.user_message,
+          ),
+          answering_clarification: assistantPosedClarification(
+            input.session.messages,
+          ),
+          gate_supplement: gateSupplementAtSendRef.current,
+        }),
+      );
+      gateSupplementAtSendRef.current = false;
       const script = getWaitCopyScript(group_id, uiLocale);
       waitCopyOwnsDisplayRef.current = true;
       const handle = scheduleWaitCopyCarousel({
@@ -2332,6 +2330,8 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     stopVoiceInput();
     const typed = text.trim();
     if ((!typed && !composerAttachment) || sending) return;
+    // Capture before clear — wait-copy selection needs the supplement cue.
+    gateSupplementAtSendRef.current = gateSupplementPrompt;
     setGateSupplementPrompt(false);
     silentRetryCountRef.current = 0;
     const attachNote = buildAttachmentNote(composerAttachment);
