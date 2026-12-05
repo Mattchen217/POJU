@@ -194,14 +194,14 @@ export function buildUnderstandingUserPayload(input: {
   const userObject = omitEmpty({
     language: projected.language,
     init_only: projected.init_only,
-    decision_question_raw: projected.decision_question_raw,
+    initial_decision_question: projected.initial_decision_question,
+    decision_question_current: projected.decision_question_current,
     current_user_message: projected.current_user_message,
     conversation_history: projected.conversation_history,
     turn_control: projected.turn_control,
     legal_candidates: projected.legal_candidates,
     decision_blueprint: projected.decision_blueprint,
     decision_context: projected.decision_context,
-    understanding_state: projected.understanding_state,
     personal_profile: projected.personal_profile,
   });
 
@@ -246,30 +246,19 @@ export function buildUnderstandingUserPayload(input: {
         0,
     },
     {
-      key: "understanding_state",
-      body: JSON.stringify(projected.understanding_state),
-      records:
-        (
-          (projected.understanding_state?.understood as { items?: unknown[] } | undefined)
-            ?.items?.length ?? 0
-        ) +
-        (
-          (
-            projected.understanding_state?.need_to_understand as
-              | { items?: unknown[] }
-              | undefined
-          )?.items?.length ?? 0
-        ),
-    },
-    {
       key: "personal_profile",
       body: JSON.stringify(projected.personal_profile),
       records: projected.personal_profile.relevant_traits.length,
     },
     {
-      key: "decision_question_raw",
-      body: JSON.stringify({ decision_question_raw: projected.decision_question_raw }),
-      records: projected.decision_question_raw ? 1 : 0,
+      key: "decision_questions",
+      body: JSON.stringify({
+        initial_decision_question: projected.initial_decision_question,
+        decision_question_current: projected.decision_question_current,
+      }),
+      records:
+        (projected.initial_decision_question ? 1 : 0) +
+        (projected.decision_question_current ? 1 : 0),
     },
   ];
 

@@ -69,12 +69,22 @@ export type ProjectedTurnControl = {
   unresolved_conflict: boolean;
   current_user_message_id: string | null;
   current_intake_layer: string | null;
+  /** Blueprint scope lock — scheduling authority, not a second fact store. */
+  scope_locked: boolean | null;
 };
 
 export type ProjectedUnderstandingUserContext = {
   language: string;
   init_only: boolean;
-  decision_question_raw: string;
+  /**
+   * Historical opening question from session.original_question only.
+   * Never overrides a confirmed goal-change current question.
+   */
+  initial_decision_question: string;
+  /**
+   * Formal current investigation target: DC definition → Blueprint → fallbacks.
+   */
+  decision_question_current: string;
   current_user_message: { id: string | null; text: string };
   conversation_history: ProjectedHistoryTurn[];
   turn_control: ProjectedTurnControl;
@@ -83,9 +93,32 @@ export type ProjectedUnderstandingUserContext = {
   legal_candidate_ids_presort: string[];
   decision_blueprint: Record<string, unknown> | null;
   decision_context: Record<string, unknown> | null;
-  understanding_state: Record<string, unknown> | null;
   personal_profile: ProjectedPersonalProfile;
 };
+
+/**
+ * Formal current decision question after any confirmed goal change.
+ * Prefer DC definition, then Blueprint; never prefer stale original_question.
+ */
+export function resolveCurrentDecisionQuestion(input: {
+  session: POJUSessionState;
+  understanding?: UnderstandingState | null;
+}): string {
+  const fromDc =
+    input.session.decision_context?.definition?.decision_question?.trim() || "";
+  if (fromDc) return fromDc;
+  const fromBp = input.session.decision_blueprint?.decision_question?.trim() || "";
+  if (fromBp) return fromBp;
+  const fromUnderstanding =
+    input.understanding?.current_understanding?.decision_question?.trim() || "";
+  if (fromUnderstanding) return fromUnderstanding;
+  return (input.session.original_question ?? "").trim();
+}
+
+/** Session opening question only — historical reference, not live target. */
+export function resolveInitialDecisionQuestion(session: POJUSessionState): string {
+  return (session.original_question ?? "").trim();
+}
 
 function languageCode(locale: string): string {
   const lang = locale.toLowerCase();
@@ -342,11 +375,11 @@ function projectBlueprint(
   bp: DecisionBlueprint | null | undefined,
 ): Record<string, unknown> | null {
   if (!bp) return null;
+  // Omit definition_snapshot — DC.definition is the formal current definition.
   return {
     blueprint_id: bp.blueprint_id,
     blueprint_version: bp.blueprint_version,
     decision_question: bp.decision_question,
-    definition_snapshot: projectDefinition(bp.definition_snapshot),
     dir_ids: [...(bp.dir_ids ?? [])],
     ddr_ids: bp.ddr_ids ? [...bp.ddr_ids] : undefined,
     topic_tags: bp.topic_tags ? [...bp.topic_tags] : undefined,
@@ -359,94 +392,6 @@ function projectBlueprint(
       dir_ids: [...d.dir_ids],
       priority: d.priority,
     })),
-  };
-}
-
-function asStringArray(value: unknown): string[] {
-  return Array.isArray(value)
-    ? value.filter((x): x is string => typeof x === "string")
-    : [];
-}
-
-function projectUnderstandingState(
-  u: UnderstandingState | null | undefined,
-): Record<string, unknown> | null {
-  if (!u) return null;
-  const cu = u.current_understanding ?? {
-    summary: "",
-    decision_question: null,
-    confirmed_briefs: [],
-    unconfirmed_briefs: [],
-    analysis_briefs: [],
-    conflict_briefs: [],
-    confidence: "low" as const,
-  };
-  return {
-    understanding_id: u.understanding_id,
-    context_id: u.context_id,
-    context_version: u.context_version,
-    blueprint_version: u.blueprint_version,
-    current_understanding: {
-      summary: cu.summary,
-      decision_question: cu.decision_question,
-      confirmed_briefs: asStringArray(cu.confirmed_briefs),
-      unconfirmed_briefs: asStringArray(cu.unconfirmed_briefs),
-      analysis_briefs: asStringArray(cu.analysis_briefs),
-      conflict_briefs: asStringArray(cu.conflict_briefs),
-      confidence: cu.confidence,
-    },
-    current_intake_layer: u.current_intake_layer ?? null,
-    understood: {
-      items: (u.understood?.items ?? []).map((it) => ({
-        dir_id: it.dir_id,
-        label: it.label,
-        fact_ids: asStringArray(it.fact_ids),
-        status: it.status,
-        user_confirmed_any: it.user_confirmed_any,
-      })),
-    },
-    need_to_understand: {
-      items: (u.need_to_understand?.items ?? []).map((it) => {
-        if (it.kind === "dir_based") {
-          return {
-            kind: it.kind,
-            dir_id: it.dir_id,
-            ddr_ids: asStringArray(it.ddr_ids),
-            direction_id: it.direction_id,
-            priority: it.priority,
-            why: it.why,
-            missing_content: it.missing_content,
-            gap_type: it.gap_type,
-            must_continue: it.must_continue,
-            may_affect_p5_ranking: it.may_affect_p5_ranking,
-          };
-        }
-        return {
-          kind: it.kind,
-          ddr_id: it.ddr_id,
-          source_code: it.source_code,
-          source_state: it.source_state,
-          priority: it.priority,
-          why: it.why,
-          gap_type: it.gap_type,
-          must_continue: it.must_continue,
-          may_affect_p5_ranking: it.may_affect_p5_ranking,
-          user_askable: it.user_askable,
-        };
-      }),
-    },
-    personal_pattern_insight: u.personal_pattern_insight,
-    answered_pending_confirmation: u.answered_pending_confirmation
-      ? {
-          items: (u.answered_pending_confirmation.items ?? []).map((it) => ({
-            dir_id: it.dir_id,
-            label: it.label,
-            fact_ids: asStringArray(it.fact_ids),
-            answer_statuses: asStringArray(it.answer_statuses),
-            information_boundary: it.information_boundary,
-          })),
-        }
-      : undefined,
   };
 }
 
@@ -505,10 +450,11 @@ export function projectUnderstandingUserContext(input: {
       ? input.current_user_message_id.trim()
       : null;
 
-  const original_question =
-    input.session.original_question ||
-    input.understanding.current_understanding.decision_question ||
-    "";
+  const initial_decision_question = resolveInitialDecisionQuestion(input.session);
+  const decision_question_current = resolveCurrentDecisionQuestion({
+    session: input.session,
+    understanding: input.understanding,
+  });
 
   const { projected, presort_ids } = projectLegalCandidatesNeutral(
     input.legal_candidates,
@@ -529,12 +475,17 @@ export function projectUnderstandingUserContext(input: {
     unresolved_conflict,
     current_user_message_id,
     current_intake_layer: input.understanding.current_intake_layer ?? null,
+    scope_locked:
+      typeof input.session.decision_blueprint?.scope_locked === "boolean"
+        ? input.session.decision_blueprint.scope_locked
+        : null,
   };
 
   return {
     language: languageCode(input.locale),
     init_only: input.init_only,
-    decision_question_raw: original_question,
+    initial_decision_question,
+    decision_question_current,
     current_user_message: {
       id: current_user_message_id,
       text: input.user_statement,
@@ -548,9 +499,9 @@ export function projectUnderstandingUserContext(input: {
     legal_candidate_ids_presort: presort_ids,
     decision_blueprint: projectBlueprint(input.session.decision_blueprint),
     decision_context: projectDecisionContext(input.session.decision_context),
-    understanding_state: projectUnderstandingState(input.understanding),
+    // understanding_state / prior personal_pattern_insight intentionally omitted.
     personal_profile: projectPersonalProfileForUser(input.profile, {
-      decision_question: original_question,
+      decision_question: decision_question_current,
       locale: input.locale,
     }),
   };

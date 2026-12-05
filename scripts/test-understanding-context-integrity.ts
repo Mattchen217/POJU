@@ -944,6 +944,107 @@ async function main() {
     assert.equal(built.projected.turn_control.current_intake_layer, null);
   });
 
+  await check("9) USER omits understanding_state / prior PPI / code need list", async () => {
+    const { buildUnderstandingUserPayload } = await import(
+      "@/lib/poju/decision-intake/understanding-context-payload"
+    );
+    const { UNDERSTANDING_DEVELOPER_PROMPT } = await import(
+      "@/lib/poju/decision-intake/understanding-developer-prompt"
+    );
+    const understanding = baseUnderstanding();
+    understanding.personal_pattern_insight = {
+      status: "available",
+      insights: [
+        {
+          source: "day_master",
+          text: "旧 PPI 残缺格式不应再注入",
+          related_dir_ids: [],
+          epistemic: "traditional_interpretation",
+        },
+      ],
+    } as UnderstandingState["personal_pattern_insight"];
+    const built = buildUnderstandingUserPayload(
+      payloadArgs({ understanding, readiness_can_ask: true }),
+    );
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(built.projected, "understanding_state"),
+      false,
+    );
+    assert.doesNotMatch(built.text, /"understanding_state"/);
+    assert.doesNotMatch(built.text, /need_to_understand/);
+    assert.doesNotMatch(built.text, /answered_pending_confirmation/);
+    assert.doesNotMatch(built.text, /personal_pattern_insight/);
+    assert.doesNotMatch(built.text, /旧 PPI 残缺格式不应再注入/);
+    assert.doesNotMatch(built.text, /DIR-NEED-17/);
+    assert.doesNotMatch(built.text, /待确认：新 offer 细节/);
+    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /不含 understanding_state/);
+    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /prior personal_pattern_insight/);
+    // Overlay still works server-side without feeding need list to the model.
+    assert.equal(built.understanding_state.need_to_understand.items.length, 18);
+  });
+
+  await check("10) Goal-change: initial vs current decision question; profile uses current", async () => {
+    const { buildUnderstandingUserPayload } = await import(
+      "@/lib/poju/decision-intake/understanding-context-payload"
+    );
+    const {
+      resolveCurrentDecisionQuestion,
+      resolveInitialDecisionQuestion,
+    } = await import(
+      "@/lib/poju/decision-intake/understanding-user-context-projector"
+    );
+    const { UNDERSTANDING_DEVELOPER_PROMPT } = await import(
+      "@/lib/poju/decision-intake/understanding-developer-prompt"
+    );
+    const oldQ = "旧目标：这段关系是否该继续";
+    const newQ = "新目标：现在是否应该换工作";
+    const session = baseSession();
+    session.original_question = oldQ;
+    if (session.decision_context?.definition) {
+      session.decision_context.definition.decision_question = newQ;
+    }
+    if (session.decision_blueprint) {
+      session.decision_blueprint.decision_question = newQ;
+    }
+    const understanding = baseUnderstanding();
+    understanding.current_understanding.decision_question = oldQ;
+
+    assert.equal(resolveInitialDecisionQuestion(session), oldQ);
+    assert.equal(
+      resolveCurrentDecisionQuestion({ session, understanding }),
+      newQ,
+    );
+
+    const built = buildUnderstandingUserPayload(
+      payloadArgs({ session, understanding, readiness_can_ask: true }),
+    );
+    assert.equal(built.projected.initial_decision_question, oldQ);
+    assert.equal(built.projected.decision_question_current, newQ);
+    assert.equal(
+      (built.projected.decision_context?.definition as { decision_question?: string } | null)
+        ?.decision_question,
+      newQ,
+    );
+    assert.equal(
+      (built.projected.decision_blueprint as { decision_question?: string } | null)
+        ?.decision_question,
+      newQ,
+    );
+    assert.doesNotMatch(built.text, /decision_question_raw/);
+    assert.match(built.text, /initial_decision_question/);
+    assert.match(built.text, /decision_question_current/);
+    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /decision_question_current/);
+    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /initial_decision_question 只是历史开场/);
+    // Projector wires personal_profile filter to current, not initial.
+    const projectorSrc = readSrc(
+      "lib/poju/decision-intake/understanding-user-context-projector.ts",
+    );
+    assert.match(
+      projectorSrc,
+      /projectPersonalProfileForUser\([\s\S]*decision_question:\s*decision_question_current/,
+    );
+  });
+
   await check("History length preserved without truncation caps", async () => {
     const { buildUnderstandingUserPayload } = await import(
       "@/lib/poju/decision-intake/understanding-context-payload"
