@@ -4,6 +4,7 @@ import { logBaseAnalysisPayload } from "@/lib/poju/base-analysis-diagnostics";
 import {
   runCollectingDcTurn,
   runM1ProductionPreLlmTurn,
+  type CollectingDcTurnResult,
 } from "@/lib/poju/collecting-dc-turn";
 import type {
   AdaptiveTurnTestHooks,
@@ -167,6 +168,11 @@ export interface HandleInput {
   };
   /** @internal Test-only fault injection for M1 adaptive-loop integration tests. */
   __testOnlyM1Hooks?: AdaptiveTurnTestHooks;
+  /**
+   * @internal Test-only: skip `runM1ProductionPreLlmTurn` and inject a collecting
+   * turn result so final-bubble authorization paths can be asserted directly.
+   */
+  __testOnlyCollectingDcTurn?: CollectingDcTurnResult;
 }
 
 export type ActionUpdateInput = {
@@ -1228,14 +1234,16 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       const statement = (userMessage.trim() === "__OPENING__" ? "" : userMessage).trim();
       if (turnId && statement) {
         const nowPre = new Date().toISOString();
-        m1CollectingTurn = await runM1ProductionPreLlmTurn(sessionForLlm, {
-          statement,
-          source_turn_id: turnId,
-          now: nowPre,
-          test_hooks: input.__testOnlyM1Hooks,
-          locale: sessionOutputLocale,
-          signal,
-        });
+        m1CollectingTurn =
+          input.__testOnlyCollectingDcTurn ??
+          (await runM1ProductionPreLlmTurn(sessionForLlm, {
+            statement,
+            source_turn_id: turnId,
+            now: nowPre,
+            test_hooks: input.__testOnlyM1Hooks,
+            locale: sessionOutputLocale,
+            signal,
+          }));
         if (
           m1CollectingTurn.outcome === "answer_interpretation_failed" ||
           m1CollectingTurn.outcome === "answer_interpretation_invalid_schema"
@@ -1734,9 +1742,10 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       if (alreadySentPlan) {
         // Idempotent re-present of the same authorized ask — never collapse to
         // readiness confirm while the plan is still the live last_sent.
-        finalContent =
-          sessionOut.decision_understanding?.last_sent_question?.question_text?.trim() ||
-          plan.question_text;
+        // Authoritative bubble text is the validated plan ask only; never prefer
+        // a divergent historical last_sent_question.question_text for the same
+        // plan_id (that would bypass resolveAuthorizedAskBubble).
+        finalContent = plan.question_text.trim();
         sessionOut = {
           ...sessionOut,
           adaptive_ask_plan: plan,
