@@ -1,6 +1,8 @@
 /**
- * Deterministic USER context projector for DI2 Understanding (I1–I6).
- * Does not mutate adaptive-turn ranked candidate arrays; sorts a copy only.
+ * USER context projector for DI2 Understanding.
+ * Full local chart + full DC / Blueprint / UnderstandingState / history.
+ * Code serializes; it does not semantically filter metaphysics relevance.
+ * Legal candidates remain readiness-filtered and neutrally sorted for ask auth.
  */
 
 import type { DecisionContext } from "@/lib/poju/decision-context/types";
@@ -8,10 +10,7 @@ import {
   formatReportPurposeForPrompt,
   naturalLanguageReportPurposeForDirs,
 } from "@/lib/poju/decision-intake/investigation-report-map";
-import {
-  personalProfileContextForPrompt,
-  type PersonalProfileContext,
-} from "@/lib/poju/decision-intake/personal-profile-context";
+import type { PersonalProfileContext } from "@/lib/poju/decision-intake/personal-profile-context";
 import type {
   DecisionBlueprint,
   UnderstandingState,
@@ -19,7 +18,7 @@ import type {
 import type { POJUSessionState } from "@/lib/poju/types";
 import type { UnderstandingPayloadCandidate } from "./understanding-context-payload";
 
-/** Forbidden machine-map substrings in candidate prose (I5). */
+/** Forbidden machine-map substrings in candidate prose. */
 export const FORBIDDEN_CANDIDATE_PROSE_MARKERS = [
   "need:",
   "units=",
@@ -53,13 +52,16 @@ export type ProjectedLegalCandidate = {
 };
 
 export type ProjectedPersonalProfile = {
+  /** available = any usable local chart module; incomplete = birth claimed but empty; none = no chart. */
   status: "available" | "none" | "incomplete";
-  relevant_traits: Array<{
-    trait: string;
-    basis_ref?: string;
-    relevance?: string;
-    [key: string]: unknown;
-  }>;
+  profile_hash: string | null;
+  calculated_at: string | null;
+  data_availability: PersonalProfileContext["data_availability"];
+  field_coverage: PersonalProfileContext["field_coverage"];
+  /** Full local BaZi structured object (cloned). */
+  structured: PersonalProfileContext["structured"];
+  /** Full local Ziwei closed-set text. */
+  ziwei_closed_set: string | null;
 };
 
 export type ProjectedTurnControl = {
@@ -69,37 +71,29 @@ export type ProjectedTurnControl = {
   unresolved_conflict: boolean;
   current_user_message_id: string | null;
   current_intake_layer: string | null;
-  /** Blueprint scope lock — scheduling authority, not a second fact store. */
   scope_locked: boolean | null;
 };
 
 export type ProjectedUnderstandingUserContext = {
   language: string;
   init_only: boolean;
-  /**
-   * Historical opening question from session.original_question only.
-   * Never overrides a confirmed goal-change current question.
-   */
   initial_decision_question: string;
-  /**
-   * Formal current investigation target: DC definition → Blueprint → fallbacks.
-   */
   decision_question_current: string;
   current_user_message: { id: string | null; text: string };
   conversation_history: ProjectedHistoryTurn[];
   turn_control: ProjectedTurnControl;
   legal_candidates: ProjectedLegalCandidate[];
-  /** Pre-sort legal id set for audit / tests (order of builder return). */
   legal_candidate_ids_presort: string[];
-  decision_blueprint: Record<string, unknown> | null;
-  decision_context: Record<string, unknown> | null;
+  decision_blueprint: DecisionBlueprint | null;
+  decision_context: DecisionContext | null;
+  understanding_state: UnderstandingState | null;
   personal_profile: ProjectedPersonalProfile;
 };
 
-/**
- * Formal current decision question after any confirmed goal change.
- * Prefer DC definition, then Blueprint; never prefer stale original_question.
- */
+function losslessClone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
 export function resolveCurrentDecisionQuestion(input: {
   session: POJUSessionState;
   understanding?: UnderstandingState | null;
@@ -115,7 +109,6 @@ export function resolveCurrentDecisionQuestion(input: {
   return (input.session.original_question ?? "").trim();
 }
 
-/** Session opening question only — historical reference, not live target. */
 export function resolveInitialDecisionQuestion(session: POJUSessionState): string {
   return (session.original_question ?? "").trim();
 }
@@ -132,14 +125,10 @@ function languageCode(locale: string): string {
 function isEmptyUiPlaceholder(content: string, clientId: string | null): boolean {
   const trimmed = content.trim();
   if (trimmed.length > 0) return false;
-  // Skip empty energy_matrix / UI placeholder rows without dropping real dialogue.
   if (clientId && /energy_matrix|placeholder|ui_empty/i.test(clientId)) return true;
   return trimmed.length === 0;
 }
 
-/**
- * Full chronological history with turn_id; excludes current message by ID only.
- */
 export function projectConversationHistory(
   session: POJUSessionState,
   currentUserMessageId: string | null,
@@ -175,8 +164,7 @@ function cleanWhyItMatters(
 ): string {
   const nl = naturalLanguageReportPurposeForDirs(dirIds, locale).trim();
   if (nl) return nl;
-  // Last resort: strip machine lines from any leftover concat.
-  const cleaned = fallback
+  return fallback
     .split(/\n+/)
     .map((line) => line.trim())
     .filter((line) => {
@@ -188,13 +176,8 @@ function cleanWhyItMatters(
     })
     .join(" · ")
     .trim();
-  return cleaned;
 }
 
-/**
- * Copy + deterministic sort by candidate_id. Asserts set equality with input.
- * Never mutates the builder's ranked array (I2).
- */
 export function projectLegalCandidatesNeutral(
   legal: UnderstandingPayloadCandidate[],
   locale: string,
@@ -252,180 +235,43 @@ export function projectLegalCandidatesNeutral(
   return { projected, presort_ids };
 }
 
-function projectDefinition(def: DecisionContext["definition"] | undefined) {
-  if (!def) return null;
-  return {
-    decision_question: def.decision_question,
-    concrete_event: def.concrete_event,
-    desired_outcome: def.desired_outcome,
-    stakes: def.stakes,
-    goal_priorities: [...(def.goal_priorities ?? [])],
-    unacceptable_outcomes: [...(def.unacceptable_outcomes ?? [])],
-  };
-}
-
-function projectDecisionContext(
-  dc: DecisionContext | null | undefined,
-): Record<string, unknown> | null {
-  if (!dc) return null;
-  const reality_facts = (dc.reality_facts ?? []).map((f) => ({
-    fact_id: f.fact_id,
-    statement: f.statement,
-    status: f.status,
-    verification_level: f.verification_level,
-    fact_roles: f.fact_roles ? [...f.fact_roles] : undefined,
-    related_dir_ids: f.related_dir_ids ? [...f.related_dir_ids] : undefined,
-    source_turn_id: f.source_turn_id,
-    user_confirmed: f.user_confirmed,
-    corrects_fact_ids: f.corrects_fact_ids ? [...f.corrects_fact_ids] : undefined,
-  }));
-
-  const constraints = (dc.constraints ?? []).map((c) => ({
-    constraint_id: c.constraint_id,
-    statement: c.statement,
-    category: c.category,
-    status: c.status,
-    verification_level: c.verification_level,
-    rigidity: c.rigidity,
-    related_dir_ids: c.related_dir_ids ? [...c.related_dir_ids] : undefined,
-    source_turn_id: c.source_turn_id,
-    user_confirmed: c.user_confirmed,
-  }));
-
-  const openConflicts = (dc.conflicts ?? []).filter(
-    (c) => c.state === "open" || c.state === "unresolved_in_final",
-  );
-  const conflicts = openConflicts.map((c) => ({
-    conflict_id: c.conflict_id,
-    conflict_field: c.conflict_field,
-    statements_snapshot: [...(c.statements_snapshot ?? [])],
-    fact_ids: [...(c.fact_ids ?? [])],
-    source_refs: (c.source_refs ?? []).map((r) => ({
-      fact_id: r.fact_id,
-      source_stage: r.source_stage,
-      source_turn_id: r.source_turn_id,
-    })),
-    state: c.state,
-    affects_preferred_path: c.affects_preferred_path,
-    user_confirmation: c.user_confirmation,
-  }));
-
-  const activeHypotheses = (dc.hypotheses ?? []).filter(
-    (h) => h.state !== "rejected",
-  );
-  const hypotheses = activeHypotheses.map((h) => ({
-    hypothesis_id: h.hypothesis_id,
-    statement: h.statement,
-    state: h.state,
-    related_dir_ids: [...(h.related_dir_ids ?? [])],
-    supporting_evidence: [...(h.supporting_evidence ?? [])],
-    counter_evidence: [...(h.counter_evidence ?? [])],
-    validation_need: h.validation_need,
-  }));
-
-  const explicit_na_evidence = (dc.explicit_na_evidence ?? []).map((e) => {
-    const base: Record<string, unknown> = {
-      evidence_id: e.evidence_id,
-      target: e.target,
-      na_condition_code: e.na_condition_code,
-      evidence_type: e.evidence_type,
-      revoked: e.revoked,
-    };
-    if (e.target === "dir") base.dir_id = e.dir_id;
-    if (e.target === "ddr") base.ddr_id = e.ddr_id;
-    if ("source_ref" in e) base.source_ref = e.source_ref;
-    if ("system_basis" in e) base.system_basis = e.system_basis;
-    return base;
-  });
-
-  const explicit_na_classifications = (dc.explicit_na_classifications ?? []).map(
-    (c) => ({
-      classification_id: c.classification_id,
-      dir_id: c.dir_id,
-      na_condition_code: c.na_condition_code,
-      authority: c.authority,
-      declaration_action_id: c.declaration_action_id,
-      declaration_turn_id: c.declaration_turn_id,
-      revoked: c.revoked,
-      source_ref: c.source_ref,
-    }),
-  );
-
-  const out: Record<string, unknown> = {
-    context_id: dc.context_id,
-    version: dc.version,
-    status: dc.status,
-    definition: projectDefinition(dc.definition),
-    reality_facts,
-    constraints,
-  };
-  if (hypotheses.length) out.hypotheses = hypotheses;
-  if (conflicts.length) out.conflicts = conflicts;
-  if (explicit_na_evidence.length) out.explicit_na_evidence = explicit_na_evidence;
-  if (explicit_na_classifications.length) {
-    out.explicit_na_classifications = explicit_na_classifications;
-  }
-  if (dc.information_boundaries?.length) {
-    out.information_boundaries = [...dc.information_boundaries];
-  }
-  return out;
-}
-
-function projectBlueprint(
-  bp: DecisionBlueprint | null | undefined,
-): Record<string, unknown> | null {
-  if (!bp) return null;
-  // Omit definition_snapshot — DC.definition is the formal current definition.
-  return {
-    blueprint_id: bp.blueprint_id,
-    blueprint_version: bp.blueprint_version,
-    decision_question: bp.decision_question,
-    dir_ids: [...(bp.dir_ids ?? [])],
-    ddr_ids: bp.ddr_ids ? [...bp.ddr_ids] : undefined,
-    topic_tags: bp.topic_tags ? [...bp.topic_tags] : undefined,
-    page_07_emit: bp.page_07_emit,
-    scope_source: bp.scope_source,
-    scope_locked: bp.scope_locked,
-    directions: (bp.directions ?? []).map((d) => ({
-      direction_id: d.direction_id,
-      label: d.label,
-      dir_ids: [...d.dir_ids],
-      priority: d.priority,
-    })),
-  };
-}
-
 /**
- * I6: trait selection via helper, then hard whitelist for USER.
+ * Full local chart projection — no relevant_traits / buildQaRelevantTraits filter.
+ * Partial module availability must not wipe the other module.
  */
 export function projectPersonalProfileForUser(
   profile: PersonalProfileContext,
-  opts: { decision_question: string; locale: string },
 ): ProjectedPersonalProfile {
-  if (profile.personalization_incomplete) {
-    return { status: "incomplete", relevant_traits: [] };
+  const structured = profile.structured
+    ? losslessClone(profile.structured)
+    : null;
+  const ziwei_closed_set = profile.ziwei_closed_set?.trim()
+    ? profile.ziwei_closed_set
+    : null;
+  const hasStructured = Boolean(
+    structured &&
+      (structured.day_master?.trim() ||
+        structured.four_pillars?.day ||
+        structured.pattern?.trim()),
+  );
+  const hasZiwei = Boolean(ziwei_closed_set);
+  let status: ProjectedPersonalProfile["status"];
+  if (hasStructured || hasZiwei) {
+    status = "available";
+  } else if (profile.personalization_incomplete) {
+    status = "incomplete";
+  } else {
+    status = "none";
   }
-  const raw = personalProfileContextForPrompt(profile, opts);
-  const traitsRaw = Array.isArray(raw.relevant_traits)
-    ? (raw.relevant_traits as Array<Record<string, unknown>>)
-    : [];
-  const relevant_traits = traitsRaw.map((t) => {
-    const trait = String(t.trait ?? t.text ?? "").trim();
-    const row: ProjectedPersonalProfile["relevant_traits"][number] = {
-      trait: trait || "trait",
-    };
-    if (typeof t.basis_ref === "string" && t.basis_ref) {
-      row.basis_ref = t.basis_ref;
-    }
-    if (typeof t.relevance === "string" && t.relevance) {
-      row.relevance = t.relevance;
-    }
-    return row;
-  });
-  if (relevant_traits.length === 0) {
-    return { status: "none", relevant_traits: [] };
-  }
-  return { status: "available", relevant_traits };
+  return {
+    status,
+    profile_hash: profile.profile_hash,
+    calculated_at: profile.calculated_at,
+    data_availability: { ...profile.data_availability },
+    field_coverage: { ...profile.field_coverage },
+    structured,
+    ziwei_closed_set,
+  };
 }
 
 export function projectUnderstandingUserContext(input: {
@@ -436,12 +282,7 @@ export function projectUnderstandingUserContext(input: {
   legal_candidates: UnderstandingPayloadCandidate[];
   profile: PersonalProfileContext;
   session: POJUSessionState;
-  /**
-   * Effective ask permission — must equal readinessCanAsk from
-   * generateDecisionUnderstandingTurn (I1).
-   */
   readiness_can_ask: boolean;
-  /** AdaptiveTurnInput.source_turn_id pipe (I4). */
   current_user_message_id?: string | null;
 }): ProjectedUnderstandingUserContext {
   const current_user_message_id =
@@ -497,12 +338,13 @@ export function projectUnderstandingUserContext(input: {
     turn_control,
     legal_candidates: projected,
     legal_candidate_ids_presort: presort_ids,
-    decision_blueprint: projectBlueprint(input.session.decision_blueprint),
-    decision_context: projectDecisionContext(input.session.decision_context),
-    // understanding_state / prior personal_pattern_insight intentionally omitted.
-    personal_profile: projectPersonalProfileForUser(input.profile, {
-      decision_question: decision_question_current,
-      locale: input.locale,
-    }),
+    decision_blueprint: input.session.decision_blueprint
+      ? losslessClone(input.session.decision_blueprint)
+      : null,
+    decision_context: input.session.decision_context
+      ? losslessClone(input.session.decision_context)
+      : null,
+    understanding_state: losslessClone(input.understanding),
+    personal_profile: projectPersonalProfileForUser(input.profile),
   };
 }

@@ -526,8 +526,10 @@ export type DecisionUnderstandingBoxView = {
 };
 
 /**
- * Display percent from the single backend readiness_progress source.
- * Hide when there is no substantive weighted coverage (avoid fake 0%).
+ * Display percent from the single backend collection-progress source.
+ * Hide when there are no applicable required items.
+ * Allow a real 0% and a real 100% for collection completeness
+ * (collection 100% ≠ Freeze / report readiness).
  */
 export function displayReadinessProgressPercent(
   progress:
@@ -535,26 +537,32 @@ export function displayReadinessProgressPercent(
         percent?: number | null;
         complete?: boolean | null;
         substantive_coverage_started?: boolean | null;
+        total_count?: number | null;
       }
     | null
     | undefined,
 ): number | null {
   if (!progress) return null;
+  const total = progress.total_count;
+  const started = progress.substantive_coverage_started;
+  // Explicit empty denominator → hide (never fake %).
+  if (started === false || total === 0) return null;
+  const hasItems =
+    started === true ||
+    (typeof total === "number" && total > 0) ||
+    // Legacy stamped progress without the new fields still shows its percent.
+    (started == null && total == null && progress.percent != null);
+  if (!hasItems) return null;
   if (progress.complete === true) return 100;
-  const started =
-    progress.substantive_coverage_started === true ||
-    (typeof progress.percent === "number" && progress.percent > 0);
-  if (!started) return null;
   const raw = progress.percent;
-  if (raw == null || !Number.isFinite(raw) || raw <= 0) return null;
-  return Math.min(99, Math.max(1, Math.round(raw)));
+  if (raw == null || !Number.isFinite(raw)) return 0;
+  // Collection may be 100% while Gate/Sufficiency still block Freeze — do not cap at 99.
+  return Math.min(100, Math.max(0, Math.round(raw)));
 }
 
 /**
  * User-facing 7.2 box projection. No DIR / DDR / field IDs or debug labels.
- * Progress is never 100% until completion conditions are met.
- * Percent visibility comes only from computeReadinessProgress — UI does not
- * re-infer RealityFacts / constraints coverage.
+ * Collection percent is independent of Gate / Sufficiency / Freeze.
  */
 export function projectDecisionUnderstandingBox(
   session: POJUSessionState,

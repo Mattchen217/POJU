@@ -144,7 +144,10 @@ export {
   UNDERSTANDING_DEVELOPER_PROMPT,
   UNDERSTANDING_TASK_PROMPT,
 } from "./understanding-response-model";
-export { computeReadinessProgress } from "./understanding-state";
+export {
+  computeReadinessProgress,
+  computeInformationCollectionProgress,
+} from "./understanding-state";
 export {
   confirmUnderstandingAndFreeze,
   isFinalUnderstandingConfirmText,

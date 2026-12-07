@@ -907,6 +907,15 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     understanding,
     result.plan,
     modelResult.output,
+    {
+      profile_hash: modelResult.profile.profile_hash,
+      decision_question_current:
+        result.session.decision_context?.definition?.decision_question ||
+        result.session.decision_blueprint?.decision_question ||
+        understanding.current_understanding.decision_question ||
+        result.session.original_question ||
+        "",
+    },
   );
   // Model chooses among legal candidates; code only validates membership +
   // intake-layer / scope / budget. Code rank is a hint — not a hard preselection.

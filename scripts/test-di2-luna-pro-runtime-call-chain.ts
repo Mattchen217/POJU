@@ -518,24 +518,29 @@ async function main() {
           .map((m) => String(m.content ?? ""))
           .join("\n");
         const userPayload = JSON.parse(userContent) as {
-          personal_profile?: { status?: string; relevant_traits?: unknown[] };
+          personal_profile?: {
+            status?: string;
+            structured?: unknown;
+            ziwei_closed_set?: string | null;
+            data_availability?: unknown;
+            field_coverage?: unknown;
+            relevant_traits?: unknown;
+          };
         };
         assert.ok(userPayload.personal_profile, "personal_profile missing from USER JSON");
         assert.equal(userPayload.personal_profile?.status, "incomplete");
-        assert.deepEqual(userPayload.personal_profile?.relevant_traits, []);
-        assert.equal(
-          Object.keys(userPayload.personal_profile ?? {}).sort().join(","),
-          "relevant_traits,status",
-        );
+        assert.equal(userPayload.personal_profile?.structured ?? null, null);
+        assert.equal(userPayload.personal_profile?.ziwei_closed_set ?? null, null);
+        assert.equal(userPayload.personal_profile?.relevant_traits, undefined);
+        assert.ok(userPayload.personal_profile?.data_availability);
+        assert.ok(userPayload.personal_profile?.field_coverage);
         assert.match(
           `${instructions}\n${userContent}`,
-          /incomplete|personal_pattern_insight\.status 必须为 none/i,
+          /incomplete|personal_pattern_insight\.status=none|两套计算皆空/i,
         );
-        // No chart object / day_master value should leak into the prompt payload.
-        assert.doesNotMatch(userContent, /"structured"\s*:\s*\{/);
+        // Incomplete birth: chart bodies stay null — do not invent day_master values.
         assert.doesNotMatch(userContent, /"day_master"\s*:\s*"[A-Za-z\u4e00-\u9fff]+"/);
         assert.doesNotMatch(userContent, /"ziwei_closed_set"\s*:\s*"[^"]+/);
-        assert.doesNotMatch(userContent, /profile_hash|field_coverage|data_availability/);
       },
     );
   });
@@ -628,7 +633,8 @@ async function main() {
           verification_level: "user_asserted",
           source_stage: "opening",
           source_turn_id: "t1",
-          fact_roles: ["status_quo"],
+          // Opening subjective must not silently satisfy required status_quo role.
+          fact_roles: ["subjective_state"],
           related_dir_ids: ["DIR-STATUS-QUO"],
           updated_at: new Date().toISOString(),
         },
@@ -661,8 +667,11 @@ async function main() {
       blueprint: blueprint as never,
       sufficiency: sufficiency as never,
     });
+    assert.equal(progress.basis, "active_required_dir_roles");
+    assert.equal(progress.total_count, 1);
+    assert.equal(progress.collected_count, 0);
     assert.equal(progress.percent, 0);
-    assert.equal(progress.components.conflicts, 0);
+    assert.equal(progress.substantive_coverage_started, true);
 
     const box = projectDecisionUnderstandingBox({
       session_id: "s1",
@@ -684,14 +693,13 @@ async function main() {
         },
       },
     } as never);
-    assert.equal(box.progress_percent, null);
+    // Applicable required roles exist but unanswered → real 0% (not hidden).
+    assert.equal(box.progress_percent, 0);
     assert.ok(box.already_understood.some((i) => i.label.includes("换工作")));
     assert.ok(
       box.already_understood.some((i) => i.label.includes("迷茫")),
       "opening subjective confusion must remain in already_understood",
     );
-    // Title must not be dressed as "决策理解 0%" — percent is null until substantive coverage.
-    assert.notEqual(box.progress_percent, 0);
   });
 
   await check("progress: archived known DIR alone does not surface readiness percent", async () => {
@@ -779,7 +787,7 @@ async function main() {
     assert.equal(box.progress_percent, null);
   });
 
-  await check("progress: substantive fact without conflict credit stays low (not ~18%)", async () => {
+  await check("progress: unique required roles — one answered of one is 100% collection", async () => {
     const { computeReadinessProgress } = await import(
       "@/lib/poju/decision-intake/understanding-state"
     );
@@ -840,8 +848,11 @@ async function main() {
         reasons: [],
       } as never,
     });
-    assert.ok(progress.percent < 10, `got ${progress.percent}`);
-    assert.equal(progress.components.conflicts, 0);
+    assert.equal(progress.basis, "active_required_dir_roles");
+    assert.equal(progress.total_count, 1);
+    assert.equal(progress.collected_count, 1);
+    assert.equal(progress.percent, 100);
+    assert.equal(progress.complete, true);
   });
 
   await check("public/sw.js untouched", async () => {

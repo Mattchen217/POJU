@@ -64,13 +64,14 @@ function testFreshReadinessNotInflated() {
     } as any,
   });
 
+  assert.equal(progress.basis, "active_required_dir_roles");
   assert.ok(
     progress.percent < 30,
     `Fresh session progress should be low, got ${progress.percent}%`,
   );
   assert.equal(progress.complete, false);
-  assert.equal(progress.components.constraints, 0);
-  assert.equal(progress.components.conflicts, 0);
+  assert.equal(progress.collected_count, 0);
+  assert.ok((progress.total_count ?? 0) > 0);
   void emptySufficiency;
   console.log("PASS fresh readiness not inflated:", progress.percent);
 }

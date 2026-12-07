@@ -491,11 +491,16 @@ export type NeedItem =
 export type PersonalPatternInsightBlock = {
   status: "unavailable" | "pending" | "none" | "available";
   reason?: string;
+  /** Code-written: local chart version this insight was bound to. */
+  profile_hash?: string | null;
+  /** Code-written: formal decision question this insight was produced for. */
+  decision_question_current?: string | null;
   insights: Array<{
     text: string;
     source: string;
     related_dir_ids: string[];
     profile_version?: string;
+    traditional_basis?: string;
     epistemic?: "traditional_interpretation" | "unverified_hypothesis";
   }>;
 };
@@ -714,32 +719,32 @@ export type UnderstandingState = {
   next_question_plan: AdaptiveQuestionPlan | null;
   readiness: ReadinessSnapshot;
   /**
-   * Information readiness, not question count or Agenda coverage.
-   * 100% only when required DDR, key P0 DIR, key P1 conditions, conflict
-   * handling, and the Sufficiency Gate all pass.
+   * Decision-information collection progress (UI meter only).
+   * Unique active required DIR roles — not Gate / Sufficiency / Freeze readiness.
    */
   readiness_progress?: {
     percent: number;
     complete: boolean;
-    basis: "ddr_dir_gate";
+    basis: "active_required_dir_roles" | "ddr_dir_gate";
+    collected_count?: number;
+    total_count?: number;
     /**
-     * True only when at least one weighted progress contributor is non-zero
-     * (P0/P1 DIR coverage, effective constraints, problem/desired gates).
-     * UI must hide percent when this is false (no fake 0%).
+     * True when there is at least one applicable required item (show meter,
+     * including a real 0%). Hide meter when false.
      */
     substantive_coverage_started: boolean;
     components: {
-      ddr: number;
-      p0_dir: number;
-      p1_dir: number;
-      constraints: number;
-      conflicts: number;
-      sufficiency: number;
-      /** 0–100 audit: problem_understanding intake gate. */
+      collected_count?: number;
+      total_count?: number;
+      /** Legacy audit fields (optional; no longer drive the percent). */
+      ddr?: number;
+      p0_dir?: number;
+      p1_dir?: number;
+      constraints?: number;
+      conflicts?: number;
+      sufficiency?: number;
       problem_gate?: number;
-      /** 0–100 audit: desired_outcome intake gate. */
       desired_gate?: number;
-      /** 0–100 audit: share of active DIRs with partial user_asserted coverage. */
       asserted_partial?: number;
     };
   };

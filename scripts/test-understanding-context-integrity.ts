@@ -701,9 +701,11 @@ async function main() {
     assert.match(built.text, /supporting_evidence/);
     assert.match(built.text, /affects_preferred_path/);
     assert.match(built.text, /source_refs/);
-    assert.doesNotMatch(built.text, /report_coverage/);
-    assert.doesNotMatch(built.text, /next_question_plan/);
-    assert.doesNotMatch(built.text, /hard_budget_limit/);
+    // Full UnderstandingState is in USER (including coverage/budget/plan mirrors).
+    assert.match(built.text, /"understanding_state"/);
+    assert.match(built.text, /report_coverage/);
+    assert.match(built.text, /next_question_plan/);
+    assert.match(built.text, /hard_budget_limit/);
     assert.doesNotMatch(built.text, /expression_contract/);
   });
 
@@ -777,43 +779,115 @@ async function main() {
     assert.match(built.text, /还原当前现实处境/);
   });
 
-  await check("6) Profile shapes: only status + relevant_traits", async () => {
+  await check("6) Profile shapes: full structured + ziwei in final USER JSON", async () => {
     const { buildUnderstandingUserPayload } = await import(
       "@/lib/poju/decision-intake/understanding-context-payload"
     );
     const incomplete = buildUnderstandingUserPayload(
       payloadArgs({ profile: incompleteProfile() }),
     );
-    assert.deepEqual(Object.keys(incomplete.projected.personal_profile).sort(), [
-      "relevant_traits",
-      "status",
-    ]);
     assert.equal(incomplete.projected.personal_profile.status, "incomplete");
+    assert.equal(incomplete.projected.personal_profile.structured, null);
+    assert.equal(incomplete.projected.personal_profile.ziwei_closed_set, null);
+    assert.ok(
+      Object.prototype.hasOwnProperty.call(
+        incomplete.projected.personal_profile,
+        "data_availability",
+      ),
+    );
+    assert.doesNotMatch(incomplete.text, /"relevant_traits"/);
 
-    const noneish = buildUnderstandingUserPayload(
+    const fullProfile = completeProfile();
+    const full = buildUnderstandingUserPayload(
+      payloadArgs({ profile: fullProfile }),
+    );
+    const parsed = JSON.parse(full.text) as {
+      personal_profile: {
+        status: string;
+        structured: PersonalProfileContext["structured"];
+        ziwei_closed_set: string | null;
+        profile_hash: string | null;
+        field_coverage: unknown;
+        data_availability: unknown;
+        relevant_traits?: unknown;
+      };
+    };
+    assert.equal(parsed.personal_profile.status, "available");
+    assert.equal(parsed.personal_profile.profile_hash, "hash_full");
+    assert.ok(parsed.personal_profile.structured);
+    assert.equal(parsed.personal_profile.structured?.day_master, "戊");
+    assert.deepEqual(parsed.personal_profile.structured?.four_pillars, {
+      year: "甲子",
+      month: "丙寅",
+      day: "戊午",
+      hour: "壬子",
+    });
+    assert.equal(parsed.personal_profile.structured?.pattern, "食伤生财");
+    assert.ok(Array.isArray(parsed.personal_profile.structured?.da_yun));
+    assert.equal(parsed.personal_profile.ziwei_closed_set, "命宫:紫微; 财帛:武曲");
+    assert.ok(parsed.personal_profile.field_coverage);
+    assert.ok(parsed.personal_profile.data_availability);
+    assert.equal(parsed.personal_profile.relevant_traits, undefined);
+    // Mutation safety: mutating USER clone must not rewrite session profile authority.
+    const mutated = parsed.personal_profile.structured as { day_master?: string };
+    mutated.day_master = "HACK";
+    assert.equal(fullProfile.structured?.day_master, "戊");
+
+    // Partial BaZi + full Ziwei: keep both modules independently.
+    const partialBazi = buildUnderstandingUserPayload(
       payloadArgs({
         profile: {
           ...completeProfile(),
           structured: {
             four_pillars: { year: "甲子", month: "丙寅", day: "戊午", hour: "壬子" },
+            day_master: "戊",
           } as PersonalProfileContext["structured"],
+          data_availability: { bazi: "incomplete", ziwei: "available" },
         },
       }),
     );
-    // May be available or none depending on trait selection; keys must stay whitelist.
-    assert.deepEqual(Object.keys(noneish.projected.personal_profile).sort(), [
-      "relevant_traits",
-      "status",
-    ]);
-    assert.ok(
-      noneish.projected.personal_profile.status === "available" ||
-        noneish.projected.personal_profile.status === "none",
+    const partialParsed = JSON.parse(partialBazi.text) as {
+      personal_profile: {
+        status: string;
+        structured: { day_master?: string } | null;
+        ziwei_closed_set: string | null;
+      };
+    };
+    assert.equal(partialParsed.personal_profile.status, "available");
+    assert.equal(partialParsed.personal_profile.structured?.day_master, "戊");
+    assert.match(partialParsed.personal_profile.ziwei_closed_set ?? "", /命宫:紫微/);
+
+    // BaZi missing, Ziwei present: do not wipe Ziwei.
+    const ziweiOnly = buildUnderstandingUserPayload(
+      payloadArgs({
+        profile: {
+          ...completeProfile(),
+          structured: null,
+          data_availability: { bazi: "missing", ziwei: "available" },
+          field_coverage: {
+            ...completeProfile().field_coverage,
+            four_pillars: false,
+            day_master: false,
+            strength: false,
+            pattern: false,
+            yong_xi_ji: false,
+            da_yun: false,
+            bazi_enrichment: false,
+            pillars_detail: false,
+          },
+        },
+      }),
     );
-    assert.doesNotMatch(noneish.text, /profile_hash/);
-    assert.doesNotMatch(noneish.text, /field_coverage/);
-    assert.doesNotMatch(noneish.text, /data_availability/);
-    assert.doesNotMatch(noneish.text, /"four_pillars"/);
-    assert.doesNotMatch(noneish.text, /命宫:紫微/);
+    const ziweiParsed = JSON.parse(ziweiOnly.text) as {
+      personal_profile: {
+        status: string;
+        structured: null;
+        ziwei_closed_set: string | null;
+      };
+    };
+    assert.equal(ziweiParsed.personal_profile.status, "available");
+    assert.equal(ziweiParsed.personal_profile.structured, null);
+    assert.match(ziweiParsed.personal_profile.ziwei_closed_set ?? "", /命宫:紫微/);
   });
 
   await check("7) State overlay keeps code needs + must_continue", async () => {
@@ -949,7 +1023,7 @@ async function main() {
     assert.equal(built.projected.turn_control.current_intake_layer, null);
   });
 
-  await check("9) USER omits understanding_state / prior PPI / code need list", async () => {
+  await check("9) USER includes full understanding_state (DC/Blueprint/history intact)", async () => {
     const { buildUnderstandingUserPayload } = await import(
       "@/lib/poju/decision-intake/understanding-context-payload"
     );
@@ -962,29 +1036,45 @@ async function main() {
       insights: [
         {
           source: "day_master",
-          text: "旧 PPI 残缺格式不应再注入",
+          text: "从你的个人特征来看，换工作前值得核对压力承受边界。",
           related_dir_ids: [],
+          traditional_basis: "日主偏弱",
           epistemic: "traditional_interpretation",
         },
       ],
-    } as UnderstandingState["personal_pattern_insight"];
+      profile_hash: "hash_full",
+      decision_question_current: "是否应该换工作",
+    };
     const built = buildUnderstandingUserPayload(
       payloadArgs({ understanding, readiness_can_ask: true }),
     );
     assert.equal(
       Object.prototype.hasOwnProperty.call(built.projected, "understanding_state"),
-      false,
+      true,
     );
-    assert.doesNotMatch(built.text, /"understanding_state"/);
-    assert.doesNotMatch(built.text, /need_to_understand/);
-    assert.doesNotMatch(built.text, /answered_pending_confirmation/);
-    assert.doesNotMatch(built.text, /personal_pattern_insight/);
-    assert.doesNotMatch(built.text, /旧 PPI 残缺格式不应再注入/);
-    assert.doesNotMatch(built.text, /DIR-NEED-17/);
-    assert.doesNotMatch(built.text, /待确认：新 offer 细节/);
-    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /不含 understanding_state/);
-    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /prior personal_pattern_insight/);
-    // Overlay still works server-side without feeding need list to the model.
+    const parsed = JSON.parse(built.text) as {
+      understanding_state: UnderstandingState;
+      decision_context: { reality_facts: unknown[]; conflicts: unknown[] };
+      decision_blueprint: { dir_ids: string[] };
+      conversation_history: unknown[];
+    };
+    assert.ok(parsed.understanding_state);
+    assert.equal(
+      parsed.understanding_state.need_to_understand.items.length,
+      18,
+    );
+    assert.ok(
+      parsed.understanding_state.answered_pending_confirmation.items.some((i) =>
+        i.label.includes("待确认：新 offer 细节"),
+      ),
+    );
+    assert.match(built.text, /DIR-NEED-17/);
+    assert.match(built.text, /从你的个人特征来看/);
+    assert.ok(parsed.decision_context.reality_facts.length > 0);
+    assert.ok(parsed.decision_blueprint.dir_ids.length > 0);
+    assert.ok(parsed.conversation_history.length > 0);
+    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /understanding_state/);
+    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /完整本地计算结果/);
     assert.equal(built.understanding_state.need_to_understand.items.length, 18);
   });
 
@@ -1040,14 +1130,13 @@ async function main() {
     assert.match(built.text, /decision_question_current/);
     assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /decision_question_current/);
     assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /initial_decision_question 只是历史开场/);
-    // Projector wires personal_profile filter to current, not initial.
+    // Full chart projection — no decision-keyword filter on personal_profile.
     const projectorSrc = readSrc(
       "lib/poju/decision-intake/understanding-user-context-projector.ts",
     );
-    assert.match(
-      projectorSrc,
-      /projectPersonalProfileForUser\([\s\S]*decision_question:\s*decision_question_current/,
-    );
+    assert.match(projectorSrc, /projectPersonalProfileForUser\(input\.profile\)/);
+    assert.doesNotMatch(projectorSrc, /buildQaRelevantTraits\s*\(/);
+    assert.doesNotMatch(projectorSrc, /relevant_traits\s*:/);
   });
 
   await check("History length preserved without truncation caps", async () => {

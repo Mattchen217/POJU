@@ -1,9 +1,9 @@
 /**
  * Understanding user-payload assembly — projected context (I1–I6).
  *
- * Serializes projectUnderstandingUserContext output. Expression contract lives
- * in Developer prompt, not USER. No code_rank_hint / previous_plan / full
- * Blueprint / full UnderstandingState dumps.
+ * Serializes projectUnderstandingUserContext output (full chart, DC, Blueprint,
+ * UnderstandingState, history). Expression contract lives in Developer prompt,
+ * not USER. No code_rank_hint / previous_plan dumps.
  */
 
 import type { PersonalProfileContext } from "@/lib/poju/decision-intake/personal-profile-context";
@@ -191,7 +191,8 @@ export function buildUnderstandingUserPayload(input: {
     current_user_message_id: input.source_turn_id ?? null,
   });
 
-  const userObject = omitEmpty({
+  // Full authoritative bodies — do not strip chart / DC / US fields for token savings.
+  const userObject = {
     language: projected.language,
     init_only: projected.init_only,
     initial_decision_question: projected.initial_decision_question,
@@ -202,11 +203,14 @@ export function buildUnderstandingUserPayload(input: {
     legal_candidates: projected.legal_candidates,
     decision_blueprint: projected.decision_blueprint,
     decision_context: projected.decision_context,
+    understanding_state: projected.understanding_state,
     personal_profile: projected.personal_profile,
-  });
+  };
 
   const text = JSON.stringify(userObject);
 
+  const structuredJson = JSON.stringify(projected.personal_profile.structured);
+  const ziweiJson = JSON.stringify(projected.personal_profile.ziwei_closed_set);
   const sectionBodies: Array<{ key: string; body: string; records: number | null }> = [
     {
       key: "language",
@@ -241,14 +245,31 @@ export function buildUnderstandingUserPayload(input: {
     {
       key: "decision_context",
       body: JSON.stringify(projected.decision_context),
+      records: projected.decision_context?.reality_facts?.length ?? 0,
+    },
+    {
+      key: "understanding_state",
+      body: JSON.stringify(projected.understanding_state),
       records:
-        (projected.decision_context?.reality_facts as unknown[] | undefined)?.length ??
-        0,
+        (projected.understanding_state?.understood.items.length ?? 0) +
+        (projected.understanding_state?.need_to_understand.items.length ?? 0),
     },
     {
       key: "personal_profile",
       body: JSON.stringify(projected.personal_profile),
-      records: projected.personal_profile.relevant_traits.length,
+      records:
+        (projected.personal_profile.structured ? 1 : 0) +
+        (projected.personal_profile.ziwei_closed_set ? 1 : 0),
+    },
+    {
+      key: "personal_profile.structured",
+      body: structuredJson,
+      records: projected.personal_profile.structured ? 1 : 0,
+    },
+    {
+      key: "personal_profile.ziwei_closed_set",
+      body: ziweiJson,
+      records: projected.personal_profile.ziwei_closed_set ? 1 : 0,
     },
     {
       key: "decision_questions",

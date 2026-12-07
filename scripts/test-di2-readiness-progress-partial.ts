@@ -1,358 +1,350 @@
 /**
- * Report readiness progress: partial asserted/estimate coverage + UI projection sync.
- * Run: pnpm exec tsx scripts/test-di2-readiness-progress-partial.ts
+ * Decision-information collection progress (unique required DIR roles).
+ *
+ *   pnpm exec tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-di2-readiness-progress-partial.ts
  */
 import assert from "node:assert/strict";
+import { computeInformationCollectionProgress } from "../lib/poju/decision-intake/information-collection-progress";
 import { computeReadinessProgress } from "../lib/poju/decision-intake/understanding-state";
-import {
-  displayReadinessProgressPercent,
-  projectDecisionUnderstandingBox,
-} from "../lib/poju/decision-intake/ui-projection";
+import { displayReadinessProgressPercent } from "../lib/poju/decision-intake/ui-projection";
 import type { DecisionBlueprint } from "../lib/poju/decision-intake/types";
 import type { DecisionContext } from "../lib/poju/decision-context/types";
-import type { POJUSessionState } from "../lib/poju/types";
 
-function bp(extra?: Partial<DecisionBlueprint>): DecisionBlueprint {
+function blueprint(dirIds: string[], priorities: Array<"P0" | "P1" | "P2"> = []): DecisionBlueprint {
   return {
     blueprint_id: "bp",
-    schema_version: "1",
-    decision_type: "career",
-    directions: [
-      {
-        direction_id: "dir_goal",
-        label: "Desired outcome",
-        priority: "P0",
-        dir_ids: ["DIR_GOAL"],
-        required_for_stop: true,
-      },
-      {
-        direction_id: "dir_opts",
-        label: "Options",
-        priority: "P1",
-        dir_ids: ["DIR_OPTS"],
-        required_for_stop: true,
-      },
-      {
-        direction_id: "dir_extra",
-        label: "Supplementary",
-        priority: "P2",
-        dir_ids: ["DIR_P2"],
-        required_for_stop: false,
-      },
-    ],
-    question_budget: { soft: 6, hard: 10 },
-    created_at: "2026-11-18T12:00:00.000Z",
-    ...extra,
-  } as DecisionBlueprint;
+    blueprint_version: 1,
+    ddr_version: "1",
+    dir_catalog_version: "1",
+    session_id: "s",
+    context_id: "c",
+    decision_question: "是否换工作",
+    definition_snapshot: {
+      concrete_event: null,
+      stakes: null,
+      desired_outcome: null,
+      decision_question: "是否换工作",
+      goal_priorities: [],
+      unacceptable_outcomes: [],
+    },
+    directions: dirIds.map((id, i) => ({
+      direction_id: `d_${i}`,
+      priority: priorities[i] ?? "P0",
+      label: id,
+      dir_ids: [id],
+      needed_info: "n",
+      completion_criteria: "c",
+      depth_soft_cap: 2,
+      scope_boundary: "s",
+    })),
+    dir_ids: dirIds,
+    scope_locked: true,
+    question_budget: { soft: 8, hard: 20, depth_per_direction: 2 },
+    created_at: "t0",
+    updated_at: "t0",
+  };
 }
 
-function baseDc(over: Partial<DecisionContext> = {}): DecisionContext {
+function dcBase(dirs: DecisionContext["dirs"], facts: DecisionContext["reality_facts"] = []): DecisionContext {
   return {
-    context_id: "dc",
+    context_id: "c",
     version: 1,
     status: "draft",
     content_hash: "h",
-    reality_facts: [],
-    constraints: [],
-    dirs: [
-      { dir_id: "DIR_GOAL", need: "desired", current_state: "unknown", id_lifecycle: "active" },
-      { dir_id: "DIR_OPTS", need: "options", current_state: "unknown", id_lifecycle: "active" },
-      { dir_id: "DIR_P2", need: "extra", current_state: "unknown", id_lifecycle: "active" },
-    ],
-    conflicts: [],
-    ...over,
-  } as DecisionContext;
-}
-
-function insufficient() {
-  return { verdict: "insufficient", canStop: false, reasons: [] } as never;
-}
-
-function sessionWithProgress(
-  dc: DecisionContext,
-  progress: ReturnType<typeof computeReadinessProgress>,
-): POJUSessionState {
-  return {
-    session_id: "s",
-    original_question: "q",
-    messages: [],
-    decision_context: dc,
-    decision_understanding: {
-      readiness_progress: progress,
-      understood: { items: [] },
-      need_to_understand: { items: [] },
-      personal_pattern_insight: { status: "none", insights: [] },
-      next_question_plan: null,
-      readiness: { can_stop: false, reasons: [] },
-      budget: {
-        soft_budget_limit: 6,
-        hard_budget_limit: 10,
-        session_asked_count: 0,
-        remaining_hard_budget: 10,
-        review_cycle: 1,
-        cycle_base_asked: 0,
-        depth_by_dir: {},
-      },
-      last_answer_event_id: null,
-      built_at: "2026-11-18T12:00:00.000Z",
+    created_at: "t0",
+    updated_at: "t0",
+    definition: {
+      concrete_event: null,
+      stakes: null,
+      desired_outcome: null,
+      decision_question: "是否换工作",
+      goal_priorities: [],
+      unacceptable_outcomes: [],
     },
-  } as never;
+    reality_facts: facts,
+    constraints: [],
+    hypotheses: [],
+    conflicts: [],
+    dirs,
+  };
 }
 
 function main() {
-  // 1) Initial empty → 0%, UI hides
-  const empty = computeReadinessProgress({
-    dc: baseDc(),
-    blueprint: bp(),
-    sufficiency: insufficient(),
-  });
-  assert.equal(empty.percent, 0);
-  assert.equal(empty.substantive_coverage_started, false);
-  assert.equal(displayReadinessProgressPercent(empty), null);
-  assert.equal(
-    projectDecisionUnderstandingBox(sessionWithProgress(baseDc(), empty)).progress_percent,
-    null,
-  );
+  // 1) No applicable items → hide
+  {
+    const p = computeInformationCollectionProgress({
+      dc: dcBase([]),
+      blueprint: blueprint([]),
+    });
+    assert.equal(p.total_count, 0);
+    assert.equal(p.substantive_coverage_started, false);
+    assert.equal(displayReadinessProgressPercent(p), null);
+  }
 
-  // 2) P0-related user_estimate → non-zero compute + UI
-  const estimateDc = baseDc({
-    reality_facts: [
-      {
-        fact_id: "f_est",
-        statement: "大概月薪三万左右",
-        status: "unverified",
-        verification_level: "user_estimate",
-        user_confirmed: false,
-        source_stage: "collecting",
-        source_turn_id: "t1",
-        related_dir_ids: ["DIR_GOAL"],
-      },
-    ],
-  } as never);
-  const withEstimate = computeReadinessProgress({
-    dc: estimateDc,
-    blueprint: bp(),
-    sufficiency: insufficient(),
-  });
-  assert.equal(withEstimate.substantive_coverage_started, true);
-  assert.ok(withEstimate.percent > 0, `estimate percent=${withEstimate.percent}`);
-  assert.ok(withEstimate.percent < 100);
-  assert.ok((withEstimate.components.p0_dir ?? 0) > 0 || (withEstimate.components.ddr ?? 0) > 0);
-  const estimateUi = displayReadinessProgressPercent(withEstimate);
-  assert.ok(estimateUi != null && estimateUi > 0);
-  assert.equal(
-    projectDecisionUnderstandingBox(sessionWithProgress(estimateDc, withEstimate)).progress_percent,
-    estimateUi,
-  );
+  // 2) Applicable items, none collected → real 0%
+  {
+    const p = computeInformationCollectionProgress({
+      dc: dcBase([
+        {
+          dir_id: "DIR-A",
+          need: "n",
+          why: "w",
+          required_fact_roles: ["r1", "r2"],
+          current_state: "unknown",
+          partial_satisfaction: false,
+          agenda_item_ids: [],
+          id_lifecycle: "active",
+        },
+      ]),
+      blueprint: blueprint(["DIR-A"]),
+    });
+    assert.equal(p.total_count, 2);
+    assert.equal(p.collected_count, 0);
+    assert.equal(p.percent, 0);
+    assert.equal(p.substantive_coverage_started, true);
+    assert.equal(displayReadinessProgressPercent(p), 0);
+  }
 
-  // 3) P0-related user_asserted → non-zero
-  const assertedDc = baseDc({
-    reality_facts: [
-      {
-        fact_id: "f_assert",
-        statement: "我希望收入改善同时保持稳定",
-        status: "unverified",
-        verification_level: "user_asserted",
-        user_confirmed: false,
-        source_stage: "collecting",
-        source_turn_id: "t1",
-        related_dir_ids: ["DIR_GOAL"],
-      },
-    ],
-    definition: { desired_outcome: "Better pay without losing stability" },
-  } as never);
-  const withAsserted = computeReadinessProgress({
-    dc: assertedDc,
-    blueprint: bp(),
-    sufficiency: insufficient(),
-    intake_layer_gates: {
-      problem_understanding: { passed: false },
-      desired_outcome: { passed: false },
-    },
-  });
-  assert.ok(withAsserted.percent > 0, `asserted percent=${withAsserted.percent}`);
-  assert.ok((withAsserted.components.desired_gate ?? 0) > 0);
-  assert.equal(
-    projectDecisionUnderstandingBox(sessionWithProgress(assertedDc, withAsserted)).progress_percent,
-    displayReadinessProgressPercent(withAsserted),
-  );
+  // 3) 4 roles, 2 answered → 50%
+  {
+    const p = computeInformationCollectionProgress({
+      dc: dcBase(
+        [
+          {
+            dir_id: "DIR-A",
+            need: "n",
+            why: "w",
+            required_fact_roles: ["r1", "r2", "r3", "r4"],
+            current_state: "unknown",
+            partial_satisfaction: false,
+            agenda_item_ids: [],
+            id_lifecycle: "active",
+          },
+        ],
+        [
+          {
+            fact_id: "f1",
+            statement: "a",
+            status: "unverified",
+            verification_level: "user_asserted",
+            source_stage: "collecting",
+            source_turn_id: "t1",
+            user_confirmed: false,
+            fact_roles: ["r1"],
+            related_dir_ids: ["DIR-A"],
+          },
+          {
+            fact_id: "f2",
+            statement: "b",
+            status: "unknown",
+            verification_level: "user_asserted",
+            source_stage: "collecting",
+            source_turn_id: "t2",
+            user_confirmed: false,
+            fact_roles: ["r2"],
+            related_dir_ids: ["DIR-A"],
+          },
+        ],
+      ),
+      blueprint: blueprint(["DIR-A"]),
+    });
+    assert.equal(p.total_count, 4);
+    assert.equal(p.collected_count, 2);
+    assert.equal(p.percent, 50);
+  }
 
-  // 4) Effective user_asserted constraint starts progress
-  const constraintDc = baseDc({
-    constraints: [
+  // 4) Same DIR in many directions / DDR-like repeats → once
+  {
+    const bp = blueprint(["DIR-A", "DIR-A"]);
+    bp.directions = [
       {
-        constraint_id: "c1",
-        statement: "必须保留社保",
-        status: "unverified",
-        verification_level: "user_asserted",
-        source_stage: "collecting",
-        source_turn_id: "t1",
+        direction_id: "d0",
+        priority: "P0",
+        label: "a",
+        dir_ids: ["DIR-A"],
+        needed_info: "n",
+        completion_criteria: "c",
+        depth_soft_cap: 2,
+        scope_boundary: "s",
       },
-    ],
-  } as never);
-  const withConstraint = computeReadinessProgress({
-    dc: constraintDc,
-    blueprint: bp(),
-    sufficiency: insufficient(),
-  });
-  assert.equal(withConstraint.substantive_coverage_started, true);
-  assert.ok(withConstraint.percent > 0, `constraint percent=${withConstraint.percent}`);
-  assert.ok((withConstraint.components.constraints ?? 0) > 0);
-  assert.ok(
-    projectDecisionUnderstandingBox(sessionWithProgress(constraintDc, withConstraint))
-      .progress_percent! > 0,
-  );
+      {
+        direction_id: "d1",
+        priority: "P0",
+        label: "b",
+        dir_ids: ["DIR-A"],
+        needed_info: "n",
+        completion_criteria: "c",
+        depth_soft_cap: 2,
+        scope_boundary: "s",
+      },
+    ];
+    const p = computeInformationCollectionProgress({
+      dc: dcBase([
+        {
+          dir_id: "DIR-A",
+          need: "n",
+          why: "w",
+          required_fact_roles: ["r1"],
+          current_state: "unknown",
+          partial_satisfaction: false,
+          agenda_item_ids: [],
+          id_lifecycle: "active",
+        },
+      ]),
+      blueprint: bp,
+    });
+    assert.equal(p.total_count, 1);
+  }
 
-  // 5) Only unknown / declined → no substantive coverage
-  const deadDc = baseDc({
-    reality_facts: [
-      {
-        fact_id: "f_unk",
-        statement: "不知道",
-        status: "unknown",
-        verification_level: "none",
-        user_confirmed: false,
-        source_stage: "collecting",
-        source_turn_id: "t1",
-        related_dir_ids: ["DIR_GOAL"],
-      },
-      {
-        fact_id: "f_dec",
-        statement: "不想说",
-        status: "declined",
-        verification_level: "none",
-        user_confirmed: false,
-        source_stage: "collecting",
-        source_turn_id: "t2",
-        related_dir_ids: ["DIR_OPTS"],
-      },
-    ],
-    constraints: [
-      {
-        constraint_id: "c_dead",
-        statement: "不愿说明",
-        status: "declined",
-        verification_level: "none",
-        source_stage: "collecting",
-        source_turn_id: "t3",
-      },
-    ],
-  } as never);
-  const dead = computeReadinessProgress({
-    dc: deadDc,
-    blueprint: bp(),
-    sufficiency: insufficient(),
-  });
-  assert.equal(dead.percent, 0);
-  assert.equal(dead.substantive_coverage_started, false);
-  assert.equal(displayReadinessProgressPercent(dead), null);
+  // 5) P1 not in DC → not in denominator
+  {
+    const p = computeInformationCollectionProgress({
+      dc: dcBase([
+        {
+          dir_id: "DIR-P0",
+          need: "n",
+          why: "w",
+          required_fact_roles: ["r1"],
+          current_state: "unknown",
+          partial_satisfaction: false,
+          agenda_item_ids: [],
+          id_lifecycle: "active",
+        },
+      ]),
+      blueprint: blueprint(["DIR-P0", "DIR-P1"], ["P0", "P1"]),
+    });
+    assert.equal(p.total_count, 1);
+  }
 
-  // 6) Opening intent seeds only → no investigation coverage
-  const seedDc = baseDc({
-    reality_facts: [
-      {
-        fact_id: "fact_dq_seed",
-        statement: "要不要离职创业",
-        status: "unverified",
-        verification_level: "user_asserted",
-        user_confirmed: false,
-        fact_roles: ["decision_question"],
-        source_stage: "opening",
-        source_turn_id: "t0",
-        related_dir_ids: ["DIR_GOAL"],
-      },
-      {
-        fact_id: "fact_open_considering_1",
-        statement: "在考虑中",
-        status: "unverified",
-        verification_level: "user_asserted",
-        user_confirmed: false,
-        source_stage: "opening",
-        source_turn_id: "t0",
-        related_dir_ids: ["DIR_OPTS"],
-      },
-    ],
-  } as never);
-  const seeds = computeReadinessProgress({
-    dc: seedDc,
-    blueprint: bp(),
-    sufficiency: insufficient(),
-  });
-  assert.equal(seeds.percent, 0);
-  assert.equal(seeds.substantive_coverage_started, false);
-  assert.equal(
-    projectDecisionUnderstandingBox(sessionWithProgress(seedDc, seeds)).progress_percent,
-    null,
-  );
+  // 6) Later activate P1 → denominator grows (percent can fall)
+  {
+    const before = computeInformationCollectionProgress({
+      dc: dcBase(
+        [
+          {
+            dir_id: "DIR-P0",
+            need: "n",
+            why: "w",
+            required_fact_roles: ["r1"],
+            current_state: "known",
+            partial_satisfaction: false,
+            agenda_item_ids: [],
+            id_lifecycle: "active",
+          },
+        ],
+        [],
+      ),
+      blueprint: blueprint(["DIR-P0", "DIR-P1"], ["P0", "P1"]),
+    });
+    assert.equal(before.percent, 100);
+    const after = computeInformationCollectionProgress({
+      dc: dcBase(
+        [
+          {
+            dir_id: "DIR-P0",
+            need: "n",
+            why: "w",
+            required_fact_roles: ["r1"],
+            current_state: "known",
+            partial_satisfaction: false,
+            agenda_item_ids: [],
+            id_lifecycle: "active",
+          },
+          {
+            dir_id: "DIR-P1",
+            need: "n",
+            why: "w",
+            required_fact_roles: ["r2", "r3"],
+            current_state: "unknown",
+            partial_satisfaction: false,
+            agenda_item_ids: [],
+            id_lifecycle: "active",
+          },
+        ],
+        [],
+      ),
+      blueprint: blueprint(["DIR-P0", "DIR-P1"], ["P0", "P1"]),
+    });
+    assert.equal(after.total_count, 3);
+    assert.equal(after.collected_count, 1);
+    assert.ok(after.percent < before.percent);
+  }
 
-  // 7) P2-only weighted-irrelevant coverage must not show fake 0%
-  const p2OnlyDc = baseDc({
-    reality_facts: [
-      {
-        fact_id: "f_p2",
-        statement: "补充偏好是喜欢远程",
-        status: "unverified",
-        verification_level: "user_asserted",
-        user_confirmed: false,
-        source_stage: "collecting",
-        source_turn_id: "t1",
-        related_dir_ids: ["DIR_P2"],
-      },
-    ],
-  } as never);
-  const p2Only = computeReadinessProgress({
-    dc: p2OnlyDc,
-    blueprint: bp(),
-    sufficiency: insufficient(),
-  });
-  assert.equal(p2Only.substantive_coverage_started, false);
-  assert.equal(p2Only.percent, 0);
-  assert.equal(displayReadinessProgressPercent(p2Only), null);
-  assert.equal(
-    projectDecisionUnderstandingBox(sessionWithProgress(p2OnlyDc, p2Only)).progress_percent,
-    null,
-  );
+  // 7) N/A dir counts complete; estimate counts collected
+  {
+    const p = computeInformationCollectionProgress({
+      dc: dcBase(
+        [
+          {
+            dir_id: "DIR-NA",
+            need: "n",
+            why: "w",
+            required_fact_roles: ["r1"],
+            current_state: "n_a",
+            partial_satisfaction: false,
+            agenda_item_ids: [],
+            id_lifecycle: "active",
+          },
+          {
+            dir_id: "DIR-E",
+            need: "n",
+            why: "w",
+            required_fact_roles: ["r2"],
+            current_state: "unknown",
+            partial_satisfaction: false,
+            agenda_item_ids: [],
+            id_lifecycle: "active",
+          },
+        ],
+        [
+          {
+            fact_id: "fe",
+            statement: "estimate",
+            status: "unverified",
+            verification_level: "user_estimate",
+            source_stage: "collecting",
+            source_turn_id: "t",
+            user_confirmed: false,
+            fact_roles: ["r2"],
+            related_dir_ids: ["DIR-E"],
+          },
+        ],
+      ),
+      blueprint: blueprint(["DIR-NA", "DIR-E"]),
+    });
+    assert.equal(p.collected_count, 2);
+    assert.equal(p.percent, 100);
+  }
 
-  // 8) Gates not complete → never 100%
-  const gated = computeReadinessProgress({
-    dc: assertedDc,
-    blueprint: bp(),
-    sufficiency: insufficient(),
-    intake_layer_gates: {
-      problem_understanding: { passed: true },
-      desired_outcome: { passed: true },
-    },
-  });
-  assert.ok(gated.percent > withAsserted.percent);
-  assert.equal(gated.complete, false);
-  assert.ok(gated.percent < 100);
-  assert.equal(
-    projectDecisionUnderstandingBox(sessionWithProgress(assertedDc, gated)).progress_complete,
-    false,
-  );
+  // 8) Alias computeReadinessProgress uses new basis; display allows 100 without Gate
+  {
+    const p = computeReadinessProgress({
+      dc: dcBase([
+        {
+          dir_id: "DIR-A",
+          need: "n",
+          why: "w",
+          required_fact_roles: ["r1"],
+          current_state: "known",
+          partial_satisfaction: false,
+          agenda_item_ids: [],
+          id_lifecycle: "active",
+        },
+      ]),
+      blueprint: blueprint(["DIR-A"]),
+      sufficiency: {
+        verdict: "insufficient",
+        canStop: false,
+        reasons: ["x"],
+      } as never,
+    });
+    assert.equal(p.basis, "active_required_dir_roles");
+    assert.equal(p.percent, 100);
+    assert.equal(p.complete, true);
+    assert.equal(displayReadinessProgressPercent(p), 100);
+  }
 
-  // Component consistency: displayed percent tracks backend after real coverage
-  assert.equal(displayReadinessProgressPercent(withAsserted), withAsserted.percent);
-  assert.equal(displayReadinessProgressPercent(withEstimate), withEstimate.percent);
-  assert.equal(displayReadinessProgressPercent(withConstraint), withConstraint.percent);
-
-  console.log(
-    JSON.stringify(
-      {
-        empty: empty.percent,
-        estimate: withEstimate.percent,
-        asserted: withAsserted.percent,
-        constraint: withConstraint.percent,
-        gated: gated.percent,
-        p2_only: p2Only.percent,
-        seeds: seeds.percent,
-        dead: dead.percent,
-      },
-      null,
-      2,
-    ),
-  );
-  console.log("ok: readiness progress + UI projection stay consistent without fake 0%/100%");
+  console.log("ok: information collection progress");
 }
 
 main();

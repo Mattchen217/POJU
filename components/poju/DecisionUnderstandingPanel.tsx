@@ -44,8 +44,8 @@ export function DecisionUnderstandingPanel({
   const isZh = locale.toLowerCase().startsWith("zh");
   const title = isZh ? "\u51b3\u7b56\u7406\u89e3" : "DECISION UNDERSTANDING";
   const readinessTitle = isZh
-    ? "\u62a5\u544a\u4fe1\u606f\u51c6\u5907\u5ea6"
-    : "Report information readiness";
+    ? "\u51b3\u7b56\u4fe1\u606f\u6536\u96c6\u8fdb\u5ea6"
+    : "Decision information collection";
   const currentTitle = isZh ? "\u5f53\u524d\u7406\u89e3" : "Current understanding";
   const understoodTitle = isZh
     ? "\u5df2\u7ecf\u660e\u786e\u7684\u51b3\u7b56\u4fe1\u606f"
@@ -59,8 +59,8 @@ export function DecisionUnderstandingPanel({
     : "An analysis lens from your local traditional chart data — not confirmed real-world facts.";
   const naMarker = isZh ? "\u5df2\u786e\u8ba4\u4e0d\u9002\u7528" : "Not applicable";
   const progressHint = isZh
-    ? "\u6839\u636e\u62a5\u544a\u6240\u9700\u7684\u5173\u952e\u51b3\u7b56\u4fe1\u606f\u3001\u73b0\u5b9e\u7ea6\u675f\u3001\u5f85\u6f84\u6e05\u51b2\u7a81\u548c\u51b3\u7b56\u5145\u5206\u6027\u7efc\u5408\u8bc4\u4f30\uff0c\u4e0d\u4ee3\u8868\u5df2\u7ecf\u56de\u7b54\u7684\u95ee\u9898\u6570\u91cf\u3002"
-    : "A weighted readiness score from report-critical decision info, real-world constraints, open conflicts, and decision sufficiency — not the number of questions answered.";
+    ? "\u6309\u5f53\u524d\u9002\u7528\u5fc5\u8981\u4fe1\u606f\u9879\u7684\u5b9e\u9645\u6536\u96c6/\u660e\u786e\u5904\u7f6e\u6bd4\u4f8b\u8ba1\u7b97\uff1b100%\u4ec5\u8868\u793a\u5f53\u524d\u5fc5\u8981\u9879\u5df2\u6709\u56de\u5e94\u6216\u5904\u7f6e\uff0c\u4e0d\u4ee3\u8868\u62a5\u544a\u5df2\u53ef\u4ea4\u4ed8\u3002"
+    : "Share of currently applicable required information items that have a response or explicit disposition. 100% means collection coverage only — not report delivery readiness.";
   const expandLabel = isZh ? "\u5c55\u5f00\u8be6\u60c5" : "Show details";
   const collapseLabel = isZh ? "\u6536\u8d77\u8be6\u60c5" : "Hide details";
   const layerHint = (() => {

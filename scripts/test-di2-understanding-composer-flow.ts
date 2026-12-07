@@ -96,7 +96,14 @@ function readyUnderstanding(overrides: Partial<UnderstandingState> = {}): Unders
       can_ask: false,
       reasons: ["sufficiency gate passed"],
     },
-    readiness_progress: { percent: 91, complete: false, weights_version: "1" },
+    readiness_progress: {
+      percent: 91,
+      complete: false,
+      basis: "active_required_dir_roles",
+      substantive_coverage_started: true,
+      total_count: 11,
+      collected_count: 10,
+    },
     budget: {
       soft_budget_limit: 6,
       hard_budget_limit: 10,
@@ -195,7 +202,10 @@ function main() {
     const alreadyIdx = panel.indexOf("Decision information already clear");
     const needIdx = panel.indexOf("Still need to understand");
     assert.ok(titleIdx < currentIdx && currentIdx < alreadyIdx && alreadyIdx < needIdx);
-    assert.match(panel, /Report information readiness|\\u62a5\\u544a\\u4fe1\\u606f\\u51c6\\u5907\\u5ea6/);
+    assert.match(
+      panel,
+      /Decision information collection|\\u51b3\\u7b56\\u4fe1\\u606f\\u6536\\u96c6\\u8fdb\\u5ea6/,
+    );
     assert.match(panel, /Personal trait analysis|\\u4e2a\\u4eba\\u7279\\u5f81\\u5206\\u6790/);
     assert.match(panel, /show_personal_pattern/);
     assert.match(panel, /Current question lives in the chat bubble/);
@@ -454,19 +464,34 @@ function main() {
     assert.equal(boxes[0]?.client_id, "u2");
   });
 
-  wrap("C/data: progress never shows 100% before completion; personal insights show only when available", () => {
-    const incomplete = projectDecisionUnderstandingBox(
+  wrap("C/data: collection progress may show 100% without Gate; personal insights show only when available", () => {
+    const collectedNotReady = projectDecisionUnderstandingBox(
       readySession({
         decision_understanding: readyUnderstanding({
-          readiness_progress: { percent: 100, complete: false, weights_version: "1" },
+          readiness_progress: {
+            percent: 100,
+            complete: true,
+            basis: "active_required_dir_roles",
+            substantive_coverage_started: true,
+            total_count: 2,
+            collected_count: 2,
+          },
         }),
       }),
     );
-    assert.equal(incomplete.progress_percent, 99);
+    // Collection 100% is allowed even when readiness Gate elsewhere is not passed.
+    assert.equal(collectedNotReady.progress_percent, 100);
     const complete = projectDecisionUnderstandingBox(
       readySession({
         decision_understanding: readyUnderstanding({
-          readiness_progress: { percent: 100, complete: true, weights_version: "1" },
+          readiness_progress: {
+            percent: 100,
+            complete: true,
+            basis: "active_required_dir_roles",
+            substantive_coverage_started: true,
+            total_count: 1,
+            collected_count: 1,
+          },
         }),
       }),
     );
@@ -783,7 +808,7 @@ function main() {
     assert.match(collapsedMarkup, /Show details/);
     assert.doesNotMatch(collapsedMarkup, /Personal trait analysis/);
     assert.doesNotMatch(collapsedMarkup, /Decision information already clear|Already understood/);
-    assert.match(collapsedMarkup, /Report information readiness/);
+    assert.match(collapsedMarkup, /Decision information collection/);
     const zhNa = "\u5df2\u786e\u8ba4\u4e0d\u9002\u7528";
     const zhAlready = "\u5df2\u7ecf\u660e\u786e\u7684\u51b3\u7b56\u4fe1\u606f";
     const zhItems = listItemsAfterHeading(zhMarkup, zhAlready);

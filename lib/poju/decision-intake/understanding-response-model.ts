@@ -842,11 +842,47 @@ export async function generateDecisionUnderstandingTurn(input: {
  * Merge model Understanding into the code-derived state.
  * Keeps DIR/DDR/layer/coverage structure; replaces user-facing summary / need labels / insights.
  */
+/** User-visible PPI must stay vernacular — reject insights that dump bare chart jargon. */
+const PPI_USER_VISIBLE_JARGON =
+  /日主|身强|身弱|十神|正官|偏官|七杀|官杀|正印|偏印|印星|比肩|劫财|食神|伤官|正财|偏财|用神|忌神|喜神|格局|大运|流年|紫微|命宫|财帛宫|官禄宫|迁移宫|夫妻宫/;
+
+export function isVernacularPersonalInsightText(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  return !PPI_USER_VISIBLE_JARGON.test(t);
+}
+
+function priorPpiStillValid(
+  prior: UnderstandingState["personal_pattern_insight"],
+  opts: { profile_hash: string | null; decision_question_current: string },
+): boolean {
+  if (prior.status !== "available" || !prior.insights?.length) return false;
+  const hashOk =
+    !opts.profile_hash ||
+    !prior.profile_hash ||
+    prior.profile_hash === opts.profile_hash;
+  const qPrior = (prior.decision_question_current ?? "").trim();
+  const qNow = opts.decision_question_current.trim();
+  const questionOk = !qPrior || !qNow || qPrior === qNow;
+  return hashOk && questionOk;
+}
+
 export function applyUnderstandingModelToState(
   understanding: UnderstandingState,
   plan: AdaptiveQuestionPlan | null,
   output: DecisionUnderstandingModelOutput,
+  opts?: {
+    profile_hash?: string | null;
+    decision_question_current?: string;
+  },
 ): { understanding: UnderstandingState; plan: AdaptiveQuestionPlan | null } {
+  const profile_hash = opts?.profile_hash ?? null;
+  const decision_question_current = (
+    opts?.decision_question_current ??
+    understanding.current_understanding.decision_question ??
+    ""
+  ).trim();
+
   const needItems = understanding.need_to_understand.items.map((item) => {
     const overlay = output.need_to_understand.find((n) => {
       const dirIds = n.related_dir_ids ?? [];
@@ -883,8 +919,6 @@ export function applyUnderstandingModelToState(
       fact_ids: (item.fact_ids ?? []).filter((id) => typeof id === "string" && id.trim()),
     }))
     .filter((item) => item.label.length > 0);
-  // Merge model labels onto existing Understood DIR items only.
-  // Opening user_asserted facts are projected from DC RealityFacts (not invented here).
   const mergedUnderstood = understanding.understood.items.map((item) => {
     const overlay = labelOverlays.find(
       (o) =>
@@ -901,13 +935,71 @@ export function applyUnderstandingModelToState(
   const ppiInsights = output.personal_pattern_insight.insights.filter(
     (ins) =>
       Boolean(ins.text?.trim()) &&
+      isVernacularPersonalInsightText(ins.text) &&
       Array.isArray(ins.source_fields) &&
       ins.source_fields.length > 0 &&
       Boolean(ins.traditional_basis?.trim()),
   );
+
+  const prior = understanding.personal_pattern_insight;
+  const priorValid = priorPpiStillValid(prior, {
+    profile_hash,
+    decision_question_current,
+  });
+
+  let nextPpi = prior;
+  const modelStatus = output.personal_pattern_insight.status;
+  if (modelStatus === "available" && ppiInsights.length > 0) {
+    // Dedupe by text; replace with this turn's valid set (no unbounded accumulate).
+    const seen = new Set<string>();
+    const insights = ppiInsights
+      .map((ins) => ({
+        source: ins.source_fields.join(","),
+        text: ins.text.trim(),
+        related_dir_ids: [] as string[],
+        traditional_basis: ins.traditional_basis,
+        epistemic: "traditional_interpretation" as const,
+      }))
+      .filter((ins) => {
+        const key = ins.text.toLowerCase();
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+    nextPpi = {
+      status: "available",
+      insights,
+      profile_hash,
+      decision_question_current: decision_question_current || null,
+    };
+  } else if (modelStatus === "unavailable") {
+    nextPpi = priorValid
+      ? prior
+      : {
+          status: "unavailable",
+          insights: [],
+          reason: "profile_unavailable",
+          profile_hash,
+          decision_question_current: decision_question_current || null,
+        };
+  } else {
+    // none or available-with-empty/invalid insights: keep matching prior; else none.
+    nextPpi = priorValid
+      ? prior
+      : {
+          status: "none",
+          insights: [],
+          reason:
+            ppiInsights.length === 0
+              ? "insufficient_profile_evidence"
+              : "no_new_insight",
+          profile_hash,
+          decision_question_current: decision_question_current || null,
+        };
+  }
+
   const nextUnderstanding: UnderstandingState = {
     ...understanding,
-    // Code gates remain authoritative; keep code layer.
     current_intake_layer: understanding.current_intake_layer,
     current_understanding: {
       ...understanding.current_understanding,
@@ -916,30 +1008,7 @@ export function applyUnderstandingModelToState(
     },
     understood: { items: mergedUnderstood },
     need_to_understand: { items: projectedNeeds },
-    personal_pattern_insight:
-      output.personal_pattern_insight.status === "available" && ppiInsights.length > 0
-        ? {
-            status: "available" as const,
-            insights: ppiInsights.map((ins) => ({
-              source: ins.source_fields.join(","),
-              text: ins.text,
-              related_dir_ids: [] as string[],
-              epistemic: "traditional_interpretation" as const,
-            })),
-          }
-        : {
-            status:
-              output.personal_pattern_insight.status === "unavailable"
-                ? ("unavailable" as const)
-                : ("none" as const),
-            insights: [],
-            reason:
-              output.personal_pattern_insight.status === "unavailable"
-                ? "profile_unavailable"
-                : ppiInsights.length === 0
-                  ? "insufficient_profile_evidence"
-                  : "no_new_insight",
-          },
+    personal_pattern_insight: nextPpi,
   };
 
   let nextPlan = plan;

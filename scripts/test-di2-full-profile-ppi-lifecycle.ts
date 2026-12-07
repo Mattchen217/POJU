@@ -1,0 +1,491 @@
+/**
+ * Full local chart USER JSON + PPI retain/update lifecycle.
+ *
+ *   pnpm exec tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-di2-full-profile-ppi-lifecycle.ts
+ */
+import assert from "node:assert/strict";
+import type { PersonalProfileContext } from "../lib/poju/decision-intake/personal-profile-context";
+import type { UnderstandingState } from "../lib/poju/decision-intake/types";
+import type { POJUSessionState } from "../lib/poju/types";
+import { buildUnderstandingUserPayload } from "../lib/poju/decision-intake/understanding-context-payload";
+import {
+  applyUnderstandingModelToState,
+  isVernacularPersonalInsightText,
+  type DecisionUnderstandingModelOutput,
+} from "../lib/poju/decision-intake/understanding-response-model";
+
+function completeProfile(): PersonalProfileContext {
+  return {
+    profile_id: "prof_ppi",
+    profile_hash: "hash_ppi_v1",
+    calculated_at: "2026-12-04T00:00:00.000Z",
+    data_availability: { bazi: "available", ziwei: "available" },
+    structured: {
+      four_pillars: { year: "甲子", month: "丙寅", day: "戊午", hour: "壬子" },
+      pillars_detail: { day: { stem: "戊", branch: "午" } },
+      day_master: "戊",
+      strength: { level: "weak" },
+      pattern: "印星偏弱",
+      yong_shen: "水",
+      xi_shen: ["金"],
+      da_yun: [{ gan_zhi: "己未", start_age: 8 }],
+      bazi_enrichment: { note: "enrichment_present" },
+    } as PersonalProfileContext["structured"],
+    ziwei_closed_set: "命宫:紫微; 官禄:天机; 财帛:武曲",
+    field_coverage: {
+      four_pillars: true,
+      pillars_detail: true,
+      day_master: true,
+      strength: true,
+      pattern: true,
+      yong_xi_ji: true,
+      da_yun: true,
+      bazi_enrichment: true,
+      ziwei_closed_set: true,
+    },
+    personalization_incomplete: false,
+    qa_binding: {
+      profile_id: "prof_ppi",
+      profile_version: "test",
+      profile_hash: "hash_ppi_v1",
+      source: "matrix_payload",
+      calculated_at: "2026-12-04T00:00:00.000Z",
+      bazi_engine: "shunshi-bazi-core",
+      ziwei_engine: "iztro",
+      data_availability: { bazi: "available", ziwei: "available" },
+      birth_present: true,
+    },
+  };
+}
+
+function baseUnderstanding(
+  overrides: Partial<UnderstandingState> = {},
+): UnderstandingState {
+  return {
+    understanding_id: "u_ppi",
+    session_id: "s_ppi",
+    context_id: "c_ppi",
+    context_version: 1,
+    blueprint_version: 1,
+    built_at: "2026-12-04T00:00:00.000Z",
+    current_understanding: {
+      summary: "考虑换工作",
+      decision_question: "是否应该换工作",
+      confirmed_briefs: [],
+      unconfirmed_briefs: [],
+      analysis_briefs: [],
+      conflict_briefs: [],
+      confidence: "medium",
+    },
+    current_intake_layer: "report_details",
+    intake_layer_gates: {
+      problem_understanding: { passed: true, reasons: [] },
+      desired_outcome: { passed: true, reasons: [] },
+    },
+    report_coverage: {
+      missing_required_count: 0,
+      optional_missing_count: 0,
+      delivery_ready: false,
+      reasons: [],
+      items: [],
+    },
+    understood: { items: [] },
+    answered_pending_confirmation: { items: [] },
+    need_to_understand: { items: [] },
+    personal_pattern_insight: { status: "none", insights: [] },
+    next_question_plan: null,
+    readiness: {
+      verdict: "continue",
+      can_ask: true,
+      reasons: [],
+      problem_gate_passed: true,
+      desired_gate_passed: true,
+    },
+    budget: {
+      soft_budget_limit: 8,
+      hard_budget_limit: 20,
+      session_asked_count: 1,
+      review_cycle: 1,
+      cycle_base_asked: 0,
+      remaining_hard_budget: 19,
+      depth_by_dir: {},
+    },
+    last_sent_question: null,
+    ...overrides,
+  } as UnderstandingState;
+}
+
+function modelOutput(
+  ppi: DecisionUnderstandingModelOutput["personal_pattern_insight"],
+): DecisionUnderstandingModelOutput {
+  return {
+    current_understanding_narrative: "本轮理解摘要，覆盖权衡与缺口。",
+    understood_labels: [],
+    need_to_understand: [],
+    personal_pattern_insight: ppi,
+    problem_understanding_assessment: {
+      statement: "",
+      supporting_fact_ids: [],
+      unresolved_ambiguities: [],
+      sufficient_proposal: false,
+    },
+    desired_outcome_assessment: {
+      statement: "",
+      supporting_fact_ids: [],
+      unresolved_ambiguities: [],
+      sufficient_proposal: false,
+    },
+    report_coverage_assessment: { missing_required_sections: [], notes: "" },
+    current_intake_layer: "report_details",
+    next_question: {
+      selected_candidate_id: null,
+      question_text: null,
+      rationale: "",
+    },
+    suggested_replies: [],
+    response_text: "这是一段足够长的理解回复，用来说明本轮进展与仍需核对的信息。",
+  };
+}
+
+function priorAvailable(): UnderstandingState["personal_pattern_insight"] {
+  return {
+    status: "available",
+    profile_hash: "hash_ppi_v1",
+    decision_question_current: "是否应该换工作",
+    insights: [
+      {
+        text: "从你的个人特征来看，换工作前值得先核对新环境是否长期高压。",
+        source: "strength,day_master",
+        related_dir_ids: [],
+        traditional_basis: "日主偏弱",
+        epistemic: "traditional_interpretation",
+      },
+    ],
+  };
+}
+
+function main() {
+  // --- Final USER JSON carries full chart (not projector-only) ---
+  {
+    const profile = completeProfile();
+    const session = {
+      session_id: "s_ppi",
+      original_question: "是否应该换工作",
+      locked_output_locale: "zh",
+      messages: [
+        {
+          role: "user",
+          content: "我想换工作",
+          timestamp: "t1",
+          client_id: "u1",
+        },
+        {
+          role: "assistant",
+          content: "先确认现状",
+          timestamp: "t2",
+          client_id: "a1",
+        },
+        {
+          role: "user",
+          content: "我想换工作",
+          timestamp: "t3",
+          client_id: "u2",
+        },
+      ],
+      decision_context: {
+        context_id: "c_ppi",
+        version: 1,
+        status: "draft",
+        content_hash: "h",
+        created_at: "t0",
+        updated_at: "t0",
+        definition: {
+          concrete_event: null,
+          stakes: null,
+          desired_outcome: null,
+          decision_question: "是否应该换工作",
+          goal_priorities: [],
+          unacceptable_outcomes: [],
+        },
+        reality_facts: [
+          {
+            fact_id: "f1",
+            statement: "目前在职",
+            status: "unverified",
+            verification_level: "user_asserted",
+            source_stage: "collecting",
+            source_turn_id: "u1",
+            user_confirmed: false,
+            fact_roles: ["employment"],
+            related_dir_ids: ["DIR-A"],
+          },
+        ],
+        constraints: [],
+        hypotheses: [],
+        conflicts: [],
+        dirs: [],
+      },
+      decision_blueprint: {
+        blueprint_id: "bp",
+        blueprint_version: 1,
+        ddr_version: "1",
+        dir_catalog_version: "1",
+        session_id: "s_ppi",
+        context_id: "c_ppi",
+        decision_question: "是否应该换工作",
+        definition_snapshot: {
+          concrete_event: null,
+          stakes: null,
+          desired_outcome: null,
+          decision_question: "是否应该换工作",
+          goal_priorities: [],
+          unacceptable_outcomes: [],
+        },
+        directions: [],
+        dir_ids: ["DIR-A"],
+        scope_locked: true,
+        question_budget: { soft: 8, hard: 20, depth_per_direction: 2 },
+        created_at: "t0",
+        updated_at: "t0",
+      },
+    } as unknown as POJUSessionState;
+
+    const built = buildUnderstandingUserPayload({
+      locale: "zh",
+      init_only: false,
+      user_statement: "我想换工作",
+      understanding: baseUnderstanding(),
+      legal_candidates: [
+        {
+          candidate_id: "cand_a",
+          dir_ids: ["DIR-A"],
+          missing_info: "m",
+          decision_value: "d",
+          expected_info: "e",
+          why_it_matters: "了解现状",
+        },
+      ],
+      profile,
+      session,
+      readiness_can_ask: true,
+      source_turn_id: "u2",
+    });
+
+    const user = JSON.parse(built.text) as {
+      personal_profile: {
+        structured: PersonalProfileContext["structured"];
+        ziwei_closed_set: string | null;
+        relevant_traits?: unknown;
+      };
+      understanding_state: UnderstandingState;
+      conversation_history: Array<{ content: string; turn_id: string | null }>;
+      decision_context: { reality_facts: unknown[] };
+      decision_blueprint: { dir_ids: string[] };
+    };
+
+    assert.ok(user.personal_profile.structured);
+    assert.equal(user.personal_profile.structured?.day_master, "戊");
+    assert.equal(user.personal_profile.structured?.pattern, "印星偏弱");
+    assert.ok(Array.isArray(user.personal_profile.structured?.da_yun));
+    assert.equal(
+      user.personal_profile.ziwei_closed_set,
+      "命宫:紫微; 官禄:天机; 财帛:武曲",
+    );
+    assert.equal(user.personal_profile.relevant_traits, undefined);
+    assert.ok(user.understanding_state);
+    assert.equal(user.decision_context.reality_facts.length, 1);
+    assert.deepEqual(user.decision_blueprint.dir_ids, ["DIR-A"]);
+    // Same text different IDs stay; current message ID excluded once.
+    assert.equal(
+      user.conversation_history.filter((h) => h.content === "我想换工作").length,
+      1,
+    );
+    assert.ok(user.conversation_history.some((h) => h.turn_id === "u1"));
+    assert.ok(!user.conversation_history.some((h) => h.turn_id === "u2"));
+
+    // Clone isolation
+    (user.personal_profile.structured as { day_master?: string }).day_master = "X";
+    assert.equal(profile.structured?.day_master, "戊");
+  }
+
+  // Vernacular gate
+  assert.equal(
+    isVernacularPersonalInsightText("日主偏弱，官杀较重"),
+    false,
+  );
+  assert.equal(
+    isVernacularPersonalInsightText(
+      "从你的个人特征来看，换工作前值得核对压力边界。",
+    ),
+    true,
+  );
+
+  // available with valid insight → update
+  {
+    const applied = applyUnderstandingModelToState(
+      baseUnderstanding({ personal_pattern_insight: { status: "none", insights: [] } }),
+      null,
+      modelOutput({
+        status: "available",
+        insights: [
+          {
+            text: "从你的个人特征来看，你可能更在意工作环境是否稳定。",
+            source_fields: ["strength", "day_master"],
+            traditional_basis: "日主偏弱",
+          },
+        ],
+      }),
+      { profile_hash: "hash_ppi_v1", decision_question_current: "是否应该换工作" },
+    );
+    assert.equal(applied.understanding.personal_pattern_insight.status, "available");
+    assert.equal(applied.understanding.personal_pattern_insight.insights.length, 1);
+    assert.equal(
+      applied.understanding.personal_pattern_insight.profile_hash,
+      "hash_ppi_v1",
+    );
+  }
+
+  // none keeps matching prior
+  {
+    const applied = applyUnderstandingModelToState(
+      baseUnderstanding({ personal_pattern_insight: priorAvailable() }),
+      null,
+      modelOutput({ status: "none", insights: [] }),
+      { profile_hash: "hash_ppi_v1", decision_question_current: "是否应该换工作" },
+    );
+    assert.equal(applied.understanding.personal_pattern_insight.status, "available");
+    assert.equal(applied.understanding.personal_pattern_insight.insights.length, 1);
+  }
+
+  // none with no prior → none
+  {
+    const applied = applyUnderstandingModelToState(
+      baseUnderstanding(),
+      null,
+      modelOutput({ status: "none", insights: [] }),
+      { profile_hash: "hash_ppi_v1", decision_question_current: "是否应该换工作" },
+    );
+    assert.equal(applied.understanding.personal_pattern_insight.status, "none");
+    assert.equal(applied.understanding.personal_pattern_insight.insights.length, 0);
+  }
+
+  // unavailable without matching prior → unavailable
+  {
+    const applied = applyUnderstandingModelToState(
+      baseUnderstanding(),
+      null,
+      modelOutput({ status: "unavailable", insights: [] }),
+      { profile_hash: null, decision_question_current: "是否应该换工作" },
+    );
+    assert.equal(
+      applied.understanding.personal_pattern_insight.status,
+      "unavailable",
+    );
+  }
+
+  // decision goal change → do not keep old insight
+  {
+    const applied = applyUnderstandingModelToState(
+      baseUnderstanding({ personal_pattern_insight: priorAvailable() }),
+      null,
+      modelOutput({ status: "none", insights: [] }),
+      {
+        profile_hash: "hash_ppi_v1",
+        decision_question_current: "这段关系是否该继续",
+      },
+    );
+    assert.equal(applied.understanding.personal_pattern_insight.status, "none");
+    assert.equal(applied.understanding.personal_pattern_insight.insights.length, 0);
+  }
+
+  // profile hash change → do not keep old insight
+  {
+    const applied = applyUnderstandingModelToState(
+      baseUnderstanding({ personal_pattern_insight: priorAvailable() }),
+      null,
+      modelOutput({ status: "none", insights: [] }),
+      {
+        profile_hash: "hash_ppi_v2",
+        decision_question_current: "是否应该换工作",
+      },
+    );
+    assert.equal(applied.understanding.personal_pattern_insight.status, "none");
+  }
+
+  // available with empty / jargon insights must not wipe prior
+  {
+    const applied = applyUnderstandingModelToState(
+      baseUnderstanding({ personal_pattern_insight: priorAvailable() }),
+      null,
+      modelOutput({
+        status: "available",
+        insights: [
+          {
+            text: "日主偏弱，官杀较重，印星不足。",
+            source_fields: ["strength"],
+            traditional_basis: "身弱",
+          },
+        ],
+      }),
+      { profile_hash: "hash_ppi_v1", decision_question_current: "是否应该换工作" },
+    );
+    assert.equal(applied.understanding.personal_pattern_insight.status, "available");
+    assert.match(
+      applied.understanding.personal_pattern_insight.insights[0]!.text,
+      /换工作前值得先核对/,
+    );
+  }
+
+  // invalid source_fields → keep prior
+  {
+    const applied = applyUnderstandingModelToState(
+      baseUnderstanding({ personal_pattern_insight: priorAvailable() }),
+      null,
+      modelOutput({
+        status: "available",
+        insights: [
+          {
+            text: "看起来你会很在意稳定。",
+            source_fields: [],
+            traditional_basis: "日主",
+          },
+        ],
+      }),
+      { profile_hash: "hash_ppi_v1", decision_question_current: "是否应该换工作" },
+    );
+    assert.equal(applied.understanding.personal_pattern_insight.insights.length, 1);
+    assert.match(
+      applied.understanding.personal_pattern_insight.insights[0]!.text,
+      /换工作前值得先核对/,
+    );
+  }
+
+  // dedupe identical texts in one update
+  {
+    const applied = applyUnderstandingModelToState(
+      baseUnderstanding(),
+      null,
+      modelOutput({
+        status: "available",
+        insights: [
+          {
+            text: "从你的个人特征来看，你可能更在意工作环境是否稳定。",
+            source_fields: ["strength"],
+            traditional_basis: "身弱",
+          },
+          {
+            text: "从你的个人特征来看，你可能更在意工作环境是否稳定。",
+            source_fields: ["day_master"],
+            traditional_basis: "日主",
+          },
+        ],
+      }),
+      { profile_hash: "hash_ppi_v1", decision_question_current: "是否应该换工作" },
+    );
+    assert.equal(applied.understanding.personal_pattern_insight.insights.length, 1);
+  }
+
+  console.log("ok: full profile USER JSON + PPI lifecycle");
+}
+
+main();
