@@ -8,6 +8,8 @@
 | **FU1 Implementation HEAD** | `4085e73ecf1872fa5c56699ac08422a941ec5784` |
 | **FU1 Receipt / Final Tip** | `3cd73644278a26f437c52d3583ca85cde3b8b24a` |
 | **FU2 Start HEAD** | `3cd73644278a26f437c52d3583ca85cde3b8b24a` |
+| **FU2 Implementation HEAD** | `6013c542df4f0dc4d09899fe2cbd38bf5f3d113d` |
+| **FU2 Receipt / Final Tip** | _(this docs receipt commit; ≠ Implementation HEAD)_ |
 | **Normative** | TURN-ORCHESTRATION · PRIMARY-QA-MODEL-CONTRACT · JOINT-SCHEMA |
 
 ---
@@ -93,6 +95,8 @@ When all prefs die post-write, `response_text` falls back to the code Gate plan 
 | FU1 Implementation HEAD | `4085e73ecf1872fa5c56699ac08422a941ec5784` |
 | FU1 Receipt / Final Tip | `3cd73644278a26f437c52d3583ca85cde3b8b24a` |
 | FU2 Start | `3cd73644278a26f437c52d3583ca85cde3b8b24a` |
+| FU2 Implementation HEAD | `6013c542df4f0dc4d09899fe2cbd38bf5f3d113d` |
+| FU2 Receipt / Final Tip | _(this docs receipt commit; ≠ Implementation HEAD)_ |
 
 ---
 
@@ -136,9 +140,9 @@ When all prefs die post-write, `response_text` falls back to the code Gate plan 
 | Field | Value |
 |---|---|
 | Start HEAD | `3cd73644278a26f437c52d3583ca85cde3b8b24a` |
-| Implementation HEAD | _(this FU2 implementation commit)_ |
-| Receipt / Final Tip | _(docs receipt commit if separate)_ |
-| Parent | `3cd73644…` |
+| Implementation HEAD | `6013c542df4f0dc4d09899fe2cbd38bf5f3d113d` |
+| Receipt / Final Tip | _(this docs receipt commit; ≠ Implementation HEAD)_ |
+| Parent | `3cd73644278a26f437c52d3583ca85cde3b8b24a` |
 | `public/sw.js` | Untouched |
 | Model / Provider / High | Unchanged |
 | DI21-C/D/E | **Not started** |
