@@ -1,5 +1,13 @@
 # Decision Intake 2.0 · Phase 3 Engine Architecture
 
+> **DI2.1 version notice (hard)**  
+> The **Q&A-stage serial model orchestration** described in this Phase 3 package  
+> (`Answer Interpretation → Understanding Response`, dual LLM turns, chart-fed Understanding PPI)  
+> is **superseded by Decision Intake 2.1**. See `docs/eastern-os/decision-intake-2.1/`.  
+> **Still in force:** Decision Context / RealityFacts / Blueprint / DIR·DDR / Gate / Readiness /  
+> budget / conflict / confirm / Freeze authority and any Phase 3 contract **not** explicitly  
+> replaced by DI2.1. Do **not** delete or wholesale rewrite this document.
+
 | Field | Value |
 |---|---|
 | **Stage** | 3.1 Design specification only |

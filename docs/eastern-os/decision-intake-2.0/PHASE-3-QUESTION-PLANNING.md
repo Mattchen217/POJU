@@ -1,5 +1,12 @@
 # Decision Intake 2.0 · Phase 3 Question Planning & Generation
 
+> **DI2.1 version notice (hard)**  
+> A **second Understanding Response LLM call** used only to phrase / pick the next question  
+> after DC update is **superseded by DI2.1**: Primary Q&A returns ranked `question_preferences`;  
+> **code re-validates** candidates after DC update. See `docs/eastern-os/decision-intake-2.1/TURN-ORCHESTRATION.md`.  
+> **Still in force:** CandidateQuestion identity, fact_role_codes, budget / termination,  
+> Blueprint/DIR lifecycle ops, and Gate/Readiness authority not explicitly replaced by DI2.1.
+
 | Field | Value |
 |---|---|
 | **Stage** | 3.1 Design only |

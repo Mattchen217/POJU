@@ -1,5 +1,13 @@
 # Decision Intake 2.0 · Phase 3 Understanding State
 
+> **DI2.1 version notice (hard)**  
+> Q&A-stage **`personal_pattern_insight` as live per-turn personal analysis** (generation, storage  
+> as current conclusion, and DecisionUnderstandingPanel display) is **superseded by DI2.1**  
+> per-turn Personal Feature Analysis (message-bound, default-collapsed, no DC/US write).  
+> See `docs/eastern-os/decision-intake-2.1/PERSONAL-FEATURE-ANALYSIS.md` and `UI-AND-PRIVACY-CONTRACT.md`.  
+> **Still in force:** Understanding State as a **derived view** of DC+Blueprint; understood / need /  
+> readiness / budget fields; historical PPI fields may remain for old sessions but must not drive DI2.1.
+
 | Field | Value |
 |---|---|
 | **Stage** | 3.1 Design only |

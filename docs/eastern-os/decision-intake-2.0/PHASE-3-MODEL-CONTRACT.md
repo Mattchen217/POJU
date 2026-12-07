@@ -1,5 +1,13 @@
 # Decision Intake 2.0 · Phase 3 Model Contract & Persistence
 
+> **DI2.1 version notice (hard)**  
+> Q&A-stage **dual-call model allowlists**, Understanding chart/PPI duties, and serial turn  
+> persistence assumptions for the old ask loop are **superseded by DI2.1**.  
+> See `docs/eastern-os/decision-intake-2.1/PRIMARY-QA-MODEL-CONTRACT.md` and  
+> `PERSONAL-FEATURE-ANALYSIS.md`.  
+> **Still in force:** code-only write authority for DC/Blueprint/Gate/Freeze; privacy shell;  
+> concurrency/CAS principles not explicitly replaced by DI2.1.
+
 | Field | Value |
 |---|---|
 | **Stage** | 3.1 Design only |

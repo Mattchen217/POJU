@@ -1,5 +1,11 @@
 # Decision Intake 2.0 · Phase 3 Design Acceptance Criteria
 
+> **DI2.1 version notice (hard)**  
+> Acceptance criteria that assume **serial dual LLM Q&A** or **Understanding-owned live PPI**  
+> are **superseded for runtime Q&A** by `docs/eastern-os/decision-intake-2.1/ACCEPTANCE-CRITERIA.md`.  
+> This Phase 3 AC package remains the historical design checklist for DI2.0 Phase 3 docs;  
+> data-authority / Gate / Freeze ACs not replaced by DI2.1 remain binding.
+
 | Field | Value |
 |---|---|
 | **Stage** | 3.1 Design package quality (not runtime) |

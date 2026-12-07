@@ -1,5 +1,12 @@
 # Decision Intake 2.0 · Phase 3 Answer Interpretation
 
+> **DI2.1 version notice (hard)**  
+> The **standalone Answer Interpretation model call** and its placement as a **first serial LLM stage**  
+> before Understanding Response are **superseded by DI2.1** Primary Q&A (single call that still  
+> emits validated answer-interpretation fields). See `docs/eastern-os/decision-intake-2.1/`.  
+> **Still in force:** AnswerEvent shape principles, quote-binding, role authorization by code,  
+> E1≠E2 / fact-promotion discipline, and other contracts not explicitly replaced by DI2.1.
+
 | Field | Value |
 |---|---|
 | **Stage** | 3.1 Design only |
