@@ -17,7 +17,9 @@ import { buildQaWaitStatusText } from "@/lib/poju/qa-gpt-luna/wait-status";
 import type { POJUSessionState } from "@/lib/poju/types";
 import type { AdaptiveQuestionPlan, IntakeLayerFocus, UnderstandingState } from "./types";
 import {
+  allLocalChartSourceFieldsExist,
   buildPersonalProfileContext,
+  hasUsableLocalChartModule,
   type PersonalProfileContext,
 } from "./personal-profile-context";
 import { OPENROUTER_DEFAULT_TIMEOUT_MS } from "@/lib/llm/openrouter-shared";
@@ -508,14 +510,18 @@ function emptyAssessment(): LayerAssessmentProposal {
   };
 }
 
-function stripPersonalPatternWhenIncomplete(
+/**
+ * Strip model PPI only when *no* local chart module is usable.
+ * BaZi incomplete + Ziwei present must NOT wipe a valid Ziwei-based analysis.
+ */
+function stripPersonalPatternWhenNoUsableChart(
   output: DecisionUnderstandingModelOutput,
-  incomplete: boolean,
+  profile: PersonalProfileContext,
 ): DecisionUnderstandingModelOutput {
-  if (!incomplete) return output;
+  if (hasUsableLocalChartModule(profile)) return output;
   return {
     ...output,
-    personal_pattern_insight: { status: "none", insights: [] },
+    personal_pattern_insight: { status: "unavailable", insights: [] },
   };
 }
 
@@ -572,12 +578,17 @@ export async function generateDecisionUnderstandingTurn(input: {
     };
   }
 
-  // Birth present but chart not ready: do NOT block the intake turn.
-  // Continue Luna call; forbid inventing chart conclusions; force PPI off below.
-  if (profile.personalization_incomplete) {
+  // Birth present but BaZi incomplete: do NOT block the intake turn.
+  // PPI is allowed whenever any chart module is usable (BaZi and/or Ziwei).
+  if (profile.personalization_incomplete && !hasUsableLocalChartModule(profile)) {
     console.warn(
-      "[di2-understanding] personalization_incomplete; continuing without personalized PPI",
+      "[di2-understanding] no usable local chart modules; PPI unavailable",
       profile.field_coverage,
+    );
+  } else if (profile.personalization_incomplete) {
+    console.warn(
+      "[di2-understanding] BaZi incomplete but other chart modules usable; PPI allowed",
+      profile.data_availability,
     );
   }
 
@@ -629,10 +640,7 @@ export async function generateDecisionUnderstandingTurn(input: {
       }
       return {
         ok: true,
-        output: stripPersonalPatternWhenIncomplete(
-          validated.output,
-          profile.personalization_incomplete,
-        ),
+        output: stripPersonalPatternWhenNoUsableChart(validated.output, profile),
         profile,
         call_meta,
       };
@@ -794,10 +802,7 @@ export async function generateDecisionUnderstandingTurn(input: {
       }
       return {
         ok: true,
-        output: stripPersonalPatternWhenIncomplete(
-          validated.output,
-          profile.personalization_incomplete,
-        ),
+        output: stripPersonalPatternWhenNoUsableChart(validated.output, profile),
         profile,
         call_meta: {
           ...call_meta,
@@ -842,9 +847,13 @@ export async function generateDecisionUnderstandingTurn(input: {
  * Merge model Understanding into the code-derived state.
  * Keeps DIR/DDR/layer/coverage structure; replaces user-facing summary / need labels / insights.
  */
-/** User-visible PPI must stay vernacular — reject insights that dump bare chart jargon. */
+/**
+ * User-visible PPI must stay vernacular.
+ * Keyword gate is a safety net — Developer prompt still owns semantic vernacular.
+ * traditional_basis may keep closed-set terms; they must not appear in text.
+ */
 const PPI_USER_VISIBLE_JARGON =
-  /日主|身强|身弱|十神|正官|偏官|七杀|官杀|正印|偏印|印星|比肩|劫财|食神|伤官|正财|偏财|用神|忌神|喜神|格局|大运|流年|紫微|命宫|财帛宫|官禄宫|迁移宫|夫妻宫/;
+  /日主|身强|身弱|得令|失令|十神|正官|偏官|七杀|官杀|正印|偏印|印星|比肩|劫财|食神|伤官|正财|偏财|用神|忌神|喜神|格局|建禄|羊刃|大运|流年|流月|四柱|天干|地支|干支|甲乙丙丁戊己庚辛壬癸|子丑寅卯辰巳午未申酉戌亥|五行|生克|合冲|刑害|紫微|天机|太阳|武曲|天同|廉贞|天府|太阴|贪狼|巨门|天相|天梁|七杀|破军|命宫|兄弟宫|夫妻宫|子女宫|财帛宫|疾厄宫|迁移宫|交友宫|官禄官|官禄宫|田宅宫|福德宫|父母宫|化禄|化权|化科|化忌|day\s*master|ten\s*gods|yong\s*shen|ji\s*shen|xi\s*shen|ziwei|zi\s*wei|natal\s*chart|four\s*pillars|bazi|ba\s*zi/i;
 
 export function isVernacularPersonalInsightText(text: string): boolean {
   const t = text.trim();
@@ -852,19 +861,19 @@ export function isVernacularPersonalInsightText(text: string): boolean {
   return !PPI_USER_VISIBLE_JARGON.test(t);
 }
 
-function priorPpiStillValid(
+/** Strict retain gate — missing hash/question never counts as a match. */
+export function priorPpiStillValid(
   prior: UnderstandingState["personal_pattern_insight"],
   opts: { profile_hash: string | null; decision_question_current: string },
 ): boolean {
   if (prior.status !== "available" || !prior.insights?.length) return false;
-  const hashOk =
-    !opts.profile_hash ||
-    !prior.profile_hash ||
-    prior.profile_hash === opts.profile_hash;
+  const priorHash = (prior.profile_hash ?? "").trim();
+  const nowHash = (opts.profile_hash ?? "").trim();
+  if (!priorHash || !nowHash || priorHash !== nowHash) return false;
   const qPrior = (prior.decision_question_current ?? "").trim();
   const qNow = opts.decision_question_current.trim();
-  const questionOk = !qPrior || !qNow || qPrior === qNow;
-  return hashOk && questionOk;
+  if (!qPrior || !qNow || qPrior !== qNow) return false;
+  return true;
 }
 
 export function applyUnderstandingModelToState(
@@ -874,6 +883,8 @@ export function applyUnderstandingModelToState(
   opts?: {
     profile_hash?: string | null;
     decision_question_current?: string;
+    /** Current local chart — required to validate source_fields paths. */
+    profile?: Pick<PersonalProfileContext, "structured" | "ziwei_closed_set"> | null;
   },
 ): { understanding: UnderstandingState; plan: AdaptiveQuestionPlan | null } {
   const profile_hash = opts?.profile_hash ?? null;
@@ -882,6 +893,7 @@ export function applyUnderstandingModelToState(
     understanding.current_understanding.decision_question ??
     ""
   ).trim();
+  const chartProfile = opts?.profile ?? null;
 
   const needItems = understanding.need_to_understand.items.map((item) => {
     const overlay = output.need_to_understand.find((n) => {
@@ -932,14 +944,16 @@ export function applyUnderstandingModelToState(
     };
   });
 
-  const ppiInsights = output.personal_pattern_insight.insights.filter(
-    (ins) =>
-      Boolean(ins.text?.trim()) &&
-      isVernacularPersonalInsightText(ins.text) &&
-      Array.isArray(ins.source_fields) &&
-      ins.source_fields.length > 0 &&
-      Boolean(ins.traditional_basis?.trim()),
-  );
+  const ppiInsights = output.personal_pattern_insight.insights.filter((ins) => {
+    if (!ins.text?.trim()) return false;
+    if (!isVernacularPersonalInsightText(ins.text)) return false;
+    if (!Array.isArray(ins.source_fields) || ins.source_fields.length === 0) return false;
+    if (!ins.traditional_basis?.trim()) return false;
+    // source_fields must resolve on the current local chart — invented paths fail.
+    if (!chartProfile) return false;
+    if (!allLocalChartSourceFieldsExist(chartProfile, ins.source_fields)) return false;
+    return true;
+  });
 
   const prior = understanding.personal_pattern_insight;
   const priorValid = priorPpiStillValid(prior, {

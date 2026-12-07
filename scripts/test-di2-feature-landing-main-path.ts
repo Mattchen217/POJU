@@ -219,6 +219,7 @@ wrap("A14/A15 lockout blocks model, DC write, and PASS charge", () => {
 const blueprint = {
   blueprint_version: 1,
   question_budget: { soft: 10, hard: 15, depth_per_direction: 3 },
+  dir_ids: ["DIR_p0", "DIR_p1"],
   directions: [
     { direction_id: "D1", label: "Deadline", priority: "P0", dir_ids: ["DIR_p0"] },
     { direction_id: "D2", label: "Budget", priority: "P1", dir_ids: ["DIR_p1"] },
@@ -236,8 +237,20 @@ function sessionForTurn(over: Partial<POJUSessionState> = {}): POJUSessionState 
     constraints: [],
     hypotheses: [],
     dirs: [
-      { dir_id: "DIR_p0", need: "deadline", current_state: "unknown", id_lifecycle: "active" },
-      { dir_id: "DIR_p1", need: "budget", current_state: "unknown", id_lifecycle: "active" },
+      {
+        dir_id: "DIR_p0",
+        need: "deadline",
+        current_state: "unknown",
+        id_lifecycle: "active",
+        required_fact_roles: ["deadline"],
+      },
+      {
+        dir_id: "DIR_p1",
+        need: "budget",
+        current_state: "unknown",
+        id_lifecycle: "active",
+        required_fact_roles: ["budget"],
+      },
     ],
     conflicts: [],
   } as unknown as DecisionContext;
@@ -308,28 +321,40 @@ await wrapAsync("A14 production turn: second invalid locks and still skips the m
   assert.equal(second.session.decision_context?.dirs[0]?.current_state, "unknown");
 });
 
-wrap("B progress is from DDR/DIR/Gate, not question count, and 100% is capped until complete", () => {
+wrap("B progress is unique required DIR roles, not question count; 100% allowed without Gate", () => {
   const dc = sessionForTurn().decision_context!;
   const low = computeReadinessProgress({
     dc,
     blueprint,
     sufficiency: { verdict: "continue_collecting", canStop: false, reasons: [] } as never,
   });
-  assert.equal(low.basis, "ddr_dir_gate");
-  assert.ok(low.percent < 100);
+  assert.equal(low.basis, "active_required_dir_roles");
+  assert.equal(low.percent, 0);
   assert.equal(low.complete, false);
   const readyDc = {
     ...dc,
     dirs: [
-      { dir_id: "DIR_p0", need: "deadline", current_state: "known", id_lifecycle: "active" },
-      { dir_id: "DIR_p1", need: "budget", current_state: "known", id_lifecycle: "active" },
+      {
+        dir_id: "DIR_p0",
+        need: "deadline",
+        current_state: "known",
+        id_lifecycle: "active",
+        required_fact_roles: ["deadline"],
+      },
+      {
+        dir_id: "DIR_p1",
+        need: "budget",
+        current_state: "known",
+        id_lifecycle: "active",
+        required_fact_roles: ["budget"],
+      },
     ],
     conflicts: [],
   } as unknown as DecisionContext;
   const high = computeReadinessProgress({
     dc: readyDc,
     blueprint,
-    sufficiency: { verdict: "sufficient", canStop: true, reasons: [] } as never,
+    sufficiency: { verdict: "insufficient", canStop: false, reasons: ["gate_open"] } as never,
   });
   assert.equal(high.complete, true);
   assert.equal(high.percent, 100);
@@ -356,7 +381,7 @@ wrap("C missing profile stays unavailable and does not fabricate insights", () =
   assert.equal(insight.insights.length, 0);
 });
 
-wrap("C available BaZi+ZiWei profile can surface a decision-relevant unverified insight once", () => {
+wrap("C available BaZi+ZiWei profile does not pre-generate Q&A PPI text", () => {
   const withProfile = bindPersonalAnalysisProfile(sessionForTurn({
     matrix_payload: {
       profile_id: "profile_real",
@@ -368,20 +393,10 @@ wrap("C available BaZi+ZiWei profile can surface a decision-relevant unverified 
   const again = bindPersonalAnalysisProfile(withProfile, "2026-11-18T13:00:00.000Z");
   assert.equal(again.personal_analysis_profile?.calculated_at, withProfile.personal_analysis_profile?.calculated_at);
   const insight = evaluatePersonalPatternInsight(withProfile);
-  if (insight.status === "available") {
-    assert.ok(insight.insights[0]?.text);
-    assert.equal(insight.insights[0]?.epistemic, "traditional_interpretation");
-    const repeated = evaluatePersonalPatternInsight({
-      ...withProfile,
-      decision_understanding: {
-        ...withProfile.decision_understanding!,
-        personal_pattern_insight: insight,
-      } as never,
-    });
-    assert.equal(repeated.status, "none");
-  } else {
-    assert.ok(insight.status === "none" || insight.status === "unavailable");
-  }
+  // Q&A seed is availability-only; model owns vernacular analysis.
+  assert.equal(insight.status, "none");
+  assert.equal(insight.insights.length, 0);
+  assert.equal(insight.reason, "awaiting_model_personal_pattern");
 });
 
 wrap("D existing confirm eligibility is unchanged and does not invent Freeze success", () => {

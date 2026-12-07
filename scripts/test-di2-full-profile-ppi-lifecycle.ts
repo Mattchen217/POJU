@@ -308,11 +308,18 @@ function main() {
     assert.equal(profile.structured?.day_master, "戊");
   }
 
+  const chart = completeProfile();
+  const applyOpts = {
+    profile_hash: "hash_ppi_v1",
+    decision_question_current: "是否应该换工作",
+    profile: chart,
+  };
+
   // Vernacular gate
-  assert.equal(
-    isVernacularPersonalInsightText("日主偏弱，官杀较重"),
-    false,
-  );
+  assert.equal(isVernacularPersonalInsightText("日主偏弱，官杀较重"), false);
+  assert.equal(isVernacularPersonalInsightText("天干地支与甲乙丙丁"), false);
+  assert.equal(isVernacularPersonalInsightText("命宫紫微化禄"), false);
+  assert.equal(isVernacularPersonalInsightText("day master is weak"), false);
   assert.equal(
     isVernacularPersonalInsightText(
       "从你的个人特征来看，换工作前值得核对压力边界。",
@@ -335,7 +342,7 @@ function main() {
           },
         ],
       }),
-      { profile_hash: "hash_ppi_v1", decision_question_current: "是否应该换工作" },
+      applyOpts,
     );
     assert.equal(applied.understanding.personal_pattern_insight.status, "available");
     assert.equal(applied.understanding.personal_pattern_insight.insights.length, 1);
@@ -351,10 +358,55 @@ function main() {
       baseUnderstanding({ personal_pattern_insight: priorAvailable() }),
       null,
       modelOutput({ status: "none", insights: [] }),
-      { profile_hash: "hash_ppi_v1", decision_question_current: "是否应该换工作" },
+      applyOpts,
     );
     assert.equal(applied.understanding.personal_pattern_insight.status, "available");
     assert.equal(applied.understanding.personal_pattern_insight.insights.length, 1);
+  }
+
+  // prior missing profile_hash → do not retain
+  {
+    const priorNoHash = {
+      ...priorAvailable(),
+      profile_hash: null,
+    };
+    const applied = applyUnderstandingModelToState(
+      baseUnderstanding({ personal_pattern_insight: priorNoHash }),
+      null,
+      modelOutput({ status: "none", insights: [] }),
+      applyOpts,
+    );
+    assert.equal(applied.understanding.personal_pattern_insight.status, "none");
+  }
+
+  // current profile_hash missing → do not retain
+  {
+    const applied = applyUnderstandingModelToState(
+      baseUnderstanding({ personal_pattern_insight: priorAvailable() }),
+      null,
+      modelOutput({ status: "none", insights: [] }),
+      {
+        profile_hash: null,
+        decision_question_current: "是否应该换工作",
+        profile: chart,
+      },
+    );
+    assert.equal(applied.understanding.personal_pattern_insight.status, "none");
+  }
+
+  // prior missing decision_question_current → do not retain
+  {
+    const priorNoQ = {
+      ...priorAvailable(),
+      decision_question_current: null,
+    };
+    const applied = applyUnderstandingModelToState(
+      baseUnderstanding({ personal_pattern_insight: priorNoQ }),
+      null,
+      modelOutput({ status: "none", insights: [] }),
+      applyOpts,
+    );
+    assert.equal(applied.understanding.personal_pattern_insight.status, "none");
   }
 
   // none with no prior → none
@@ -363,7 +415,7 @@ function main() {
       baseUnderstanding(),
       null,
       modelOutput({ status: "none", insights: [] }),
-      { profile_hash: "hash_ppi_v1", decision_question_current: "是否应该换工作" },
+      applyOpts,
     );
     assert.equal(applied.understanding.personal_pattern_insight.status, "none");
     assert.equal(applied.understanding.personal_pattern_insight.insights.length, 0);
@@ -375,7 +427,11 @@ function main() {
       baseUnderstanding(),
       null,
       modelOutput({ status: "unavailable", insights: [] }),
-      { profile_hash: null, decision_question_current: "是否应该换工作" },
+      {
+        profile_hash: null,
+        decision_question_current: "是否应该换工作",
+        profile: chart,
+      },
     );
     assert.equal(
       applied.understanding.personal_pattern_insight.status,
@@ -392,6 +448,7 @@ function main() {
       {
         profile_hash: "hash_ppi_v1",
         decision_question_current: "这段关系是否该继续",
+        profile: chart,
       },
     );
     assert.equal(applied.understanding.personal_pattern_insight.status, "none");
@@ -407,12 +464,13 @@ function main() {
       {
         profile_hash: "hash_ppi_v2",
         decision_question_current: "是否应该换工作",
+        profile: chart,
       },
     );
     assert.equal(applied.understanding.personal_pattern_insight.status, "none");
   }
 
-  // available with empty / jargon insights must not wipe prior
+  // available with jargon insights must not wipe prior
   {
     const applied = applyUnderstandingModelToState(
       baseUnderstanding({ personal_pattern_insight: priorAvailable() }),
@@ -427,7 +485,7 @@ function main() {
           },
         ],
       }),
-      { profile_hash: "hash_ppi_v1", decision_question_current: "是否应该换工作" },
+      applyOpts,
     );
     assert.equal(applied.understanding.personal_pattern_insight.status, "available");
     assert.match(
@@ -436,7 +494,7 @@ function main() {
     );
   }
 
-  // invalid source_fields → keep prior
+  // empty source_fields → keep prior
   {
     const applied = applyUnderstandingModelToState(
       baseUnderstanding({ personal_pattern_insight: priorAvailable() }),
@@ -451,13 +509,79 @@ function main() {
           },
         ],
       }),
-      { profile_hash: "hash_ppi_v1", decision_question_current: "是否应该换工作" },
+      applyOpts,
     );
     assert.equal(applied.understanding.personal_pattern_insight.insights.length, 1);
     assert.match(
       applied.understanding.personal_pattern_insight.insights[0]!.text,
       /换工作前值得先核对/,
     );
+  }
+
+  // invented source_fields path → keep prior
+  {
+    const applied = applyUnderstandingModelToState(
+      baseUnderstanding({ personal_pattern_insight: priorAvailable() }),
+      null,
+      modelOutput({
+        status: "available",
+        insights: [
+          {
+            text: "从你的个人特征来看，新工作值得留意节奏。",
+            source_fields: ["not_a_real_field"],
+            traditional_basis: "虚构",
+          },
+        ],
+      }),
+      applyOpts,
+    );
+    assert.equal(applied.understanding.personal_pattern_insight.insights.length, 1);
+    assert.match(
+      applied.understanding.personal_pattern_insight.insights[0]!.text,
+      /换工作前值得先核对/,
+    );
+  }
+
+  // Ziwei-only source field accepted
+  {
+    const ziweiOnly: PersonalProfileContext = {
+      ...completeProfile(),
+      structured: null,
+      data_availability: { bazi: "missing", ziwei: "available" },
+      field_coverage: {
+        ...completeProfile().field_coverage,
+        four_pillars: false,
+        day_master: false,
+        strength: false,
+        pattern: false,
+        yong_xi_ji: false,
+        da_yun: false,
+        bazi_enrichment: false,
+        pillars_detail: false,
+        ziwei_closed_set: true,
+      },
+    };
+    const applied = applyUnderstandingModelToState(
+      baseUnderstanding(),
+      null,
+      modelOutput({
+        status: "available",
+        insights: [
+          {
+            text: "从你的个人结构来看，换工作前值得留意对外压力是否过重。",
+            source_fields: ["ziwei_closed_set"],
+            traditional_basis: "官禄宫参考",
+          },
+        ],
+      }),
+      {
+        profile_hash: "hash_ziwei_only",
+        decision_question_current: "是否应该换工作",
+        profile: ziweiOnly,
+      },
+    );
+    assert.equal(applied.understanding.personal_pattern_insight.status, "available");
+    assert.equal(applied.understanding.personal_pattern_insight.insights.length, 1);
   }
 
   // dedupe identical texts in one update
@@ -480,7 +604,7 @@ function main() {
           },
         ],
       }),
-      { profile_hash: "hash_ppi_v1", decision_question_current: "是否应该换工作" },
+      applyOpts,
     );
     assert.equal(applied.understanding.personal_pattern_insight.insights.length, 1);
   }

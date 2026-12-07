@@ -135,11 +135,16 @@ export {
   ensureMatrixPayloadOnSession,
   personalProfileContextForPrompt,
   computePersonalProfileFieldCoverage,
+  hasUsableLocalChartModule,
+  localChartSourceFieldExists,
+  allLocalChartSourceFieldsExist,
 } from "./personal-profile-context";
 export {
   generateDecisionUnderstandingTurn,
   applyUnderstandingModelToState,
   normalizeSuggestedReplies,
+  isVernacularPersonalInsightText,
+  priorPpiStillValid,
   UNDERSTANDING_RESPONSE_MODEL_VERSION,
   UNDERSTANDING_DEVELOPER_PROMPT,
   UNDERSTANDING_TASK_PROMPT,

@@ -82,6 +82,36 @@ export function computeProfileHash(input: {
   return hexOf(sha256(textEncoder.encode(canonical)));
 }
 
+/**
+ * Q&A chart fingerprint for PPI version binding.
+ * Includes BaZi and/or Ziwei content + schema version.
+ * Excludes per-request timestamps so the hash is stable across ordinary turns.
+ * Returns null when neither chart module has usable content.
+ */
+export function computeLocalChartFingerprint(input: {
+  structured: ProfileStructured | null;
+  ziwei_closed_set: string | null;
+  calculation_schema_version: string;
+}): string | null {
+  const structured = input.structured
+    ? (JSON.parse(JSON.stringify(input.structured)) as ProfileStructured)
+    : null;
+  const ziwei = input.ziwei_closed_set?.trim() ? input.ziwei_closed_set.trim() : null;
+  const hasBazi = Boolean(
+    structured &&
+      (structured.day_master?.trim() ||
+        structured.four_pillars?.day ||
+        structured.pattern?.trim()),
+  );
+  if (!hasBazi && !ziwei) return null;
+  const canonical = canonicalStringify({
+    structured: hasBazi ? structured : null,
+    ziwei_closed_set: ziwei,
+    calculation_schema_version: input.calculation_schema_version,
+  });
+  return hexOf(sha256(textEncoder.encode(canonical)));
+}
+
 function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n);
 }

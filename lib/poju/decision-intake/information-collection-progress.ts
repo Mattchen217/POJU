@@ -58,28 +58,11 @@ function roleHasResponse(
 function dirUnitResponded(
   dc: Pick<DecisionContext, "reality_facts" | "explicit_na_evidence">,
   dir: Pick<DIR, "dir_id" | "current_state" | "required_fact_roles">,
-): { total: number; collected: number } {
+): { total: number; collected: number } | null {
   const roles = [...new Set(dir.required_fact_roles ?? [])].filter(Boolean);
-  if (roles.length === 0) {
-    // No roles: one unit by authoritative DIR state / any related answer / N/A.
-    if (dir.current_state === "known" || dir.current_state === "n_a") {
-      return { total: 1, collected: 1 };
-    }
-    const naHit = (dc.explicit_na_evidence ?? []).some(
-      (e) =>
-        !e.revoked &&
-        e.target === "dir" &&
-        "dir_id" in e &&
-        e.dir_id === dir.dir_id,
-    );
-    if (naHit) return { total: 1, collected: 1 };
-    const anyAnswer = (dc.reality_facts ?? []).some(
-      (f) =>
-        (f.related_dir_ids ?? []).includes(dir.dir_id) &&
-        ANSWER_STATUSES.has(f.status),
-    );
-    return { total: 1, collected: anyAnswer ? 1 : 0 };
-  }
+  // Align with dirIntakeAnswerCoverage: no required roles → not intake-answerable.
+  // Do not invent a unit that any unrelated RealityFact can complete.
+  if (roles.length === 0) return null;
   let collected = 0;
   for (const role of roles) {
     if (roleHasResponse(dc, dir, role)) collected += 1;
@@ -94,9 +77,23 @@ export function computeInformationCollectionProgress(input: {
   dc: DecisionContext;
   blueprint: DecisionBlueprint;
 }): InformationCollectionProgress {
-  const scope = new Set(input.blueprint.dir_ids ?? []);
+  const empty: InformationCollectionProgress = {
+    percent: 0,
+    complete: false,
+    collected_count: 0,
+    total_count: 0,
+    basis: "active_required_dir_roles",
+    substantive_coverage_started: false,
+    components: { collected_count: 0, total_count: 0 },
+  };
+
+  const scopeIds = input.blueprint.dir_ids ?? [];
+  // Empty formal Blueprint scope must not fall back to "all active DIRs".
+  if (scopeIds.length === 0) return empty;
+
+  const scope = new Set(scopeIds);
   const activeDirs = (input.dc.dirs ?? []).filter((d) => {
-    if (scope.size > 0 && !scope.has(d.dir_id)) return false;
+    if (!scope.has(d.dir_id)) return false;
     return d.id_lifecycle === "active" || d.id_lifecycle == null;
   });
 
@@ -110,21 +107,12 @@ export function computeInformationCollectionProgress(input: {
   let collected = 0;
   for (const dir of byId.values()) {
     const unit = dirUnitResponded(input.dc, dir);
+    if (!unit) continue;
     total += unit.total;
     collected += unit.collected;
   }
 
-  if (total <= 0) {
-    return {
-      percent: 0,
-      complete: false,
-      collected_count: 0,
-      total_count: 0,
-      basis: "active_required_dir_roles",
-      substantive_coverage_started: false,
-      components: { collected_count: 0, total_count: 0 },
-    };
-  }
+  if (total <= 0) return empty;
 
   const percent = Math.round((collected / total) * 100);
   const complete = collected >= total;

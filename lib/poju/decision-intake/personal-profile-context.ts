@@ -7,7 +7,10 @@ import type {
   ProfileStrength,
   ProfileStructured,
 } from "@/lib/calculations/build-profile-structured";
-import { computeProfileHash } from "@/lib/poju/decision-intake/personal-analysis";
+import {
+  computeLocalChartFingerprint,
+  computeProfileHash,
+} from "@/lib/poju/decision-intake/personal-analysis";
 import type { UserProfile } from "@/lib/profile/types";
 import type { POJUSessionState } from "@/lib/poju/types";
 import {
@@ -241,6 +244,8 @@ export function buildPersonalProfileContext(
     ziwei_closed_set: ziweiClosed,
   });
 
+  // Soft signal: birth claimed but BaZi authority incomplete. Does NOT mean
+  // Ziwei is unusable — PPI stripping must use hasUsableLocalChartModule().
   const personalization_incomplete =
     birthPresent &&
     (baziStatus !== "available" ||
@@ -248,15 +253,23 @@ export function buildPersonalProfileContext(
       !field_coverage.four_pillars ||
       !field_coverage.day_master);
 
+  // Prefer stable fingerprint over both modules (works for Ziwei-only too).
+  // Do not bake nowIso into the hash — ordinary turns must not churn the version.
+  const fingerprint = computeLocalChartFingerprint({
+    structured,
+    ziwei_closed_set: ziweiClosed,
+    calculation_schema_version: qa.profile_version,
+  });
   const hash =
-    structured != null
+    fingerprint ??
+    (structured != null
       ? computeProfileHash({
           structured,
           ziwei_closed_set: ziweiClosed,
           calculation_schema_version: qa.profile_version,
           calculation_timestamp: qa.calculated_at ?? nowIso,
         })
-      : qa.profile_hash;
+      : qa.profile_hash);
 
   return {
     profile_id: profileId,
@@ -275,6 +288,82 @@ export function buildPersonalProfileContext(
   } finally {
     endTurnSpan("build_personal_profile_context");
   }
+}
+
+/** True when at least one local chart module has usable content for model PPI. */
+export function hasUsableLocalChartModule(
+  profile: Pick<
+    PersonalProfileContext,
+    "structured" | "ziwei_closed_set" | "data_availability" | "field_coverage"
+  >,
+): boolean {
+  const structured = profile.structured;
+  const hasBazi = Boolean(
+    structured &&
+      (structured.day_master?.trim() ||
+        structured.four_pillars?.day ||
+        structured.pattern?.trim() ||
+        profile.field_coverage.day_master ||
+        profile.data_availability.bazi === "available"),
+  );
+  const hasZiwei = Boolean(
+    profile.ziwei_closed_set?.trim() ||
+      profile.field_coverage.ziwei_closed_set ||
+      profile.data_availability.ziwei === "available",
+  );
+  return hasBazi || hasZiwei;
+}
+
+/**
+ * Whether a model-claimed source_fields path exists on the current local chart.
+ * Accepts top-level structured keys and ziwei_closed_set / ziwei aliases.
+ */
+export function localChartSourceFieldExists(
+  profile: Pick<PersonalProfileContext, "structured" | "ziwei_closed_set">,
+  field: string,
+): boolean {
+  const raw = field.trim();
+  if (!raw) return false;
+  const key = raw
+    .replace(/^personal_profile\./i, "")
+    .replace(/^structured\./i, "")
+    .replace(/^profile\./i, "")
+    .trim();
+  const lower = key.toLowerCase();
+  if (
+    lower === "ziwei_closed_set" ||
+    lower === "ziwei" ||
+    lower === "ziwei_closed" ||
+    lower.startsWith("ziwei.")
+  ) {
+    return Boolean(profile.ziwei_closed_set?.trim());
+  }
+  const structured = profile.structured;
+  if (!structured) return false;
+  const top = key.split(".")[0]!.trim();
+  if (!top) return false;
+  const record = structured as unknown as Record<string, unknown>;
+  if (!(top in record)) {
+    // Common aliases used in prompts
+    if (top === "day_master" || top === "dayMaster") {
+      return Boolean(structured.day_master?.trim());
+    }
+    return false;
+  }
+  const value = record[top];
+  if (value == null) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object") return Object.keys(value as object).length > 0;
+  return true;
+}
+
+export function allLocalChartSourceFieldsExist(
+  profile: Pick<PersonalProfileContext, "structured" | "ziwei_closed_set">,
+  fields: string[],
+): boolean {
+  if (!fields.length) return false;
+  return fields.every((f) => localChartSourceFieldExists(profile, f));
 }
 
 export type QaRelevantTrait = {

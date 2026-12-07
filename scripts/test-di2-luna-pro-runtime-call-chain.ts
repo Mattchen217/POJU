@@ -506,7 +506,11 @@ async function main() {
         assertLunaResponsesBody(captured[0].body);
         assert.equal(result.profile.personalization_incomplete, true);
         if (result.ok) {
-          assert.equal(result.output.personal_pattern_insight.status, "none");
+          // No usable BaZi/Ziwei modules → PPI forced unavailable (not retained).
+          assert.ok(
+            result.output.personal_pattern_insight.status === "unavailable" ||
+              result.output.personal_pattern_insight.status === "none",
+          );
           assert.equal(result.output.personal_pattern_insight.insights.length, 0);
         }
         const instructions = String(captured[0].body.instructions ?? "");

@@ -316,6 +316,75 @@ function main() {
     assert.equal(p.percent, 100);
   }
 
+  // 9) Empty Blueprint scope → hide (no all-DIR fallback)
+  {
+    const p = computeInformationCollectionProgress({
+      dc: dcBase([
+        {
+          dir_id: "DIR-A",
+          need: "n",
+          why: "w",
+          required_fact_roles: ["r1"],
+          current_state: "known",
+          partial_satisfaction: false,
+          agenda_item_ids: [],
+          id_lifecycle: "active",
+        },
+      ]),
+      blueprint: blueprint([]),
+    });
+    assert.equal(p.total_count, 0);
+    assert.equal(p.substantive_coverage_started, false);
+    assert.equal(displayReadinessProgressPercent(p), null);
+  }
+
+  // 10) DIR without required roles excluded; unrelated facts do not inflate
+  {
+    const p = computeInformationCollectionProgress({
+      dc: dcBase(
+        [
+          {
+            dir_id: "DIR-EMPTY",
+            need: "n",
+            why: "w",
+            required_fact_roles: [],
+            current_state: "unknown",
+            partial_satisfaction: false,
+            agenda_item_ids: [],
+            id_lifecycle: "active",
+          },
+          {
+            dir_id: "DIR-A",
+            need: "n",
+            why: "w",
+            required_fact_roles: ["r1"],
+            current_state: "unknown",
+            partial_satisfaction: false,
+            agenda_item_ids: [],
+            id_lifecycle: "active",
+          },
+        ],
+        [
+          {
+            fact_id: "noise",
+            statement: "noise",
+            status: "unverified",
+            verification_level: "user_asserted",
+            source_stage: "collecting",
+            source_turn_id: "t",
+            user_confirmed: false,
+            fact_roles: ["other"],
+            related_dir_ids: ["DIR-EMPTY"],
+          },
+        ],
+      ),
+      blueprint: blueprint(["DIR-EMPTY", "DIR-A"]),
+    });
+    assert.equal(p.total_count, 1);
+    assert.equal(p.collected_count, 0);
+    assert.equal(p.percent, 0);
+  }
+
   // 8) Alias computeReadinessProgress uses new basis; display allows 100 without Gate
   {
     const p = computeReadinessProgress({

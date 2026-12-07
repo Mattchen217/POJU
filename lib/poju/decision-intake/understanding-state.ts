@@ -41,7 +41,6 @@ import type {
   UnderstandingState,
   UnderstoodItem,
 } from "./types";
-import { evaluateQaPersonalPatternInsight } from "./personal-analysis-profile";
 
 function complexitySignalsFromSession(
   session: POJUSessionState,
@@ -144,50 +143,117 @@ export function computeReadinessProgress(input: {
 
 export { computeInformationCollectionProgress };
 
+/**
+ * Personal-pattern seed for Understanding State.
+ *
+ * Post-Freeze: formal validated personal_analysis_records (unchanged).
+ * Q&A: never pre-generate traditional conclusions — model owns analysis.
+ * May retain a prior *model* PPI only when profile_hash + decision question
+ * are both present and match (strict).
+ */
 export function evaluatePersonalPatternInsight(
   session: POJUSessionState,
 ): PersonalPatternInsightBlock {
-  const qa = evaluateQaPersonalPatternInsight(session, session.locked_output_locale ?? "zh");
-  if (qa.status === "available") return qa;
   const dc = session.decision_context;
   const freeze = [...(session.dc_freeze_receipts ?? [])].reverse()
     .find((r) => r.session_id === session.session_id);
-  if (!dc || !freeze || freeze.context_id !== dc.context_id || freeze.context_version !== dc.version || freeze.context_hash !== dc.content_hash) {
-    if (qa.status === "none") return qa;
-    return { status: "unavailable", reason: "current_freeze_unavailable", insights: [] };
-  }
-  const profile = [...(session.dc_profile_receipts ?? [])].reverse()
-    .find((r) => r.session_id === session.session_id && r.freeze_id === freeze.freeze_id);
-  if (!profile) return { status: "unavailable", reason: "current_profile_receipt_unavailable", insights: [] };
+  if (
+    dc &&
+    freeze &&
+    freeze.context_id === dc.context_id &&
+    freeze.context_version === dc.version &&
+    freeze.context_hash === dc.content_hash
+  ) {
+    const profile = [...(session.dc_profile_receipts ?? [])].reverse()
+      .find((r) => r.session_id === session.session_id && r.freeze_id === freeze.freeze_id);
+    if (!profile) return { status: "unavailable", reason: "current_profile_receipt_unavailable", insights: [] };
 
-  const matching = (session.personal_analysis_records ?? []).filter((r) =>
-    r.session_id === session.session_id && r.freeze_id === freeze.freeze_id &&
-    r.context_id === dc.context_id && r.context_version === dc.version &&
-    r.context_hash === freeze.context_hash && r.profile_id === profile.profile_id &&
-    r.profile_hash === profile.profile_hash);
-  if (matching.some((r) => r.status === "pending" || r.status === "running")) {
-    return { status: "pending", reason: "personal_analysis_in_progress", insights: [] };
-  }
-  const record = [...matching].reverse().find((r) => r.status === "completed" && r.analysis_result);
-  const artifact = record?.analysis_result;
-  if (!artifact) return { status: "unavailable", reason: "validated_personal_analysis_unavailable", insights: [] };
+    const matching = (session.personal_analysis_records ?? []).filter((r) =>
+      r.session_id === session.session_id && r.freeze_id === freeze.freeze_id &&
+      r.context_id === dc.context_id && r.context_version === dc.version &&
+      r.context_hash === freeze.context_hash && r.profile_id === profile.profile_id &&
+      r.profile_hash === profile.profile_hash);
+    if (matching.some((r) => r.status === "pending" || r.status === "running")) {
+      return { status: "pending", reason: "personal_analysis_in_progress", insights: [] };
+    }
+    const record = [...matching].reverse().find((r) => r.status === "completed" && r.analysis_result);
+    const artifact = record?.analysis_result;
+    if (!artifact) return { status: "unavailable", reason: "validated_personal_analysis_unavailable", insights: [] };
 
-  const references = new Map(artifact.evidence_references.map((ref) => [ref.ref_id, ref]));
-  const patterns = artifact.personal_pattern_analysis;
-  if (!patterns.length) return { status: "none", reason: "empty_pattern_analysis", insights: [] };
-  const validItem = (item: (typeof patterns)[number]) => {
-    if (!item.item_id?.trim() || !item.text?.trim() || !item.evidence_refs.length) return false;
-    const linked = item.evidence_refs.map((id) => references.get(id));
-    return !linked.some((ref) => !ref) && linked.some((ref) => ref && ["chart_line", "ziwei_line"].includes(ref.kind));
+    const references = new Map(artifact.evidence_references.map((ref) => [ref.ref_id, ref]));
+    const patterns = artifact.personal_pattern_analysis;
+    if (!patterns.length) return { status: "none", reason: "empty_pattern_analysis", insights: [] };
+    const validItem = (item: (typeof patterns)[number]) => {
+      if (!item.item_id?.trim() || !item.text?.trim() || !item.evidence_refs.length) return false;
+      const linked = item.evidence_refs.map((id) => references.get(id));
+      return !linked.some((ref) => !ref) && linked.some((ref) => ref && ["chart_line", "ziwei_line"].includes(ref.kind));
+    };
+    if (patterns.some((item) => !validItem(item))) {
+      return { status: "unavailable", reason: "pattern_analysis_evidence_invalid", insights: [] };
+    }
+    const insights = patterns.map((item) => {
+      const related_dir_ids = [...new Set(item.evidence_refs.filter((id) => id.startsWith("DIR-") || id.startsWith("dir_") || id.startsWith("DIR_")))];
+      return { text: item.text, source: item.item_id, related_dir_ids };
+    });
+    return {
+      status: "available",
+      insights,
+      profile_hash: profile.profile_hash,
+      decision_question_current:
+        dc.definition?.decision_question?.trim() ||
+        session.decision_blueprint?.decision_question?.trim() ||
+        null,
+    };
+  }
+
+  // Q&A path — availability scaffold + optional retain of prior model PPI.
+  const qaProfile = session.personal_analysis_profile;
+  const baziOk = qaProfile?.data_availability.bazi === "available";
+  const ziweiOk =
+    qaProfile?.data_availability.ziwei === "available" ||
+    Boolean(qaProfile?.ziwei_closed_set?.trim());
+  const matrix = session.matrix_payload;
+  const matrixBazi = Boolean(matrix?.structured?.day_master?.trim());
+  const hasUsableChart = Boolean(baziOk || ziweiOk || matrixBazi);
+  const currentHash = (qaProfile?.profile_hash ?? "").trim();
+  const dq = (
+    session.decision_context?.definition?.decision_question ??
+    session.decision_blueprint?.decision_question ??
+    ""
+  ).trim();
+
+  const prior = session.decision_understanding?.personal_pattern_insight;
+  const priorHash = (prior?.profile_hash ?? "").trim();
+  const priorQ = (prior?.decision_question_current ?? "").trim();
+  if (
+    prior?.status === "available" &&
+    prior.insights?.length &&
+    priorHash &&
+    currentHash &&
+    priorHash === currentHash &&
+    priorQ &&
+    dq &&
+    priorQ === dq
+  ) {
+    return prior;
+  }
+
+  if (!hasUsableChart) {
+    return {
+      status: "unavailable",
+      reason: "local_chart_unavailable",
+      insights: [],
+      profile_hash: currentHash || null,
+      decision_question_current: dq || null,
+    };
+  }
+  return {
+    status: "none",
+    reason: "awaiting_model_personal_pattern",
+    insights: [],
+    profile_hash: currentHash || null,
+    decision_question_current: dq || null,
   };
-  if (patterns.some((item) => !validItem(item))) {
-    return { status: "unavailable", reason: "pattern_analysis_evidence_invalid", insights: [] };
-  }
-  const insights = patterns.map((item) => {
-    const related_dir_ids = [...new Set(item.evidence_refs.filter((id) => id.startsWith("DIR-") || id.startsWith("dir_") || id.startsWith("DIR_")))];
-    return { text: item.text, source: item.item_id, related_dir_ids };
-  });
-  return { status: "available", insights };
 }
 
 function briefWithSource(id: string, statement: string): string {

@@ -4,8 +4,7 @@
  * Does not recompute BaZi/ZiWei every turn and is not a RealityFacts store.
  */
 
-import { sanitizePlainExport } from "@/lib/glossary/sanitize-export-surface";
-import { computeProfileHash } from "@/lib/poju/decision-intake/personal-analysis";
+import { computeLocalChartFingerprint } from "@/lib/poju/decision-intake/personal-analysis";
 import type { POJUSessionState } from "@/lib/poju/types";
 import type { PersonalPatternInsightBlock } from "./types";
 
@@ -33,9 +32,6 @@ export type PersonalAnalysisProfile = {
   bazi_pattern?: string | null;
   ziwei_closed_set?: string | null;
 };
-
-const DECISION_RELEVANCE_RE =
-  /工作|职业|创业|离职|跳槽|事业|资金|预算|收入|风险|关系|婚姻|家庭|合作|去留|offer|career|job|business|resign|money|budget|risk|relationship|family|partner/i;
 
 function unavailable(profileId: string | null, nowIso: string): PersonalAnalysisProfile {
   return {
@@ -94,18 +90,18 @@ export function bindPersonalAnalysisProfile(
       ? "incomplete"
       : "missing";
 
+  const fingerprint = computeLocalChartFingerprint({
+    structured: structured ?? null,
+    ziwei_closed_set: ziweiClosed,
+    calculation_schema_version: QA_PERSONAL_PROFILE_VERSION,
+  });
+  const hasUsableModule = Boolean(fingerprint);
+
   const profile: PersonalAnalysisProfile = {
     profile_id: profileId,
     profile_version: QA_PERSONAL_PROFILE_VERSION,
-    profile_hash: structured
-      ? computeProfileHash({
-          structured,
-          ziwei_closed_set: ziweiClosed,
-          calculation_schema_version: QA_PERSONAL_PROFILE_VERSION,
-          calculation_timestamp: nowIso,
-        })
-      : null,
-    source: structured ? "matrix_payload" : "unavailable",
+    profile_hash: fingerprint,
+    source: hasUsableModule ? "matrix_payload" : "unavailable",
     calculated_at: nowIso,
     bazi_engine: baziAvailable ? "shunshi-bazi-core" : null,
     ziwei_engine: ziweiClosed ? "iztro" : null,
@@ -120,73 +116,40 @@ export function bindPersonalAnalysisProfile(
   return { ...session, personal_analysis_profile: profile };
 }
 
-function insightFingerprint(block: PersonalPatternInsightBlock): string {
-  return `${block.status}::${block.reason ?? ""}::${block.insights.map((i) => `${i.source}:${i.text}`).join("|")}`;
-}
-
+/**
+ * Q&A availability scaffold only — does NOT pre-generate user-visible PPI text.
+ * Model owns Q&A personal-pattern analysis from full local chart USER payload.
+ * Kept for legacy callers; never invents traditional conclusions.
+ */
 export function evaluateQaPersonalPatternInsight(
   session: POJUSessionState,
-  locale = "zh",
+  _locale = "zh",
 ): PersonalPatternInsightBlock {
+  void _locale;
   const profile = session.personal_analysis_profile;
-  if (!profile || profile.source === "unavailable") {
-    const baziMissing = !profile || profile.data_availability.bazi !== "available";
-    const ziweiMissing = !profile || profile.data_availability.ziwei !== "available";
-    if (baziMissing && ziweiMissing) {
-      return { status: "unavailable", reason: "personal_analysis_profile_unavailable", insights: [] };
-    }
+  const baziOk = profile?.data_availability.bazi === "available";
+  const ziweiOk =
+    profile?.data_availability.ziwei === "available" ||
+    Boolean(profile?.ziwei_closed_set?.trim());
+  if (!profile || (!baziOk && !ziweiOk)) {
+    return {
+      status: "unavailable",
+      reason: "personal_analysis_profile_unavailable",
+      insights: [],
+      profile_hash: profile?.profile_hash ?? null,
+      decision_question_current: null,
+    };
   }
-  const available =
-    profile?.data_availability.bazi === "available" ||
-    profile?.data_availability.ziwei === "available";
-  if (!profile || !available) {
-    return { status: "unavailable", reason: "personal_analysis_profile_incomplete", insights: [] };
-  }
-
-  const dq =
+  const dq = (
     session.decision_context?.definition?.decision_question ??
-    session.original_question ??
-    "";
-  if (!DECISION_RELEVANCE_RE.test(dq)) {
-    return { status: "none", reason: "no_decision_relevant_insight", insights: [] };
-  }
-
-  const related = (session.decision_blueprint?.directions ?? [])
-    .filter((d) => d.priority === "P0" || d.priority === "P1")
-    .map((d) => d.direction_id)
-    .slice(0, 3);
-
-  const rawParts = [
-    profile.bazi_day_master ? `日主 ${profile.bazi_day_master}` : null,
-    profile.bazi_strength ? `强弱 ${profile.bazi_strength}` : null,
-    profile.bazi_pattern ? `格局 ${profile.bazi_pattern}` : null,
-    profile.data_availability.ziwei === "available" ? "紫微斗数本地数据已纳入参考" : null,
-  ].filter(Boolean);
-  if (!rawParts.length) {
-    return { status: "none", reason: "no_decision_relevant_insight", insights: [] };
-  }
-
-  const raw =
-    `传统分析提示（不是已验证的现实事实，也不是确认的 RealityFact）：${rawParts.join("、")}` +
-    `。它只在与当前决策相关时作为待验证假设，需要用现实行为加以核对。`;
-  const text = sanitizePlainExport(raw, locale, "copy").content.trim();
-  const block: PersonalPatternInsightBlock = {
-    status: "available",
-    reason: "qa_profile_decision_relevant",
-    insights: [
-      {
-        text,
-        source: `qa_profile:${profile.profile_version}:${profile.profile_hash ?? "none"}`,
-        related_dir_ids: related,
-        profile_version: profile.profile_version,
-        epistemic: "traditional_interpretation",
-      },
-    ],
+    session.decision_blueprint?.decision_question ??
+    ""
+  ).trim();
+  return {
+    status: "none",
+    reason: "model_owned_qa_ppi",
+    insights: [],
+    profile_hash: profile.profile_hash,
+    decision_question_current: dq || null,
   };
-
-  const prev = session.decision_understanding?.personal_pattern_insight;
-  if (prev && insightFingerprint(prev) === insightFingerprint(block)) {
-    return { status: "none", reason: "no_new_personal_pattern_insight", insights: [] };
-  }
-  return block;
 }

@@ -915,6 +915,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
         understanding.current_understanding.decision_question ||
         result.session.original_question ||
         "",
+      profile: modelResult.profile,
     },
   );
   // Model chooses among legal candidates; code only validates membership +
