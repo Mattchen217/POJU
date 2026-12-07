@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| **Unit** | DI21-B Full adaptive-turn integration + **DI21-B-FU1..FU6** |
+| **Unit** | DI21-B Full adaptive-turn integration + **DI21-B-FU1..FU7** |
 | **DI21-B Implementation HEAD** | `5488ad13399e5c0fba0d0e4181acf02c854e5a90` |
 | **DI21-B tip (receipt fix)** | `4896211f1b1e781f1e0d33d45f0cc3c060cd2ad4` |
 | **FU1 Implementation HEAD** | `4085e73ecf1872fa5c56699ac08422a941ec5784` |
@@ -21,7 +21,10 @@
 | **FU5 Receipt / Final Tip** | `89bc6291d0029db404cf61fe47c9cb065b5a65bd` |
 | **FU6 Start HEAD** | `89bc6291d0029db404cf61fe47c9cb065b5a65bd` |
 | **FU6 Implementation HEAD** | `6d9c9c602b1d6b0403bf780b0fb64842aa745959` |
-| **FU6 Receipt / Final Tip** | _(this docs receipt commit; ≠ Implementation HEAD)_ |
+| **FU6 Receipt / Final Tip** | `c540ce305cd8b987c80da55836415847e2404204` |
+| **FU7 Start HEAD** | `c540ce305cd8b987c80da55836415847e2404204` |
+| **FU7 Implementation HEAD** | `363f02dd06355512d03d35ae69f1b4eb3639bdd8` |
+| **FU7 Receipt / Final Tip** | _(this docs receipt commit; ≠ Implementation HEAD)_ |
 | **Normative** | TURN-ORCHESTRATION · PRIMARY-QA-MODEL-CONTRACT · JOINT-SCHEMA |
 
 ---
@@ -295,7 +298,7 @@ When all prefs die post-write, `response_text` falls back to the code Gate plan 
 |---|---|
 | Start HEAD | `89bc6291d0029db404cf61fe47c9cb065b5a65bd` |
 | Implementation HEAD | `6d9c9c602b1d6b0403bf780b0fb64842aa745959` |
-| Receipt / Final Tip | _(this docs receipt commit; ≠ Implementation HEAD)_ |
+| Receipt / Final Tip | `c540ce305cd8b987c80da55836415847e2404204` |
 | Parent | `89bc6291d0029db404cf61fe47c9cb065b5a65bd` |
 
 ### Fixes
@@ -317,6 +320,41 @@ When all prefs die post-write, `response_text` falls back to the code Gate plan 
 | `test-di21-b-fu4-authorized-ask-bubble` | mocked / static | PASS (7/7) |
 | `test-di21-b-fu5-plan-ask-validity` | mocked / static | PASS (7/7) |
 | `test-di21-b-fu6-single-ask-primary` | mocked / static | PASS (11/11) |
+| Production build | build | PASS (exit 0) |
+
+**Explicit:** none of the above are live OpenRouter / Luna production E2E. · DI21-C/D/E **not started**.
+
+---
+
+## 13. DI21-B-FU7 — Close alreadySentPlan last_sent text bypass
+
+| Field | Value |
+|---|---|
+| Start HEAD | `c540ce305cd8b987c80da55836415847e2404204` |
+| Implementation HEAD | `363f02dd06355512d03d35ae69f1b4eb3639bdd8` |
+| Receipt / Final Tip | _(this docs receipt commit; ≠ Implementation HEAD)_ |
+| Parent | `c540ce305cd8b987c80da55836415847e2404204` |
+
+### Fixes
+
+1. **P1** — `alreadySentPlan` re-present uses validated `plan.question_text` only; never prefers divergent `last_sent_question.question_text` for the same `plan_id`.
+2. **Test** — `test-di21-b-fu7-already-sent-bubble.ts` drives real `handleUserMessage` via `__testOnlyCollectingDcTurn` (mocked / static; not live Luna E2E).
+
+### Regression (FU7)
+
+| Suite | Kind | Result |
+|---|---|---|
+| `tsc --noEmit` | static | PASS |
+| `test-di21-b-adaptive-turn-integration` | mocked Primary | PASS (14/14) |
+| `test-di21-primary-qa-single-call` | schema / static | PASS |
+| `test-di21-a-fu1-primary-production-path` | mocked / path | PASS (7/7) |
+| Understanding alignment / context / feature-landing | mocked | PASS |
+| `test-m1-production-adaptive-question-loop` | mocked Primary + static | **189 PASS / 0 FAIL** |
+| `test-di21-b-fu4-resolve-effective-ask-plan` | mocked / static | PASS (12/12) |
+| `test-di21-b-fu4-authorized-ask-bubble` | mocked / static | PASS (7/7) |
+| `test-di21-b-fu5-plan-ask-validity` | mocked / static | PASS (7/7) |
+| `test-di21-b-fu6-single-ask-primary` | mocked / static | PASS (11/11) |
+| `test-di21-b-fu7-already-sent-bubble` | mocked handleUserMessage path | PASS (1/1) |
 | Production build | build | PASS (exit 0) |
 
 **Explicit:** none of the above are live OpenRouter / Luna production E2E. · DI21-C/D/E **not started**.
