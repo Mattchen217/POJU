@@ -8,9 +8,11 @@ import {
   bindPersonalAnalysisProfile,
   qaPpiChartFingerprint,
 } from "../lib/poju/decision-intake/personal-analysis-profile";
+import type { BirthInfo } from "../lib/profile/types";
 import {
   buildPersonalProfileContext,
   localChartSourceFieldExists,
+  resolveEffectiveQaChartModules,
   resolveQaPpiProfileHash,
   type PersonalProfileContext,
 } from "../lib/poju/decision-intake/personal-profile-context";
@@ -905,6 +907,221 @@ function main() {
     const afterGoalChange = evaluatePersonalPatternInsight(sessionGoalChanged);
     assert.equal(afterGoalChange.status, "none");
     assert.equal(afterGoalChange.insights.length, 0);
+  }
+
+  // Fallback Ziwei: existing BaZi binding without ziwei, birth present on session
+  {
+    const bindAt = "2026-12-01T08:00:00.000Z";
+    const turnA = "2026-12-06T12:00:00.000Z";
+    const turnB = "2026-12-07T18:30:00.000Z"; // different wall clock / UTC day
+    const birthA: BirthInfo = {
+      year: 2000,
+      month: 8,
+      day: 16,
+      hour: 4,
+      minute: 30,
+      hour_period: "yin",
+      gender: "F",
+      timezone: "Asia/Shanghai",
+    };
+    const structured = {
+      four_pillars: { year: "庚辰", month: "甲申", day: "乙未", hour: "戊寅" },
+      pillars_detail: { day: { stem: "乙", branch: "未" } },
+      day_master: "乙",
+      strength: { level: "weak" },
+      pattern: "正官格",
+      yong_shen: "水",
+      xi_shen: ["金"],
+      da_yun: [{ gan_zhi: "乙酉", start_age: 6 }],
+      bazi_enrichment: { note: "enrichment_present" },
+    };
+    const baziOnlyFp = qaPpiChartFingerprint({
+      structured: structured as PersonalProfileContext["structured"],
+      ziwei_closed_set: null,
+    });
+    assert.ok(baziOnlyFp);
+
+    let session = {
+      session_id: "s_fallback_ziwei",
+      created_at: bindAt,
+      original_question: "是否应该换工作",
+      locked_output_locale: "zh",
+      messages: [],
+      birth_submitted_in_session: true,
+      matrix_payload: {
+        profile_id: "prof_fallback",
+        structured,
+        user_profile: { id: "prof_fallback", birth: birthA },
+      },
+      personal_analysis_profile: {
+        profile_id: "prof_fallback",
+        profile_version: "poju-qa-profile-v1",
+        // Existing usable BaZi binding intentionally omits Ziwei.
+        profile_hash: baziOnlyFp,
+        source: "matrix_payload",
+        calculated_at: bindAt,
+        bazi_engine: "shunshi-bazi-core",
+        ziwei_engine: null,
+        data_availability: { bazi: "available", ziwei: "missing" },
+        birth_present: true,
+        bazi_day_master: "乙",
+        bazi_strength: "weak",
+        bazi_pattern: "正官格",
+        ziwei_closed_set: null,
+      },
+      decision_context: {
+        context_id: "c_fallback",
+        version: 1,
+        status: "draft",
+        content_hash: "h_fallback",
+        created_at: bindAt,
+        updated_at: bindAt,
+        definition: {
+          concrete_event: null,
+          stakes: null,
+          desired_outcome: null,
+          decision_question: "是否应该换工作",
+          goal_priorities: [],
+          unacceptable_outcomes: [],
+        },
+        reality_facts: [],
+        constraints: [],
+        hypotheses: [],
+        conflicts: [],
+        dirs: [],
+      },
+      decision_blueprint: {
+        blueprint_id: "bp_fallback",
+        blueprint_version: 1,
+        ddr_version: "1",
+        dir_catalog_version: "1",
+        session_id: "s_fallback_ziwei",
+        context_id: "c_fallback",
+        decision_question: "是否应该换工作",
+        definition_snapshot: {
+          concrete_event: null,
+          stakes: null,
+          desired_outcome: null,
+          decision_question: "是否应该换工作",
+          goal_priorities: [],
+          unacceptable_outcomes: [],
+        },
+        directions: [],
+        dir_ids: ["DIR-A"],
+        scope_locked: true,
+        question_budget: { soft: 8, hard: 20, depth_per_direction: 2 },
+        created_at: bindAt,
+        updated_at: bindAt,
+      },
+      decision_understanding: undefined,
+      dc_freeze_receipts: [],
+      dc_profile_receipts: [],
+      personal_analysis_records: [],
+    } as unknown as POJUSessionState;
+
+    const builtA = buildPersonalProfileContext(session, turnA);
+    assert.ok(
+      builtA.ziwei_closed_set?.trim(),
+      "fallback must surface Ziwei to the model when birth exists",
+    );
+    assert.notEqual(
+      builtA.profile_hash,
+      baziOnlyFp,
+      "fingerprint must include fallback Ziwei, not BaZi-only binding hash",
+    );
+    assert.equal(builtA.profile_hash, resolveQaPpiProfileHash(session, turnA));
+    assert.equal(
+      builtA.profile_hash,
+      resolveEffectiveQaChartModules(session, turnA).profile_hash,
+    );
+
+    // Next turn with different wall-clock still matches (stable asOf via calculated_at)
+    const builtB = buildPersonalProfileContext(session, turnB);
+    assert.equal(builtB.ziwei_closed_set, builtA.ziwei_closed_set);
+    assert.equal(builtB.profile_hash, builtA.profile_hash);
+    assert.equal(resolveQaPpiProfileHash(session, turnB), builtA.profile_hash);
+
+    const turn1 = applyUnderstandingModelToState(
+      baseUnderstanding({
+        session_id: "s_fallback_ziwei",
+        personal_pattern_insight: { status: "none", insights: [] },
+      }),
+      null,
+      modelOutput({
+        status: "available",
+        insights: [
+          {
+            text: "从你的个人结构来看，换工作前值得留意对外压力是否过重。",
+            source_fields: ["ziwei_closed_set", "day_master"],
+            traditional_basis: "官禄宫参考",
+          },
+        ],
+      }),
+      {
+        profile_hash: builtA.profile_hash,
+        decision_question_current: "是否应该换工作",
+        profile: builtA,
+      },
+    );
+    assert.equal(turn1.understanding.personal_pattern_insight.status, "available");
+    assert.equal(
+      turn1.understanding.personal_pattern_insight.profile_hash,
+      builtA.profile_hash,
+    );
+
+    session = {
+      ...session,
+      decision_understanding: turn1.understanding,
+    };
+    const retained = evaluatePersonalPatternInsight(session);
+    assert.equal(retained.status, "available");
+    assert.equal(retained.profile_hash, builtA.profile_hash);
+
+    const turn2 = applyUnderstandingModelToState(
+      {
+        ...turn1.understanding,
+        personal_pattern_insight: retained,
+      },
+      null,
+      modelOutput({ status: "none", insights: [] }),
+      {
+        profile_hash: resolveQaPpiProfileHash(session, turnB),
+        decision_question_current: "是否应该换工作",
+        profile: buildPersonalProfileContext(session, turnB),
+      },
+    );
+    assert.equal(turn2.understanding.personal_pattern_insight.status, "available");
+    assert.match(
+      turn2.understanding.personal_pattern_insight.insights[0]!.text,
+      /对外压力/,
+    );
+
+    // Fallback Ziwei content change (different birth) → old PPI must invalidate
+    const birthB: BirthInfo = {
+      ...birthA,
+      year: 1990,
+      month: 5,
+      day: 12,
+      hour: 10,
+      minute: 0,
+      hour_period: "si",
+      gender: "M",
+    };
+    const sessionBirthChanged = {
+      ...session,
+      matrix_payload: {
+        ...session.matrix_payload!,
+        user_profile: { id: "prof_fallback", birth: birthB },
+      },
+      decision_understanding: turn2.understanding,
+    } as POJUSessionState;
+    const builtChanged = buildPersonalProfileContext(sessionBirthChanged, turnB);
+    assert.ok(builtChanged.ziwei_closed_set?.trim());
+    assert.notEqual(builtChanged.ziwei_closed_set, builtA.ziwei_closed_set);
+    assert.notEqual(builtChanged.profile_hash, builtA.profile_hash);
+    const afterZiweiChange = evaluatePersonalPatternInsight(sessionBirthChanged);
+    assert.equal(afterZiweiChange.status, "none");
+    assert.equal(afterZiweiChange.insights.length, 0);
   }
 
   console.log("ok: full profile USER JSON + PPI lifecycle");

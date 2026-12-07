@@ -144,6 +144,8 @@ export {
   localChartSourceFieldExists,
   allLocalChartSourceFieldsExist,
   resolveQaPpiProfileHash,
+  resolveEffectiveQaChartModules,
+  resolveStableQaZiweiAsOf,
 } from "./personal-profile-context";
 export {
   generateDecisionUnderstandingTurn,

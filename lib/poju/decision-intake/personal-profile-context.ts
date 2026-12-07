@@ -182,6 +182,94 @@ export function ensureMatrixPayloadOnSession(
 }
 
 /**
+ * Session-stable asOf for Ziwei fallback / fingerprint.
+ * Prefer QA bind time, then session/DC created_at — never churn on ordinary
+ * turn wall-clock alone.
+ */
+export function resolveStableQaZiweiAsOf(
+  session: POJUSessionState,
+  qa: PersonalAnalysisProfile | null | undefined,
+  nowIso: string,
+): string {
+  const candidates = [
+    qa?.calculated_at,
+    session.created_at,
+    session.decision_context?.created_at,
+    nowIso,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim()) return c.trim();
+  }
+  return nowIso;
+}
+
+export type EffectiveQaChartModules = {
+  session: POJUSessionState;
+  qa: PersonalAnalysisProfile;
+  structured: ProfileStructured | null;
+  /** Ziwei text actually available to the model (bound or birth fallback). */
+  ziwei_closed_set: string | null;
+  ziwei_status: PersonalProfileContextAvailability["ziwei"];
+  rebuild_failed: boolean;
+  /** Fingerprint over structured + effective ziwei (same for build/evaluate/apply). */
+  profile_hash: string | null;
+};
+
+/**
+ * Single resolution of chart modules for Q&A PPI.
+ * Effective ziwei includes birth fallback when the QA binding omitted it;
+ * fingerprint always hashes that effective set (not binding-only).
+ */
+export function resolveEffectiveQaChartModules(
+  session: POJUSessionState,
+  nowIso: string,
+): EffectiveQaChartModules {
+  const { beginTurnSpan, endTurnSpan } =
+    require("@/lib/poju/perf/turn-timing") as typeof import("@/lib/poju/perf/turn-timing");
+  const bound = bindPersonalAnalysisProfile(session, nowIso);
+  const qa = bound.personal_analysis_profile!;
+  beginTurnSpan("resolve_structured_from_session");
+  const resolved = resolveStructuredFromSession(bound);
+  endTurnSpan("resolve_structured_from_session");
+
+  let ziweiClosed = qa.ziwei_closed_set?.trim() ? qa.ziwei_closed_set : null;
+  let ziweiStatus: PersonalProfileContextAvailability["ziwei"] = qa.data_availability.ziwei;
+  const birth = bound.matrix_payload?.user_profile?.birth;
+  if (!ziweiClosed && birth) {
+    try {
+      beginTurnSpan("ziwei_fact_pack");
+      const { buildZiweiFactPack } =
+        require("@/lib/ziwei/fact-pack") as typeof import("@/lib/ziwei/fact-pack");
+      const { formatZiweiClosedSetForPrompt } =
+        require("@/lib/ziwei/lab-ziwei") as typeof import("@/lib/ziwei/lab-ziwei");
+      const asOf = resolveStableQaZiweiAsOf(bound, qa, nowIso);
+      const block = formatZiweiClosedSetForPrompt(
+        buildZiweiFactPack(birth, { asOf }),
+      );
+      endTurnSpan("ziwei_fact_pack");
+      ziweiClosed = block.trim() ? block : null;
+      ziweiStatus = ziweiClosed ? "available" : "incomplete";
+    } catch {
+      endTurnSpan("ziwei_fact_pack");
+      ziweiStatus = "failed";
+    }
+  }
+
+  return {
+    session: bound,
+    qa,
+    structured: resolved.structured,
+    ziwei_closed_set: ziweiClosed,
+    ziwei_status: ziweiStatus === "failed" ? "failed" : ziweiStatus,
+    rebuild_failed: resolved.rebuild_failed,
+    profile_hash: qaPpiChartFingerprint({
+      structured: resolved.structured,
+      ziwei_closed_set: ziweiClosed,
+    }),
+  };
+}
+
+/**
  * Build the authority personal-profile payload for one adaptive turn.
  * Prefer matrix_payload.structured; rebuild from local birth calc when needed.
  */
@@ -192,38 +280,16 @@ export function buildPersonalProfileContext(
   const { beginTurnSpan, endTurnSpan } = require("@/lib/poju/perf/turn-timing") as typeof import("@/lib/poju/perf/turn-timing");
   beginTurnSpan("build_personal_profile_context");
   try {
-  const bound = bindPersonalAnalysisProfile(session, nowIso);
-  const qa = bound.personal_analysis_profile!;
-  const matrix = session.matrix_payload;
-  beginTurnSpan("resolve_structured_from_session");
-  const resolved = resolveStructuredFromSession(session);
-  endTurnSpan("resolve_structured_from_session");
-  const structured = resolved.structured;
+  const effective = resolveEffectiveQaChartModules(session, nowIso);
+  const { qa, structured, ziwei_closed_set: ziweiClosed, ziwei_status: ziweiStatus } =
+    effective;
+  const matrix = effective.session.matrix_payload;
   const profileId =
     qa.profile_id ??
     session.selected_stored_profile_id ??
     session.agent_v2?.selected_profile_id ??
     matrix?.profile_id ??
     null;
-
-  let ziweiClosed = qa.ziwei_closed_set ?? null;
-  let ziweiStatus = qa.data_availability.ziwei;
-  if (!ziweiClosed && matrix?.user_profile?.birth) {
-    try {
-      beginTurnSpan("ziwei_fact_pack");
-      const { buildZiweiFactPack } = require("@/lib/ziwei/fact-pack") as typeof import("@/lib/ziwei/fact-pack");
-      const { formatZiweiClosedSetForPrompt } = require("@/lib/ziwei/lab-ziwei") as typeof import("@/lib/ziwei/lab-ziwei");
-      const block = formatZiweiClosedSetForPrompt(
-        buildZiweiFactPack(matrix.user_profile.birth, { asOf: nowIso }),
-      );
-      endTurnSpan("ziwei_fact_pack");
-      ziweiClosed = block.trim() ? block : null;
-      ziweiStatus = ziweiClosed ? "available" : "incomplete";
-    } catch {
-      endTurnSpan("ziwei_fact_pack");
-      ziweiStatus = "failed";
-    }
-  }
 
   const birthPresent =
     Boolean(matrix?.user_profile?.birth) ||
@@ -246,25 +312,17 @@ export function buildPersonalProfileContext(
   const personalization_incomplete =
     birthPresent &&
     (baziStatus !== "available" ||
-      resolved.rebuild_failed ||
+      effective.rebuild_failed ||
       !field_coverage.four_pillars ||
       !field_coverage.day_master);
 
-  // Q&A PPI version id — ONLY qaPpiChartFingerprint (never computeProfileHash /
-  // per-request timestamps). Hash ziwei from the QA binding so evaluate /
-  // apply / build share one stable value (bind runs above).
-  const hash = qaPpiChartFingerprint({
-    structured,
-    ziwei_closed_set: qa.ziwei_closed_set ?? null,
-  });
-
   return {
     profile_id: profileId,
-    profile_hash: hash,
+    profile_hash: effective.profile_hash,
     calculated_at: qa.calculated_at ?? nowIso,
     data_availability: {
       bazi: baziStatus,
-      ziwei: ziweiStatus === "failed" ? "failed" : ziweiStatus,
+      ziwei: ziweiStatus,
     },
     structured,
     ziwei_closed_set: ziweiClosed,
@@ -302,21 +360,14 @@ export function hasUsableLocalChartModule(
 }
 
 /**
- * Resolve the Q&A PPI profile_hash for a session using the same inputs as
- * buildPersonalProfileContext (resolved structured + bound ziwei).
- * Ensures bind has run so ziwei_closed_set is present when birth allows.
+ * Resolve the Q&A PPI profile_hash using the same effective chart modules as
+ * buildPersonalProfileContext (structured + bound/fallback ziwei).
  */
 export function resolveQaPpiProfileHash(
   session: POJUSessionState,
   nowIso = new Date().toISOString(),
 ): string | null {
-  const bound = bindPersonalAnalysisProfile(session, nowIso);
-  const qa = bound.personal_analysis_profile;
-  const resolved = resolveStructuredFromSession(bound);
-  return qaPpiChartFingerprint({
-    structured: resolved.structured,
-    ziwei_closed_set: qa?.ziwei_closed_set ?? null,
-  });
+  return resolveEffectiveQaChartModules(session, nowIso).profile_hash;
 }
 
 function isNonEmptyChartValue(value: unknown): boolean {
