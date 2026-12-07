@@ -2,14 +2,17 @@
 
 | Field | Value |
 |---|---|
-| **Unit** | DI21-B Full adaptive-turn integration + **DI21-B-FU1** + **DI21-B-FU2** |
+| **Unit** | DI21-B Full adaptive-turn integration + **DI21-B-FU1** + **DI21-B-FU2** + **DI21-B-FU3** |
 | **DI21-B Implementation HEAD** | `5488ad13399e5c0fba0d0e4181acf02c854e5a90` |
 | **DI21-B tip (receipt fix)** | `4896211f1b1e781f1e0d33d45f0cc3c060cd2ad4` |
 | **FU1 Implementation HEAD** | `4085e73ecf1872fa5c56699ac08422a941ec5784` |
 | **FU1 Receipt / Final Tip** | `3cd73644278a26f437c52d3583ca85cde3b8b24a` |
 | **FU2 Start HEAD** | `3cd73644278a26f437c52d3583ca85cde3b8b24a` |
 | **FU2 Implementation HEAD** | `6013c542df4f0dc4d09899fe2cbd38bf5f3d113d` |
-| **FU2 Receipt / Final Tip** | _(this docs receipt commit; ≠ Implementation HEAD)_ |
+| **FU2 Receipt / Final Tip** | `a555ba1b132a98a598414b2a2060e14b39d86c74` |
+| **FU3 Start HEAD** | `a555ba1b132a98a598414b2a2060e14b39d86c74` |
+| **FU3 Implementation HEAD** | _(this FU3 implementation commit)_ |
+| **FU3 Receipt / Final Tip** | _(docs receipt commit; ≠ Implementation HEAD)_ |
 | **Normative** | TURN-ORCHESTRATION · PRIMARY-QA-MODEL-CONTRACT · JOINT-SCHEMA |
 
 ---
@@ -141,7 +144,7 @@ When all prefs die post-write, `response_text` falls back to the code Gate plan 
 |---|---|
 | Start HEAD | `3cd73644278a26f437c52d3583ca85cde3b8b24a` |
 | Implementation HEAD | `6013c542df4f0dc4d09899fe2cbd38bf5f3d113d` |
-| Receipt / Final Tip | _(this docs receipt commit; ≠ Implementation HEAD)_ |
+| Receipt / Final Tip | `a555ba1b132a98a598414b2a2060e14b39d86c74` |
 | Parent | `3cd73644278a26f437c52d3583ca85cde3b8b24a` |
 | `public/sw.js` | Untouched |
 | Model / Provider / High | Unchanged |
@@ -164,3 +167,39 @@ When all prefs die post-write, `response_text` falls back to the code Gate plan 
 | Production build | build | PASS (exit 0) |
 
 **Explicit:** none of the above are live OpenRouter / Luna production E2E.
+
+---
+
+## 9. DI21-B-FU3 — Effective plan authorization
+
+| Field | Value |
+|---|---|
+| Start HEAD | `a555ba1b132a98a598414b2a2060e14b39d86c74` |
+| Implementation HEAD | _(this FU3 implementation commit)_ |
+| Receipt / Final Tip | _(docs receipt; ≠ Implementation HEAD)_ |
+| Parent | `a555ba1b132a98a598414b2a2060e14b39d86c74` |
+
+### Fixes
+
+1. **P1** — `resolveEffectiveAskPlan()` (`lib/poju/decision-intake/resolve-effective-ask-plan.ts`):
+   - Prefer turn-returned `plan`.
+   - Pending answer-resolution / intake-control clarification plans only while `isActive*`.
+   - `next_question_plan` only when `readiness.can_ask !== false` **and** `plan_id` matches `last_sent_question` or current `adaptive_ask_plan`.
+   - Wired into `agent.ts` and `collecting-dc-turn.ts` so orphan `authorized_question` cannot suppress readiness confirm.
+2. **P2** — M1 turn-3 readiness stop must assert user-visible `【理解确认】`; no longer accepts `can_ask === false` alone; does not treat leftover `next_question_plan` / `last_sent` as authorized plan text.
+
+### Regression (FU3)
+
+| Suite | Kind | Result |
+|---|---|---|
+| `tsc --noEmit` | static | PASS |
+| `test-di21-b-adaptive-turn-integration` | mocked Primary | PASS (14/14) |
+| `test-di21-primary-qa-single-call` | schema / static | PASS |
+| `test-di21-a-fu1-primary-production-path` | mocked / path | PASS (7/7) |
+| Understanding alignment / context / feature-landing | mocked | PASS |
+| `test-m1-production-adaptive-question-loop` | mocked Primary + static | **189 PASS / 0 FAIL** |
+| Production build | build | PASS (exit 0) |
+
+**Explicit:** none of the above are live OpenRouter / Luna production E2E.
+
+`public/sw.js` untouched · model/Provider/High unchanged · DI21-C/D/E **not started**.

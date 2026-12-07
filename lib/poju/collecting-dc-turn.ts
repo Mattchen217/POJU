@@ -23,6 +23,7 @@ import type {
 import type {
   AdaptiveTurnTestHooks,
 } from "@/lib/poju/decision-intake/adaptive-turn";
+import { resolveEffectiveAskPlan } from "@/lib/poju/decision-intake/resolve-effective-ask-plan";
 
 export type CollectingDcTurnOutcome =
   /** DC committed by C1 (or prior commit via idempotent_skip) and adopted. */
@@ -228,16 +229,15 @@ function mapAdaptiveOutcome(turn: {
     turn.persist_error === "no_writes" ||
     turn.persist_error === "empty_statement";
 
-  // Recover clarification / intake-control plans when the turn result omitted
-  // plan but the session still carries the authoritative pending plan.
-  const recoveredPlan =
-    turn.plan ??
-    session.pending_answer_resolution?.clarification_plan ??
-    session.pending_intake_control?.clarification_plan ??
-    session.decision_understanding?.next_question_plan ??
-    null;
-  const recoveredAuthorized =
-    turn.authorized_question ?? recoveredPlan?.question_text ?? null;
+  // Recover only currently authorized plans (active pending clarification /
+  // intake-control, or next_question_plan still bound to last_sent / adaptive).
+  const recoveredPlan = resolveEffectiveAskPlan({
+    turn_plan: turn.plan,
+    session,
+  });
+  const recoveredAuthorized = recoveredPlan
+    ? turn.authorized_question ?? recoveredPlan.question_text ?? null
+    : null;
 
   return {
     session: recoveredPlan

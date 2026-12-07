@@ -1506,26 +1506,36 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
   // DI2 Personalized Understanding path: after M1 authorized question or
   // readiness confirm, skip the generic Chat LLM. User-visible reply must come
   // from the Understanding model (model_response_text), not template plan text.
-  // Prefer turn.plan; if absent, recover pending-bind / intake-control /
-  // next_question_plan so clarification asks are not dropped to readiness.
-  const m1EffectivePlan =
-    m1CollectingTurn?.plan ??
-    m1CollectingTurn?.session.pending_answer_resolution?.clarification_plan ??
-    m1CollectingTurn?.session.pending_intake_control?.clarification_plan ??
-    m1CollectingTurn?.session.decision_understanding?.next_question_plan ??
-    null;
-  const m1EffectiveAuthorized =
-    m1CollectingTurn?.authorized_question?.trim() ||
-    m1EffectivePlan?.question_text?.trim() ||
-    null;
+  // Prefer turn.plan; recover only active pending clarification/control plans,
+  // or a next_question_plan still proven current via last_sent / adaptive ask.
+  const { resolveEffectiveAskPlan } = await import(
+    "@/lib/poju/decision-intake/resolve-effective-ask-plan"
+  );
+  const m1EffectivePlan = m1CollectingTurn
+    ? resolveEffectiveAskPlan({
+        turn_plan: m1CollectingTurn.plan,
+        session: m1CollectingTurn.session,
+      })
+    : null;
+  // Orphan authorized_question text without a proven plan must not suppress
+  // readiness confirm or resurrect a historical ask.
+  const m1EffectiveAuthorized = m1EffectivePlan
+    ? m1CollectingTurn?.authorized_question?.trim() ||
+      m1EffectivePlan.question_text?.trim() ||
+      null
+    : null;
   const m1HasAuthorizedQuestion = Boolean(m1EffectivePlan && m1EffectiveAuthorized);
+  const m1ReadinessSource =
+    m1CollectingTurn?.understanding ??
+    m1CollectingTurn?.session.decision_understanding ??
+    null;
   const m1HasReadinessConfirm =
     Boolean(m1CollectingTurn) &&
     m1CollectingTurn!.outcome !== "planner_blocked" &&
     m1CollectingTurn!.outcome !== "understanding_model_failed" &&
     !m1EffectiveAuthorized &&
-    Boolean(m1CollectingTurn!.understanding) &&
-    m1CollectingTurn!.understanding!.readiness.can_ask === false &&
+    Boolean(m1ReadinessSource) &&
+    m1ReadinessSource!.readiness.can_ask === false &&
     !(
       Boolean(m1CollectingTurn!.ask_error) &&
       (m1CollectingTurn!.ask_error!.includes("understanding_exception") ||
@@ -1551,9 +1561,8 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     };
     let finalContent: string;
     const modelReply = m1CollectingTurn.model_response_text?.trim() || "";
-    if (modelReply) {
-      finalContent = modelReply;
-      if (m1HasAuthorizedQuestion && m1EffectivePlan) {
+    if (m1HasAuthorizedQuestion && m1EffectivePlan) {
+      if (modelReply) {
         const { assertQuestionMatchesPlan } = await import(
           "@/lib/poju/decision-intake/question-generation"
         );
@@ -1565,6 +1574,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           m1EffectivePlan,
         );
         if (matched.ok) {
+          finalContent = modelReply;
           const head = matched.text.slice(0, Math.min(16, matched.text.length));
           if (!finalContent.includes(head)) {
             const modelAsPlan = assertQuestionMatchesPlan(finalContent, m1EffectivePlan);
@@ -1575,19 +1585,21 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           // authorized clarification/control plan — never surface it.
           finalContent = m1EffectiveAuthorized!;
         }
+      } else {
+        // Clarification / intake-control turns may still use authorized plan text.
+        const { assertQuestionMatchesPlan } = await import(
+          "@/lib/poju/decision-intake/question-generation"
+        );
+        const matched = assertQuestionMatchesPlan(
+          m1EffectiveAuthorized!,
+          m1EffectivePlan,
+        );
+        finalContent = matched.ok ? matched.text : m1EffectiveAuthorized!;
       }
-    } else if (m1HasAuthorizedQuestion && m1EffectivePlan) {
-      // Clarification / intake-control turns may still use authorized plan text.
-      const { assertQuestionMatchesPlan } = await import(
-        "@/lib/poju/decision-intake/question-generation"
-      );
-      const matched = assertQuestionMatchesPlan(
-        m1EffectiveAuthorized!,
-        m1EffectivePlan,
-      );
-      finalContent = matched.ok ? matched.text : m1EffectiveAuthorized!;
     } else {
+      // Readiness stop: never surface Primary question leftovers as the bubble.
       const summary =
+        m1ReadinessSource?.current_understanding.summary?.trim() ||
         m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
         "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
       finalContent =
@@ -1713,7 +1725,9 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       let clarificationReservation: { plan_id: string; claimed_at: string } | null =
         null;
       const alreadySentPlan =
-        sessionOut.decision_understanding?.last_sent_question?.plan_id === plan.plan_id;
+        sessionOut.decision_understanding?.last_sent_question?.plan_id ===
+          plan.plan_id &&
+        sessionOut.decision_understanding?.readiness.can_ask !== false;
       if (alreadySentPlan) {
         // Idempotent re-present of the same authorized ask — never collapse to
         // readiness confirm while the plan is still the live last_sent.

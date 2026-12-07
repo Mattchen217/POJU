@@ -1586,11 +1586,9 @@ async function main() {
         assert.equal(s.decision_understanding.context_version, s.decision_context!.version);
       }
       const asst3 = lastAssistant(s);
-      const turn3Plan =
-        s.adaptive_ask_plan?.question_text ||
-        s.decision_understanding?.next_question_plan?.question_text ||
-        s.decision_understanding?.last_sent_question?.question_text ||
-        null;
+      // Only currently authorized adaptive_ask_plan counts as an effective ask.
+      // Do not treat leftover next_question_plan / last_sent as authorization.
+      const turn3Plan = s.adaptive_ask_plan?.question_text?.trim() || null;
       assert.notEqual(asst3.content, stubResponse);
       assert.equal(asst3.content.includes("【系统】"), false);
       // After three material answers the session may reach readiness stop
@@ -1600,10 +1598,14 @@ async function main() {
         assert.equal(asst3.content, turn3Plan);
         assert.notEqual(asst3.content, q2);
       } else {
+        assert.equal(
+          s.decision_understanding?.readiness.can_ask,
+          false,
+          "turn3 without authorized plan must be readiness stop",
+        );
         assert.ok(
-          asst3.content.includes("【理解确认】") ||
-            s.decision_understanding?.readiness.can_ask === false,
-          `turn3 must authorize next ask or stop ready; got=${asst3.content.slice(0, 80)}`,
+          asst3.content.includes("【理解确认】"),
+          `turn3 readiness stop must show 理解确认; got=${asst3.content.slice(0, 80)}`,
         );
       }
       // Must not fall back to already-clear decision_question without cause
