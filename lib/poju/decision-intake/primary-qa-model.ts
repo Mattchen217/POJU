@@ -103,6 +103,18 @@ export type PrimaryQaTestHook = (input: {
   answer_interpretation_context: ModelInterpretationContext;
 }) => Promise<unknown> | unknown;
 
+/** @internal Test-only substitute for callQaGptLunaJson (production path still builds USER payload). */
+export type PrimaryQaLunaCaller = typeof callQaGptLunaJson;
+
+let __testPrimaryQaLunaCaller: PrimaryQaLunaCaller | null = null;
+
+/** @internal Test-only. Pass null to clear. Must never be set in production. */
+export function __setTestPrimaryQaLunaCallerForTests(
+  fn: PrimaryQaLunaCaller | null,
+): void {
+  __testPrimaryQaLunaCaller = fn;
+}
+
 function asString(value: unknown, max: number): string {
   if (typeof value !== "string") return "";
   return value.trim().slice(0, max);
@@ -162,7 +174,7 @@ function parseJsonObject(raw: string): Record<string, unknown> | null {
   }
 }
 
-/** Empty profile stub — Primary Q&A never loads chart modules. */
+/** Empty profile stub — Primary Q&A never loads chart modules. Exported for tests. */
 export function emptyPrimaryProfileStub(): PersonalProfileContext {
   return {
     profile_id: null,
@@ -521,13 +533,12 @@ function buildPrimaryUserPayload(input: {
       { key: "primary_qa_developer", text: PRIMARY_QA_DEVELOPER_PROMPT },
     ],
   });
-  // Strip chart from USER — rebuild without personal_profile.
+  // Strip chart / PPI from USER — Primary must not receive chart or analysis body.
   const parsed = JSON.parse(payload.text) as Record<string, unknown>;
   delete parsed.personal_profile;
-  // Drop PPI from understanding_state projection if present
   const us = parsed.understanding_state as Record<string, unknown> | undefined;
   if (us && "personal_pattern_insight" in us) {
-    us.personal_pattern_insight = { status: "none", insights: [] };
+    delete us.personal_pattern_insight;
   }
   parsed.answer_interpretation_context = {
     decision_question: input.answer_interpretation_context.decision_question,
@@ -686,7 +697,8 @@ export async function generatePrimaryQaTurn(input: {
 
   try {
     // Exactly one generation invoke — fail closed on invalid JSON (no repair retry).
-    const luna = await callQaGptLunaJson({
+    const lunaCaller = __testPrimaryQaLunaCaller ?? callQaGptLunaJson;
+    const luna = await lunaCaller({
       messages: [
         { role: "system", content: PRIMARY_QA_DEVELOPER_PROMPT },
         { role: "user", content: payloadBuild.text },

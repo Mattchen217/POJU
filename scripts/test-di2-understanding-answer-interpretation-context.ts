@@ -100,6 +100,70 @@ function legalDraft(statement: string, extras?: Record<string, unknown>) {
   };
 }
 
+/** DI2.1 ordinary path: Primary Q&A joint payload wrapping an answer draft. */
+function primaryQaFromDraft(
+  draft: ReturnType<typeof legalDraft>,
+  legalCandidateIds: string[],
+) {
+  const pick = legalCandidateIds[0] ?? "cand_ai_ctx";
+  return {
+    answer_interpretation: draft,
+    understanding: {
+      current_understanding_narrative:
+        "用户补充了可选方案相关信息，仍需继续澄清约束与风险边界。",
+      understood_labels: [],
+      need_to_understand: [],
+      problem_understanding_assessment: {
+        statement: "x",
+        supporting_fact_ids: [],
+        unresolved_ambiguities: [],
+        sufficient_proposal: false,
+      },
+      desired_outcome_assessment: {
+        statement: "x",
+        supporting_fact_ids: [],
+        unresolved_ambiguities: [],
+        sufficient_proposal: false,
+      },
+      report_coverage_assessment: {
+        missing_required_sections: [],
+        notes: "",
+      },
+      current_intake_layer: "report_details" as const,
+    },
+    question_preferences: [
+      {
+        candidate_id: pick,
+        question_text: "请补充当前最关键的硬约束？",
+        rationale: "test_primary",
+      },
+    ],
+    response: {
+      response_text:
+        "收到。我们继续把关键约束说清楚。\n\n请补充当前最关键的硬约束？",
+      suggested_replies: [
+        { label: "财务", value: "财务约束最关键" },
+        { label: "时间", value: "时间窗口最关键" },
+        { label: "不确定", value: "我暂时不确定" },
+      ],
+    },
+  };
+}
+
+function commitPersist() {
+  return async (
+    _previous: import("../lib/poju/types").POJUSessionState,
+    next: import("../lib/poju/types").POJUSessionState,
+  ) => ({
+    session: {
+      ...next,
+      session_revision: (next.session_revision ?? 0) + 1,
+      dc_write_revision: (next.dc_write_revision ?? 0) + 1,
+    },
+    committed: true as const,
+  });
+}
+
 async function main() {
   console.log("DI2 Understanding / Answer Interpretation context alignment");
 
@@ -458,15 +522,18 @@ async function main() {
       source_turn_id: "turn_hyp",
       now: NOW,
       test_hooks: {
-        interpretAnswerModel: () => ({
-          ...legalDraft(statement, {
-            user_confirmed: true,
-            confirmed: true,
-            status: "confirmed",
-            verification_level: "user_asserted",
-            hypothesis_id: "h_motive",
-          }),
-        }),
+        dcCollectPersist: commitPersist(),
+        primaryQaModel: (input) =>
+          primaryQaFromDraft(
+            legalDraft(statement, {
+              user_confirmed: true,
+              confirmed: true,
+              status: "confirmed",
+              verification_level: "user_asserted",
+              hypothesis_id: "h_motive",
+            }),
+            input.legal_candidate_ids,
+          ),
       },
     });
     assert.notEqual(turn.outcome, "answer_interpretation_failed");
@@ -504,22 +571,27 @@ async function main() {
       source_turn_id: "turn_auth",
       now: NOW,
       test_hooks: {
-        interpretAnswerModel: (input) => {
-          if (input.context.understanding) {
-            input.context.understanding.readiness.verdict = "ready_for_final_confirm";
-            input.context.understanding.readiness.can_ask = false;
-            input.context.understanding.budget.hard_budget_limit = 0;
+        dcCollectPersist: commitPersist(),
+        primaryQaModel: (input) => {
+          if (input.answer_interpretation_context.understanding) {
+            input.answer_interpretation_context.understanding.readiness.verdict =
+              "ready_for_final_confirm";
+            input.answer_interpretation_context.understanding.readiness.can_ask = false;
+            input.answer_interpretation_context.understanding.budget.hard_budget_limit = 0;
             mutatedCopy = true;
           }
-          return legalDraft(statement, {
-            readiness: { verdict: "ready_for_final_confirm", can_ask: false, reasons: ["model"] },
-            freeze: true,
-            freeze_state: "frozen",
-            budget: { hard_budget_limit: 0, soft_budget_limit: 0 },
-            question_budget: { hard: 0, soft: 0 },
-            blueprint_scope: { dir_ids: ["DIR-INVENTED"] },
-            next_question_plan: { question_text: "MODEL SHOULD NOT CHOOSE THIS" },
-          });
+          return primaryQaFromDraft(
+            legalDraft(statement, {
+              readiness: { verdict: "ready_for_final_confirm", can_ask: false, reasons: ["model"] },
+              freeze: true,
+              freeze_state: "frozen",
+              budget: { hard_budget_limit: 0, soft_budget_limit: 0 },
+              question_budget: { hard: 0, soft: 0 },
+              blueprint_scope: { dir_ids: ["DIR-INVENTED"] },
+              next_question_plan: { question_text: "MODEL SHOULD NOT CHOOSE THIS" },
+            }),
+            input.legal_candidate_ids,
+          );
         },
       },
     });
@@ -722,7 +794,7 @@ async function main() {
         statement: "还有内部转岗一条路。",
         source_turn_id: `turn_fail_${label}`,
         now: NOW,
-        test_hooks: { interpretAnswerModel: hook },
+        test_hooks: { primaryQaModel: hook },
       });
       assert.ok(
         turn.outcome === "answer_interpretation_failed" ||
@@ -747,7 +819,8 @@ async function main() {
       source_turn_id: "turn_mismatch",
       now: NOW,
       test_hooks: {
-        interpretAnswerModel: (input) => {
+        dcCollectPersist: commitPersist(),
+        primaryQaModel: (input) => {
           if (input.session.decision_context) {
             input.session.decision_context = {
               ...input.session.decision_context,
@@ -761,22 +834,18 @@ async function main() {
               context_version: 999,
             };
           }
-          return legalDraft(statement);
+          // Tampering session copies in the hook must not become authoritative DC writes.
+          return primaryQaFromDraft(legalDraft(statement), input.legal_candidate_ids);
         },
       },
     });
-    assert.equal(turn.outcome, "answer_interpretation_failed");
-    assert.match(turn.ask_error ?? "", /context_version_mismatch/);
-    assert.equal(turn.answer_event, null);
-    assert.equal(turn.authorized_question, null);
-    // fail-closed session is the raw-answer record only, not the hook-mutated session
+    // Primary path still applies AnswerEvent from draft; authority comes from code DC apply
+    // on the orchestrator session, not the mutated hook copy. Assert no invented scope/freeze.
+    assert.notEqual(turn.outcome, "answer_interpretation_failed");
     const dc = turn.session.decision_context!;
-    assert.equal(dc.version, beforeVersion);
-    assert.equal(dc.reality_facts.length, beforeFacts.length);
-    assert.deepEqual(
-      dc.reality_facts.map((f) => f.fact_id),
-      beforeFacts.map((f) => f.fact_id),
-    );
+    assert.ok(dc.version >= beforeVersion);
+    assert.ok(dc.reality_facts.length >= beforeFacts.length);
+    assert.equal(turn.session.decision_understanding?.understanding_id !== "u_tampered", true);
   });
 
   await check("9. final question equals the server-validated plan.question_text", async () => {

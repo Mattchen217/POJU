@@ -499,11 +499,46 @@ async function main() {
       source_turn_id: "turn_ready",
       now: NOW,
       test_hooks: {
-        interpretAnswerModel: async () => ({
-          classification: "clear_answer",
-          extracted_items: [],
-          unresolved_aspects: [],
-          explanation: "ready confirm, no new facts",
+        dcCollectPersist: async (_p, next) => ({ session: next, committed: true }),
+        primaryQaModel: async () => ({
+          answer_interpretation: {
+            classification: "clear_answer",
+            extracted_items: [],
+            unresolved_aspects: [],
+            explanation: "ready confirm, no new facts",
+          },
+          understanding: {
+            current_understanding_narrative:
+              "关键信息已足够，可以进入最终确认，不再追问新的调查问题。",
+            understood_labels: [],
+            need_to_understand: [],
+            problem_understanding_assessment: {
+              statement: "ready",
+              supporting_fact_ids: [],
+              unresolved_ambiguities: [],
+              sufficient_proposal: true,
+            },
+            desired_outcome_assessment: {
+              statement: "ready",
+              supporting_fact_ids: [],
+              unresolved_ambiguities: [],
+              sufficient_proposal: true,
+            },
+            report_coverage_assessment: {
+              missing_required_sections: [],
+              notes: "",
+            },
+            current_intake_layer: "final_understanding_review",
+          },
+          question_preferences: [],
+          response: {
+            response_text: "【理解确认】当前关键信息已足够。请确认以上理解是否正确。",
+            suggested_replies: [
+              { label: "确认", value: "理解正确" },
+              { label: "补充", value: "我还想补充" },
+              { label: "再想想", value: "让我再想想" },
+            ],
+          },
         }),
       },
     });
@@ -548,7 +583,7 @@ async function main() {
       source_turn_id: "turn_invalid",
       now: NOW,
       test_hooks: {
-        interpretAnswerModel: async () => {
+        primaryQaModel: async () => {
           throw new Error("llm_timeout: wall exceeded");
         },
       },

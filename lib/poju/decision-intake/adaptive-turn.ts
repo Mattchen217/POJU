@@ -671,32 +671,25 @@ export type AdaptiveTurnTestHooks = {
    * @internal Test-only DI2.1 Primary Q&A substitute (joint interpretation + understanding).
    */
   primaryQaModel?: PrimaryQaTestHook;
+  /**
+   * @internal Test-only C1 substitute for ordinary collect DC persist.
+   * When omitted (production default), persistDcLifecycleChange is used.
+   * Must never be set outside tests.
+   */
+  dcCollectPersist?: (
+    previous: POJUSessionState,
+    nextDcSession: POJUSessionState,
+    idempotency_key: string,
+  ) => Promise<{ session: POJUSessionState; committed: boolean; error?: string }>;
 };
 
-/** Turn-scoped Primary output so enrich can apply without a second LLM. */
-const di21PrimaryByTurnKey = new Map<string, PrimaryQaModelOutput>();
-
-function di21PrimaryTurnKey(sessionId: string, sourceTurnId: string): string {
-  return `${sessionId}::${sourceTurnId}`;
-}
-
-function stashDi21Primary(
-  sessionId: string,
-  sourceTurnId: string,
-  output: PrimaryQaModelOutput,
-): void {
-  di21PrimaryByTurnKey.set(di21PrimaryTurnKey(sessionId, sourceTurnId), output);
-}
-
-function takeDi21Primary(
-  sessionId: string,
-  sourceTurnId: string,
-): PrimaryQaModelOutput | null {
-  const key = di21PrimaryTurnKey(sessionId, sourceTurnId);
-  const out = di21PrimaryByTurnKey.get(key) ?? null;
-  if (out) di21PrimaryByTurnKey.delete(key);
-  return out;
-}
+/**
+ * Request-scoped holder for this runAdaptiveQuestionTurn() call only.
+ * Never module-global: early returns / concurrent replays must not leak or cross-read.
+ */
+type Di21PrimaryRequestScope = {
+  primaryOutput: PrimaryQaModelOutput | null;
+};
 
 type AdaptiveTurnInput = {
   session: POJUSessionState;
@@ -714,9 +707,18 @@ type AdaptiveTurnInput = {
 export async function runAdaptiveQuestionTurn(
   input: AdaptiveTurnInput,
 ): Promise<AdaptiveTurnResult> {
-  const result = await runAdaptiveQuestionTurnInner(input);
-  const closed = await closeBlockedClarifications(result, input);
-  return enrichOrdinaryTurnWithUnderstandingModel(closed, input);
+  const primaryScope: Di21PrimaryRequestScope = { primaryOutput: null };
+  try {
+    const result = await runAdaptiveQuestionTurnInner(input, primaryScope);
+    const closed = await closeBlockedClarifications(result, input);
+    return await enrichOrdinaryTurnWithUnderstandingModel(
+      closed,
+      input,
+      primaryScope.primaryOutput,
+    );
+  } finally {
+    primaryScope.primaryOutput = null;
+  }
 }
 
 function shouldEnrichWithUnderstandingModel(result: AdaptiveTurnResult): boolean {
@@ -733,6 +735,9 @@ function shouldEnrichWithUnderstandingModel(result: AdaptiveTurnResult): boolean
   }
   // Conflict-clarification plans keep code wording; ordinary investigation must be model-authored.
   if (plan?.conflict_clarification) return false;
+  // Off-topic / invalid: Primary may have run for classification, but must not author the next ask.
+  const cls = result.answer_event?.classification;
+  if (cls === "off_topic" || cls === "invalid_input") return false;
   return true;
 }
 
@@ -889,6 +894,7 @@ function buildLegalCandidatesForUnderstanding(input: {
 async function enrichOrdinaryTurnWithUnderstandingModel(
   result: AdaptiveTurnResult,
   input: AdaptiveTurnInput,
+  requestPrimary: PrimaryQaModelOutput | null,
 ): Promise<AdaptiveTurnResult> {
   if (!shouldEnrichWithUnderstandingModel(result)) return result;
   const understanding = result.understanding!;
@@ -909,7 +915,8 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     "";
 
   // DI2.1 ordinary path: Primary already ran before DC update — apply only (no 2nd LLM).
-  const stashed = takeDi21Primary(result.session.session_id, input.source_turn_id);
+  // requestPrimary is request-scoped (passed from runAdaptiveQuestionTurn), never a module Map.
+  const stashed = requestPrimary;
   if (stashed) {
     const readinessCanAsk =
       understanding.readiness.can_ask !== false && legalSet.size > 0;
@@ -1337,6 +1344,7 @@ async function closeBlockedClarifications(
 
 async function runAdaptiveQuestionTurnInner(
   input: AdaptiveTurnInput,
+  primaryScope: Di21PrimaryRequestScope,
 ): Promise<AdaptiveTurnResult> {
   let current = bindPersonalAnalysisProfile(input.session, input.now);
   const du0 = current.decision_understanding;
@@ -1608,7 +1616,8 @@ async function runAdaptiveQuestionTurnInner(
         detail: `${primary.reason}${primary.detail ? `:${primary.detail}` : ""}`,
       });
     }
-    stashDi21Primary(current.session_id, input.source_turn_id, primary.output);
+    // Request-scoped only — enrich reads this from the same call stack, never a module Map.
+    primaryScope.primaryOutput = primary.output;
     const interpreted = {
       ok: true as const,
       draft: primary.output.answer_interpretation,
@@ -1638,6 +1647,8 @@ async function runAdaptiveQuestionTurnInner(
       answer_event.classification === "off_topic" ||
       answer_event.classification === "invalid_input"
     ) {
+      // Drop request-scoped Primary so enrich cannot apply response_text / preferences.
+      primaryScope.primaryOutput = null;
       current = attachIntakeControlFromEvent(current, answer_event, statement, input.now);
       if (isActivePendingIntakeControl(current.pending_intake_control)) {
         return intakeControlOrchestrationResult({
@@ -1669,6 +1680,7 @@ async function runAdaptiveQuestionTurnInner(
       if (applied.skipped_reason === "turn_already_mapped") {
         // Idempotent replay: rebuild understanding/plan from existing DC, no dup writes.
         // M2.3-R2-FU2: preserve planner_blocked — do not drop nonterminal protection.
+        primaryScope.primaryOutput = null;
         current = activateNextBlueprintPriorityBand(current, input.now);
         const understanding = buildUnderstanding({
           session: current,
@@ -1731,6 +1743,7 @@ async function runAdaptiveQuestionTurnInner(
       }
       if (!applied.applied) {
         if (pendingUnresolved.length > 0 && applied.skipped_reason !== "turn_already_mapped") {
+          primaryScope.primaryOutput = null;
           current = finishPendingFromEvent(current, answer_event, statement, input.now);
           current = attachIntakeControlFromEvent(current, answer_event, statement, input.now);
           return pendingOrchestrationResult({
@@ -1743,6 +1756,7 @@ async function runAdaptiveQuestionTurnInner(
         }
         current = attachIntakeControlFromEvent(current, answer_event, statement, input.now);
         if (isActivePendingIntakeControl(current.pending_intake_control)) {
+          primaryScope.primaryOutput = null;
           return intakeControlOrchestrationResult({
             session: current,
             control: current.pending_intake_control!,
@@ -1791,7 +1805,9 @@ async function runAdaptiveQuestionTurnInner(
         answer_event,
         input.source_turn_id,
       );
-      const persisted = await persistDcLifecycleChange(input.session, working, key);
+      const persistFn =
+        input.test_hooks?.dcCollectPersist ?? persistDcLifecycleChange;
+      const persisted = await persistFn(input.session, working, key);
       if (persisted.error === "idempotent_skip") {
         current = {
           ...persisted.session,
@@ -1800,6 +1816,7 @@ async function runAdaptiveQuestionTurnInner(
         };
         persist_error = "idempotent_skip";
       } else if (!persisted.committed) {
+        primaryScope.primaryOutput = null;
         return {
           session: failureSession,
           outcome: "dc_persist_failed",
@@ -1861,6 +1878,7 @@ async function runAdaptiveQuestionTurnInner(
         });
       }
     } catch (e) {
+      primaryScope.primaryOutput = null;
       return {
         session: failureSession,
         outcome: "dc_persist_threw",

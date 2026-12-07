@@ -11,6 +11,10 @@ import {
 } from "../../lib/poju/decision-intake/answer-interpretation";
 import type { AdaptiveTurnTestHooks } from "../../lib/poju/decision-intake/adaptive-turn";
 import type { AnswerInterpretationModelHook } from "../../lib/poju/decision-intake/answer-interpretation-model";
+import {
+  emptyPrimaryProfileStub,
+  type PrimaryQaTestHook,
+} from "../../lib/poju/decision-intake/primary-qa-model";
 import type {
   DecisionUnderstandingModelOutput,
   UnderstandingModelTestHook,
@@ -172,12 +176,65 @@ export const deterministicUnderstandingModelHook: UnderstandingModelTestHook = (
   return out;
 };
 
+/**
+ * DI2.1 ordinary path: one Primary Q&A hook (joint interpretation + understanding).
+ * Legacy interpret / understanding hooks remain for conflict/pending special paths.
+ */
+export const deterministicPrimaryQaModelHook: PrimaryQaTestHook = async (input) => {
+  const answer_interpretation = deterministicModelAnswerDraft({
+    session: input.session,
+    statement: input.user_statement,
+  });
+  const understandingOut = deterministicUnderstandingModelHook({
+    session: input.session,
+    understanding: input.understanding,
+    plan: null,
+    legal_candidate_ids: input.legal_candidate_ids,
+    legal_candidates: input.legal_candidates,
+    profile: emptyPrimaryProfileStub(),
+    locale: input.locale,
+    init_only: input.init_only,
+    user_statement: input.user_statement,
+  });
+  const prefs =
+    understandingOut.next_question.selected_candidate_id &&
+    understandingOut.next_question.question_text
+      ? [
+          {
+            candidate_id: understandingOut.next_question.selected_candidate_id,
+            question_text: understandingOut.next_question.question_text,
+            rationale: understandingOut.next_question.rationale || "deterministic_primary",
+          },
+        ]
+      : [];
+  return {
+    answer_interpretation,
+    understanding: {
+      current_understanding_narrative:
+        understandingOut.current_understanding_narrative,
+      understood_labels: understandingOut.understood_labels,
+      need_to_understand: understandingOut.need_to_understand,
+      problem_understanding_assessment:
+        understandingOut.problem_understanding_assessment,
+      desired_outcome_assessment: understandingOut.desired_outcome_assessment,
+      report_coverage_assessment: understandingOut.report_coverage_assessment,
+      current_intake_layer: understandingOut.current_intake_layer,
+    },
+    question_preferences: prefs,
+    response: {
+      response_text: understandingOut.response_text,
+      suggested_replies: understandingOut.suggested_replies,
+    },
+  };
+};
+
 export function mergeAnswerInterpretationTestHooks(
   hooks?: AdaptiveTurnTestHooks,
 ): AdaptiveTurnTestHooks {
   return {
     interpretAnswerModel: deterministicAnswerModelHook,
     understandingResponseModel: deterministicUnderstandingModelHook,
+    primaryQaModel: deterministicPrimaryQaModelHook,
     ...hooks,
   };
 }

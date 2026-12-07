@@ -25,7 +25,6 @@ import {
 import { projectDecisionUnderstandingBox } from "../lib/poju/decision-intake/ui-projection";
 import { runAdaptiveQuestionTurn } from "../lib/poju/decision-intake/adaptive-turn";
 import { buildUnderstandingState } from "../lib/poju/decision-intake/understanding-state";
-import type { DecisionUnderstandingModelOutput } from "../lib/poju/decision-intake/understanding-response-model";
 import type { POJUSessionState } from "../lib/poju/types";
 import type { DecisionContext } from "../lib/poju/decision-context/types";
 import type { DecisionBlueprint } from "../lib/poju/decision-intake/types";
@@ -300,59 +299,64 @@ async function main() {
     init_only: true,
     locale: "zh",
     test_hooks: {
-      understandingResponseModel: async (input) => {
+      // DI2.1: init_only enrich uses Primary Q&A (not legacy Understanding dual-call).
+      primaryQaModel: async (input) => {
         seenLegal = [...input.legal_candidate_ids];
-        codeHint = input.plan?.candidate_id ?? null;
+        codeHint = input.legal_candidate_ids[0] ?? null;
         const pick =
-          input.legal_candidate_ids.find((id) => id !== input.plan?.candidate_id) ??
+          input.legal_candidate_ids.find((id) => id !== codeHint) ??
           input.legal_candidate_ids[0] ??
           null;
         assert.ok(pick, "expected at least one legal candidate");
-        const out: DecisionUnderstandingModelOutput = {
-          current_understanding_narrative:
-            "你在创业失败后长期没有收入，核心是恢复方向与现金流的决策。",
-          understood_labels: [],
-          need_to_understand: [
+        return {
+          understanding: {
+            current_understanding_narrative:
+              "你在创业失败后长期没有收入，核心是恢复方向与现金流的决策。",
+            understood_labels: [],
+            need_to_understand: [
+              {
+                label: "你最希望先实现什么结果？",
+                priority: "P0",
+                necessity: "required",
+                why_it_matters: "期望层评价标准",
+                related_dir_ids: ["DIR-DEF-OUTCOME"],
+              },
+            ],
+            problem_understanding_assessment: {
+              statement: "问题已较清楚",
+              supporting_fact_ids: [],
+              unresolved_ambiguities: [],
+              sufficient_proposal: true,
+            },
+            desired_outcome_assessment: {
+              statement: "期望仍不清",
+              supporting_fact_ids: [],
+              unresolved_ambiguities: ["desired_outcome"],
+              sufficient_proposal: false,
+            },
+            report_coverage_assessment: {
+              missing_required_sections: ["01:A"],
+              notes: "outcome missing",
+            },
+            current_intake_layer: "desired_outcome",
+          },
+          question_preferences: [
             {
-              label: "你最希望先实现什么结果？",
-              priority: "P0",
-              necessity: "required",
-              why_it_matters: "期望层评价标准",
-              related_dir_ids: ["DIR-DEF-OUTCOME"],
+              candidate_id: pick,
+              question_text: "如果只能先做成一件事，你最希望看到什么结果？",
+              rationale: "model_autonomous_pick",
             },
           ],
-          personal_pattern_insight: { status: "none", insights: [] },
-          problem_understanding_assessment: {
-            statement: "问题已较清楚",
-            supporting_fact_ids: [],
-            unresolved_ambiguities: [],
-            sufficient_proposal: true,
+          response: {
+            response_text:
+              "你的处境已经比较清楚。接下来我想确认期望结果。\n\n如果只能先做成一件事，你最希望看到什么结果？",
+            suggested_replies: [
+              { label: "恢复收入", value: "我想尽快恢复稳定收入" },
+              { label: "找方向", value: "我想先找到长期方向" },
+              { label: "还不确定", value: "我还不清楚，想先梳理" },
+            ],
           },
-          desired_outcome_assessment: {
-            statement: "期望仍不清",
-            supporting_fact_ids: [],
-            unresolved_ambiguities: ["desired_outcome"],
-            sufficient_proposal: false,
-          },
-          report_coverage_assessment: {
-            missing_required_sections: ["01:A"],
-            notes: "outcome missing",
-          },
-          current_intake_layer: "desired_outcome",
-          next_question: {
-            selected_candidate_id: pick,
-            question_text: "如果只能先做成一件事，你最希望看到什么结果？",
-            rationale: "model_autonomous_pick",
-          },
-          suggested_replies: [
-            { label: "恢复收入", value: "我想尽快恢复稳定收入" },
-            { label: "找方向", value: "我想先找到长期方向" },
-            { label: "还不确定", value: "我还不清楚，想先梳理" },
-          ],
-          response_text:
-            "你的处境已经比较清楚。接下来我想确认期望结果。\n\n如果只能先做成一件事，你最希望看到什么结果？",
         };
-        return out;
       },
     },
   });
@@ -381,12 +385,11 @@ async function main() {
     init_only: true,
     locale: "zh",
     test_hooks: {
-      understandingResponseModel: async () =>
-        ({
+      primaryQaModel: async () => ({
+        understanding: {
           current_understanding_narrative: "综合理解足够长以通过校验。",
           understood_labels: [],
           need_to_understand: [],
-          personal_pattern_insight: { status: "none", insights: [] },
           problem_understanding_assessment: {
             statement: "x",
             supporting_fact_ids: [],
@@ -401,18 +404,23 @@ async function main() {
           },
           report_coverage_assessment: { missing_required_sections: [], notes: "" },
           current_intake_layer: "desired_outcome",
-          next_question: {
-            selected_candidate_id: "cq_dir_NOT_A_REAL_CANDIDATE",
+        },
+        question_preferences: [
+          {
+            candidate_id: "cq_dir_NOT_A_REAL_CANDIDATE",
             question_text: "非法候选问题？",
             rationale: "bad",
           },
+        ],
+        response: {
+          response_text: "这是一段足够长的回应文本。",
           suggested_replies: [
             { label: "a", value: "answer a distinct" },
             { label: "b", value: "answer b distinct" },
             { label: "c", value: "answer c distinct" },
           ],
-          response_text: "这是一段足够长的回应文本。",
-        }) as DecisionUnderstandingModelOutput,
+        },
+      }),
     },
   });
   assert.equal(illegal.outcome, "understanding_model_failed");

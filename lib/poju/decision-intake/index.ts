@@ -163,6 +163,7 @@ export {
   primaryOutputToUnderstandingModelOutput,
   pickPreferenceAfterDcUpdate,
   PRIMARY_QA_CALL_TYPE,
+  __setTestPrimaryQaLunaCallerForTests,
 } from "./primary-qa-model";
 export { PRIMARY_QA_DEVELOPER_PROMPT } from "./primary-qa-developer-prompt";
 export {
