@@ -1505,11 +1505,14 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
 
   // DI2 Personalized Understanding path: after M1 authorized question or
   // readiness confirm, skip the generic Chat LLM. User-visible reply must come
-  // from the Understanding model (model_response_text), not template plan text.
+  // from a plan-validated ask (or readiness confirm), never unverified text.
   // Prefer turn.plan; recover only active pending clarification/control plans,
   // or a next_question_plan still proven current via last_sent / adaptive ask.
   const { resolveEffectiveAskPlan } = await import(
     "@/lib/poju/decision-intake/resolve-effective-ask-plan"
+  );
+  const { resolveAuthorizedAskBubble } = await import(
+    "@/lib/poju/decision-intake/resolve-authorized-ask-bubble"
   );
   const m1EffectivePlan = m1CollectingTurn
     ? resolveEffectiveAskPlan({
@@ -1517,14 +1520,17 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         session: m1CollectingTurn.session,
       })
     : null;
-  // Orphan authorized_question text without a proven plan must not suppress
-  // readiness confirm or resurrect a historical ask.
-  const m1EffectiveAuthorized = m1EffectivePlan
-    ? m1CollectingTurn?.authorized_question?.trim() ||
-      m1EffectivePlan.question_text?.trim() ||
-      null
+  const m1AskBubble = m1EffectivePlan
+    ? resolveAuthorizedAskBubble({
+        plan: m1EffectivePlan,
+        authorized_question: m1CollectingTurn?.authorized_question,
+        model_response_text: m1CollectingTurn?.model_response_text,
+      })
     : null;
-  const m1HasAuthorizedQuestion = Boolean(m1EffectivePlan && m1EffectiveAuthorized);
+  const m1HasAuthorizedQuestion = m1AskBubble?.kind === "ask";
+  const m1EffectiveAuthorized =
+    m1AskBubble?.kind === "ask" ? m1AskBubble.text : null;
+  const m1AskFailClosed = m1AskBubble?.kind === "fail_closed";
   const m1ReadinessSource =
     m1CollectingTurn?.understanding ??
     m1CollectingTurn?.session.decision_understanding ??
@@ -1533,7 +1539,8 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     Boolean(m1CollectingTurn) &&
     m1CollectingTurn!.outcome !== "planner_blocked" &&
     m1CollectingTurn!.outcome !== "understanding_model_failed" &&
-    !m1EffectiveAuthorized &&
+    !m1HasAuthorizedQuestion &&
+    !m1AskFailClosed &&
     Boolean(m1ReadinessSource) &&
     m1ReadinessSource!.readiness.can_ask === false &&
     !(
@@ -1542,7 +1549,10 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         m1CollectingTurn!.ask_error!.includes("planner_exception") ||
         m1CollectingTurn!.ask_error!.includes("understanding_model_failed"))
     );
-  if (m1CollectingTurn && (m1HasAuthorizedQuestion || m1HasReadinessConfirm)) {
+  if (
+    m1CollectingTurn &&
+    (m1HasAuthorizedQuestion || m1HasReadinessConfirm || m1AskFailClosed)
+  ) {
     const nowIso = new Date().toISOString();
     const rollingExpiry = new Date(Date.now() + THIRTY_DAYS_MS).toISOString();
     const lastUser = [...messagesWithUser]
@@ -1560,42 +1570,14 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       stall_offer_pending: false,
     };
     let finalContent: string;
-    const modelReply = m1CollectingTurn.model_response_text?.trim() || "";
-    if (m1HasAuthorizedQuestion && m1EffectivePlan) {
-      if (modelReply) {
-        const { assertQuestionMatchesPlan } = await import(
-          "@/lib/poju/decision-intake/question-generation"
-        );
-        // Authorized plan is the sole ask. If Primary reply already carries that
-        // question (or a validated rewording), keep it; never concatenate a
-        // second Gate question onto a divergent Primary reply.
-        const matched = assertQuestionMatchesPlan(
-          m1EffectiveAuthorized!,
-          m1EffectivePlan,
-        );
-        if (matched.ok) {
-          finalContent = modelReply;
-          const head = matched.text.slice(0, Math.min(16, matched.text.length));
-          if (!finalContent.includes(head)) {
-            const modelAsPlan = assertQuestionMatchesPlan(finalContent, m1EffectivePlan);
-            finalContent = modelAsPlan.ok ? finalContent : matched.text;
-          }
-        } else {
-          // Divergent Primary reply that does not validate against the
-          // authorized clarification/control plan — never surface it.
-          finalContent = m1EffectiveAuthorized!;
-        }
-      } else {
-        // Clarification / intake-control turns may still use authorized plan text.
-        const { assertQuestionMatchesPlan } = await import(
-          "@/lib/poju/decision-intake/question-generation"
-        );
-        const matched = assertQuestionMatchesPlan(
-          m1EffectiveAuthorized!,
-          m1EffectivePlan,
-        );
-        finalContent = matched.ok ? matched.text : m1EffectiveAuthorized!;
-      }
+    if (m1HasAuthorizedQuestion && m1EffectiveAuthorized) {
+      finalContent = m1EffectiveAuthorized;
+    } else if (m1AskFailClosed) {
+      // Effective plan present but its question_text cannot be validated —
+      // never surface unverified authorized_question / Primary leftovers.
+      finalContent =
+        "【系统】当前仍有未完成的必要调查项，但本轮未能生成合规的授权提问。会话仍在收集中，请重试或换一种表述。";
+      agent_v2.current_phase = "collecting_context";
     } else {
       // Readiness stop: never surface Primary question leftovers as the bubble.
       const summary =
@@ -1627,6 +1609,10 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         m1Attestation = undefined;
       }
     }
+    const modelReplyUsed =
+      m1HasAuthorizedQuestion &&
+      Boolean(m1CollectingTurn.model_response_text?.trim()) &&
+      finalContent === m1CollectingTurn.model_response_text?.trim();
     const assistantMessage: POJUMessage = {
       role: "assistant",
       content: finalContent,
@@ -1635,7 +1621,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       ...(replyOptions ? { options: replyOptions } : {}),
       meta: {
         m1_skipped_generic_chat_llm: true,
-        ...(modelReply ? { di2_understanding_model_reply: true as const } : {}),
+        ...(modelReplyUsed ? { di2_understanding_model_reply: true as const } : {}),
         ...(m1CollectingTurn.understanding_model_status
           ? {
               di2_understanding_model_status:
@@ -1644,6 +1630,15 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           : {}),
         ...(m1HasAuthorizedQuestion ? { m1_authorized_question: true as const } : {}),
         ...(m1HasReadinessConfirm ? { m21_readiness_stop: true as const } : {}),
+        ...(m1AskFailClosed
+          ? {
+              m1_planner_blocked: true as const,
+              m1_ask_error:
+                m1AskBubble?.kind === "fail_closed"
+                  ? m1AskBubble.reason
+                  : "empty_plan_question",
+            }
+          : {}),
         ...(m1Attestation ? { assistant_history_attestation: m1Attestation } : {}),
         ...(m1CollectingTurn.profile_hash
           ? { di2_profile_hash: m1CollectingTurn.profile_hash }

@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| **Unit** | DI21-B Full adaptive-turn integration + **DI21-B-FU1** + **DI21-B-FU2** + **DI21-B-FU3** |
+| **Unit** | DI21-B Full adaptive-turn integration + **DI21-B-FU1..FU4** |
 | **DI21-B Implementation HEAD** | `5488ad13399e5c0fba0d0e4181acf02c854e5a90` |
 | **DI21-B tip (receipt fix)** | `4896211f1b1e781f1e0d33d45f0cc3c060cd2ad4` |
 | **FU1 Implementation HEAD** | `4085e73ecf1872fa5c56699ac08422a941ec5784` |
@@ -12,7 +12,10 @@
 | **FU2 Receipt / Final Tip** | `a555ba1b132a98a598414b2a2060e14b39d86c74` |
 | **FU3 Start HEAD** | `a555ba1b132a98a598414b2a2060e14b39d86c74` |
 | **FU3 Implementation HEAD** | `b95a5e0b079d3ecdbbd3367b9845bac1b7d21a80` |
-| **FU3 Receipt / Final Tip** | _(this docs receipt commit; ≠ Implementation HEAD)_ |
+| **FU3 Receipt / Final Tip** | `c607f7ad4d4b3e84fae991431842563cf3c60a60` |
+| **FU4 Start HEAD** | `c607f7ad4d4b3e84fae991431842563cf3c60a60` |
+| **FU4 Implementation HEAD** | _(this FU4 implementation commit)_ |
+| **FU4 Receipt / Final Tip** | _(docs receipt; ≠ Implementation HEAD)_ |
 | **Normative** | TURN-ORCHESTRATION · PRIMARY-QA-MODEL-CONTRACT · JOINT-SCHEMA |
 
 ---
@@ -176,7 +179,7 @@ When all prefs die post-write, `response_text` falls back to the code Gate plan 
 |---|---|
 | Start HEAD | `a555ba1b132a98a598414b2a2060e14b39d86c74` |
 | Implementation HEAD | `b95a5e0b079d3ecdbbd3367b9845bac1b7d21a80` |
-| Receipt / Final Tip | _(this docs receipt commit; ≠ Implementation HEAD)_ |
+| Receipt / Final Tip | `c607f7ad4d4b3e84fae991431842563cf3c60a60` |
 | Parent | `a555ba1b132a98a598414b2a2060e14b39d86c74` |
 
 ### Fixes
@@ -203,3 +206,39 @@ When all prefs die post-write, `response_text` falls back to the code Gate plan 
 **Explicit:** none of the above are live OpenRouter / Luna production E2E.
 
 `public/sw.js` untouched · model/Provider/High unchanged · DI21-C/D/E **not started**.
+
+---
+
+## 10. DI21-B-FU4 — Authorized ask text validation
+
+| Field | Value |
+|---|---|
+| Start HEAD | `c607f7ad4d4b3e84fae991431842563cf3c60a60` |
+| Implementation HEAD | _(this FU4 implementation commit)_ |
+| Receipt / Final Tip | _(docs receipt; ≠ Implementation HEAD)_ |
+| Parent | `c607f7ad4d4b3e84fae991431842563cf3c60a60` |
+
+### Fixes
+
+1. **P1** — `resolveAuthorizedAskBubble()` is the sole collecting-ask bubble SSOT in `agent.ts`:
+   - `authorized_question` may only confirm a plan match; never shown when `assertQuestionMatchesPlan` fails.
+   - Fall back is always validated `plan.question_text`.
+   - Empty / invalid plan question → fail-closed system bubble (not unverified text).
+   - Primary `model_response_text` kept only when it embeds the full plan ask.
+2. **P1/P2 tests** — `test-di21-b-fu4-authorized-ask-bubble.ts` + `test-di21-b-fu4-resolve-effective-ask-plan.ts` (mocked / static).
+
+### Regression (FU4)
+
+| Suite | Kind | Result |
+|---|---|---|
+| `tsc --noEmit` | static | PASS |
+| `test-di21-b-adaptive-turn-integration` | mocked Primary | PASS (14/14) |
+| `test-di21-primary-qa-single-call` | schema / static | PASS |
+| `test-di21-a-fu1-primary-production-path` | mocked / path | PASS (7/7) |
+| Understanding alignment / context / feature-landing | mocked | PASS |
+| `test-m1-production-adaptive-question-loop` | mocked Primary + static | **189 PASS / 0 FAIL** |
+| `test-di21-b-fu4-resolve-effective-ask-plan` | mocked / static | PASS (12/12) |
+| `test-di21-b-fu4-authorized-ask-bubble` | mocked / static | PASS (7/7) |
+| Production build | build | PASS (exit 0) |
+
+**Explicit:** none of the above are live OpenRouter / Luna production E2E. · DI21-C/D/E **not started**.
