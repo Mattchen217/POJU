@@ -30,6 +30,13 @@ import {
 import { interpretAnswerWithModel } from "./answer-interpretation-model";
 import { applyAnswerEventToSessionDc } from "./apply-answer-to-dc";
 import {
+  applyPrimaryQaToUnderstandingState,
+  generatePrimaryQaTurn,
+  pickPreferenceAfterDcUpdate,
+  type PrimaryQaModelOutput,
+  type PrimaryQaTestHook,
+} from "./primary-qa-model";
+import {
   findClarifiedConflictForTurn,
   handleConflictClarificationAnswer,
 } from "./conflict-clarification-turn";
@@ -58,11 +65,7 @@ import {
 import { bumpBudgetAfterAsk, refundIneffectiveQuestion } from "./scope-budget";
 import { buildUnderstandingState, refreshDecisionUnderstanding } from "./understanding-state";
 import { bindPersonalAnalysisProfile } from "./personal-analysis-profile";
-import {
-  applyUnderstandingModelToState,
-  generateDecisionUnderstandingTurn,
-  type UnderstandingModelTestHook,
-} from "./understanding-response-model";
+import type { UnderstandingModelTestHook } from "./understanding-response-model";
 import {
   candidateAllowedForIntakeLayer,
   candidateHasReportPurpose,
@@ -84,7 +87,9 @@ import {
 } from "./answer-source-record";
 import { applyConfirmedGoalChange } from "./goal-change-blueprint-update";
 import { isDirAnsweredForIntake } from "./intake-answer-coverage";
-import type { ModelInterpretationResult } from "./answer-interpretation-model";
+import type {
+  ModelInterpretationResult,
+} from "./answer-interpretation-model";
 import type { RankedPlanningCandidate } from "@/lib/poju/decision-context/question-plan-cycle";
 import type {
   AdaptiveQuestionPlan,
@@ -659,10 +664,39 @@ export type AdaptiveTurnTestHooks = {
   ) => Promise<{ session: POJUSessionState; committed: boolean; error?: string }>;
   /**
    * @internal Test-only Understanding / response model substitute.
-   * When omitted (production default), generateDecisionUnderstandingTurn calls OpenRouter.
+   * Legacy dual-call path only — ordinary DI2.1 turns use primaryQaModel.
    */
   understandingResponseModel?: UnderstandingModelTestHook;
+  /**
+   * @internal Test-only DI2.1 Primary Q&A substitute (joint interpretation + understanding).
+   */
+  primaryQaModel?: PrimaryQaTestHook;
 };
+
+/** Turn-scoped Primary output so enrich can apply without a second LLM. */
+const di21PrimaryByTurnKey = new Map<string, PrimaryQaModelOutput>();
+
+function di21PrimaryTurnKey(sessionId: string, sourceTurnId: string): string {
+  return `${sessionId}::${sourceTurnId}`;
+}
+
+function stashDi21Primary(
+  sessionId: string,
+  sourceTurnId: string,
+  output: PrimaryQaModelOutput,
+): void {
+  di21PrimaryByTurnKey.set(di21PrimaryTurnKey(sessionId, sourceTurnId), output);
+}
+
+function takeDi21Primary(
+  sessionId: string,
+  sourceTurnId: string,
+): PrimaryQaModelOutput | null {
+  const key = di21PrimaryTurnKey(sessionId, sourceTurnId);
+  const out = di21PrimaryByTurnKey.get(key) ?? null;
+  if (out) di21PrimaryByTurnKey.delete(key);
+  return out;
+}
 
 type AdaptiveTurnInput = {
   session: POJUSessionState;
@@ -866,9 +900,55 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     locale: input.locale,
   });
   const legal_candidate_ids = legal_candidates.map((c) => c.candidate_id);
-  // Code rank hint may be outside the current layer after gate filtering — do not force it in.
+  const legalSet = new Set(legal_candidate_ids);
+  const decision_question_current =
+    result.session.decision_context?.definition?.decision_question ||
+    result.session.decision_blueprint?.decision_question ||
+    understanding.current_understanding.decision_question ||
+    result.session.original_question ||
+    "";
 
-  const modelResult = await generateDecisionUnderstandingTurn({
+  // DI2.1 ordinary path: Primary already ran before DC update — apply only (no 2nd LLM).
+  const stashed = takeDi21Primary(result.session.session_id, input.source_turn_id);
+  if (stashed) {
+    const readinessCanAsk =
+      understanding.readiness.can_ask !== false && legalSet.size > 0;
+    const picked = pickPreferenceAfterDcUpdate(
+      stashed.question_preferences,
+      legalSet,
+      readinessCanAsk,
+    );
+    const adjusted: PrimaryQaModelOutput = {
+      ...stashed,
+      question_preferences: picked
+        ? [
+            picked,
+            ...stashed.question_preferences.filter(
+              (p) => p.candidate_id !== picked.candidate_id,
+            ),
+          ]
+        : readinessCanAsk
+          ? stashed.question_preferences
+          : [],
+    };
+    const applied = applyPrimaryQaToUnderstandingState(
+      understanding,
+      result.plan,
+      adjusted,
+      decision_question_current,
+    );
+    return continueEnrichAfterPrimary({
+      result,
+      input,
+      understanding: applied.understanding,
+      primaryOutput: adjusted,
+      legal_candidates,
+      intake_layer,
+    });
+  }
+
+  // init_only (or rare paths without stash): one Primary call — never legacy Understanding dual-call.
+  const primary = await generatePrimaryQaTurn({
     session: result.session,
     understanding,
     plan: result.plan,
@@ -879,48 +959,108 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     user_statement: input.statement,
     source_turn_id: input.source_turn_id,
     signal: input.signal,
-    testHook: input.test_hooks?.understandingResponseModel,
+    testHook: input.test_hooks?.primaryQaModel,
   });
 
-  if (!modelResult.ok) {
+  if (!primary.ok) {
     console.warn(
-      "[di2-understanding] model failed; keeping DC + user answer; no code-plan ask masquerade",
-      modelResult.reason,
-      modelResult.call_meta.model_status ?? "model_failed",
+      "[di2-primary-qa] model failed; keeping DC + user answer; no code-plan ask masquerade",
+      primary.reason,
+      primary.call_meta.model_status ?? "model_failed",
     );
     return {
       ...result,
       outcome: "understanding_model_failed",
-      ask_error: `understanding_model_failed:${modelResult.reason}${
-        modelResult.detail ? `:${modelResult.detail}` : ""
+      ask_error: `understanding_model_failed:${primary.reason}${
+        primary.detail ? `:${primary.detail}` : ""
       }`,
       model_response_text: undefined,
       suggested_replies: undefined,
-      profile_hash: modelResult.profile.profile_hash,
+      profile_hash: null,
       understanding_model_status: "model_failed",
-      // Keep DC writes; do NOT authorize code-ranked #1 as a successful model turn.
       authorized_question: null,
     };
   }
 
-  const applied = applyUnderstandingModelToState(
-    understanding,
-    result.plan,
-    modelResult.output,
-    {
-      profile_hash: modelResult.profile.profile_hash,
-      decision_question_current:
-        result.session.decision_context?.definition?.decision_question ||
-        result.session.decision_blueprint?.decision_question ||
-        understanding.current_understanding.decision_question ||
-        result.session.original_question ||
-        "",
-      profile: modelResult.profile,
+  {
+    const readinessCanAskInit =
+      understanding.readiness.can_ask !== false && legalSet.size > 0;
+    const pickedInit = pickPreferenceAfterDcUpdate(
+      primary.output.question_preferences,
+      legalSet,
+      readinessCanAskInit,
+    );
+    const adjustedInit: PrimaryQaModelOutput = {
+      ...primary.output,
+      question_preferences: pickedInit
+        ? [
+            pickedInit,
+            ...primary.output.question_preferences.filter(
+              (p) => p.candidate_id !== pickedInit.candidate_id,
+            ),
+          ]
+        : readinessCanAskInit
+          ? primary.output.question_preferences
+          : [],
+    };
+    const appliedInit = applyPrimaryQaToUnderstandingState(
+      understanding,
+      result.plan,
+      adjustedInit,
+      decision_question_current,
+    );
+    return continueEnrichAfterPrimary({
+      result,
+      input,
+      understanding: appliedInit.understanding,
+      primaryOutput: adjustedInit,
+      legal_candidates,
+      intake_layer,
+    });
+  }
+}
+
+function primaryOutputToCompat(output: PrimaryQaModelOutput) {
+  const top = output.question_preferences[0] ?? null;
+  return {
+    current_understanding_narrative:
+      output.understanding.current_understanding_narrative,
+    understood_labels: output.understanding.understood_labels,
+    need_to_understand: output.understanding.need_to_understand,
+    personal_pattern_insight: { status: "none" as const, insights: [] },
+    problem_understanding_assessment:
+      output.understanding.problem_understanding_assessment,
+    desired_outcome_assessment: output.understanding.desired_outcome_assessment,
+    report_coverage_assessment: output.understanding.report_coverage_assessment,
+    current_intake_layer: output.understanding.current_intake_layer,
+    next_question: {
+      selected_candidate_id: top?.candidate_id ?? null,
+      question_text: top?.question_text ?? null,
+      rationale: top?.rationale ?? "",
     },
-  );
+    suggested_replies: output.response.suggested_replies,
+    response_text: output.response.response_text,
+  };
+}
+
+async function continueEnrichAfterPrimary(args: {
+  result: AdaptiveTurnResult;
+  input: AdaptiveTurnInput;
+  understanding: import("./types").UnderstandingState;
+  primaryOutput: PrimaryQaModelOutput;
+  legal_candidates: ReturnType<typeof buildLegalCandidatesForUnderstanding>;
+  intake_layer: IntakeLayerFocus | null;
+}): Promise<AdaptiveTurnResult> {
+  const { result, understanding, primaryOutput, legal_candidates, intake_layer } =
+    args;
+  const modelResult = {
+    output: primaryOutputToCompat(primaryOutput),
+    profile: { profile_hash: null as string | null },
+    call_meta: { model_status: "model_success" as const },
+  };
   // Model chooses among legal candidates; code only validates membership +
   // intake-layer / scope / budget. Code rank is a hint — not a hard preselection.
-  let nextPlan = applied.plan;
+  let nextPlan = result.plan;
   const selectedId =
     modelResult.output.next_question.selected_candidate_id?.trim() || null;
 
@@ -1036,8 +1176,8 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
 
   // Persist code-validated intake layer (model proposal cannot advance gates).
   const nextUnderstanding = {
-    ...applied.understanding,
-    current_intake_layer: intake_layer ?? applied.understanding.current_intake_layer,
+    ...understanding,
+    current_intake_layer: intake_layer ?? understanding.current_intake_layer,
     next_question_plan: nextPlan,
   };
   const askSnap = result.session.intake_ask_plan ?? null;
@@ -1057,10 +1197,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     model_response_text: modelResult.output.response_text,
     suggested_replies: modelResult.output.suggested_replies,
     profile_hash: modelResult.profile.profile_hash,
-    understanding_model_status:
-      modelResult.call_meta.model_status === "model_retry_succeeded"
-        ? "model_retry_succeeded"
-        : "model_success",
+    understanding_model_status: "model_success",
     outcome: nextPlan ? "planned" : "ready_no_question",
   };
 }
@@ -1429,17 +1566,61 @@ async function runAdaptiveQuestionTurnInner(
     }
 
     current = refreshDecisionUnderstanding(current, { now: input.now });
-    const interpreted = await interpretAnswerWithModel({
-      session: current,
-      statement,
-      source_turn_id: input.source_turn_id,
-      locale: input.locale,
-      signal: input.signal,
-      testHook: input.test_hooks?.interpretAnswerModel,
-    });
-    if (!interpreted.ok) {
-      return interpretationFailureResult(failureSession, interpreted);
+    // DI2.1: one Primary Q&A call (answer interpretation + understanding + preferences).
+    // Do not call interpretAnswerWithModel + generateDecisionUnderstandingTurn as a pair.
+    const understandingPre = current.decision_understanding;
+    if (!understandingPre) {
+      return interpretationFailureResult(failureSession, {
+        ok: false,
+        reason: "call_failed",
+        detail: "understanding_missing_before_primary_qa",
+      });
     }
+    const legalPre = buildLegalCandidatesForUnderstanding({
+      session: current,
+      plan: liveNonClarificationPlan(current),
+      intake_layer: understandingPre.current_intake_layer ?? null,
+      locale: input.locale,
+    });
+    const primary = await generatePrimaryQaTurn({
+      session: current,
+      understanding: understandingPre,
+      plan: liveNonClarificationPlan(current),
+      legal_candidate_ids: legalPre.map((c) => c.candidate_id),
+      legal_candidates: legalPre,
+      locale: input.locale,
+      init_only: false,
+      user_statement: statement,
+      source_turn_id: input.source_turn_id,
+      signal: input.signal,
+      testHook: input.test_hooks?.primaryQaModel,
+    });
+    if (!primary.ok) {
+      const mappedReason: Extract<ModelInterpretationResult, { ok: false }>["reason"] =
+        primary.reason.includes("invalid_json")
+          ? "invalid_json"
+          : primary.reason.includes("invalid") || primary.reason.includes("schema")
+            ? "invalid_schema"
+            : "call_failed";
+      return interpretationFailureResult(failureSession, {
+        ok: false,
+        reason: mappedReason,
+        detail: `${primary.reason}${primary.detail ? `:${primary.detail}` : ""}`,
+      });
+    }
+    stashDi21Primary(current.session_id, input.source_turn_id, primary.output);
+    const interpreted = {
+      ok: true as const,
+      draft: primary.output.answer_interpretation,
+      stripped_authority_fields: [] as string[],
+      call_meta: {
+        source: primary.call_meta.source,
+        provider: primary.call_meta.provider,
+        model: primary.call_meta.model,
+        finish_reason: null as string | null,
+        latency_ms: primary.call_meta.latency_ms,
+      },
+    };
     answer_event = eventFromInterpretation({
       session: current,
       statement,

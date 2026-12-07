@@ -1,0 +1,744 @@
+/**
+ * DI2.1 Primary Q&A — single Luna Pro Responses JSON call.
+ * Joint answer_interpretation + understanding + question_preferences + response.
+ * No chart input, no PPI output, no automatic JSON repair re-invoke.
+ *
+ * Schema SSOT: docs/eastern-os/decision-intake-2.1/PRIMARY-QA-JOINT-SCHEMA.md
+ */
+
+import { OPENROUTER_DEFAULT_TIMEOUT_MS } from "@/lib/llm/openrouter-shared";
+import {
+  callQaGptLunaJson,
+  mapQaMaxOutputTokens,
+  QA_LUNA_MAX_OUTPUT_TOKENS,
+} from "@/lib/poju/qa-gpt-luna/call-json";
+import type { POJUSessionState } from "@/lib/poju/types";
+import {
+  buildModelInterpretationContext,
+  parseAndValidateModelAnswerDraft,
+  type ModelInterpretationContext,
+} from "./answer-interpretation-model";
+import { PRIMARY_QA_DEVELOPER_PROMPT } from "./primary-qa-developer-prompt";
+import type { PersonalProfileContext } from "./personal-profile-context";
+import type {
+  AdaptiveQuestionPlan,
+  IntakeLayerFocus,
+  ModelAnswerDraft,
+  UnderstandingState,
+} from "./types";
+import {
+  buildUnderstandingUserPayload,
+  type UnderstandingPayloadCandidate,
+} from "./understanding-context-payload";
+import {
+  applyUnderstandingModelToState,
+  normalizeSuggestedReplies,
+  type DecisionUnderstandingModelOutput,
+  type LegalUnderstandingCandidate,
+  type SuggestedReply,
+} from "./understanding-response-model";
+
+export const PRIMARY_QA_CALL_TYPE = "decision_intake_primary_qa" as const;
+export const PRIMARY_QA_TIMEOUT_MS = OPENROUTER_DEFAULT_TIMEOUT_MS;
+
+export type PrimaryQaQuestionPreference = {
+  candidate_id: string;
+  question_text: string;
+  rationale: string;
+};
+
+export type PrimaryQaModelOutput = {
+  answer_interpretation: ModelAnswerDraft;
+  understanding: {
+    current_understanding_narrative: string;
+    understood_labels: Array<{ label: string; fact_ids: string[] }>;
+    need_to_understand: DecisionUnderstandingModelOutput["need_to_understand"];
+    problem_understanding_assessment: DecisionUnderstandingModelOutput["problem_understanding_assessment"];
+    desired_outcome_assessment: DecisionUnderstandingModelOutput["desired_outcome_assessment"];
+    report_coverage_assessment: DecisionUnderstandingModelOutput["report_coverage_assessment"];
+    current_intake_layer: IntakeLayerFocus | null;
+  };
+  question_preferences: PrimaryQaQuestionPreference[];
+  response: {
+    response_text: string;
+    suggested_replies: SuggestedReply[];
+  };
+};
+
+export type PrimaryQaCallMeta = {
+  source: "openrouter" | "test_hook";
+  provider: string | null;
+  model: string | null;
+  latency_ms: number;
+  attempt_count: 1;
+  model_status: "model_success" | "model_failed";
+};
+
+export type PrimaryQaResult =
+  | {
+      ok: true;
+      output: PrimaryQaModelOutput;
+      /** Empty chart stub — Primary must not depend on metaphysics modules. */
+      profile: PersonalProfileContext;
+      call_meta: PrimaryQaCallMeta;
+      answer_interpretation_context: ModelInterpretationContext;
+    }
+  | {
+      ok: false;
+      reason: string;
+      detail?: string;
+      profile: PersonalProfileContext;
+      call_meta: PrimaryQaCallMeta;
+      answer_interpretation_context: ModelInterpretationContext | null;
+    };
+
+export type PrimaryQaTestHook = (input: {
+  session: POJUSessionState;
+  understanding: UnderstandingState;
+  legal_candidate_ids: string[];
+  legal_candidates: LegalUnderstandingCandidate[];
+  locale: string;
+  init_only: boolean;
+  user_statement: string;
+  answer_interpretation_context: ModelInterpretationContext;
+}) => Promise<unknown> | unknown;
+
+function asString(value: unknown, max: number): string {
+  if (typeof value !== "string") return "";
+  return value.trim().slice(0, max);
+}
+
+function asStringArray(value: unknown, maxItems: number, maxLen: number): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((x): x is string => typeof x === "string")
+    .map((x) => x.trim().slice(0, maxLen))
+    .filter(Boolean)
+    .slice(0, maxItems);
+}
+
+function emptyAssessment(): DecisionUnderstandingModelOutput["problem_understanding_assessment"] {
+  return {
+    statement: "",
+    supporting_fact_ids: [],
+    unresolved_ambiguities: [],
+    sufficient_proposal: false,
+  };
+}
+
+function parseLayerAssessment(
+  raw: unknown,
+): DecisionUnderstandingModelOutput["problem_understanding_assessment"] {
+  if (!raw || typeof raw !== "object") return emptyAssessment();
+  const o = raw as Record<string, unknown>;
+  return {
+    statement: asString(o.statement, 800),
+    supporting_fact_ids: asStringArray(o.supporting_fact_ids, 12, 120),
+    unresolved_ambiguities: asStringArray(o.unresolved_ambiguities, 8, 200),
+    sufficient_proposal: o.sufficient_proposal === true,
+  };
+}
+
+function validateFactIdsExist(ids: string[], session: POJUSessionState): string[] {
+  const known = new Set(
+    (session.decision_context?.reality_facts ?? []).map((f) => f.fact_id),
+  );
+  return ids.filter((id) => known.has(id));
+}
+
+function stripJsonFences(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  return fenced?.[1]?.trim() ?? trimmed;
+}
+
+function parseJsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const value = JSON.parse(stripJsonFences(raw));
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    return value as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+/** Empty profile stub — Primary Q&A never loads chart modules. */
+export function emptyPrimaryProfileStub(): PersonalProfileContext {
+  return {
+    profile_id: null,
+    profile_hash: null,
+    calculated_at: null,
+    data_availability: { bazi: "missing", ziwei: "missing" },
+    structured: null,
+    ziwei_closed_set: null,
+    field_coverage: {
+      four_pillars: false,
+      pillars_detail: false,
+      day_master: false,
+      strength: false,
+      pattern: false,
+      yong_xi_ji: false,
+      da_yun: false,
+      bazi_enrichment: false,
+      ziwei_closed_set: false,
+    },
+    personalization_incomplete: false,
+    qa_binding: {
+      profile_id: null,
+      profile_version: "poju-qa-profile-v1",
+      profile_hash: null,
+      source: "unavailable",
+      calculated_at: null,
+      bazi_engine: null,
+      ziwei_engine: null,
+      data_availability: { bazi: "missing", ziwei: "missing" },
+      birth_present: false,
+    },
+  };
+}
+
+/**
+ * Parse joint Primary JSON. Fail closed — no repair.
+ * Accepts legacy next_question as a one-item preferences compat shim.
+ */
+export function parsePrimaryQaModelOutput(
+  raw: unknown,
+  opts: {
+    legalCandidateIds: Set<string>;
+    readinessCanAsk: boolean;
+    session: POJUSessionState;
+    codeLayer: IntakeLayerFocus | null;
+    init_only: boolean;
+  },
+): { ok: true; output: PrimaryQaModelOutput } | { ok: false; reason: string; detail?: string } {
+  let value = raw;
+  if (typeof raw === "string") {
+    value = parseJsonObject(raw);
+    if (!value) return { ok: false, reason: "invalid_json" };
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { ok: false, reason: "invalid_schema", detail: "root_not_object" };
+  }
+  const root = value as Record<string, unknown>;
+
+  // --- answer_interpretation ---
+  let answerRaw: unknown = root.answer_interpretation;
+  if (opts.init_only && (answerRaw == null || answerRaw === undefined)) {
+    answerRaw = {
+      classification: "clear_answer",
+      extracted_items: [],
+      unresolved_aspects: [],
+      explanation: "init_only",
+    };
+  }
+  const draftParsed = parseAndValidateModelAnswerDraft(answerRaw);
+  if (!draftParsed.ok) {
+    return {
+      ok: false,
+      reason: `answer_interpretation_${draftParsed.reason}`,
+      detail: draftParsed.detail,
+    };
+  }
+
+  // --- understanding ---
+  const uRaw =
+    root.understanding && typeof root.understanding === "object"
+      ? (root.understanding as Record<string, unknown>)
+      : root;
+  const narrative = asString(uRaw.current_understanding_narrative, 2000);
+  if (narrative.length < 12) {
+    return { ok: false, reason: "empty_narrative" };
+  }
+  if (/^Decision:\s*/i.test(narrative) || /Open needs:\s*\d+/i.test(narrative)) {
+    return { ok: false, reason: "stats_summary_forbidden" };
+  }
+
+  const understood_labels = Array.isArray(uRaw.understood_labels)
+    ? uRaw.understood_labels
+        .map((item) => {
+          if (!item || typeof item !== "object") return null;
+          const o = item as Record<string, unknown>;
+          const label = asString(o.label, 200);
+          if (!label) return null;
+          const fact_ids = validateFactIdsExist(
+            asStringArray(o.fact_ids, 8, 120),
+            opts.session,
+          );
+          return { label, fact_ids };
+        })
+        .filter((x): x is { label: string; fact_ids: string[] } => Boolean(x))
+        .slice(0, 12)
+    : [];
+
+  const need_to_understand = Array.isArray(uRaw.need_to_understand)
+    ? uRaw.need_to_understand
+        .map((item) => {
+          if (!item || typeof item !== "object") return null;
+          const o = item as Record<string, unknown>;
+          const label = asString(o.label, 200);
+          if (!label) return null;
+          const priority =
+            o.priority === "P0" || o.priority === "P1" || o.priority === "P2"
+              ? o.priority
+              : "P1";
+          const necessity = o.necessity === "optional" ? "optional" : "required";
+          const why_it_matters =
+            asString(o.why_it_matters, 300) || asString(o.why, 300);
+          const report_use = asString(o.report_use, 300);
+          return {
+            label,
+            priority,
+            necessity,
+            why_it_matters,
+            ...(report_use ? { report_use } : {}),
+            related_dir_ids: asStringArray(o.related_dir_ids, 6, 64),
+          };
+        })
+        .filter(
+          (
+            x,
+          ): x is {
+            label: string;
+            priority: "P0" | "P1" | "P2";
+            necessity: "required" | "optional";
+            why_it_matters: string;
+            report_use?: string;
+            related_dir_ids: string[];
+          } => Boolean(x),
+        )
+        .slice(0, 10)
+    : [];
+
+  const problem = parseLayerAssessment(uRaw.problem_understanding_assessment);
+  problem.supporting_fact_ids = validateFactIdsExist(
+    problem.supporting_fact_ids,
+    opts.session,
+  );
+  const desired = parseLayerAssessment(uRaw.desired_outcome_assessment);
+  desired.supporting_fact_ids = validateFactIdsExist(
+    desired.supporting_fact_ids,
+    opts.session,
+  );
+  const covRaw =
+    uRaw.report_coverage_assessment && typeof uRaw.report_coverage_assessment === "object"
+      ? (uRaw.report_coverage_assessment as Record<string, unknown>)
+      : {};
+  const report_coverage_assessment = {
+    missing_required_sections: asStringArray(covRaw.missing_required_sections, 20, 40),
+    notes: asString(covRaw.notes, 600) || asString(covRaw.rationale, 600),
+  };
+
+  let current_intake_layer: IntakeLayerFocus | null = opts.codeLayer;
+  const proposedLayer = asString(uRaw.current_intake_layer, 64);
+  if (
+    proposedLayer === "problem_understanding" ||
+    proposedLayer === "desired_outcome" ||
+    proposedLayer === "report_details" ||
+    proposedLayer === "final_understanding_review"
+  ) {
+    current_intake_layer = opts.codeLayer ?? proposedLayer;
+  }
+
+  // Reject PPI if model smuggled it
+  if ("personal_pattern_insight" in root || "personal_pattern_insight" in uRaw) {
+    // Tolerate presence but ignore — Primary must not use it.
+  }
+
+  // --- question_preferences ---
+  let preferences: PrimaryQaQuestionPreference[] = [];
+  if (Array.isArray(root.question_preferences)) {
+    preferences = root.question_preferences
+      .map((item) => {
+        if (!item || typeof item !== "object") return null;
+        const o = item as Record<string, unknown>;
+        const candidate_id = asString(o.candidate_id, 120);
+        const question_text = asString(o.question_text, 500);
+        if (!candidate_id || !question_text) return null;
+        return {
+          candidate_id,
+          question_text,
+          rationale: asString(o.rationale, 400),
+        };
+      })
+      .filter((x): x is PrimaryQaQuestionPreference => Boolean(x))
+      .slice(0, 8);
+  } else if (root.next_question && typeof root.next_question === "object") {
+    // Compat shim for transitional hooks
+    const nq = root.next_question as Record<string, unknown>;
+    const candidate_id = asString(nq.selected_candidate_id, 120);
+    const question_text = asString(nq.question_text, 500);
+    if (candidate_id && question_text) {
+      preferences = [
+        {
+          candidate_id,
+          question_text,
+          rationale: asString(nq.rationale, 400),
+        },
+      ];
+    }
+  }
+
+  // Drop illegal ids; fail only when can_ask and nothing legal remains.
+  preferences = preferences.filter((p) => opts.legalCandidateIds.has(p.candidate_id));
+  if (opts.readinessCanAsk) {
+    if (preferences.length === 0) {
+      return { ok: false, reason: "empty_question_preferences" };
+    }
+  } else {
+    preferences = [];
+  }
+
+  // --- response ---
+  const responseRaw =
+    root.response && typeof root.response === "object"
+      ? (root.response as Record<string, unknown>)
+      : root;
+  let response_text = asString(responseRaw.response_text, 4000);
+  if (response_text.length < 8) {
+    return { ok: false, reason: "empty_response_text" };
+  }
+  const topPref = preferences[0]?.question_text ?? null;
+  if (topPref && topPref.length >= 8 && response_text.includes(topPref)) {
+    response_text = response_text
+      .split(topPref)
+      .join("")
+      .replace(/\n{3,}/g, "\n\n")
+      .replace(/[ \t]{2,}/g, " ")
+      .trim();
+    if (response_text.length < 8) {
+      response_text = asString(responseRaw.response_text, 4000);
+    }
+  }
+  const normalizedReplies = normalizeSuggestedReplies(responseRaw.suggested_replies);
+
+  return {
+    ok: true,
+    output: {
+      answer_interpretation: draftParsed.draft,
+      understanding: {
+        current_understanding_narrative: narrative,
+        understood_labels,
+        need_to_understand,
+        problem_understanding_assessment: problem,
+        desired_outcome_assessment: desired,
+        report_coverage_assessment,
+        current_intake_layer,
+      },
+      question_preferences: preferences,
+      response: {
+        response_text,
+        suggested_replies: normalizedReplies.replies,
+      },
+    },
+  };
+}
+
+/** Map Primary output → legacy Understanding overlay shape (PPI always none). */
+export function primaryOutputToUnderstandingModelOutput(
+  output: PrimaryQaModelOutput,
+): DecisionUnderstandingModelOutput {
+  const top = output.question_preferences[0] ?? null;
+  return {
+    current_understanding_narrative:
+      output.understanding.current_understanding_narrative,
+    understood_labels: output.understanding.understood_labels,
+    need_to_understand: output.understanding.need_to_understand,
+    personal_pattern_insight: { status: "none", insights: [] },
+    problem_understanding_assessment:
+      output.understanding.problem_understanding_assessment,
+    desired_outcome_assessment: output.understanding.desired_outcome_assessment,
+    report_coverage_assessment: output.understanding.report_coverage_assessment,
+    current_intake_layer: output.understanding.current_intake_layer,
+    next_question: {
+      selected_candidate_id: top?.candidate_id ?? null,
+      question_text: top?.question_text ?? null,
+      rationale: top?.rationale ?? "",
+    },
+    suggested_replies: output.response.suggested_replies,
+    response_text: output.response.response_text,
+  };
+}
+
+/**
+ * After DC update: pick first preference still in the post-update legal set.
+ * DI21-B will harden; this is the A-path revalidation hook.
+ */
+export function pickPreferenceAfterDcUpdate(
+  preferences: PrimaryQaQuestionPreference[],
+  postUpdateLegalIds: Set<string>,
+  readinessCanAsk: boolean,
+): PrimaryQaQuestionPreference | null {
+  if (!readinessCanAsk) return null;
+  for (const p of preferences) {
+    if (postUpdateLegalIds.has(p.candidate_id) && p.question_text.trim()) {
+      return p;
+    }
+  }
+  return null;
+}
+
+export function applyPrimaryQaToUnderstandingState(
+  understanding: UnderstandingState,
+  plan: AdaptiveQuestionPlan | null,
+  output: PrimaryQaModelOutput,
+  decision_question_current: string,
+): { understanding: UnderstandingState; plan: AdaptiveQuestionPlan | null } {
+  return applyUnderstandingModelToState(
+    understanding,
+    plan,
+    primaryOutputToUnderstandingModelOutput(output),
+    {
+      profile_hash: null,
+      decision_question_current,
+      profile: null,
+    },
+  );
+}
+
+function buildPrimaryUserPayload(input: {
+  locale: string;
+  init_only: boolean;
+  user_statement: string;
+  understanding: UnderstandingState;
+  legal_candidates: LegalUnderstandingCandidate[];
+  session: POJUSessionState;
+  readiness_can_ask: boolean;
+  source_turn_id?: string | null;
+  answer_interpretation_context: ModelInterpretationContext;
+}): { text: string; audit: ReturnType<typeof buildUnderstandingUserPayload>["audit"] } {
+  const stub = emptyPrimaryProfileStub();
+  const payload = buildUnderstandingUserPayload({
+    locale: input.locale,
+    init_only: input.init_only,
+    user_statement: input.user_statement,
+    understanding: input.understanding,
+    legal_candidates: input.legal_candidates as UnderstandingPayloadCandidate[],
+    profile: stub,
+    session: input.session,
+    readiness_can_ask: input.readiness_can_ask,
+    source_turn_id: input.source_turn_id ?? null,
+    system_prompt_parts: [
+      { key: "primary_qa_developer", text: PRIMARY_QA_DEVELOPER_PROMPT },
+    ],
+  });
+  // Strip chart from USER — rebuild without personal_profile.
+  const parsed = JSON.parse(payload.text) as Record<string, unknown>;
+  delete parsed.personal_profile;
+  // Drop PPI from understanding_state projection if present
+  const us = parsed.understanding_state as Record<string, unknown> | undefined;
+  if (us && "personal_pattern_insight" in us) {
+    us.personal_pattern_insight = { status: "none", insights: [] };
+  }
+  parsed.answer_interpretation_context = {
+    decision_question: input.answer_interpretation_context.decision_question,
+    last_sent_question: input.answer_interpretation_context.last_sent_question,
+    authorized: input.answer_interpretation_context.authorized,
+    blueprint_directions: input.answer_interpretation_context.blueprint_directions,
+    related_reality_facts: input.answer_interpretation_context.related_reality_facts,
+    related_constraints: input.answer_interpretation_context.related_constraints,
+    related_conflicts: input.answer_interpretation_context.related_conflicts,
+    correctable_prior_answers:
+      input.answer_interpretation_context.correctable_prior_answers,
+    understanding_id: input.answer_interpretation_context.understanding_id,
+    context_id: input.answer_interpretation_context.context_id,
+    context_version: input.answer_interpretation_context.context_version,
+    blueprint_version: input.answer_interpretation_context.blueprint_version,
+  };
+  return { text: JSON.stringify(parsed), audit: payload.audit };
+}
+
+export async function generatePrimaryQaTurn(input: {
+  session: POJUSessionState;
+  understanding: UnderstandingState;
+  plan: AdaptiveQuestionPlan | null;
+  legal_candidate_ids: string[];
+  legal_candidates: LegalUnderstandingCandidate[];
+  locale?: string;
+  init_only?: boolean;
+  user_statement?: string;
+  source_turn_id?: string | null;
+  signal?: AbortSignal;
+  testHook?: PrimaryQaTestHook;
+}): Promise<PrimaryQaResult> {
+  const profile = emptyPrimaryProfileStub();
+  const locale =
+    input.locale?.trim() ||
+    input.session.locked_output_locale ||
+    "zh";
+  const init_only = Boolean(input.init_only);
+  const user_statement =
+    (input.user_statement ?? "").trim() ||
+    input.understanding.current_understanding.decision_question ||
+    input.session.original_question ||
+    "";
+  const legalSet = new Set(input.legal_candidate_ids);
+  const readinessCanAsk =
+    input.understanding.readiness.can_ask !== false && legalSet.size > 0;
+  const codeLayer = input.understanding.current_intake_layer ?? null;
+  const startedAt = Date.now();
+  const answer_interpretation_context = buildModelInterpretationContext({
+    session: input.session,
+    statement: user_statement || "(init_only)",
+    locale,
+  });
+
+  const fail = (
+    reason: string,
+    detail?: string,
+  ): PrimaryQaResult => ({
+    ok: false,
+    reason,
+    detail,
+    profile,
+    call_meta: {
+      source: input.testHook ? "test_hook" : "openrouter",
+      provider: null,
+      model: null,
+      latency_ms: Date.now() - startedAt,
+      attempt_count: 1,
+      model_status: "model_failed",
+    },
+    answer_interpretation_context,
+  });
+
+  const isRealBrowser =
+    typeof window !== "undefined" &&
+    typeof (globalThis as { process?: { versions?: { node?: string } } }).process
+      ?.versions?.node !== "string";
+  if (isRealBrowser && !input.testHook) {
+    return fail("must_run_server_side");
+  }
+
+  if (input.testHook) {
+    try {
+      const hooked = await input.testHook({
+        session: input.session,
+        understanding: input.understanding,
+        legal_candidate_ids: input.legal_candidate_ids,
+        legal_candidates: input.legal_candidates,
+        locale,
+        init_only,
+        user_statement,
+        answer_interpretation_context,
+      });
+      const validated = parsePrimaryQaModelOutput(hooked, {
+        legalCandidateIds: legalSet,
+        readinessCanAsk,
+        session: input.session,
+        codeLayer,
+        init_only,
+      });
+      if (!validated.ok) {
+        return fail(validated.reason, validated.detail);
+      }
+      return {
+        ok: true,
+        output: validated.output,
+        profile,
+        call_meta: {
+          source: "test_hook",
+          provider: null,
+          model: null,
+          latency_ms: Date.now() - startedAt,
+          attempt_count: 1,
+          model_status: "model_success",
+        },
+        answer_interpretation_context,
+      };
+    } catch (e) {
+      return fail(
+        "test_hook_threw",
+        e instanceof Error ? e.message : String(e),
+      );
+    }
+  }
+
+  const payloadBuild = buildPrimaryUserPayload({
+    locale,
+    init_only,
+    user_statement,
+    understanding: input.understanding,
+    legal_candidates: input.legal_candidates,
+    session: input.session,
+    readiness_can_ask: readinessCanAsk,
+    source_turn_id: input.source_turn_id ?? null,
+    answer_interpretation_context,
+  });
+  if (payloadBuild.audit.context_window_exceeded) {
+    return fail(
+      "context_window_exceeded",
+      `estimated_tokens=${payloadBuild.audit.estimated_tokens}`,
+    );
+  }
+
+  // Prove Primary USER has no chart
+  if (
+    /"personal_profile"\s*:/.test(payloadBuild.text) ||
+    /"ziwei_closed_set"\s*:/.test(payloadBuild.text) ||
+    /"structured"\s*:\s*\{/.test(payloadBuild.text)
+  ) {
+    // personal_profile key must be absent; structured inside DC is unrelated field names —
+    // only fail if personal_profile block present.
+    if (/"personal_profile"\s*:/.test(payloadBuild.text)) {
+      return fail("primary_user_contains_personal_profile");
+    }
+  }
+
+  try {
+    // Exactly one generation invoke — fail closed on invalid JSON (no repair retry).
+    const luna = await callQaGptLunaJson({
+      messages: [
+        { role: "system", content: PRIMARY_QA_DEVELOPER_PROMPT },
+        { role: "user", content: payloadBuild.text },
+      ],
+      max_output_tokens: mapQaMaxOutputTokens(
+        QA_LUNA_MAX_OUTPUT_TOKENS,
+        QA_LUNA_MAX_OUTPUT_TOKENS,
+      ),
+      temperature: 0.2,
+      session_id: input.session.session_id,
+      preferred_provider: input.session.locked_provider ?? null,
+      timeout_ms: PRIMARY_QA_TIMEOUT_MS,
+      signal: input.signal,
+      call_type: PRIMARY_QA_CALL_TYPE,
+      phase_name: "Decision Intake Primary Q&A",
+    });
+    const call_meta: PrimaryQaCallMeta = {
+      source: "openrouter",
+      provider: luna.provider ?? null,
+      model: luna.model ?? null,
+      latency_ms: Date.now() - startedAt,
+      attempt_count: 1,
+      model_status: "model_failed",
+    };
+    const validated = parsePrimaryQaModelOutput(luna.content ?? "", {
+      legalCandidateIds: legalSet,
+      readinessCanAsk,
+      session: input.session,
+      codeLayer,
+      init_only,
+    });
+    if (!validated.ok) {
+      return {
+        ok: false,
+        reason: validated.reason,
+        detail: validated.detail,
+        profile,
+        call_meta,
+        answer_interpretation_context,
+      };
+    }
+    return {
+      ok: true,
+      output: validated.output,
+      profile,
+      call_meta: { ...call_meta, model_status: "model_success" },
+      answer_interpretation_context,
+    };
+  } catch (e) {
+    return fail(
+      "openrouter_failed",
+      e instanceof Error ? e.message : String(e),
+    );
+  }
+}

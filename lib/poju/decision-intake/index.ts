@@ -158,6 +158,14 @@ export {
   UNDERSTANDING_TASK_PROMPT,
 } from "./understanding-response-model";
 export {
+  generatePrimaryQaTurn,
+  parsePrimaryQaModelOutput,
+  primaryOutputToUnderstandingModelOutput,
+  pickPreferenceAfterDcUpdate,
+  PRIMARY_QA_CALL_TYPE,
+} from "./primary-qa-model";
+export { PRIMARY_QA_DEVELOPER_PROMPT } from "./primary-qa-developer-prompt";
+export {
   computeReadinessProgress,
   computeInformationCollectionProgress,
 } from "./understanding-state";

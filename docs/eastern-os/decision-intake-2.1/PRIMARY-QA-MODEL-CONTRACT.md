@@ -28,6 +28,16 @@ It is a **new unified contract**, not a naive concatenation of the two old promp
 
 ---
 
+## 1.1 Audited joint schema (DI21-A)
+
+Normative field inventory (do not invent a thinner JSON from “minimum” wording alone):
+
+→ [`PRIMARY-QA-JOINT-SCHEMA.md`](./PRIMARY-QA-JOINT-SCHEMA.md)
+
+Code SSOT: `lib/poju/decision-intake/primary-qa-model.ts` + `primary-qa-developer-prompt.ts`.
+
+---
+
 ## 2. Inputs (allowlist)
 
 ### Allowed
