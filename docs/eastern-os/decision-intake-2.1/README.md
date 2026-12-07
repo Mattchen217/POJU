@@ -27,11 +27,13 @@ That coupling made chat replies wait on a second model, mixed metaphysics into t
 
 | Doc | Contract |
 |---|---|
-| [`TURN-ORCHESTRATION.md`](./TURN-ORCHESTRATION.md) | Dual-task parallel turn; Primary Q&A once; post-DC candidate revalidation; SSE `complete` boundary |
+| [`TURN-ORCHESTRATION.md`](./TURN-ORCHESTRATION.md) | Dual-task parallel turn; Primary Q&A once; post-DC candidate revalidation; **dual SSE lifecycles** (Primary-complete ≠ reader-done); trigger scope |
 | [`PRIMARY-QA-MODEL-CONTRACT.md`](./PRIMARY-QA-MODEL-CONTRACT.md) | Unified Primary Q&A I/O; no chart; no PPI; multilingual length; no hidden second call |
-| [`PERSONAL-FEATURE-ANALYSIS.md`](./PERSONAL-FEATURE-ANALYSIS.md) | Independent per-turn analysis; full chart; plain + basis; term SSOT; no DC writes |
-| [`UI-AND-PRIVACY-CONTRACT.md`](./UI-AND-PRIVACY-CONTRACT.md) | Bubble corner states; local-only persistence; request filtering |
-| [`ACCEPTANCE-CRITERIA.md`](./ACCEPTANCE-CRITERIA.md) | Runtime AC for call counts, chart, isolation, UI, privacy, build |
+| [`PERSONAL-FEATURE-ANALYSIS.md`](./PERSONAL-FEATURE-ANALYSIS.md) | Luna Pro config closed; independent per-turn analysis; full chart; plain + basis; term SSOT; model vs code statuses; no DC writes |
+| [`UI-AND-PRIVACY-CONTRACT.md`](./UI-AND-PRIVACY-CONTRACT.md) | Bubble corner states; `interrupted`; local side-store merge after Session snapshot; request filtering |
+| [`ACCEPTANCE-CRITERIA.md`](./ACCEPTANCE-CRITERIA.md) | Runtime AC including SSE split, interrupt/merge, model-config, trigger scope |
+
+**DI21-DOC-FU1** closed async lifecycle + analysis execution contracts on top of the initial package (parent `30f4bd03`).
 
 DI2.0 Phase 3 Q&A orchestration docs carry a **superseded** banner pointing here. Non-replaced DI2.0 authority remains binding.
 
@@ -63,8 +65,9 @@ DI2.0 Phase 3 Q&A orchestration docs carry a **superseded** banner pointing here
 
 | Unit | Focus |
 |---|---|
-| **DI21-DOC** | This package (done when committed) |
-| **DI21-A** | Primary Q&A joint output; remove chart/PPI from Understanding path; kill dual call |
+| **DI21-DOC** | Initial package (`30f4bd03`) |
+| **DI21-DOC-FU1** | Async lifecycle / Luna config / interrupt / local merge / status ownership (this follow-up) |
+| **DI21-A** | Primary Q&A joint output; remove chart/PPI from Understanding path; kill dual call — **only after FU1 review PASS** |
 | **DI21-B** | Wire into `adaptive-turn`; DC update; post-update candidate pick; special flows |
 | **DI21-C** | `qa-personal-feature-analysis` service + term mark (no extra LLM) |
 | **DI21-D** | Parallel start; SSE `complete` before analysis; client reader continues |

@@ -18,8 +18,11 @@ Default chat body is unchanged. No default personal-analysis title, card, or sum
 - Light type / low contrast  
 - Soft looping ellipsis motion  
 - **Not** clickable  
+- Allowed only while a **live** analysis task / SSE association exists for that message  
 
 ### `completed` (unexpanded)
+
+Applies when local artifact status is model-validated `available` (after code checks):
 
 - Same corner slot replaces pending with e.g. zh `点击查看个人特征分析`  
 - Lightweight clickable text  
@@ -37,17 +40,27 @@ Click again collapses. Each message expands **only** its own artifact.
 
 ### `none`
 
+- Model returned `none` (or equivalent after validation)  
 - No fake “view” link  
 
 ### `unavailable`
 
-- No model call; no pending; no view entry  
+- Code: no usable local chart; model not invoked  
+- No pending; no view entry  
 
 ### `failed`
 
+- Code: invoke / validation failure  
 - Must not spin forever  
 - Light failure copy and/or explicit retry  
-- Retry re-runs **only** that message’s analysis task — not Primary Q&A, not other turns  
+- Retry re-runs **only** that message’s analysis (`attempt_id`) — not Primary Q&A, not other turns  
+
+### `interrupted`
+
+- Code (client): refresh / close / SSE death while status was still `pending` and no live task remains  
+- Must **not** keep showing pending forever  
+- Treat as retryable like `failed` (same UX family); copy may distinguish “interrupted” vs hard fail  
+- **No** cloud job resume — user must explicitly retry if they want a new attempt  
 
 All strings must be localized (existing app locale system).
 
@@ -57,10 +70,12 @@ All strings must be localized (existing app locale system).
 
 Each artifact binds:
 
+- `session_id`  
 - `source_turn_id`  
 - `analysis_id`  
-- Stable assistant message id  
+- Stable `assistant_message_id`  
 - Chart fingerprint / schema version (provenance)  
+- `attempt_id` when produced by an explicit retry  
 
 Late completion of turn 1 after turn 5 still updates **turn 1** only. No insert into the latest bubble. Survive reorder / remount / refresh via local persistence keys.
 
@@ -74,18 +89,50 @@ Late completion of turn 1 after turn 5 still updates **turn 1** only. No insert 
 
 ---
 
-## 4. Local persistence
+## 4. Local persistence + authoritative Session merge (hard)
 
-Store artifacts in **browser local** state / IndexedDB (message `meta` and/or side table).
+Personal analysis data’s persistence lifecycle is **independent** of cloud authoritative Session / CAS snapshots.
 
-Must:
+### Required properties
 
 - Bind to the correct message  
-- Survive refresh  
+- Survive refresh when **completed** (`available` / `none`)  
 - Stay per-turn independent  
 - Tolerate out-of-order completion without overwrite races  
 - Stay out of user chat **body**  
 - Stay out of Primary Q&A model history  
+
+### Side store (preferred) or equivalent
+
+Use a **local side store** (IndexedDB) keyed at least by:
+
+`session_id` + `assistant_message_id` + `analysis_id`  
+(and `attempt_id` when applicable)
+
+**Equivalent** designs are allowed if they meet the merge rules below.
+
+### Merge with new authoritative Session snapshots
+
+When the server returns a new Session snapshot after Primary `complete` or later turns:
+
+1. Apply the authoritative session for DC / messages / control state.  
+2. **Re-merge** local analysis records onto matching assistant messages.  
+3. Authoritative snapshot **must not** wipe local analysis that the cloud never owned.  
+
+If a temporary mirror is kept on `POJUMessage.meta` for UI convenience:
+
+- Outbound `buildRequestBody()` / chat posts **must strip** analysis bodies, `basis_text`, marked basis, and related meta before upload.  
+- After applying a new authoritative session, **rehydrate** from the side store (or equivalent) so stripped meta is not lost.
+
+### Refresh / interrupt
+
+| Local state on load | Action |
+|---|---|
+| Completed artifact present | Restore; show view affordance or none UI |
+| `pending` but no live SSE/task for that message | Convert to `interrupted` / `failed` — **never** leave eternal pending |
+| No record | No corner UI |
+
+The product **must not** claim an in-flight analysis continues after tab close via cloud/Inngest/Redis — those stores are forbidden for this artifact.
 
 ---
 
@@ -95,15 +142,30 @@ Must:
 |---|---|
 | Ephemeral server use of chart for the single analysis invoke | Persist full chart or analysis body in cloud Session / Redis / DB / Inngest / report rows |
 | Return artifact over SSE to originating browser | New cloud “personal portrait” store |
-| Local IndexedDB / message meta | Log prompts, full chart, or full analysis text |
-| | Upload saved analysis / basis / marked text on later `buildRequestBody()` chat posts |
-
-If artifact lives in `POJUMessage.meta`, **`chat-client` outbound session must strip** analysis bodies before authority upload so they never re-enter Primary history or cloud privacy shell.
+| Local IndexedDB / message meta (stripped outbound) | Log prompts, full chart, or full analysis text |
+| | Upload saved analysis / basis / marked text on later chat posts |
+| | Cloud resume of interrupted analysis jobs |
 
 Do not widen Session Authority privacy shell to store DI2.1 analysis.
 
+Primary history construction must exclude:
+
+- `plain_analysis`  
+- `basis_text`  
+- Marked / glossary-expanded analysis text  
+- Any analysis-only meta blobs  
+
 ---
 
-## 6. SSE UX coupling
+## 6. SSE UX coupling — two client lifecycles
 
-See `TURN-ORCHESTRATION.md`: `complete` unlocks chat; analysis events update corner state asynchronously. Personal analysis latency must not delay send-button recovery after a successful Primary turn.
+See `TURN-ORCHESTRATION.md` §5.
+
+| Lifecycle | Client behavior |
+|---|---|
+| **A — Primary complete** | On SSE `complete`: update main chat + unlock compose **immediately**. Do **not** wait for stream end. |
+| **B — Analysis reader** | Continue reading `personal_analysis_*` for that turn; map by ids; errors after A must not fail A. |
+
+`submitAuthoritativeChatTurn()` must **not** keep “resolve only when SSE fully closes” as the sole UX completion signal. DI21-D chooses the API shape (`onPrimaryComplete`, split promises, etc.).
+
+Personal analysis latency must not delay send-button recovery after a successful Primary turn. Sending turn N+1 must not cancel turn N’s analysis reader.

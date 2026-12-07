@@ -77,8 +77,27 @@ If preferences are exhausted → existing Gate / Readiness / controlled fallback
 - One Primary Q&A call for first understanding + chat + legal ask preferences.  
 - No legacy Answer Interpretation call.  
 - No second Understanding Response call.  
-- If local chart usable → start Personal Feature Analysis in parallel.  
+- If local chart usable → start Personal Feature Analysis in parallel (**init_only is in trigger scope**).  
 - Analysis must not delay first chat `complete`.
+
+---
+
+## 3.1 Which turns start Personal Feature Analysis
+
+See also `PERSONAL-FEATURE-ANALYSIS.md` §3.1.
+
+**In scope** (start analysis when chart usable):
+
+- `init_only` first turn that yields a normal Primary assistant reply  
+- Ordinary collecting turns (answer / supplement / correction) that yield a normal Primary assistant reply  
+
+**Out of scope** (do not force analysis):
+
+- No usable chart → code `unavailable`, no invoke  
+- Pure system / control paths that do not produce a normal Primary chat reply (terminate, expire, reject, paywall, authority hard-fail, etc.)  
+- Historical PPI must not substitute for a current-turn analysis  
+
+**Retry:** user-explicit analysis retry → analysis only (+ new `attempt_id`); never re-run Primary.
 
 ---
 
@@ -86,39 +105,59 @@ If preferences are exhausted → existing Gate / Readiness / controlled fallback
 
 | Condition | Primary Q&A | Personal Feature Analysis | Hidden / polish / generic Chat LLM |
 |---|---|---|---|
-| Ordinary turn + usable chart | **exactly 1** | **exactly 1** (parallel) | **0** |
-| Ordinary turn + no usable chart | **exactly 1** | **0** (status `unavailable`, no invoke) | **0** |
-| Primary JSON/schema fail | 1 failed attempt | may still run but **must not** attach to a missing assistant turn if CAS failed | **0** auto-retry Primary |
-| User explicit retry of analysis | 0 | 1 (that analysis only) | 0 |
+| In-scope turn + usable chart | **exactly 1** | **exactly 1** (parallel) | **0** |
+| In-scope turn + no usable chart | **exactly 1** | **0** (code `unavailable`) | **0** |
+| Out-of-scope system/control (no normal Primary reply) | per existing machine | **0** | **0** |
+| Primary JSON/schema fail | 1 failed attempt | must **not** attach to a missing assistant turn if CAS failed | **0** auto-retry Primary |
+| User explicit retry of analysis | 0 | 1 (that message / `attempt_id` only) | 0 |
 
 Network/provider transport retries must be auditable in logs as HTTP attempts — they must not be marketed as “one logical call” if multiple completion requests fire. Product rule for **generation**: Primary path has **no** automatic second generation invoke for JSON repair (unlike legacy Understanding JSON retry).
 
 ---
 
-## 5. SSE / client contract
+## 5. SSE — two independent lifecycles (hard)
 
-Production path today: `/api/poju/chat?stream=1` → authoritative turn → `poju-chat-stream` → `readSseAuthoritativeChat()` waits for stream close.
+Production path today: `/api/poju/chat?stream=1` → authoritative turn → `poju-chat-stream` → `readSseAuthoritativeChat()` / `submitAuthoritativeChatTurn()` waits for **stream close** before resolving.
 
-DI2.1 requires:
+**DI2.1 forbids that single-completion semantics for UI unlock.**
+
+### Lifecycle A — Primary Q&A completion
+
+| Signal | Meaning |
+|---|---|
+| SSE `complete` | Primary Q&A **and** authoritative Session **CAS succeeded** |
+
+On `complete`, client **must immediately**:
+
+1. Apply main chat / session snapshot for this turn  
+2. Unlock compose / send  
+
+`submitAuthoritativeChatTurn()` (or successor) **must not** remain a single Promise that resolves only when the entire SSE reader closes. Implementation may use `onPrimaryComplete`, a dual-Promise API, or equivalent — concrete shape is DI21-D — but behavior is fixed:
+
+- Primary-complete Promise ≠ SSE-reader-done  
+- Later analysis events / reader errors **must not** flip a successful Primary into failure  
+- Later analysis failure **must not** roll back a successful Primary + CAS  
+
+### Lifecycle B — Personal analysis reader
 
 | Event | Meaning |
 |---|---|
-| `complete` | Primary Q&A + CAS done — **UI completion boundary** |
-| `personal_analysis_pending` | Optional; client may already know pending from message meta |
-| `personal_analysis_completed` | Artifact for `analysis_id` + `source_turn_id` |
-| `personal_analysis_none` | Model/status none — no fake “view” affordance |
-| `personal_analysis_failed` | Failed — stop spinner; optional retry affordance |
+| `personal_analysis_pending` | Optional; client may already mark pending on the assistant message |
+| `personal_analysis_completed` | Artifact for `analysis_id` + `source_turn_id` (+ assistant message id) |
+| `personal_analysis_none` | Model `none` after validation — no fake “view” affordance |
+| `personal_analysis_failed` | Code `failed` — stop spinner; optional retry |
 
 Client **must**:
 
-- On `complete`: apply main chat update and unlock compose **immediately**.  
-- Keep reader alive for subsequent personal-analysis events.  
-- Not abort in-flight analysis of turn N when user sends turn N+1 (separate AbortController / task registry).  
-- Map late-arriving analysis for turn 1 onto turn 1’s assistant message only.
+- Keep (or spawn) a reader that continues after Primary-complete  
+- Give **each turn** its own reader / association (`source_turn_id` / assistant message id / `analysis_id`)  
+- **Not** abort turn N’s analysis reader when the user sends turn N+1  
+- Apply late events only to the matching message  
+- On refresh / reader death while still `pending` → code status `interrupted` / `failed` (see UI contract) — never infinite pending  
 
 Server **must not** withhold `complete` until analysis finishes.
 
-If Primary/CAS fails: do not present analysis as belonging to a non-existent assistant reply.
+If Primary or CAS fails: do **not** show analysis as belonging to a non-existent assistant reply; drop or never attach Task B results for that failed turn.
 
 ---
 
@@ -131,8 +170,11 @@ Do **not** force every path through “ordinary ask”:
 - Pending bind / confirmation  
 - Unknown / declined / off-topic / invalid input  
 - Readiness stop / budget stop  
+- Terminate / expire / reject / paywall / other pure system control  
 
 Primary Q&A may still run where today’s adaptive turn runs Understanding, but **code** retains final authority. Prefer documenting per-flow wiring in DI21-B implementation notes; contract rule: **no silent deletion** of these machines.
+
+Out-of-scope system/control messages that never emit a normal Primary assistant reply **do not** start Personal Feature Analysis (§3.1).
 
 ---
 
@@ -140,4 +182,4 @@ Primary Q&A may still run where today’s adaptive turn runs Understanding, but 
 
 1. **Do not paste two prompts into one.** Answer interpretation historically ran **before** DC update; Understanding saw the updated DC. DI2.1 uses one model output + **post-update candidate revalidation**.  
 2. **Do not run M3 ten-chapter personal analysis every turn.** DI2.1 analysis is a light per-turn artifact (plain + basis + source_fields).  
-3. **Do not fake parallelism with `Promise.all` before `complete`.** `complete` is the chat UX boundary; analysis rides later events.
+3. **Do not fake parallelism with `Promise.all` before `complete`, and do not keep `submitAuthoritativeChatTurn` as stream-close-only resolve.** `complete` is the chat UX boundary; analysis rides Lifecycle B.

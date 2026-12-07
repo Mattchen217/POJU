@@ -12,15 +12,20 @@
 
 | ID | Criterion |
 |---|---|
-| A1 | Ordinary user turn → Primary Q&A generation invoke **exactly once** |
-| A2 | Usable chart → Personal Feature Analysis generation invoke **exactly once** |
+| A1 | In-scope user turn → Primary Q&A generation invoke **exactly once** |
+| A2 | In-scope + usable chart → Personal Feature Analysis generation invoke **exactly once** |
 | A3 | A1 and A2 **start in parallel** (timeline evidence) |
-| A4 | No usable chart → Primary once; analysis **not** invoked (`unavailable`) |
+| A4 | No usable chart → Primary once; analysis **not** invoked (code `unavailable`) |
 | A5 | Primary JSON/schema fail → **no** automatic second Primary generation |
 | A6 | No Answer Interpretation + Understanding Response dual call on DI2.1 path |
 | A7 | No third “locale polish” LLM for analysis terms |
 | A8 | No legacy Q&A PPI generation path active for DI2.1 turns |
 | A9 | Successful DI2.1 path does not call generic Chat LLM |
+| A10 | Analysis uses `openai/gpt-6-luna-pro` via existing Luna Pro Responses JSON path — **not** M3 `main_delivery` model routing |
+| A11 | Analysis does not retune Provider / effort / endpoints; no alternate-model fallback |
+| A12 | Analysis reasoning summary never merges into Primary chat live summary |
+| A13 | Out-of-scope system/control turns (no normal Primary reply) do **not** invoke analysis |
+| A14 | Explicit analysis retry invokes analysis once with new `attempt_id`; Primary invoke count stays 0 |
 
 ---
 
@@ -74,7 +79,7 @@ Analysis must not change RealityFacts, Constraints, Definition, Hypotheses, Conf
 
 ---
 
-## F. UI / async
+## F. UI / async / SSE / local merge
 
 | ID | Criterion |
 |---|---|
@@ -85,11 +90,20 @@ Analysis must not change RealityFacts, Constraints, Definition, Hypotheses, Conf
 | F5 | Click expands correct turn |
 | F6 | Click again collapses |
 | F7 | `none` → no fake link |
-| F8 | `failed` → no eternal spinner |
+| F8 | `failed` / `interrupted` → no eternal spinner |
 | F9 | Turn-1 complete event never overwrites turn-2 |
 | F10 | Analysis does not delay chat complete / send unlock |
-| F11 | Refresh restores local analysis binding |
+| F11 | Refresh restores **completed** local analysis binding |
 | F12 | Primary history excludes analysis bodies |
+| F13 | On SSE `complete`, UI updates main chat + unlocks compose **before** stream close |
+| F14 | `submitAuthoritativeChatTurn` (or successor) Primary-complete ≠ reader-done |
+| F15 | Turn N+1 send does not abort turn N analysis reader |
+| F16 | Analysis events after Primary success cannot roll Primary back to failure |
+| F17 | Primary/CAS failure → analysis not shown for a missing assistant reply |
+| F18 | Refresh while pending + no live task → `interrupted`/`failed`, not pending forever |
+| F19 | New authoritative Session snapshot re-merges local analysis (no wipe) |
+| F20 | Outbound chat requests strip local analysis meta / bodies |
+| F21 | Model emits only `available`/`none`; `unavailable`/`failed`/`interrupted` are code-owned |
 
 ---
 
@@ -123,7 +137,7 @@ If live OpenRouter / Luna is unavailable: mark **NOT RUN** for live E2E; mocks m
 
 ---
 
-## I. Docs package (DI21-DOC)
+## I. Docs package (DI21-DOC / FU1)
 
 | ID | Criterion |
 |---|---|
@@ -131,6 +145,7 @@ If live OpenRouter / Luna is unavailable: mark **NOT RUN** for live E2E; mocks m
 | I2 | Seven product rules present in README |
 | I3 | DI2.0 Phase 3 Q&A docs carry superseded banners without deletion |
 | I4 | Docs-only commit lands on `origin/main` before code units |
+| I5 | FU1 closes: analysis Luna config, dual SSE lifecycles, interrupt, local merge, trigger/status ownership |
 
 ---
 

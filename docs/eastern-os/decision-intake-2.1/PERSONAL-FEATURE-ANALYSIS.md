@@ -19,6 +19,24 @@ Each ordinary Q&A turn with a usable local chart may produce **one** independent
 
 ---
 
+## 1.1 Model / Provider / effort (hard · closed)
+
+Personal Feature Analysis **must** use the **same POJU GPT-6 Luna Pro Responses JSON** execution family as current Q&A / Understanding Luna calls — **not** M3 `main_delivery` routing or any alternate model-selection path.
+
+| Knob | Contract |
+|---|---|
+| Model | `openai/gpt-6-luna-pro` only |
+| Transport | Existing Luna Pro Responses JSON invoke path (`callLLM` / qa-luna helpers as used by DI2 Q&A today) |
+| Provider | Existing Azure / OpenAI Luna Provider selection **and** session-locked Provider constraints — unchanged |
+| Effort | Existing **High** reasoning policy for this product surface — **do not retune** for DI2.1 |
+| Fallback | **No** automatic alternate-model fallback on analysis failure |
+| Locale polish | **No** third LLM (`runEvidenceSoftGenerate` polish, etc.) |
+| Reasoning summary | Analysis reasoning / provider summary streams **must be closed or isolated** from Primary chat live reasoning summary — never merge analysis summaries into the main chat bubble / Primary SSE summary |
+
+This does **not** require Primary Q&A and Personal Analysis to share an identical reasoning-profile *label* if the codebase already distinguishes profiles — it **does** forbid inventing a new model, Provider, effort, endpoint, or M3 delivery route for this task.
+
+---
+
 ## 2. Inputs (per turn)
 
 Must load via **`resolveEffectiveQaChartModules()`** (baseline `f2657ca4` fix):
@@ -50,6 +68,7 @@ Each run creates new:
 - `source_turn_id`  
 - `source_question_id` (when applicable)  
 - `schema_version`  
+- `attempt_id` (or equivalent) on every **explicit user retry** — see §3.2  
 
 **Forbidden:**
 
@@ -57,11 +76,35 @@ Each run creates new:
 - Treating historical PPI / Understanding PPI as current DI2.1 analysis  
 - Reusing analysis body because chart fingerprint + decision question matched  
 
-If the model finds insufficient chart relevance → `status: "none"` (no invented content).
+If the model finds insufficient chart relevance → model returns `status: "none"` (no invented content).
+
+### 3.1 Trigger scope (which turns start analysis)
+
+| Turn class | Start Personal Feature Analysis? |
+|---|---|
+| Fresh-session **`init_only`** that produces a normal Primary assistant reply | **Yes**, if usable local chart |
+| Ordinary collecting turns: answer / supplement / correction that produce a normal Primary assistant reply | **Yes**, if usable local chart |
+| No usable local chart | **No** model invoke → code status `unavailable` |
+| Pure system / control outcomes that do **not** produce a normal Primary chat reply (terminate, expire, reject, paywall, authority hard-fail, etc.) | **No** — do not force analysis to hit call-count cosmetics |
+| Explicit user **retry** of an existing assistant message’s analysis | **Yes** — analysis only; **never** re-run Primary Q&A |
+
+Historical PPI must never become the current turn’s DI2.1 conclusion.
+
+### 3.2 Explicit retry idempotency
+
+User retry must:
+
+- Target **one** assistant message / `source_turn_id`  
+- Allocate a new `attempt_id` (or equivalent)  
+- Cancel or ignore stale in-flight attempts for that message  
+- Never overwrite a completed `available`/`none` artifact with a racing older attempt  
+- Never re-invoke Primary Q&A  
 
 ---
 
 ## 4. Output contract
+
+Model JSON (only these model statuses):
 
 ```json
 {
@@ -73,14 +116,17 @@ If the model finds insufficient chart relevance → `status: "none"` (no invente
 }
 ```
 
-### Statuses
+### Status ownership (hard)
 
-| Status | Meaning |
-|---|---|
-| `available` | Valid plain + basis + verified source_fields |
-| `none` | No substantive chart relevance this turn |
-| `unavailable` | No usable local chart — **do not invoke** model |
-| `failed` | Invoke/validation failure |
+| Status | Owner | Meaning |
+|---|---|---|
+| `available` | **Model** → then code validates | Valid plain + basis + verified source_fields |
+| `none` | **Model** | Model judges insufficient chart relevance this turn |
+| `unavailable` | **Code only** | No usable local chart — **do not invoke** model |
+| `failed` | **Code only** | Invoke / transport / validation failure |
+| `interrupted` | **Code only** (client) | Pending local task lost SSE / page lifecycle — see UI contract |
+
+The model **must not** emit `unavailable` / `failed` / `interrupted`. Those are program states.
 
 ### `plain_analysis` (when available)
 
@@ -160,4 +206,17 @@ Legacy `personal_pattern_insight` fields may remain for old sessions; DI2.1 **mu
 
 ## 8. Parallelism
 
-Starts with Primary Q&A when chart usable. Failure/timeout of analysis **must not** roll back a successful Primary + CAS chat turn. See `TURN-ORCHESTRATION.md`.
+Starts with Primary Q&A when chart usable and trigger scope (§3.1) says yes. Failure/timeout/interrupt of analysis **must not** roll back a successful Primary + CAS chat turn. See `TURN-ORCHESTRATION.md`.
+
+---
+
+## 9. Request lifecycle (no cloud resume)
+
+Analysis runs only inside the originating browser request / in-flight server task for that turn.
+
+Because artifacts and tasks **must not** be cloud-persisted (Session / Redis / DB / Inngest):
+
+- The product **must not** claim analysis continues after the user closes the tab or kills the SSE.  
+- Completed artifacts live in **local** IndexedDB (or equivalent) and restore on refresh.  
+- Pending without a live reader → client sets `interrupted` / `failed` — never infinite pending.  
+- User may retry that message’s analysis only.  
