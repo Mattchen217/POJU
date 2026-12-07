@@ -129,7 +129,12 @@ export {
   INTAKE_LOCKOUT_LIMIT,
   INTAKE_SESSION_RETENTION_MS,
 } from "./intake-protection";
-export { bindPersonalAnalysisProfile, evaluateQaPersonalPatternInsight } from "./personal-analysis-profile";
+export {
+  bindPersonalAnalysisProfile,
+  evaluateQaPersonalPatternInsight,
+  qaPpiChartFingerprint,
+  QA_PERSONAL_PROFILE_VERSION,
+} from "./personal-analysis-profile";
 export {
   buildPersonalProfileContext,
   ensureMatrixPayloadOnSession,
@@ -138,6 +143,7 @@ export {
   hasUsableLocalChartModule,
   localChartSourceFieldExists,
   allLocalChartSourceFieldsExist,
+  resolveQaPpiProfileHash,
 } from "./personal-profile-context";
 export {
   generateDecisionUnderstandingTurn,

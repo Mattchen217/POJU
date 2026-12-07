@@ -4,7 +4,17 @@
  *   pnpm exec tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-di2-full-profile-ppi-lifecycle.ts
  */
 import assert from "node:assert/strict";
-import type { PersonalProfileContext } from "../lib/poju/decision-intake/personal-profile-context";
+import {
+  bindPersonalAnalysisProfile,
+  qaPpiChartFingerprint,
+} from "../lib/poju/decision-intake/personal-analysis-profile";
+import {
+  buildPersonalProfileContext,
+  localChartSourceFieldExists,
+  resolveQaPpiProfileHash,
+  type PersonalProfileContext,
+} from "../lib/poju/decision-intake/personal-profile-context";
+import { evaluatePersonalPatternInsight } from "../lib/poju/decision-intake/understanding-state";
 import type { UnderstandingState } from "../lib/poju/decision-intake/types";
 import type { POJUSessionState } from "../lib/poju/types";
 import { buildUnderstandingUserPayload } from "../lib/poju/decision-intake/understanding-context-payload";
@@ -607,6 +617,294 @@ function main() {
       applyOpts,
     );
     assert.equal(applied.understanding.personal_pattern_insight.insights.length, 1);
+  }
+
+  // Nested / ziwei fiction paths must fail; real nested paths must pass
+  {
+    const p = completeProfile();
+    assert.equal(localChartSourceFieldExists(p, "day_master"), true);
+    assert.equal(localChartSourceFieldExists(p, "structured.day_master"), true);
+    assert.equal(localChartSourceFieldExists(p, "da_yun"), true);
+    assert.equal(localChartSourceFieldExists(p, "da_yun.0"), true);
+    assert.equal(localChartSourceFieldExists(p, "da_yun.0.gan_zhi"), true);
+    assert.equal(localChartSourceFieldExists(p, "four_pillars.day"), true);
+    assert.equal(localChartSourceFieldExists(p, "ziwei_closed_set"), true);
+    assert.equal(localChartSourceFieldExists(p, "ziwei"), true);
+
+    assert.equal(localChartSourceFieldExists(p, "not_a_real_field"), false);
+    assert.equal(localChartSourceFieldExists(p, "da_yun.not_a_real_field"), false);
+    assert.equal(localChartSourceFieldExists(p, "structured.da_yun.not_a_real_field"), false);
+    assert.equal(localChartSourceFieldExists(p, "da_yun.99"), false);
+    assert.equal(localChartSourceFieldExists(p, "four_pillars.not_a_real_field"), false);
+    assert.equal(localChartSourceFieldExists(p, "ziwei.not_a_real_field"), false);
+    assert.equal(localChartSourceFieldExists(p, "ziwei_closed_set.fake"), false);
+    assert.equal(localChartSourceFieldExists(p, "ziwei.官禄"), false);
+
+    // Invented nested path rejected by apply → keep prior
+    const nestedReject = applyUnderstandingModelToState(
+      baseUnderstanding({ personal_pattern_insight: priorAvailable() }),
+      null,
+      modelOutput({
+        status: "available",
+        insights: [
+          {
+            text: "从你的个人特征来看，新环境值得再核对节奏。",
+            source_fields: ["da_yun.not_a_real_field"],
+            traditional_basis: "虚构嵌套",
+          },
+        ],
+      }),
+      applyOpts,
+    );
+    assert.match(
+      nestedReject.understanding.personal_pattern_insight.insights[0]!.text,
+      /换工作前值得先核对/,
+    );
+
+    const ziweiReject = applyUnderstandingModelToState(
+      baseUnderstanding({ personal_pattern_insight: priorAvailable() }),
+      null,
+      modelOutput({
+        status: "available",
+        insights: [
+          {
+            text: "从你的个人特征来看，对外压力边界值得留意。",
+            source_fields: ["ziwei.not_a_real_field"],
+            traditional_basis: "虚构紫微",
+          },
+        ],
+      }),
+      applyOpts,
+    );
+    assert.match(
+      ziweiReject.understanding.personal_pattern_insight.insights[0]!.text,
+      /换工作前值得先核对/,
+    );
+  }
+
+  // Real cross-turn lifecycle: bind → build → apply available → next evaluate none retains
+  {
+    const nowIso = "2026-12-06T12:00:00.000Z";
+    const structured = {
+      four_pillars: { year: "甲子", month: "丙寅", day: "戊午", hour: "壬子" },
+      pillars_detail: { day: { stem: "戊", branch: "午" } },
+      day_master: "戊",
+      strength: { level: "weak" },
+      pattern: "印星偏弱",
+      yong_shen: "水",
+      xi_shen: ["金"],
+      da_yun: [{ gan_zhi: "己未", start_age: 8 }],
+      bazi_enrichment: { note: "enrichment_present" },
+    };
+    const ziweiClosed = "命宫:紫微; 官禄:天机; 财帛:武曲";
+
+    let session = {
+      session_id: "s_cross_ppi",
+      original_question: "是否应该换工作",
+      locked_output_locale: "zh",
+      messages: [],
+      matrix_payload: {
+        profile_id: "prof_cross",
+        structured,
+        // No birth → bind will not recompute ziwei; seed closed-set via bind fields after.
+        user_profile: null,
+      },
+      decision_context: {
+        context_id: "c_cross",
+        version: 1,
+        status: "draft",
+        content_hash: "h_cross",
+        created_at: nowIso,
+        updated_at: nowIso,
+        definition: {
+          concrete_event: null,
+          stakes: null,
+          desired_outcome: null,
+          decision_question: "是否应该换工作",
+          goal_priorities: [],
+          unacceptable_outcomes: [],
+        },
+        reality_facts: [],
+        constraints: [],
+        hypotheses: [],
+        conflicts: [],
+        dirs: [],
+      },
+      decision_blueprint: {
+        blueprint_id: "bp_cross",
+        blueprint_version: 1,
+        ddr_version: "1",
+        dir_catalog_version: "1",
+        session_id: "s_cross_ppi",
+        context_id: "c_cross",
+        decision_question: "是否应该换工作",
+        definition_snapshot: {
+          concrete_event: null,
+          stakes: null,
+          desired_outcome: null,
+          decision_question: "是否应该换工作",
+          goal_priorities: [],
+          unacceptable_outcomes: [],
+        },
+        directions: [],
+        dir_ids: ["DIR-A"],
+        scope_locked: true,
+        question_budget: { soft: 8, hard: 20, depth_per_direction: 2 },
+        created_at: nowIso,
+        updated_at: nowIso,
+      },
+      decision_understanding: undefined,
+      personal_analysis_profile: undefined,
+      dc_freeze_receipts: [],
+      dc_profile_receipts: [],
+      personal_analysis_records: [],
+    } as unknown as POJUSessionState;
+
+    // Seed a usable QA binding with both BaZi + Ziwei (bind alone needs birth for ziwei).
+    const fingerprint = qaPpiChartFingerprint({
+      structured: structured as PersonalProfileContext["structured"],
+      ziwei_closed_set: ziweiClosed,
+    });
+    assert.ok(fingerprint);
+    session = {
+      ...session,
+      personal_analysis_profile: {
+        profile_id: "prof_cross",
+        profile_version: "poju-qa-profile-v1",
+        profile_hash: fingerprint,
+        source: "matrix_payload",
+        calculated_at: nowIso,
+        bazi_engine: "shunshi-bazi-core",
+        ziwei_engine: "iztro",
+        data_availability: { bazi: "available", ziwei: "available" },
+        birth_present: true,
+        bazi_day_master: "戊",
+        bazi_strength: "weak",
+        bazi_pattern: "印星偏弱",
+        ziwei_closed_set: ziweiClosed,
+      },
+    };
+
+    const bound = bindPersonalAnalysisProfile(session, nowIso);
+    // Existing usable binding must be preserved (bind is idempotent).
+    assert.equal(bound.personal_analysis_profile?.profile_hash, fingerprint);
+
+    const built = buildPersonalProfileContext(bound, nowIso);
+    const resolvedHash = resolveQaPpiProfileHash(bound, nowIso);
+    assert.equal(built.profile_hash, fingerprint);
+    assert.equal(resolvedHash, fingerprint);
+    assert.equal(built.profile_hash, resolvedHash);
+
+    // Turn 1 — model returns available
+    const turn1 = applyUnderstandingModelToState(
+      baseUnderstanding({
+        session_id: "s_cross_ppi",
+        personal_pattern_insight: { status: "none", insights: [] },
+      }),
+      null,
+      modelOutput({
+        status: "available",
+        insights: [
+          {
+            text: "从你的个人特征来看，换工作前值得先核对新环境是否长期高压。",
+            source_fields: ["strength", "day_master", "da_yun.0.gan_zhi"],
+            traditional_basis: "日主偏弱",
+          },
+        ],
+      }),
+      {
+        profile_hash: built.profile_hash,
+        decision_question_current: "是否应该换工作",
+        profile: built,
+      },
+    );
+    assert.equal(turn1.understanding.personal_pattern_insight.status, "available");
+    assert.equal(
+      turn1.understanding.personal_pattern_insight.profile_hash,
+      fingerprint,
+    );
+
+    // Persist onto session, then rebuild evaluate seed (model returns none)
+    session = {
+      ...bound,
+      decision_understanding: turn1.understanding,
+    };
+    const retained = evaluatePersonalPatternInsight(session);
+    assert.equal(retained.status, "available");
+    assert.equal(retained.profile_hash, fingerprint);
+    assert.match(retained.insights[0]!.text, /换工作前值得先核对/);
+
+    const turn2 = applyUnderstandingModelToState(
+      {
+        ...turn1.understanding,
+        personal_pattern_insight: retained,
+      },
+      null,
+      modelOutput({ status: "none", insights: [] }),
+      {
+        profile_hash: resolveQaPpiProfileHash(session, nowIso),
+        decision_question_current: "是否应该换工作",
+        profile: buildPersonalProfileContext(session, nowIso),
+      },
+    );
+    assert.equal(turn2.understanding.personal_pattern_insight.status, "available");
+    assert.equal(
+      turn2.understanding.personal_pattern_insight.profile_hash,
+      fingerprint,
+    );
+    assert.match(
+      turn2.understanding.personal_pattern_insight.insights[0]!.text,
+      /换工作前值得先核对/,
+    );
+
+    // Chart change → hash changes → old PPI must not retain
+    const changedStructured = {
+      ...structured,
+      day_master: "甲",
+      pattern: "食伤透干",
+    };
+    const changedFp = qaPpiChartFingerprint({
+      structured: changedStructured as PersonalProfileContext["structured"],
+      ziwei_closed_set: ziweiClosed,
+    });
+    assert.notEqual(changedFp, fingerprint);
+    const sessionChartChanged = {
+      ...session,
+      matrix_payload: {
+        ...session.matrix_payload!,
+        structured: changedStructured,
+      },
+      personal_analysis_profile: {
+        ...session.personal_analysis_profile!,
+        profile_hash: changedFp,
+        bazi_day_master: "甲",
+        bazi_pattern: "食伤透干",
+      },
+      decision_understanding: turn2.understanding,
+    } as POJUSessionState;
+    const afterChartChange = evaluatePersonalPatternInsight(sessionChartChanged);
+    assert.equal(afterChartChange.status, "none");
+    assert.equal(afterChartChange.insights.length, 0);
+
+    // Decision goal change → old PPI must not retain
+    const sessionGoalChanged = {
+      ...session,
+      decision_context: {
+        ...session.decision_context!,
+        definition: {
+          ...session.decision_context!.definition!,
+          decision_question: "这段关系是否该继续",
+        },
+      },
+      decision_blueprint: {
+        ...session.decision_blueprint!,
+        decision_question: "这段关系是否该继续",
+      },
+      decision_understanding: turn2.understanding,
+    } as POJUSessionState;
+    const afterGoalChange = evaluatePersonalPatternInsight(sessionGoalChanged);
+    assert.equal(afterGoalChange.status, "none");
+    assert.equal(afterGoalChange.insights.length, 0);
   }
 
   console.log("ok: full profile USER JSON + PPI lifecycle");

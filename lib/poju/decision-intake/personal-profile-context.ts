@@ -7,14 +7,11 @@ import type {
   ProfileStrength,
   ProfileStructured,
 } from "@/lib/calculations/build-profile-structured";
-import {
-  computeLocalChartFingerprint,
-  computeProfileHash,
-} from "@/lib/poju/decision-intake/personal-analysis";
 import type { UserProfile } from "@/lib/profile/types";
 import type { POJUSessionState } from "@/lib/poju/types";
 import {
   bindPersonalAnalysisProfile,
+  qaPpiChartFingerprint,
   type PersonalAnalysisProfile,
 } from "./personal-analysis-profile";
 
@@ -253,23 +250,13 @@ export function buildPersonalProfileContext(
       !field_coverage.four_pillars ||
       !field_coverage.day_master);
 
-  // Prefer stable fingerprint over both modules (works for Ziwei-only too).
-  // Do not bake nowIso into the hash — ordinary turns must not churn the version.
-  const fingerprint = computeLocalChartFingerprint({
+  // Q&A PPI version id — ONLY qaPpiChartFingerprint (never computeProfileHash /
+  // per-request timestamps). Hash ziwei from the QA binding so evaluate /
+  // apply / build share one stable value (bind runs above).
+  const hash = qaPpiChartFingerprint({
     structured,
-    ziwei_closed_set: ziweiClosed,
-    calculation_schema_version: qa.profile_version,
+    ziwei_closed_set: qa.ziwei_closed_set ?? null,
   });
-  const hash =
-    fingerprint ??
-    (structured != null
-      ? computeProfileHash({
-          structured,
-          ziwei_closed_set: ziweiClosed,
-          calculation_schema_version: qa.profile_version,
-          calculation_timestamp: qa.calculated_at ?? nowIso,
-        })
-      : qa.profile_hash);
 
   return {
     profile_id: profileId,
@@ -315,8 +302,36 @@ export function hasUsableLocalChartModule(
 }
 
 /**
+ * Resolve the Q&A PPI profile_hash for a session using the same inputs as
+ * buildPersonalProfileContext (resolved structured + bound ziwei).
+ * Ensures bind has run so ziwei_closed_set is present when birth allows.
+ */
+export function resolveQaPpiProfileHash(
+  session: POJUSessionState,
+  nowIso = new Date().toISOString(),
+): string | null {
+  const bound = bindPersonalAnalysisProfile(session, nowIso);
+  const qa = bound.personal_analysis_profile;
+  const resolved = resolveStructuredFromSession(bound);
+  return qaPpiChartFingerprint({
+    structured: resolved.structured,
+    ziwei_closed_set: qa?.ziwei_closed_set ?? null,
+  });
+}
+
+function isNonEmptyChartValue(value: unknown): boolean {
+  if (value == null) return false;
+  if (typeof value === "string") return value.trim().length > 0;
+  if (typeof value === "number" || typeof value === "boolean") return true;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object") return Object.keys(value as object).length > 0;
+  return false;
+}
+
+/**
  * Whether a model-claimed source_fields path exists on the current local chart.
- * Accepts top-level structured keys and ziwei_closed_set / ziwei aliases.
+ * Walks structured nested paths segment-by-segment; rejects invented children.
+ * Ziwei closed-set is a text blob — only the blob itself is a valid source path.
  */
 export function localChartSourceFieldExists(
   profile: Pick<PersonalProfileContext, "structured" | "ziwei_closed_set">,
@@ -324,38 +339,63 @@ export function localChartSourceFieldExists(
 ): boolean {
   const raw = field.trim();
   if (!raw) return false;
-  const key = raw
+  let key = raw
     .replace(/^personal_profile\./i, "")
-    .replace(/^structured\./i, "")
     .replace(/^profile\./i, "")
     .trim();
+  if (/^structured\./i.test(key)) {
+    key = key.replace(/^structured\./i, "");
+  }
   const lower = key.toLowerCase();
+
+  // Ziwei is a closed text set — no invented sub-paths.
   if (
     lower === "ziwei_closed_set" ||
     lower === "ziwei" ||
-    lower === "ziwei_closed" ||
-    lower.startsWith("ziwei.")
+    lower === "ziwei_closed"
   ) {
     return Boolean(profile.ziwei_closed_set?.trim());
   }
-  const structured = profile.structured;
-  if (!structured) return false;
-  const top = key.split(".")[0]!.trim();
-  if (!top) return false;
-  const record = structured as unknown as Record<string, unknown>;
-  if (!(top in record)) {
-    // Common aliases used in prompts
-    if (top === "day_master" || top === "dayMaster") {
-      return Boolean(structured.day_master?.trim());
-    }
+  if (lower.startsWith("ziwei.") || lower.startsWith("ziwei_closed_set.")) {
     return false;
   }
-  const value = record[top];
-  if (value == null) return false;
-  if (typeof value === "string") return value.trim().length > 0;
-  if (Array.isArray(value)) return value.length > 0;
-  if (typeof value === "object") return Object.keys(value as object).length > 0;
-  return true;
+
+  const structured = profile.structured;
+  if (!structured) return false;
+
+  const segments = key.split(".").map((s) => s.trim()).filter(Boolean);
+  if (segments.length === 0) return false;
+
+  let cursor: unknown = structured;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    if (cursor == null) return false;
+
+    if (Array.isArray(cursor)) {
+      // Only explicit numeric indices are valid; bare array path ends at prior segment.
+      if (!/^\d+$/.test(seg)) return false;
+      const idx = Number(seg);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= cursor.length) return false;
+      cursor = cursor[idx];
+      continue;
+    }
+
+    if (typeof cursor !== "object") return false;
+    const record = cursor as Record<string, unknown>;
+
+    // First-segment aliases
+    if (i === 0 && !(seg in record)) {
+      if (seg === "dayMaster" && "day_master" in record) {
+        cursor = record.day_master;
+        continue;
+      }
+      return false;
+    }
+    if (!(seg in record)) return false;
+    cursor = record[seg];
+  }
+
+  return isNonEmptyChartValue(cursor);
 }
 
 export function allLocalChartSourceFieldsExist(

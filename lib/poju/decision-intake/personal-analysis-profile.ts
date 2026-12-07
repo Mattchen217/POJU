@@ -4,11 +4,27 @@
  * Does not recompute BaZi/ZiWei every turn and is not a RealityFacts store.
  */
 
+import type { ProfileStructured } from "@/lib/calculations/build-profile-structured";
 import { computeLocalChartFingerprint } from "@/lib/poju/decision-intake/personal-analysis";
 import type { POJUSessionState } from "@/lib/poju/types";
 import type { PersonalPatternInsightBlock } from "./types";
 
 export const QA_PERSONAL_PROFILE_VERSION = "poju-qa-profile-v1";
+
+/**
+ * Sole Q&A PPI chart fingerprint. Stable across ordinary turns
+ * (no calculation_timestamp). Freeze/report still use computeProfileHash.
+ */
+export function qaPpiChartFingerprint(input: {
+  structured: ProfileStructured | null;
+  ziwei_closed_set: string | null;
+}): string | null {
+  return computeLocalChartFingerprint({
+    structured: input.structured,
+    ziwei_closed_set: input.ziwei_closed_set,
+    calculation_schema_version: QA_PERSONAL_PROFILE_VERSION,
+  });
+}
 
 export type PersonalAnalysisAvailability = "available" | "missing" | "incomplete" | "failed";
 
@@ -90,10 +106,9 @@ export function bindPersonalAnalysisProfile(
       ? "incomplete"
       : "missing";
 
-  const fingerprint = computeLocalChartFingerprint({
+  const fingerprint = qaPpiChartFingerprint({
     structured: structured ?? null,
     ziwei_closed_set: ziweiClosed,
-    calculation_schema_version: QA_PERSONAL_PROFILE_VERSION,
   });
   const hasUsableModule = Boolean(fingerprint);
 

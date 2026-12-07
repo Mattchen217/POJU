@@ -18,6 +18,7 @@ import {
 import { dirIntakeAnswerCoverage } from "./intake-answer-coverage";
 import { computeInformationCollectionProgress } from "./information-collection-progress";
 import { buildIntakeLayerGateSnapshot } from "./intake-layer-gates";
+import { resolveQaPpiProfileHash } from "./personal-profile-context";
 import {
   computeReportSectionCoverage,
   isDirBlockingNeedActive,
@@ -207,6 +208,8 @@ export function evaluatePersonalPatternInsight(
   }
 
   // Q&A path — availability scaffold + optional retain of prior model PPI.
+  // Hash MUST match buildPersonalProfileContext / applyUnderstandingModelToState
+  // (qaPpiChartFingerprint), not a divergent bind-only or timestamped hash.
   const qaProfile = session.personal_analysis_profile;
   const baziOk = qaProfile?.data_availability.bazi === "available";
   const ziweiOk =
@@ -215,7 +218,7 @@ export function evaluatePersonalPatternInsight(
   const matrix = session.matrix_payload;
   const matrixBazi = Boolean(matrix?.structured?.day_master?.trim());
   const hasUsableChart = Boolean(baziOk || ziweiOk || matrixBazi);
-  const currentHash = (qaProfile?.profile_hash ?? "").trim();
+  const currentHash = (resolveQaPpiProfileHash(session) ?? "").trim();
   const dq = (
     session.decision_context?.definition?.decision_question ??
     session.decision_blueprint?.decision_question ??
