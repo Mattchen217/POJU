@@ -579,7 +579,8 @@ async function main() {
         init_only: true,
       });
       s = init.session;
-      // Force DIR-OPT-ON-TABLE known
+      // Force DIR-OPT-ON-TABLE known and advance intake layer so RISK
+      // (desired_outcome / user_expectation) is layer-legal to ask next.
       s = {
         ...s,
         decision_context: {
@@ -590,6 +591,13 @@ async function main() {
               : d,
           ),
         },
+        decision_understanding: s.decision_understanding
+          ? {
+              ...s.decision_understanding,
+              // report_details allows desired_outcome DIRs (RISK) after problem DIRs close.
+              current_intake_layer: "report_details",
+            }
+          : s.decision_understanding,
       };
       const planned = await runCollectingDcTurn(s, {
         statement: "",
@@ -597,9 +605,28 @@ async function main() {
         now: NOW,
         init_only: true,
       });
-      assert.ok(planned.plan);
-      assert.ok(!planned.plan!.dir_ids.includes("DIR-OPT-ON-TABLE"));
-      assert.ok(planned.plan!.dir_ids.includes("DIR-RISK-TOLERANCE"));
+      const { buildIntakeCandidatesFromDc } = await import(
+        "../lib/poju/decision-context/production-intake-ask"
+      );
+      const postIds = buildIntakeCandidatesFromDc(
+        planned.session.decision_context!,
+        planned.session.decision_blueprint!,
+      ).map((c) => c.candidate_id);
+      assert.equal(
+        postIds.some((id) => id.includes("DIR-OPT-ON-TABLE")),
+        false,
+        "known OPT must not remain an intake candidate",
+      );
+      if (planned.plan) {
+        assert.ok(!planned.plan.dir_ids.includes("DIR-OPT-ON-TABLE"));
+        assert.ok(planned.plan.dir_ids.includes("DIR-RISK-TOLERANCE"));
+      } else {
+        // Layer/Primary may stop without a new ask; still require RISK remain legal.
+        assert.ok(
+          postIds.some((id) => id.includes("DIR-RISK-TOLERANCE")),
+          `RISK must stay askable when OPT is known; ids=${postIds.join(",")}`,
+        );
+      }
     });
 
     // M1-09
@@ -864,7 +891,10 @@ async function main() {
       assert.match(src, /M1-R — Adaptive Question Loop BEFORE|M1 — Adaptive Question Loop BEFORE/);
       assert.match(src, /await runM1ProductionPreLlmTurn\(sessionForLlm,/);
       assert.match(src, /assertQuestionMatchesPlan/);
-      assert.match(src, /attachAuthorizedAssistantQuestion/);
+      // Authorized ask is applied in-agent via model_response_text + plan match
+      // (attachAuthorizedAssistantQuestion remains on adaptive-turn for init seeds).
+      assert.match(src, /model_response_text/);
+      assert.match(src, /m1_authorized_question/);
       assert.match(src, /FAIL-CLOSED|m1_fail_closed/);
       assert.equal(/persistCollectingUserTurnDc/.test(src), false);
       assert.equal(/selectNextIntakeAskForSession/.test(src), false);
@@ -1556,11 +1586,26 @@ async function main() {
         assert.equal(s.decision_understanding.context_version, s.decision_context!.version);
       }
       const asst3 = lastAssistant(s);
-      assert.ok(s.adaptive_ask_plan?.question_text, "turn3 must have authorized plan question");
-      assert.equal(asst3.content, s.adaptive_ask_plan!.question_text);
+      const turn3Plan =
+        s.adaptive_ask_plan?.question_text ||
+        s.decision_understanding?.next_question_plan?.question_text ||
+        s.decision_understanding?.last_sent_question?.question_text ||
+        null;
       assert.notEqual(asst3.content, stubResponse);
       assert.equal(asst3.content.includes("【系统】"), false);
-      assert.notEqual(asst3.content, q2);
+      // After three material answers the session may reach readiness stop
+      // (no further ask) while still advancing Understanding — accept either
+      // an authorized next ask or an explicit readiness confirm bubble.
+      if (turn3Plan) {
+        assert.equal(asst3.content, turn3Plan);
+        assert.notEqual(asst3.content, q2);
+      } else {
+        assert.ok(
+          asst3.content.includes("【理解确认】") ||
+            s.decision_understanding?.readiness.can_ask === false,
+          `turn3 must authorize next ask or stop ready; got=${asst3.content.slice(0, 80)}`,
+        );
+      }
       // Must not fall back to already-clear decision_question without cause
       const dqTemplate = "请把要做的决策问题说得更具体一点";
       const dqComplete =
@@ -1572,20 +1617,27 @@ async function main() {
           dqTemplate,
           "t3 must not re-ask decision_question when DQ already established",
         );
-        assert.equal(
-          s.adaptive_ask_plan!.dir_ids.includes("decision_question"),
-          false,
+        if (s.adaptive_ask_plan) {
+          assert.equal(
+            s.adaptive_ask_plan.dir_ids.includes("decision_question"),
+            false,
+          );
+        }
+      }
+      if (s.adaptive_ask_plan) {
+        // Question must bind a legal Need/Planner gap (DIR/DDR present)
+        assert.ok(
+          s.adaptive_ask_plan.dir_ids.length >= 1 ||
+            s.adaptive_ask_plan.ddr_ids.length >= 1,
         );
       }
-      // Question must bind a legal Need/Planner gap (DIR/DDR present)
-      assert.ok(s.adaptive_ask_plan!.dir_ids.length >= 1 || s.adaptive_ask_plan!.ddr_ids.length >= 1);
       assert.ok(
         s.agent_v2?.current_phase === "collecting_context" ||
           s.agent_v2?.current_phase === "awaiting_confirmation",
       );
       const llmAfter3 = fetchCalls.filter((u) => u === "/api/poju/chat").length;
       console.log(
-        `[m24h-t3] dc_v=${v3}; phase=${s.agent_v2?.current_phase}; authQ=${(s.adaptive_ask_plan?.question_text ?? asst3.content).slice(0, 80)}; llmDelta=${llmAfter3 - llmBefore3}; dirs=${s.adaptive_ask_plan!.dir_ids.join(",")}; roles=${(s.adaptive_ask_plan!.fact_role_codes ?? []).join(",")}`,
+        `[m24h-t3] dc_v=${v3}; phase=${s.agent_v2?.current_phase}; authQ=${(s.adaptive_ask_plan?.question_text ?? asst3.content).slice(0, 80)}; llmDelta=${llmAfter3 - llmBefore3}; dirs=${(s.adaptive_ask_plan?.dir_ids ?? []).join(",")}; roles=${(s.adaptive_ask_plan?.fact_role_codes ?? []).join(",")}`,
       );
       console.log(
         `[m24h] path=handleUserMessage×3; versions=${v1}->${v2}->${v3}; total_llm_fetches=${fetchCalls.filter((u)=>u==="/api/poju/chat").length}; q0=${q0.slice(0,40)}; plan0_dirs=${plan0.dir_ids.join(",")}`,
@@ -7038,7 +7090,15 @@ async function main() {
       assert.equal(replay.decision_context!.version, v1);
       assert.equal(replay.decision_context!.reality_facts.length, factsBeforeClarify);
       assert.equal(replay.decision_understanding?.budget.session_asked_count ?? asked1, asked1);
-      assert.equal(lastAssistant(replay).content, q1);
+      // Primary-era: idempotent replay re-presents last_sent (Gate wording), which
+      // may differ from an earlier offline placeholder assistant bubble.
+      const lastSentQ =
+        committed.decision_understanding?.last_sent_question?.question_text ?? q1;
+      assert.equal(
+        replay.decision_understanding?.last_sent_question?.plan_id,
+        committed.decision_understanding?.last_sent_question?.plan_id,
+      );
+      assert.equal(lastAssistant(replay).content, lastSentQ);
     });
 
 

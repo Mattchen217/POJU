@@ -768,6 +768,14 @@ function shouldEnrichWithUnderstandingModel(result: AdaptiveTurnResult): boolean
   ) {
     return false;
   }
+  // Active pending bind / intake-control owns the next ask — never let a
+  // pre-write Primary preference or readiness overlay replace it.
+  if (isActivePendingAnswerResolution(result.session.pending_answer_resolution)) {
+    return false;
+  }
+  if (isActivePendingIntakeControl(result.session.pending_intake_control)) {
+    return false;
+  }
   const plan = result.plan;
   if (plan && (isPendingClarificationPlan(plan) || isIntakeControlPlan(plan))) {
     return false;
@@ -928,7 +936,17 @@ function buildLegalCandidatesForUnderstanding(input: {
   const rankedIds = input.session.intake_ask_plan?.ranked_candidate_ids ?? [];
   const candidates = buildIntakeCandidatesFromDc(dc, blueprint).filter((c) => {
     if (!candidateHasReportPurpose(c.dir_ids)) return false;
-    if (layer && !candidateAllowedForIntakeLayer(c.dir_ids, layer)) return false;
+    const conflictDir = c.dir_ids.some((dirId) => {
+      const d = dc.dirs.find((x) => x.dir_id === dirId);
+      return d?.current_state === "conflict";
+    });
+    if (
+      layer &&
+      !conflictDir &&
+      !candidateAllowedForIntakeLayer(c.dir_ids, layer)
+    ) {
+      return false;
+    }
     return true;
   });
   const byId = new Map(candidates.map((c) => [c.candidate_id, c]));
@@ -1072,25 +1090,30 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     ) {
       picked = null;
     }
-    // Drop illegal prefs entirely — never keep a pre-write-only winner as top.
-    // Empty prefs → continueEnrich keeps code-owned plan / stop (no 3rd LLM).
+    // Keep only post-write legal prefs (picked first). Never retain illegal
+    // pre-write survivors further down the list. Empty → code-owned plan / stop.
+    const legalPrefsOnly = stashed.question_preferences.filter((p) =>
+      legalSet.has(p.candidate_id.trim()),
+    );
     const adjusted: PrimaryQaModelOutput = {
       ...stashed,
       question_preferences: picked
         ? [
             picked,
-            ...stashed.question_preferences.filter(
-              (p) => p.candidate_id !== picked.candidate_id,
+            ...legalPrefsOnly.filter(
+              (p) => p.candidate_id.trim() !== picked.candidate_id,
             ),
           ]
         : [],
       response: {
         ...stashed.response,
-        // When falling back to Gate, do not surface placeholder Primary reply.
-        response_text:
-          picked || !/^为推进当前决策理解，请补充与「/.test(stashed.response.response_text)
-            ? stashed.response.response_text
-            : result.plan?.question_text || stashed.response.response_text,
+        // When every Primary pref dies post-write, the visible ask is the
+        // code Gate plan — never keep the pre-write Primary reply (agent would
+        // concatenate modelReply + authorized plan).
+        response_text: picked
+          ? stashed.response.response_text
+          : result.plan?.question_text?.trim() ||
+            stashed.response.response_text,
       },
     };
     const applied = applyPrimaryQaToUnderstandingState(
@@ -1163,16 +1186,26 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       legalSet,
       readinessCanAskInit,
     );
+    const legalPrefsOnlyInit = primary.output.question_preferences.filter((p) =>
+      legalSet.has(p.candidate_id.trim()),
+    );
     const adjustedInit: PrimaryQaModelOutput = {
       ...primary.output,
       question_preferences: pickedInit
         ? [
             pickedInit,
-            ...primary.output.question_preferences.filter(
-              (p) => p.candidate_id !== pickedInit.candidate_id,
+            ...legalPrefsOnlyInit.filter(
+              (p) => p.candidate_id.trim() !== pickedInit.candidate_id,
             ),
           ]
         : [],
+      response: {
+        ...primary.output.response,
+        response_text: pickedInit
+          ? primary.output.response.response_text
+          : result.plan?.question_text?.trim() ||
+            primary.output.response.response_text,
+      },
     };
     const appliedInit = applyPrimaryQaToUnderstandingState(
       understanding,
@@ -1387,14 +1420,16 @@ function clarificationBlock(
   const u = session.decision_understanding;
   const bp = session.decision_blueprint;
   if (!u || !bp || plan.budget_cost === 0) return null;
+  // Pending-bind clarifications only disambiguate an already-received answer
+  // (role / certainty / definition_patch). Never close them for budget or
+  // depth — that drops the bind surface into readiness with no ask.
+  if (answerResolution) return null;
   if (
     u.budget.remaining_hard_budget < plan.budget_cost ||
     u.budget.session_asked_count >= u.budget.hard_budget_limit
   ) {
     return "budget_exhausted";
   }
-  // Binding what the user already said is not probing deeper into a direction.
-  if (answerResolution) return null;
   const direction = bp.directions.find((d) => d.direction_id === plan.direction_id);
   const cap = direction?.depth_soft_cap ?? bp.question_budget.depth_per_direction;
   if (plan.dir_ids.some((dirId) => (u.budget.depth_by_dir[dirId] ?? 0) >= cap)) {
@@ -1421,9 +1456,12 @@ async function closeBlockedClarifications(
     const u = r.session.decision_understanding;
     if (!plan || !u || !r.session.decision_blueprint) return r;
     const isPending = isPendingClarificationPlan(plan);
-    if (!isPending && !isIntakeControlPlan(plan)) return r;
+    const isControl = isIntakeControlPlan(plan);
+    if (!isPending && !isControl) return r;
     if (u.last_sent_question?.plan_id === plan.plan_id) return r;
-    const block = clarificationBlock(r.session, plan, isPending);
+    // Pending-bind and intake-control asks are not ordinary probes — do not
+    // auto-close them for budget/depth (see clarificationBlock).
+    const block = clarificationBlock(r.session, plan, isPending || isControl);
     if (!block) return r;
     const persist_error = result.persist_error;
 
@@ -1688,6 +1726,35 @@ async function runAdaptiveQuestionTurnInner(
         errorText,
         persistOverride: input.test_hooks?.conflictClarifyPersist,
       });
+    }
+
+    // Committed source_turn already visible on the inbound DC: short-circuit
+    // BEFORE pending-bind / intake-control (which may call Primary). New
+    // clarification / goal-confirm turns use fresh source_turn_ids and pass.
+    // Preserve authoritative inbound Understanding/control — do not rebuild
+    // from a losing request's ephemeral materials.
+    if (ordinarySourceTurnAlreadyApplied(current, input.source_turn_id)) {
+      discardPrimaryOutput(primaryScope);
+      const live =
+        liveNonClarificationPlan(current) ??
+        current.decision_understanding?.next_question_plan ??
+        current.adaptive_ask_plan ??
+        null;
+      const lastSent = current.decision_understanding?.last_sent_question ?? null;
+      const plan =
+        live && lastSent && lastSent.plan_id === live.plan_id ? live : live;
+      return {
+        session: current,
+        outcome: "idempotent_replay",
+        answer_event: null,
+        understanding: current.decision_understanding ?? null,
+        plan,
+        authorized_question:
+          lastSent?.question_text ?? plan?.question_text ?? null,
+        persist_error: "turn_already_mapped",
+        model_response_text: undefined,
+        suggested_replies: undefined,
+      };
     }
 
     const existingPending = current.pending_answer_resolution;
@@ -2278,12 +2345,23 @@ async function planFromState(
       return false;
     }
     if (!candidateHasReportPurpose(c.dir_ids)) return false;
-    if (intakeLayer && !candidateAllowedForIntakeLayer(c.dir_ids, intakeLayer)) {
+    const conflictDir = c.dir_ids.some((dirId) => {
+      const d = dc.dirs.find((x) => x.dir_id === dirId);
+      return d?.current_state === "conflict";
+    });
+    // Open conflict DIRs stay askable at any intake layer — clarification
+    // must not wait for report_details gating.
+    if (
+      intakeLayer &&
+      !conflictDir &&
+      !candidateAllowedForIntakeLayer(c.dir_ids, intakeLayer)
+    ) {
       return false;
     }
     for (const dirId of c.dir_ids) {
       if (!blueprint.dir_ids.includes(dirId)) return false;
       // Answered (awaiting confirmation or an information boundary): never re-ask.
+      // Conflict state is never "answered" for intake (coverage returns false).
       const dir = dc.dirs.find((d) => d.dir_id === dirId);
       if (dir && isDirAnsweredForIntake(dc, dir)) return false;
     }

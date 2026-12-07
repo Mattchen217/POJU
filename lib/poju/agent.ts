@@ -1506,14 +1506,24 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
   // DI2 Personalized Understanding path: after M1 authorized question or
   // readiness confirm, skip the generic Chat LLM. User-visible reply must come
   // from the Understanding model (model_response_text), not template plan text.
-  const m1HasAuthorizedQuestion = Boolean(
-    m1CollectingTurn?.plan && m1CollectingTurn.authorized_question,
-  );
+  // Prefer turn.plan; if absent, recover pending-bind / intake-control /
+  // next_question_plan so clarification asks are not dropped to readiness.
+  const m1EffectivePlan =
+    m1CollectingTurn?.plan ??
+    m1CollectingTurn?.session.pending_answer_resolution?.clarification_plan ??
+    m1CollectingTurn?.session.pending_intake_control?.clarification_plan ??
+    m1CollectingTurn?.session.decision_understanding?.next_question_plan ??
+    null;
+  const m1EffectiveAuthorized =
+    m1CollectingTurn?.authorized_question?.trim() ||
+    m1EffectivePlan?.question_text?.trim() ||
+    null;
+  const m1HasAuthorizedQuestion = Boolean(m1EffectivePlan && m1EffectiveAuthorized);
   const m1HasReadinessConfirm =
     Boolean(m1CollectingTurn) &&
     m1CollectingTurn!.outcome !== "planner_blocked" &&
     m1CollectingTurn!.outcome !== "understanding_model_failed" &&
-    !m1CollectingTurn!.authorized_question &&
+    !m1EffectiveAuthorized &&
     Boolean(m1CollectingTurn!.understanding) &&
     m1CollectingTurn!.understanding!.readiness.can_ask === false &&
     !(
@@ -1543,32 +1553,39 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     const modelReply = m1CollectingTurn.model_response_text?.trim() || "";
     if (modelReply) {
       finalContent = modelReply;
-      if (m1HasAuthorizedQuestion && m1CollectingTurn.plan) {
+      if (m1HasAuthorizedQuestion && m1EffectivePlan) {
         const { assertQuestionMatchesPlan } = await import(
           "@/lib/poju/decision-intake/question-generation"
         );
-        // Ensure authorized question text is present in the model reply (or equals it).
+        // Authorized plan is the sole ask. If Primary reply already carries that
+        // question (or a validated rewording), keep it; never concatenate a
+        // second Gate question onto a divergent Primary reply.
         const matched = assertQuestionMatchesPlan(
-          m1CollectingTurn.authorized_question!,
-          m1CollectingTurn.plan,
+          m1EffectiveAuthorized!,
+          m1EffectivePlan,
         );
-        if (
-          matched.ok &&
-          !finalContent.includes(matched.text.slice(0, Math.min(16, matched.text.length)))
-        ) {
-          finalContent = `${finalContent.trim()}\n\n${matched.text}`;
+        if (matched.ok) {
+          const head = matched.text.slice(0, Math.min(16, matched.text.length));
+          if (!finalContent.includes(head)) {
+            const modelAsPlan = assertQuestionMatchesPlan(finalContent, m1EffectivePlan);
+            finalContent = modelAsPlan.ok ? finalContent : matched.text;
+          }
+        } else {
+          // Divergent Primary reply that does not validate against the
+          // authorized clarification/control plan — never surface it.
+          finalContent = m1EffectiveAuthorized!;
         }
       }
-    } else if (m1HasAuthorizedQuestion && m1CollectingTurn.plan) {
+    } else if (m1HasAuthorizedQuestion && m1EffectivePlan) {
       // Clarification / intake-control turns may still use authorized plan text.
       const { assertQuestionMatchesPlan } = await import(
         "@/lib/poju/decision-intake/question-generation"
       );
       const matched = assertQuestionMatchesPlan(
-        m1CollectingTurn.authorized_question!,
-        m1CollectingTurn.plan,
+        m1EffectiveAuthorized!,
+        m1EffectivePlan,
       );
-      finalContent = matched.text;
+      finalContent = matched.ok ? matched.text : m1EffectiveAuthorized!;
     } else {
       const summary =
         m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
@@ -1646,7 +1663,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         m1CollectingTurn.session.decision_understanding ??
         sessionForLlm.decision_understanding,
       adaptive_ask_plan: m1HasAuthorizedQuestion
-        ? (m1CollectingTurn.plan ?? sessionForLlm.adaptive_ask_plan)
+        ? (m1EffectivePlan ?? m1CollectingTurn.plan ?? sessionForLlm.adaptive_ask_plan)
         : null,
       intake_ask_plan:
         m1CollectingTurn.session.intake_ask_plan ?? sessionForLlm.intake_ask_plan,
@@ -1668,11 +1685,17 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         sessionForLlm.last_answer_event,
       ...m1AuditFields(m1CollectingTurn.session, sessionForLlm),
     });
-    if (m1HasAuthorizedQuestion && m1CollectingTurn.plan) {
+    if (m1HasAuthorizedQuestion && m1EffectivePlan) {
       const {
         guardAndAttachAuthorizedQuestion,
         releaseAuthorizedQuestionClaim,
       } = await import("@/lib/poju/decision-intake/adaptive-turn");
+      const { isPendingClarificationPlan } = await import(
+        "@/lib/poju/decision-intake/pending-answer-resolution"
+      );
+      const { isIntakeControlPlan } = await import(
+        "@/lib/poju/decision-intake/pending-intake-control"
+      );
       const { classifyCollectionMode } = await import(
         "@/lib/poju/decision-intake/budget-ledger"
       );
@@ -1683,25 +1706,33 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       );
       const { reserveClarificationClaimCas, releaseClarificationClaimCas } =
         getClarificationCasApi();
-      const plan = m1CollectingTurn.plan;
+      const plan = m1EffectivePlan;
+      const keepClarificationAsk =
+        isPendingClarificationPlan(plan) || isIntakeControlPlan(plan);
       let sessionForGuard = sessionOut;
       let clarificationReservation: { plan_id: string; claimed_at: string } | null =
         null;
       const alreadySentPlan =
         sessionOut.decision_understanding?.last_sent_question?.plan_id === plan.plan_id;
       if (alreadySentPlan) {
-        const summary =
-          m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
-          "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
-        finalContent = `【理解确认】${summary}
-
-如果以上理解正确，请回复确认；如需补充，请直接说明。`;
+        // Idempotent re-present of the same authorized ask — never collapse to
+        // readiness confirm while the plan is still the live last_sent.
+        finalContent =
+          sessionOut.decision_understanding?.last_sent_question?.question_text?.trim() ||
+          plan.question_text;
         sessionOut = {
           ...sessionOut,
-          adaptive_ask_plan: null,
+          adaptive_ask_plan: plan,
           messages: [
             ...messagesWithUser,
-            { ...assistantMessage, content: finalContent },
+            {
+              ...assistantMessage,
+              content: finalContent,
+              meta: {
+                ...(assistantMessage.meta ?? {}),
+                m1_authorized_question: true as const,
+              },
+            },
           ],
         };
         sessionOut = stampDecisionUnderstandingBoxOnLastUser(sessionOut);
@@ -1721,6 +1752,35 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             plan.plan_id,
             nowIso,
           );
+          if (keepClarificationAsk) {
+            // Pending-bind / intake-control must still present + attach the
+            // clarification even when clarification CAS cannot reserve.
+            finalContent = plan.question_text;
+            const attached = guardAndAttachAuthorizedQuestion(
+              released,
+              plan,
+              turnId,
+              nowIso,
+            );
+            sessionOut = {
+              ...(attached.attached ? attached.session : released),
+              adaptive_ask_plan: plan,
+              messages: [
+                ...messagesWithUser,
+                {
+                  ...assistantMessage,
+                  content: finalContent,
+                  meta: {
+                    ...(assistantMessage.meta ?? {}),
+                    m1_authorized_question: true as const,
+                  },
+                },
+              ],
+            };
+            sessionOut = stampDecisionUnderstandingBoxOnLastUser(sessionOut);
+            if (input.server_invoke?.skip_delivery_pipeline) return sessionOut;
+            return sessionOut;
+          }
           const summary =
             m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
             "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
@@ -1766,6 +1826,24 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             nowIso,
           );
         }
+        if (keepClarificationAsk && guarded.block_reason !== "plan_already_sent") {
+          finalContent = plan.question_text;
+          sessionOut = {
+            ...afterBlock,
+            adaptive_ask_plan: plan,
+            messages: [
+              ...messagesWithUser,
+              {
+                ...assistantMessage,
+                content: finalContent,
+                meta: {
+                  ...(assistantMessage.meta ?? {}),
+                  m1_authorized_question: true as const,
+                },
+              },
+            ],
+          };
+        } else {
         const summary =
           m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
           "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
@@ -1780,6 +1858,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             { ...assistantMessage, content: finalContent },
           ],
         };
+        }
       } else {
         sessionOut = {
           ...guarded.session,

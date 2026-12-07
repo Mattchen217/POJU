@@ -466,10 +466,24 @@ async function main() {
           const payload = parseUser(input.messages as Array<{ role: string; content: string }>);
           const cands = legalCands(payload);
           assert.ok(cands.length >= 2, `need ≥2 legal pre-write cands, got ${cands.length}`);
+          // Prefer the builder id (cq_dir_*), not last_sent plan cand_seed — seed
+          // drops from legalSet whenever Gate replans, which is not a post-write
+          // DIR-invalidation proof.
           const opt =
-            cands.find((c) => (c.dir_ids ?? []).includes("DIR-OPT-ON-TABLE")) ?? cands[0]!;
+            cands.find(
+              (c) =>
+                (c.dir_ids ?? []).includes("DIR-OPT-ON-TABLE") &&
+                c.candidate_id.startsWith("cq_dir_"),
+            ) ??
+            cands.find((c) => (c.dir_ids ?? []).includes("DIR-OPT-ON-TABLE")) ??
+            cands[0]!;
           const other =
-            cands.find((c) => c.candidate_id !== opt.candidate_id) ?? cands[1]!;
+            cands.find(
+              (c) =>
+                c.candidate_id !== opt.candidate_id &&
+                !(c.dir_ids ?? []).includes("DIR-OPT-ON-TABLE"),
+            ) ?? cands.find((c) => c.candidate_id !== opt.candidate_id) ??
+            cands[1]!;
           firstId = opt.candidate_id;
           secondId = other.candidate_id;
           secondText = "如果暂时不换，你最想先改善哪一件事？";
@@ -525,6 +539,7 @@ async function main() {
 
   await check("post-DC: all prefs illegal → code-owned plan, Primary=1, no 3rd LLM", async () => {
     let lunaCalls = 0;
+    let prefIdsAtCall: string[] = [];
     const turn = await runAdaptiveQuestionTurn({
       session: collectingSession(),
       statement: STATEMENT,
@@ -537,12 +552,17 @@ async function main() {
           lunaCalls += 1;
           const payload = parseUser(input.messages as Array<{ role: string; content: string }>);
           const cands = legalCands(payload);
-          assert.ok(cands.length >= 1);
-          // Prefer only the option-related cand(s); AnswerEvent answers that DIR.
-          const optCands = cands.filter((c) =>
-            (c.dir_ids ?? []).includes("DIR-OPT-ON-TABLE"),
+          const optCands = cands.filter(
+            (c) =>
+              (c.dir_ids ?? []).includes("DIR-OPT-ON-TABLE") &&
+              c.candidate_id.startsWith("cq_dir_"),
           );
-          const prefs = (optCands.length > 0 ? optCands : cands.slice(0, 1)).map((c) => ({
+          assert.ok(
+            optCands.length >= 1,
+            `need option cq_dir legal at call; got ${cands.map((c) => c.candidate_id).join(",")}`,
+          );
+          prefIdsAtCall = optCands.map((c) => c.candidate_id);
+          const prefs = optCands.map((c) => ({
             candidate_id: c.candidate_id,
             question_text: `继续追问 ${c.candidate_id}`,
             rationale: "will_be_illegal",
@@ -557,6 +577,41 @@ async function main() {
       },
     });
     assert.equal(lunaCalls, 1);
+    assert.ok(prefIdsAtCall.length >= 1);
+    assert.ok(
+      (turn.session.decision_context?.reality_facts ?? []).some(
+        (f) => f.source_turn_id === "turn_b_all_illegal",
+      ),
+      "AnswerEvent must commit the option fact",
+    );
+    const { buildIntakeCandidatesFromDc } = await import(
+      "../lib/poju/decision-context/production-intake-ask"
+    );
+    const postIds = new Set(
+      buildIntakeCandidatesFromDc(
+        turn.session.decision_context!,
+        turn.session.decision_blueprint!,
+      ).map((c) => c.candidate_id),
+    );
+    for (const id of prefIdsAtCall) {
+      assert.equal(
+        postIds.has(id),
+        false,
+        `pref ${id} still in intake candidates post-write`,
+      );
+    }
+    assert.equal(
+      pickPreferenceAfterDcUpdate(
+        prefIdsAtCall.map((id) => ({
+          candidate_id: id,
+          question_text: `继续追问 ${id}`,
+          rationale: "x",
+        })),
+        postIds,
+        true,
+      ),
+      null,
+    );
     assert.ok(
       turn.outcome === "planned" ||
         turn.outcome === "ready_no_question" ||
@@ -569,6 +624,18 @@ async function main() {
       true,
       `plan q=${turn.plan?.question_text ?? ""} cand=${turn.plan?.candidate_id ?? ""}`,
     );
+    if (turn.plan?.candidate_id) {
+      assert.equal(prefIdsAtCall.includes(turn.plan.candidate_id), false);
+    }
+    const retainedPrefs =
+      turn.session.decision_understanding?.question_preferences ?? [];
+    for (const p of retainedPrefs) {
+      assert.equal(
+        prefIdsAtCall.includes(p.candidate_id),
+        false,
+        `retained illegal pref ${p.candidate_id}`,
+      );
+    }
   });
 
   await check("pickPreferenceAfterDcUpdate: drop illegal; readiness stop; empty → null", () => {
@@ -971,12 +1038,25 @@ async function main() {
     assert.equal(Boolean(turn.model_response_text?.includes("BAD_GC:")), false);
   });
 
-  await check("intake-control C1 idempotent_skip: no enrich, Primary=1, no model reply", async () => {
+  await check("intake-control C1 idempotent_skip: no enrich, Primary=1, authority retained", async () => {
     let lunaCalls = 0;
     const clarify = "其实我主要是高压加班，不是没方向。";
-    const authoritative = collectingSession();
+    const base = collectingSession();
+    const authSession: POJUSessionState = {
+      ...withInsightControl(base),
+      session_revision: 42,
+      decision_understanding: base.decision_understanding
+        ? {
+            ...base.decision_understanding,
+            current_understanding: {
+              ...base.decision_understanding.current_understanding,
+              summary: "AUTHORITATIVE_SENTINEL_UNDERSTANDING",
+            },
+          }
+        : base.decision_understanding,
+    };
     const turn = await runAdaptiveQuestionTurn({
-      session: withInsightControl(authoritative),
+      session: authSession,
       statement: clarify,
       source_turn_id: "turn_b_idem",
       now: NOW,
@@ -984,12 +1064,14 @@ async function main() {
       test_hooks: {
         intakeControlPersist: async (_prev, _next, _key) => ({
           session: {
-            ...authoritative,
-            session_revision: (authoritative.session_revision ?? 0) + 9,
+            ...authSession,
+            session_revision: 42,
             decision_context_idempotency_keys: [
-              ...(authoritative.decision_context_idempotency_keys ?? []),
-              `dc_collect:${authoritative.session_id}:turn_b_idem`,
+              ...(authSession.decision_context_idempotency_keys ?? []),
+              `dc_collect:${authSession.session_id}:turn_b_idem`,
             ],
+            decision_understanding: authSession.decision_understanding,
+            pending_intake_control: authSession.pending_intake_control,
           },
           committed: false,
           error: "idempotent_skip",
@@ -1020,15 +1102,30 @@ async function main() {
     assert.equal(turn.outcome, "idempotent_replay");
     assert.equal(turn.persist_error, "idempotent_skip");
     assert.equal(turn.model_response_text, undefined);
+    assert.equal(turn.session.session_revision, 42);
+    assert.match(
+      turn.session.decision_understanding?.current_understanding.summary ?? "",
+      /AUTHORITATIVE_SENTINEL_UNDERSTANDING/,
+    );
+    assert.equal(
+      turn.session.pending_intake_control?.control_id,
+      authSession.pending_intake_control?.control_id,
+    );
+    assert.equal(
+      Boolean(turn.authorized_question?.includes("不应该出现的重放问句")),
+      false,
+    );
   });
 
-  await check("intake-control turn_already_mapped: replay, Primary=1, no enrich", async () => {
+  await check("intake-control turn_already_mapped: Primary=0, authority retained", async () => {
     let lunaCalls = 0;
     const base = collectingSession();
     const withMapped: POJUSessionState = {
-      ...base,
+      ...withInsightControl(base),
+      session_revision: 17,
       decision_context: {
         ...base.decision_context!,
+        version: 7,
         reality_facts: [
           {
             fact_id: "rf_mapped",
@@ -1043,42 +1140,49 @@ async function main() {
           } as never,
         ],
       },
+      decision_understanding: base.decision_understanding
+        ? {
+            ...base.decision_understanding,
+            current_understanding: {
+              ...base.decision_understanding.current_understanding,
+              summary: "MAPPED_AUTHORITY_SENTINEL",
+            },
+          }
+        : base.decision_understanding,
     };
     const clarify = "其实我主要是高压加班，不是没方向。";
+    const ctlBefore = withMapped.pending_intake_control;
     const turn = await runAdaptiveQuestionTurn({
-      session: withInsightControl(withMapped),
+      session: withMapped,
       statement: clarify,
       source_turn_id: "turn_b_mapped",
       now: NOW,
       locale: "zh",
       test_hooks: {
         intakeControlPersist: commitPersist(),
-        primaryQaLunaCaller: async (input) => {
+        primaryQaLunaCaller: async () => {
           lunaCalls += 1;
-          const payload = parseUser(input.messages as Array<{ role: string; content: string }>);
-          const ids = legalCands(payload).map((c) => c.candidate_id);
-          return lunaOk(
-            jointJson({
-              responseMarker: "MAPPED_LOSER:",
-              sourceQuote: clarify,
-              prefs: ids[0]
-                ? [
-                    {
-                      candidate_id: ids[0],
-                      question_text: "mapped loser ask",
-                      rationale: "x",
-                    },
-                  ]
-                : [],
-            }),
-          );
+          throw new Error("turn_already_mapped must not call Primary");
         },
       },
     });
-    assert.equal(lunaCalls, 1);
+    assert.equal(lunaCalls, 0, `outcome=${turn.outcome} err=${turn.ask_error ?? ""}`);
     assert.equal(turn.outcome, "idempotent_replay");
     assert.equal(turn.persist_error, "turn_already_mapped");
     assert.equal(turn.model_response_text, undefined);
+    assert.equal(turn.session.decision_context?.version, 7);
+    assert.equal(
+      turn.session.decision_context?.reality_facts.map((f) => f.fact_id).join(","),
+      "rf_mapped",
+    );
+    assert.match(
+      turn.session.decision_understanding?.current_understanding.summary ?? "",
+      /MAPPED_AUTHORITY_SENTINEL/,
+    );
+    assert.equal(
+      turn.session.pending_intake_control?.items?.[0]?.item_id,
+      ctlBefore?.items?.[0]?.item_id,
+    );
   });
 
   await check("init_only: Primary=1, legacy=0", async () => {

@@ -228,14 +228,39 @@ function mapAdaptiveOutcome(turn: {
     turn.persist_error === "no_writes" ||
     turn.persist_error === "empty_statement";
 
+  // Recover clarification / intake-control plans when the turn result omitted
+  // plan but the session still carries the authoritative pending plan.
+  const recoveredPlan =
+    turn.plan ??
+    session.pending_answer_resolution?.clarification_plan ??
+    session.pending_intake_control?.clarification_plan ??
+    session.decision_understanding?.next_question_plan ??
+    null;
+  const recoveredAuthorized =
+    turn.authorized_question ?? recoveredPlan?.question_text ?? null;
+
   return {
-    session,
+    session: recoveredPlan
+      ? {
+          ...session,
+          adaptive_ask_plan: session.adaptive_ask_plan ?? recoveredPlan,
+          decision_understanding: session.decision_understanding
+            ? {
+                ...session.decision_understanding,
+                next_question_plan:
+                  session.decision_understanding.next_question_plan ?? recoveredPlan,
+              }
+            : session.decision_understanding,
+        }
+      : session,
     outcome: skipWrite && !initOnly ? "not_applied" : "dc_committed",
     ask_planned:
-      Boolean(turn.plan) ||
+      Boolean(recoveredPlan) ||
       (turn.outcome === "ready_no_question" && !turn.ask_error),
     persist_error: turn.persist_error,
     ...common,
+    plan: recoveredPlan,
+    authorized_question: recoveredAuthorized,
   };
 }
 

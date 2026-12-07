@@ -31,6 +31,7 @@ import {
   ACTIVE_DDR_CATALOG_VERSION,
   loadDdrCatalog,
 } from "@/lib/poju/decision-context/catalog";
+import { isDirAnsweredForIntake } from "@/lib/poju/decision-intake/intake-answer-coverage";
 
 export const INTAKE_ASK_SCORING_PATH =
   ("selectNextIntakeAskForSession\u2192planNextAskFromCandidates\u2192scorePlanningCandidate\u2192resolveDirRoleEvidence") as const;
@@ -54,6 +55,10 @@ export function buildIntakeCandidatesFromDc(
   for (const dir of dc.dirs) {
     if (dir.id_lifecycle === "deprecated") continue;
     if (dir.current_state === "known" || dir.current_state === "n_a") continue;
+    // Answered-for-intake (unverified / unknown / declined roles) must not be
+    // re-offered as legal candidates — Gate and post-DC Primary preference
+    // revalidation share this builder.
+    if (isDirAnsweredForIntake(dc, dir)) continue;
     if (blueprint && !blueprint.dir_ids.includes(dir.dir_id)) continue;
     const roles = dir.required_fact_roles ?? [];
     if (roles.length === 0) continue;

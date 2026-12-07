@@ -256,7 +256,9 @@ export const deterministicPrimaryQaModelHook: PrimaryQaTestHook = async (input) 
     },
     question_preferences: prefs,
     response: {
-      response_text: understandingOut.response_text,
+      // Keep response aligned with top pref. When that pref dies post-write,
+      // enrich replaces response_text with the code Gate plan wording.
+      response_text: prefs[0]?.question_text || understandingOut.response_text,
       suggested_replies: understandingOut.suggested_replies,
     },
   };
@@ -278,13 +280,20 @@ export function primaryQaHookFromInterpret(
       locale: input.locale,
       context: input.answer_interpretation_context,
     });
-    const answer_interpretation =
-      draftOrRaw && typeof draftOrRaw === "object" && "classification" in (draftOrRaw as object)
-        ? (draftOrRaw as ModelAnswerDraft)
-        : deterministicModelAnswerDraft({
-            session: input.session,
-            statement: input.user_statement,
-          });
+    // Preserve fail-closed: never heal a custom interpret hook's non-draft /
+    // raw-string / incomplete payload into a silent deterministic success.
+    if (typeof draftOrRaw === "string") {
+      return draftOrRaw as unknown as Awaited<ReturnType<PrimaryQaTestHook>>;
+    }
+    if (
+      !draftOrRaw ||
+      typeof draftOrRaw !== "object" ||
+      Array.isArray(draftOrRaw) ||
+      !("classification" in (draftOrRaw as object))
+    ) {
+      return draftOrRaw as unknown as Awaited<ReturnType<PrimaryQaTestHook>>;
+    }
+    const answer_interpretation = draftOrRaw as ModelAnswerDraft;
     const understandingOut = await understandingHook({
       session: input.session,
       understanding: input.understanding,
@@ -296,18 +305,61 @@ export function primaryQaHookFromInterpret(
       init_only: input.init_only,
       user_statement: input.user_statement,
     });
-    const prefs =
-      understandingOut.next_question.selected_candidate_id &&
-      understandingOut.next_question.question_text
-        ? [
-            {
-              candidate_id: understandingOut.next_question.selected_candidate_id,
-              question_text: understandingOut.next_question.question_text,
-              rationale:
-                understandingOut.next_question.rationale || "bridged_primary_from_interpret",
-            },
-          ]
-        : [];
+    // Ordered prefs: selected first, then remaining legal ids (Primary-era).
+    // Post-write revalidation drops answered / illegal survivors.
+    const prefs: Array<{
+      candidate_id: string;
+      question_text: string;
+      rationale: string;
+    }> = [];
+    const selectedId = understandingOut.next_question.selected_candidate_id?.trim() || null;
+    const selectedText = understandingOut.next_question.question_text?.trim() || null;
+    if (selectedId && selectedText && input.legal_candidate_ids.includes(selectedId)) {
+      prefs.push({
+        candidate_id: selectedId,
+        question_text: selectedText,
+        rationale:
+          understandingOut.next_question.rationale || "bridged_primary_from_interpret",
+      });
+    }
+    for (const id of input.legal_candidate_ids) {
+      if (!id || prefs.some((p) => p.candidate_id === id)) continue;
+      const fromPayload = input.legal_candidates.find((c) => c.candidate_id === id);
+      prefs.push({
+        candidate_id: id,
+        question_text:
+          (fromPayload && "template_question" in fromPayload
+            ? String(
+                (fromPayload as { template_question?: string }).template_question ?? "",
+              ).trim()
+            : "") ||
+          (input.plan?.candidate_id === id ? input.plan.question_text.trim() : "") ||
+          `为推进当前决策理解，请补充与「${id}」相关的关键信息。`,
+        rationale: "bridged_primary_legal_tail",
+      });
+    }
+    // Ordinary non-init: prefer "current sent dies post-write" so Gate plan
+    // wording / conflict bind win after revalidation (M1 Primary-era).
+    if (!input.init_only) {
+      const currentCand =
+        input.plan?.candidate_id ??
+        input.understanding.next_question_plan?.candidate_id ??
+        null;
+      if (
+        currentCand &&
+        input.legal_candidate_ids.includes(currentCand) &&
+        input.plan?.question_text?.trim()
+      ) {
+        const rest = prefs.filter((p) => p.candidate_id !== currentCand);
+        prefs.length = 0;
+        prefs.push({
+          candidate_id: currentCand,
+          question_text: input.plan.question_text.trim(),
+          rationale: "bridged_primary_current_sent",
+        });
+        prefs.push(...rest);
+      }
+    }
     return {
       answer_interpretation,
       understanding: {
@@ -323,7 +375,8 @@ export function primaryQaHookFromInterpret(
       },
       question_preferences: prefs,
       response: {
-        response_text: understandingOut.response_text,
+        response_text:
+          prefs[0]?.question_text || understandingOut.response_text,
         suggested_replies: understandingOut.suggested_replies,
       },
     };
