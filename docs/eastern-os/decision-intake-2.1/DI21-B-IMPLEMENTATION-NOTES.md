@@ -20,8 +20,8 @@
 | **FU5 Implementation HEAD** | `12deb75e2b80e4e39c36922afb5fbee5266f96ad` |
 | **FU5 Receipt / Final Tip** | `89bc6291d0029db404cf61fe47c9cb065b5a65bd` |
 | **FU6 Start HEAD** | `89bc6291d0029db404cf61fe47c9cb065b5a65bd` |
-| **FU6 Implementation HEAD** | _(this FU6 implementation commit)_ |
-| **FU6 Receipt / Final Tip** | _(docs receipt; ≠ Implementation HEAD)_ |
+| **FU6 Implementation HEAD** | `6d9c9c602b1d6b0403bf780b0fb64842aa745959` |
+| **FU6 Receipt / Final Tip** | _(this docs receipt commit; ≠ Implementation HEAD)_ |
 | **Normative** | TURN-ORCHESTRATION · PRIMARY-QA-MODEL-CONTRACT · JOINT-SCHEMA |
 
 ---
@@ -294,8 +294,8 @@ When all prefs die post-write, `response_text` falls back to the code Gate plan 
 | Field | Value |
 |---|---|
 | Start HEAD | `89bc6291d0029db404cf61fe47c9cb065b5a65bd` |
-| Implementation HEAD | _(this FU6 implementation commit)_ |
-| Receipt / Final Tip | _(docs receipt; ≠ Implementation HEAD)_ |
+| Implementation HEAD | `6d9c9c602b1d6b0403bf780b0fb64842aa745959` |
+| Receipt / Final Tip | _(this docs receipt commit; ≠ Implementation HEAD)_ |
 | Parent | `89bc6291d0029db404cf61fe47c9cb065b5a65bd` |
 
 ### Fixes
