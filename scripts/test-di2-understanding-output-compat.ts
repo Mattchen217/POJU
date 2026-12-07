@@ -231,6 +231,23 @@ async function main() {
   assert.match(UNDERSTANDING_TASK_PROMPT, /turn_control\.can_ask === true/);
   assert.match(UNDERSTANDING_TASK_PROMPT, /必须同时为 null/);
   assert.match(UNDERSTANDING_TASK_PROMPT, /用户可见表达契约/);
+  // Persona / depth restored into the single Developer prompt (no second EASTERN_OS_PERSONA).
+  assert.match(UNDERSTANDING_TASK_PROMPT, /Role · Eastern OS/);
+  assert.match(UNDERSTANDING_TASK_PROMPT, /个性化决策辅助系统/);
+  assert.match(UNDERSTANDING_TASK_PROMPT, /高级顾问/);
+  assert.match(UNDERSTANDING_TASK_PROMPT, /用户可见输出长度与深度（硬）/);
+  assert.match(UNDERSTANDING_TASK_PROMPT, /不少于 180 个中文有效字符/);
+  assert.match(UNDERSTANDING_TASK_PROMPT, /不少于 280 个中文有效字符/);
+  assert.match(UNDERSTANDING_TASK_PROMPT, /不少于 80 个中文有效字符/);
+  assert.match(UNDERSTANDING_TASK_PROMPT, /必须提问 ≠ 整轮退化成问卷/);
+  assert.match(
+    UNDERSTANDING_TASK_PROMPT,
+    /只有目标本身存在实质歧义时，才优先澄清目标/,
+  );
+  assert.doesNotMatch(UNDERSTANDING_TASK_PROMPT, /禁止规定固定字数\/句数/);
+  assert.doesNotMatch(UNDERSTANDING_TASK_PROMPT, /禁止固定字数区间/);
+  assert.doesNotMatch(UNDERSTANDING_TASK_PROMPT, /篇幅随问题复杂度与用户表达丰富度自然决定/);
+  assert.doesNotMatch(UNDERSTANDING_TASK_PROMPT, /首轮期望未明且影响后续时，优先期望层候选/);
   assert.doesNotMatch(UNDERSTANDING_TASK_PROMPT, /是否进行显式情绪回应由本轮实际需要决定/);
   assert.doesNotMatch(UNDERSTANDING_TASK_PROMPT, /不要求每轮都共情、都给洞察、都提问/);
   assert.doesNotMatch(UNDERSTANDING_TASK_PROMPT, /你说的X我清楚了/);
