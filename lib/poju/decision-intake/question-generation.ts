@@ -553,8 +553,12 @@ export function assertQuestionMatchesPlan(
 }
 
 /**
- * After the authorized plan ask is embedded, reject a second investigation
- * question in the remainder. Explanatory asides without `？`/`?` are allowed.
+ * Reject Primary wording that carries any investigation question outside the
+ * single authorized plan ask — whether before, after, or both.
+ *
+ * Explanatory asides without `？`/`?` are allowed. If the plan ask is missing,
+ * duplicated, or placement is ambiguous, treat as unsafe (caller falls back to
+ * validated `plan.question_text`).
  */
 export function primaryReplyHasSecondInvestigationQuestion(
   modelReply: string,
@@ -562,10 +566,19 @@ export function primaryReplyHasSecondInvestigationQuestion(
 ): boolean {
   const ask = planAsk.trim();
   const reply = modelReply.trim();
-  if (!ask || !reply.includes(ask)) return false;
-  const remainder = reply.split(ask).slice(1).join(ask).trim();
-  if (!remainder) return false;
-  return /[？?]/.test(remainder);
+  if (!ask) return true;
+  if (!reply.includes(ask)) return false;
+
+  const occurrences = reply.split(ask).length - 1;
+  // Duplicate embeds are not a reliable single-ask shape — fail closed.
+  if (occurrences !== 1) return true;
+
+  const idx = reply.indexOf(ask);
+  const before = reply.slice(0, idx).trim();
+  const after = reply.slice(idx + ask.length).trim();
+  const outside = `${before}\n${after}`.trim();
+  if (!outside) return false;
+  return /[？?]/.test(outside);
 }
 
 export { bumpBudgetAfterAsk };

@@ -61,9 +61,9 @@ export function resolveAuthorizedAskBubble(input: {
   }
 
   const modelAsPlan = assertQuestionMatchesPlan(modelReply, input.plan);
-  // Keep Primary wording only when it embeds the full validated plan ask and
-  // does not append a second investigation question. Shared template prefixes
-  // alone must not promote a different candidate into the bubble.
+  // Keep Primary wording only when it embeds the full validated plan ask exactly
+  // once and carries no other investigation question before or after it.
+  // Shared template prefixes alone must not promote a different candidate.
   if (
     modelAsPlan.ok &&
     modelReply.includes(askText) &&

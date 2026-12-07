@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| **Unit** | DI21-B Full adaptive-turn integration + **DI21-B-FU1..FU5** |
+| **Unit** | DI21-B Full adaptive-turn integration + **DI21-B-FU1..FU6** |
 | **DI21-B Implementation HEAD** | `5488ad13399e5c0fba0d0e4181acf02c854e5a90` |
 | **DI21-B tip (receipt fix)** | `4896211f1b1e781f1e0d33d45f0cc3c060cd2ad4` |
 | **FU1 Implementation HEAD** | `4085e73ecf1872fa5c56699ac08422a941ec5784` |
@@ -18,7 +18,10 @@
 | **FU4 Receipt / Final Tip** | `f88da2956e2c5dc0f3d82f86a580d9b13ac10381` |
 | **FU5 Start HEAD** | `f88da2956e2c5dc0f3d82f86a580d9b13ac10381` |
 | **FU5 Implementation HEAD** | `12deb75e2b80e4e39c36922afb5fbee5266f96ad` |
-| **FU5 Receipt / Final Tip** | _(this docs receipt commit; ≠ Implementation HEAD)_ |
+| **FU5 Receipt / Final Tip** | `89bc6291d0029db404cf61fe47c9cb065b5a65bd` |
+| **FU6 Start HEAD** | `89bc6291d0029db404cf61fe47c9cb065b5a65bd` |
+| **FU6 Implementation HEAD** | _(this FU6 implementation commit)_ |
+| **FU6 Receipt / Final Tip** | _(docs receipt; ≠ Implementation HEAD)_ |
 | **Normative** | TURN-ORCHESTRATION · PRIMARY-QA-MODEL-CONTRACT · JOINT-SCHEMA |
 
 ---
@@ -254,7 +257,7 @@ When all prefs die post-write, `response_text` falls back to the code Gate plan 
 |---|---|
 | Start HEAD | `f88da2956e2c5dc0f3d82f86a580d9b13ac10381` |
 | Implementation HEAD | `12deb75e2b80e4e39c36922afb5fbee5266f96ad` |
-| Receipt / Final Tip | _(this docs receipt commit; ≠ Implementation HEAD)_ |
+| Receipt / Final Tip | `89bc6291d0029db404cf61fe47c9cb065b5a65bd` |
 | Parent | `f88da2956e2c5dc0f3d82f86a580d9b13ac10381` |
 
 ### Fixes
@@ -280,6 +283,40 @@ When all prefs die post-write, `response_text` falls back to the code Gate plan 
 | `test-di21-b-fu4-resolve-effective-ask-plan` | mocked / static | PASS (12/12) |
 | `test-di21-b-fu4-authorized-ask-bubble` | mocked / static | PASS (7/7) |
 | `test-di21-b-fu5-plan-ask-validity` | mocked / static | PASS (7/7) |
+| Production build | build | PASS (exit 0) |
+
+**Explicit:** none of the above are live OpenRouter / Luna production E2E. · DI21-C/D/E **not started**.
+
+---
+
+## 12. DI21-B-FU6 — Primary second-ask before/after plan
+
+| Field | Value |
+|---|---|
+| Start HEAD | `89bc6291d0029db404cf61fe47c9cb065b5a65bd` |
+| Implementation HEAD | _(this FU6 implementation commit)_ |
+| Receipt / Final Tip | _(docs receipt; ≠ Implementation HEAD)_ |
+| Parent | `89bc6291d0029db404cf61fe47c9cb065b5a65bd` |
+
+### Fixes
+
+1. **P1** — `primaryReplyHasSecondInvestigationQuestion` now inspects text **before and after** the single plan-ask embed (ZH `？` / EN `?`). Duplicate embeds fail closed.
+2. **Tests** — `test-di21-b-fu6-single-ask-primary.ts` covers before / after / both / elaboration-only (mocked / static).
+
+### Regression (FU6)
+
+| Suite | Kind | Result |
+|---|---|---|
+| `tsc --noEmit` | static | PASS |
+| `test-di21-b-adaptive-turn-integration` | mocked Primary | PASS (14/14) |
+| `test-di21-primary-qa-single-call` | schema / static | PASS |
+| `test-di21-a-fu1-primary-production-path` | mocked / path | PASS (7/7) |
+| Understanding alignment / context / feature-landing | mocked | PASS |
+| `test-m1-production-adaptive-question-loop` | mocked Primary + static | **189 PASS / 0 FAIL** |
+| `test-di21-b-fu4-resolve-effective-ask-plan` | mocked / static | PASS (12/12) |
+| `test-di21-b-fu4-authorized-ask-bubble` | mocked / static | PASS (7/7) |
+| `test-di21-b-fu5-plan-ask-validity` | mocked / static | PASS (7/7) |
+| `test-di21-b-fu6-single-ask-primary` | mocked / static | PASS (11/11) |
 | Production build | build | PASS (exit 0) |
 
 **Explicit:** none of the above are live OpenRouter / Luna production E2E. · DI21-C/D/E **not started**.
