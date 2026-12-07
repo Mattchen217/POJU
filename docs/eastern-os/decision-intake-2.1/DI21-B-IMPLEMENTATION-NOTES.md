@@ -2,8 +2,10 @@
 
 | Field | Value |
 |---|---|
-| **Unit** | DI21-B Full adaptive-turn integration |
-| **Baseline** | `39a2f81e` (DI21-A-FU2 PASS) |
+| **Unit** | DI21-B Full adaptive-turn integration + **DI21-B-FU1** lifecycle closure |
+| **DI21-B Implementation HEAD** | `5488ad13399e5c0fba0d0e4181acf02c854e5a90` |
+| **DI21-B tip (receipt fix)** | `4896211f1b1e781f1e0d33d45f0cc3c060cd2ad4` |
+| **FU1 start** | `4896211f1b1e781f1e0d33d45f0cc3c060cd2ad4` |
 | **Normative** | TURN-ORCHESTRATION · PRIMARY-QA-MODEL-CONTRACT · JOINT-SCHEMA |
 
 ---
@@ -21,7 +23,7 @@
 | Pending answer resolution / bind | `handlePendingAnswerResolutionTurn` | **No** | None (parseChoice / bind) | Yes (bind) | No | Clarification plan | No | No |
 | Conflict clarification | `handleConflictClarificationAnswer` | **No** | None (`resolveConflictChoice`) | Yes on explicit choice | Conflict lifecycle | Re-present / next plan | No | No |
 | Off-topic / invalid / protection | intake protection + early return | Primary may classify off-topic on ordinary path; protection locks skip model | — | No | Protection state | Reask / lock | Cleared | No |
-| Idempotent replay / `turn_already_mapped` / C1 `idempotent_skip` | ordinary path guards | **No** (pre-Primary short-circuit / clear) | — | No new write | — | Prior ask | No | No |
+| Idempotent replay / `turn_already_mapped` / C1 `idempotent_skip` | ordinary + intake-control | **No** (clear Primary; `idempotent_replay`) | — | No new write | — | Prior ask | No | No |
 | DC persist fail / throw | ordinary / control | Primary may have run; output cleared | — | No | — | Error | No | No |
 
 ---
@@ -35,112 +37,136 @@
 | Intake semantic (`goal_change` target / insight / unresolved) | **1** | **0** | **0** |
 | Goal-change confirm/decline | **0** | **0** | **0** |
 | Pending bind / conflict choice | **0** | **0** | **0** |
-| Committed turn replay | **0** | **0** | **0** |
+| Committed turn replay / C1 skip / turn_already_mapped | **0** new (may have run before skip; cleared; no enrich) | **0** | **0** |
+| Terminal uncertainty after discarded Primary | **1** total (no second generation) | **0** | **0** |
 | Primary JSON fail | **1** failed, no repair | **0** | **0** |
 
 ---
 
-## 3. Deterministic paths (intentionally no Primary)
+## 3. DI21-B-FU1 lifecycle fixes
+
+### Request-scoped Primary state
+
+```ts
+type Di21PrimaryRequestScope = {
+  primaryOutput: PrimaryQaModelOutput | null;
+  invoked: boolean; // true after generatePrimaryQaTurn attempted
+};
+```
+
+- `stashPrimaryOutput` / `discardPrimaryOutput` / `markPrimaryInvoked`
+- Enrich **must not** call Primary again when `invoked === true` even if `primaryOutput` was cleared
+- Init-only still invokes once when `invoked === false`
+
+### Intake-control C1 / already-mapped
+
+`applyAndPersistIntakeControlAnswer` now returns:
+
+- `kind: "committed"`
+- `kind: "idempotent_replay"` (`idempotent_skip` | `turn_already_mapped`)
+- `kind: "no_dc_write"`
+- `ok: false` persist failure
+
+Replay paths: clear Primary, return `idempotentOrdinaryReplayResult` — **no ordinary enrich**, no overlay of losing request Understanding onto authoritative session.
+
+### Post-DC candidate revalidation
+
+Unchanged sequence; FU1 tests now prove **same-turn** invalidation:
+
+1. ≥2 candidates legal at Primary call (`legalAtCall`)
+2. Primary prefers first (option DIR)
+3. AnswerEvent writes option fact
+4. Post-write legal drops first; second selected with its wording
+
+---
+
+## 4. Deterministic paths (intentionally no Primary)
 
 - Conflict finite-choice + `clarifyConflict`
 - Pending role / certainty / constraint / definition-patch choice parsers
 - Goal-change explicit confirm / decline
 - Intake protection lockout / terminate / expire
 - Idempotent / inactive pending / control replay
-- Uncertain control attempts (`isControlClarificationUncertain`)
-
-Reason: finite-choice / authority machines must not be model-classified.
+- Uncertain control attempts (`isControlClarificationUncertain`) without semantic interpret
 
 ---
 
-## 4. Legacy call sites
+## 5. Legacy call sites
 
 | Symbol | Production adaptive orchestration | Status |
 |---|---|---|
 | `generatePrimaryQaTurn` | Ordinary, init enrich, intake-control semantic | **Active** |
-| `interpretAnswerWithModel` | Removed from `handlePendingIntakeControlTurn` | **Not called** from adaptive-turn production path |
-| `generateDecisionUnderstandingTurn` | Not called from adaptive-turn | Retained for legacy scripts / exports only |
-| `understandingResponseModel` hook | Unused on DI2.1 ordinary/control | Test remnant |
+| `interpretAnswerWithModel` | Removed from adaptive-turn | **Not called** from adaptive-turn |
+| `generateDecisionUnderstandingTurn` | Not called from adaptive-turn | Retained for legacy scripts / exports |
+| Test bridge | `primaryQaHookFromInterpret` in `test-answer-interpretation-hook.ts` | Maps per-test `interpretAnswerModel` drafts into Primary |
 
 ---
 
-## 5. Post-DC candidate revalidation sequence
+## 6. Test coverage matrix (FU1)
 
-1. Primary runs on **pre-write** legal set + materials.  
-2. `answer_interpretation` → AnswerEvent → deterministic DC apply → C1 persist.  
-3. Enrich uses **post-write** `result.session` → `buildLegalCandidatesForUnderstanding`.  
-4. `pickPreferenceAfterDcUpdate(prefs, postLegalIds, readinessCanAsk)`.  
-5. Illegal prefs dropped (empty → keep code-owned plan / stop).  
-6. `continueEnrichAfterPrimary` rebuilds plan from selected legal candidate + model wording.  
-7. No third LLM.
-
----
-
-## 6. Authority boundaries (unchanged)
-
-- DC / C1 / CAS: code  
-- Blueprint / DIR lifecycle / goal-change apply: code after explicit confirm  
-- Readiness / budget / Gate: code  
-- Candidate legality: code post-write  
-- Model: interpretation + understanding suggestion + preference order + wording only  
-
----
-
-## 7. Privacy
-
-Primary USER continues to strip `personal_profile`, chart structured/ziwei, and PPI. Personal Feature Analysis is **out of scope** for DI21-B.
-
----
-
-## 8. Test coverage matrix
-
-| Case | Suite |
+| Case | Suite / evidence |
 |---|---|
-| Ordinary Primary=1 / legacy=0 / USER isolation | `test-di21-a-fu1-primary-production-path` + `test-di21-b-adaptive-turn-integration` |
-| Post-DC first pref illegal → second wins | `test-di21-b-adaptive-turn-integration` |
-| All prefs illegal → code plan / no crash | same |
-| Intake insight → Primary not interpret | same |
-| Goal-change confirm → Primary=0 | same |
-| FU2 concurrency / skip / replay | `test-di21-a-fu1-primary-production-path` |
-| Known A2 page03 baseline | `test-di2-report-driven-intake-r1` (report separately; do not “fix” in B) |
-| M1 adaptive loop (conflict/pending bulk) | `test-m1-production-adaptive-question-loop` — **baseline debt after DI21-A**: suite still injects `interpretAnswerModel` / static-expects `interpretAnswerWithModel`+`openRouterChatCompletion`; ordinary Primary path ignores legacy hook. Not “fixed green” by DI21-B; do not treat as B regression |
+| Same-turn post-DC first legal pref → second | `test-di21-b-adaptive-turn-integration` PASS |
+| All prefs illegal → code plan, Primary=1 | same PASS |
+| Insight / unresolved Primary=1 | same PASS |
+| Goal target extract Primary=1; no BP mutate | same PASS |
+| Goal confirm/decline Primary=0 | same PASS |
+| Terminal discard → Primary exactly 1 | same PASS |
+| Intake C1 `idempotent_skip` / `turn_already_mapped` | same PASS |
+| FU2 concurrency / skip / replay | `test-di21-a-fu1-primary-production-path` 7/7 |
+| M1 static DI2.1 Primary path | PASS (updated asserts) |
+| M1 behavioral suite | **110 PASS / 79 FAIL** — see §11 (not claimed green) |
+| Known A2 page03 baseline | Separate — do not claim PASS |
 
 ---
 
-## 9. Delivery receipt
+## 7. Delivery receipt (FU1)
 
 | Field | Value |
 |---|---|
-| Start HEAD | `39a2f81ef14d79550751c493f98e3c6ac19b8cdf` |
-| Final HEAD | `5488ad13399e5c0fba0d0e4181acf02c854e5a90` |
-| Parent | `39a2f81ef14d79550751c493f98e3c6ac19b8cdf` |
-| Changed files | `adaptive-turn.ts`, `primary-qa-model.ts`, `DI21-B-IMPLEMENTATION-NOTES.md`, `README.md`, `test-di21-b-adaptive-turn-integration.ts` |
+| Start HEAD | `4896211f1b1e781f1e0d33d45f0cc3c060cd2ad4` |
+| Final HEAD | _(filled after commit)_ |
+| Parent | `4896211f…` |
+| Changed files | See commit |
 | `public/sw.js` | Untouched |
-| Model / Provider / High | Unchanged (`openai/gpt-6-luna-pro` via existing `callQaGptLunaJson` / Azure High) |
-| Primary call count | Ordinary/init/intake-semantic=1; goal confirm/pending/conflict/replay=0 — see §2 + B suite |
-| Legacy model calls | `interpretAnswerWithModel` removed from adaptive-turn intake control; modules retained for non-DI2.1/scripts |
-| Candidate revalidation | `pickPreferenceAfterDcUpdate` post-C1; B suite PASS |
-| Conflict / pending / goal-change | Goal confirm Primary=0 PASS; insight Primary=1 PASS; conflict/pending remain deterministic (no Primary added) |
-| C1 / concurrency / replay | FU2 suite 7/7 PASS |
-| `tsc --noEmit` | PASS |
-| Regression suites | See §10 executed results |
-| Production build | PASS |
-| Vercel | Push to `origin/main` triggers deploy; status reported after push |
-| Known A2 baseline failure | Separate — do not claim PASS |
+| Model / Provider / High | Unchanged |
 | DI21-C/D/E | Not started |
 
 ---
 
-## 10. Executed regression results (this unit)
+## 8. Executed regression results (FU1)
 
 | Suite | Result |
 |---|---|
 | `tsc --noEmit` | PASS |
-| `test-di21-b-adaptive-turn-integration` | PASS (5/5) |
+| `test-di21-b-adaptive-turn-integration` | PASS (14/14) |
 | `test-di21-primary-qa-single-call` | PASS |
 | `test-di21-a-fu1-primary-production-path` (FU2) | PASS (7/7) |
 | `test-di2-understanding-adaptive-engine-alignment` | PASS (7/7) |
 | `test-di2-understanding-answer-interpretation-context` | PASS (10/10) |
 | `test-di2-feature-landing-main-path` | PASS (22) |
-| `test-m1-production-adaptive-question-loop` | FAIL count high — DI21-A legacy-hook / static baseline debt (see §8) |
+| `test-m1-production-adaptive-question-loop` | **110 PASS / 79 FAIL** (see §11) |
 | Production build | PASS |
+
+---
+
+## 11. M1 suite status after FU1 fixture migration
+
+**Updated (PASS):**
+
+- Static: adaptive-turn uses `generatePrimaryQaTurn`; no `interpretAnswerWithModel(` / no dual Understanding call
+- Static: Answer Interpretation + Primary use `callQaGptLunaJson`; no raw OpenRouter key/fetch
+- `mergeAnswerInterpretationTestHooks` bridges per-test `interpretAnswerModel` drafts into `primaryQaModel`
+
+**Remaining FAIL (79)** — examined, not labeled “untouched baseline debt”:
+
+Root pattern: Primary runs **pre-write** with the then-legal set; post-write Gate next question / conflict bind expectations in M1 were written for Understanding that ran **post-write** with the Gate plan already chosen. Offline deterministic Primary prefs + post-DC revalidation therefore diverge from historical Gate-next wording and conflict `last_sent` binds on many multi-turn cases.
+
+Representative fails:
+
+- `M1-02/03`, `M1-04`, `M1-06`, `M1-08` — next ask is STATUS-QUO Gate wording vs expected CONSTRAINTS/options
+- `M2.4-R1 Case G/H` + FU2–FU6 conflict choice matrix (`Case N`…`Z25`) — `last_sent must bind conflict`
+- Several FU8/FU9 goal/insight scheduling cases still fail on control presentation / replay expectations
+- `M1-static agent … attachAuthorizedAssistantQuestion` — separate stale agent static assert
+
+FU1 does **not** weaken those behavioral assertions. Full M1 green needs a follow-up fixture that simulates post-write Gate ranking inside deterministic Primary prefs (or M1 expectations updated to Primary-era next-ask rules) — out of narrow FU1 lifecycle scope once P1 replay/duplicate-call fixes and DI21-B integration tests are closed.

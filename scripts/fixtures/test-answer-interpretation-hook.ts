@@ -185,10 +185,24 @@ export const deterministicPrimaryQaModelHook: PrimaryQaTestHook = async (input) 
     session: input.session,
     statement: input.user_statement,
   });
+  /**
+   * Primary runs pre-write. For offline M1 stability: propose only the
+   * currently-sent candidate (when legal). After this turn's AnswerEvent write
+   * that candidate is typically answered → post-DC revalidation drops it →
+   * continueEnrich keeps the post-write code Gate plan (exact M1 wording /
+   * conflict bind). init_only has no current answer target — use understanding
+   * hook pick among legal candidates.
+   */
+  const currentCand =
+    !input.init_only
+      ? input.plan?.candidate_id ??
+        input.understanding.next_question_plan?.candidate_id ??
+        null
+      : null;
   const understandingOut = deterministicUnderstandingModelHook({
     session: input.session,
     understanding: input.understanding,
-    plan: null,
+    plan: input.plan,
     legal_candidate_ids: input.legal_candidate_ids,
     legal_candidates: input.legal_candidates,
     profile: emptyPrimaryProfileStub(),
@@ -196,17 +210,37 @@ export const deterministicPrimaryQaModelHook: PrimaryQaTestHook = async (input) 
     init_only: input.init_only,
     user_statement: input.user_statement,
   });
-  const prefs =
+  const prefs: Array<{
+    candidate_id: string;
+    question_text: string;
+    rationale: string;
+  }> = [];
+  if (
+    currentCand &&
+    input.legal_candidate_ids.includes(currentCand) &&
+    input.plan?.question_text?.trim()
+  ) {
+    prefs.push({
+      candidate_id: currentCand,
+      question_text: input.plan.question_text.trim(),
+      rationale: "deterministic_primary_current_sent",
+    });
+  } else if (
     understandingOut.next_question.selected_candidate_id &&
     understandingOut.next_question.question_text
-      ? [
-          {
-            candidate_id: understandingOut.next_question.selected_candidate_id,
-            question_text: understandingOut.next_question.question_text,
-            rationale: understandingOut.next_question.rationale || "deterministic_primary",
-          },
-        ]
-      : [];
+  ) {
+    prefs.push({
+      candidate_id: understandingOut.next_question.selected_candidate_id,
+      question_text: understandingOut.next_question.question_text,
+      rationale: understandingOut.next_question.rationale || "deterministic_primary",
+    });
+  } else if (input.legal_candidate_ids[0]) {
+    prefs.push({
+      candidate_id: input.legal_candidate_ids[0],
+      question_text: `为推进当前决策理解，请补充与「${input.legal_candidate_ids[0]}」相关的关键信息。`,
+      rationale: "deterministic_primary_fallback",
+    });
+  }
   return {
     answer_interpretation,
     understanding: {
@@ -228,14 +262,93 @@ export const deterministicPrimaryQaModelHook: PrimaryQaTestHook = async (input) 
   };
 };
 
+/**
+ * Bridge a legacy interpretAnswerModel override into PrimaryQaTestHook so
+ * DI21-B special/ordinary paths still receive the test's custom draft.
+ */
+export function primaryQaHookFromInterpret(
+  interpretHook: AnswerInterpretationModelHook,
+  understandingHook: UnderstandingModelTestHook = deterministicUnderstandingModelHook,
+): PrimaryQaTestHook {
+  return async (input) => {
+    const draftOrRaw = await interpretHook({
+      session: input.session,
+      statement: input.user_statement,
+      source_turn_id: "",
+      locale: input.locale,
+      context: input.answer_interpretation_context,
+    });
+    const answer_interpretation =
+      draftOrRaw && typeof draftOrRaw === "object" && "classification" in (draftOrRaw as object)
+        ? (draftOrRaw as ModelAnswerDraft)
+        : deterministicModelAnswerDraft({
+            session: input.session,
+            statement: input.user_statement,
+          });
+    const understandingOut = await understandingHook({
+      session: input.session,
+      understanding: input.understanding,
+      plan: input.plan,
+      legal_candidate_ids: input.legal_candidate_ids,
+      legal_candidates: input.legal_candidates,
+      profile: emptyPrimaryProfileStub(),
+      locale: input.locale,
+      init_only: input.init_only,
+      user_statement: input.user_statement,
+    });
+    const prefs =
+      understandingOut.next_question.selected_candidate_id &&
+      understandingOut.next_question.question_text
+        ? [
+            {
+              candidate_id: understandingOut.next_question.selected_candidate_id,
+              question_text: understandingOut.next_question.question_text,
+              rationale:
+                understandingOut.next_question.rationale || "bridged_primary_from_interpret",
+            },
+          ]
+        : [];
+    return {
+      answer_interpretation,
+      understanding: {
+        current_understanding_narrative:
+          understandingOut.current_understanding_narrative,
+        understood_labels: understandingOut.understood_labels,
+        need_to_understand: understandingOut.need_to_understand,
+        problem_understanding_assessment:
+          understandingOut.problem_understanding_assessment,
+        desired_outcome_assessment: understandingOut.desired_outcome_assessment,
+        report_coverage_assessment: understandingOut.report_coverage_assessment,
+        current_intake_layer: understandingOut.current_intake_layer,
+      },
+      question_preferences: prefs,
+      response: {
+        response_text: understandingOut.response_text,
+        suggested_replies: understandingOut.suggested_replies,
+      },
+    };
+  };
+}
+
 export function mergeAnswerInterpretationTestHooks(
   hooks?: AdaptiveTurnTestHooks,
 ): AdaptiveTurnTestHooks {
+  const interpretAnswerModel =
+    hooks?.interpretAnswerModel ?? deterministicAnswerModelHook;
+  const understandingResponseModel =
+    hooks?.understandingResponseModel ?? deterministicUnderstandingModelHook;
+  // Prefer explicit primaryQaModel; otherwise bridge interpret overrides into Primary
+  // so DI21-B production path still sees per-test answer_interpretation drafts.
+  const primaryQaModel =
+    hooks?.primaryQaModel ??
+    (hooks?.interpretAnswerModel
+      ? primaryQaHookFromInterpret(interpretAnswerModel, understandingResponseModel)
+      : deterministicPrimaryQaModelHook);
   return {
-    interpretAnswerModel: deterministicAnswerModelHook,
-    understandingResponseModel: deterministicUnderstandingModelHook,
-    primaryQaModel: deterministicPrimaryQaModelHook,
     ...hooks,
+    interpretAnswerModel,
+    understandingResponseModel,
+    primaryQaModel,
   };
 }
 

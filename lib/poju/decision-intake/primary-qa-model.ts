@@ -95,6 +95,8 @@ export type PrimaryQaResult =
 export type PrimaryQaTestHook = (input: {
   session: POJUSessionState;
   understanding: UnderstandingState;
+  /** Code-owned plan for this turn (test hooks may prefer its candidate_id). */
+  plan: AdaptiveQuestionPlan | null;
   legal_candidate_ids: string[];
   legal_candidates: LegalUnderstandingCandidate[];
   locale: string;
@@ -625,6 +627,7 @@ export async function generatePrimaryQaTurn(input: {
       const hooked = await input.testHook({
         session: input.session,
         understanding: input.understanding,
+        plan: input.plan ?? null,
         legal_candidate_ids: input.legal_candidate_ids,
         legal_candidates: input.legal_candidates,
         locale,

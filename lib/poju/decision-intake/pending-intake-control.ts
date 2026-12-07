@@ -211,13 +211,15 @@ export function buildIntakeControlPlan(input: {
   }
   const last = input.session.decision_understanding?.last_sent_question;
   const sibling = input.control.items.find(
-    (other) => other.source_turn_id === item.source_turn_id && other.authorized_dir_ids.length > 0,
+    (other) =>
+      other.source_turn_id === item.source_turn_id &&
+      (other.authorized_dir_ids?.length ?? 0) > 0,
   );
   const dirIds =
-    item.authorized_dir_ids.length > 0
-      ? [...item.authorized_dir_ids]
+    (item.authorized_dir_ids?.length ?? 0) > 0
+      ? [...(item.authorized_dir_ids ?? [])]
       : sibling
-        ? [...sibling.authorized_dir_ids]
+        ? [...(sibling.authorized_dir_ids ?? [])]
         : last
           ? [...last.dir_ids]
           : [];
@@ -226,8 +228,8 @@ export function buildIntakeControlPlan(input: {
     return null;
   }
   const codes =
-    item.authorized_role_codes.length > 0
-      ? [...item.authorized_role_codes]
+    (item.authorized_role_codes?.length ?? 0) > 0
+      ? [...(item.authorized_role_codes ?? [])]
       : last?.fact_role_codes
         ? [...last.fact_role_codes]
         : [];

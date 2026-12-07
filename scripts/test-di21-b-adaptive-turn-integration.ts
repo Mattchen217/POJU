@@ -1,6 +1,7 @@
 /**
- * DI21-B: adaptive-turn Primary integration — post-DC preference revalidation,
- * intake-control semantic Primary migration, deterministic control = 0 Primary.
+ * DI21-B / DI21-B-FU1: adaptive-turn Primary integration.
+ * Post-DC same-turn candidate invalidation, intake-control Primary lifecycle,
+ * C1 replay, no second generation after discarded Primary.
  *
  *   pnpm exec tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-di21-b-adaptive-turn-integration.ts
  */
@@ -15,6 +16,7 @@ import {
   buildUnderstandingState,
   refreshDecisionUnderstanding,
 } from "../lib/poju/decision-intake/understanding-state";
+import { CONTROL_ITEM_MAX_UNCERTAIN_ATTEMPTS } from "../lib/poju/decision-intake/pending-intake-control";
 import type { AdaptiveQuestionPlan, DecisionBlueprint } from "../lib/poju/decision-intake/types";
 import type { DecisionContext } from "../lib/poju/decision-context/types";
 import type { POJUSessionState } from "../lib/poju/types";
@@ -119,26 +121,51 @@ function collectingSession(): POJUSessionState {
       has_profile: true,
       agent_v2: agent,
       control_plane: createDefaultControlPlane("collecting_context"),
-      decision_context: draftDc([
-        dir({
-          dir_id: "DIR-OPT-ON-TABLE",
-          need: "Options on the table",
-          roles: ["option"],
-          state: "unknown",
-        }),
-        dir({
-          dir_id: "DIR-STATUS-QUO",
-          need: "Status quo cost",
-          roles: ["status_quo"],
-          state: "unknown",
-        }),
-        dir({
-          dir_id: "DIR-OPT-CONSTRAINTS",
-          need: "Hard constraints",
-          roles: ["hard_constraint"],
-          state: "unknown",
-        }),
-      ]),
+      decision_context: {
+        ...draftDc([
+          dir({
+            dir_id: "DIR-OPT-ON-TABLE",
+            need: "Options on the table",
+            roles: ["option"],
+            state: "unknown",
+          }),
+          dir({
+            dir_id: "DIR-STATUS-QUO",
+            need: "Status quo cost",
+            roles: ["status_quo"],
+            state: "known",
+          }),
+          dir({
+            dir_id: "DIR-OPT-CONSTRAINTS",
+            need: "Hard constraints",
+            roles: ["hard_constraint"],
+            state: "unknown",
+          }),
+        ]),
+        // Advance intake layer past problem/desired gates so report_details
+        // candidates (option + constraints) are jointly legal pre-write.
+        definition: {
+          concrete_event: null,
+          stakes: null,
+          desired_outcome: "Find a sustainable next step without burning out",
+          decision_question: "Should I leave my job?",
+          goal_priorities: [],
+          unacceptable_outcomes: [],
+        },
+        reality_facts: [
+          {
+            fact_id: "rf_status_seed",
+            statement: "Current role is high pressure with limited growth",
+            status: "confirmed",
+            verification_level: "user_stated",
+            source_turn_id: "turn_seed_status",
+            related_dir_ids: ["DIR-STATUS-QUO"],
+            fact_roles: ["status_quo"],
+            created_at: NOW,
+            updated_at: NOW,
+          } as never,
+        ],
+      },
     }),
     { now: NOW },
   );
@@ -149,7 +176,7 @@ function collectingSession(): POJUSessionState {
     blueprint,
     now: NOW,
   });
-  return refreshDecisionUnderstanding(
+  const refreshed = refreshDecisionUnderstanding(
     {
       ...withBp.session,
       locked_output_locale: "zh",
@@ -171,6 +198,16 @@ function collectingSession(): POJUSessionState {
     },
     { now: NOW },
   );
+  // Force report_details so multiple DIR candidates stay legal for post-DC tests.
+  return {
+    ...refreshed,
+    decision_understanding: refreshed.decision_understanding
+      ? {
+          ...refreshed.decision_understanding,
+          current_intake_layer: "report_details",
+        }
+      : refreshed.decision_understanding,
+  };
 }
 
 function parseUser(messages: Array<{ role: string; content: string }>) {
@@ -179,16 +216,23 @@ function parseUser(messages: Array<{ role: string; content: string }>) {
   return JSON.parse(user.content) as Record<string, unknown>;
 }
 
-function legalIds(payload: Record<string, unknown>): string[] {
+type LegalCand = { candidate_id: string; dir_ids?: string[] };
+
+function legalCands(payload: Record<string, unknown>): LegalCand[] {
   const cands = payload.legal_candidates;
   if (!Array.isArray(cands)) return [];
   return cands
-    .map((c) =>
-      c && typeof c === "object"
-        ? String((c as { candidate_id?: unknown }).candidate_id ?? "")
-        : "",
-    )
-    .filter(Boolean);
+    .map((c) => {
+      if (!c || typeof c !== "object") return null;
+      const o = c as { candidate_id?: unknown; dir_ids?: unknown };
+      const id = String(o.candidate_id ?? "");
+      if (!id) return null;
+      const dir_ids = Array.isArray(o.dir_ids)
+        ? o.dir_ids.map((d) => String(d))
+        : [];
+      return { candidate_id: id, dir_ids };
+    })
+    .filter((x): x is LegalCand => Boolean(x));
 }
 
 function jointJson(args: {
@@ -196,20 +240,25 @@ function jointJson(args: {
   classification?: string;
   responseMarker: string;
   sourceQuote?: string;
+  extractedText?: string;
+  roleCodeHint?: string | null;
+  extractedItems?: unknown[];
 }) {
   return JSON.stringify({
     answer_interpretation: {
       classification: args.classification ?? "clear_answer",
-      extracted_items: [
-        {
-          text: "Stay, leave, or transfer internally",
-          semantic_kind: "reality_fact",
-          role_hint: null,
-          role_code_hint: OPTION_ROLE,
-          certainty: "explicit",
-          source_quote: args.sourceQuote ?? STATEMENT,
-        },
-      ],
+      extracted_items:
+        args.extractedItems ??
+        [
+          {
+            text: args.extractedText ?? "Stay, leave, or transfer internally",
+            semantic_kind: "reality_fact",
+            role_hint: null,
+            role_code_hint: args.roleCodeHint === undefined ? OPTION_ROLE : args.roleCodeHint,
+            certainty: "explicit",
+            source_quote: args.sourceQuote ?? STATEMENT,
+          },
+        ],
       unresolved_aspects: [],
       explanation: "User named options.",
     },
@@ -269,14 +318,134 @@ function commitPersist() {
   };
 }
 
-async function main() {
-  console.log("DI21-B adaptive-turn integration");
+function withInsightControl(base: POJUSessionState, attempts = 0): POJUSessionState {
+  return {
+    ...base,
+    pending_intake_control: {
+      control_id: "ctl_b1",
+      status: "pending",
+      source_turn_id: "turn_mismatch_src",
+      source_turn_ids: ["turn_mismatch_src"],
+      items: [
+        {
+          item_id: "ins_1",
+          kind: "insight_mismatch",
+          text: "你对我当前处境的理解不对",
+          source_turn_id: "turn_mismatch_src",
+          status: "pending",
+          attempts,
+        },
+      ],
+      resolving_item_id: "ins_1",
+      clarification_plan: null,
+      clarification_plan_id: null,
+      last_resolved_turn_id: null,
+      entered_controlled_blueprint_update: false,
+      resolution_records: [],
+      uncertain_attempts_by_item: {},
+    } as never,
+  };
+}
 
-  await check("post-DC: first preference illegal → second legal selected", async () => {
+function withUnresolvedControl(base: POJUSessionState, attempts = 0): POJUSessionState {
+  return {
+    ...base,
+    pending_intake_control: {
+      control_id: "ctl_ua",
+      status: "pending",
+      source_turn_id: "turn_ua_src",
+      source_turn_ids: ["turn_ua_src"],
+      items: [
+        {
+          item_id: "ua_1",
+          kind: "unresolved_aspect",
+          text: "时间线还不清楚",
+          source_turn_id: "turn_ua_src",
+          status: "pending",
+          attempts,
+        },
+      ],
+      resolving_item_id: "ua_1",
+      clarification_plan: null,
+      clarification_plan_id: null,
+      last_resolved_turn_id: null,
+      entered_controlled_blueprint_update: false,
+      resolution_records: [],
+      uncertain_attempts_by_item: {},
+    } as never,
+  };
+}
+
+function withGoalTargetUnresolved(base: POJUSessionState, attempts = 0): POJUSessionState {
+  return {
+    ...base,
+    pending_intake_control: {
+      control_id: "ctl_goal_tgt",
+      status: "pending",
+      source_turn_id: "turn_gc_src",
+      source_turn_ids: ["turn_gc_src"],
+      items: [
+        {
+          item_id: "gc_tgt",
+          kind: "goal_change",
+          text: "我想改决策目标",
+          source_turn_id: "turn_gc_src",
+          status: "pending",
+          attempts,
+          proposed_decision_target: null,
+        },
+      ],
+      resolving_item_id: "gc_tgt",
+      clarification_plan: null,
+      clarification_plan_id: null,
+      last_resolved_turn_id: null,
+      entered_controlled_blueprint_update: false,
+      resolution_records: [],
+      uncertain_attempts_by_item: {},
+    } as never,
+  };
+}
+
+function withGoalResolvedPendingConfirm(base: POJUSessionState): POJUSessionState {
+  return {
+    ...base,
+    pending_intake_control: {
+      control_id: "ctl_goal",
+      status: "pending",
+      source_turn_id: "turn_gc_src",
+      source_turn_ids: ["turn_gc_src"],
+      items: [
+        {
+          item_id: "gc_1",
+          kind: "goal_change",
+          text: "我想改成是否创业",
+          source_turn_id: "turn_gc_src",
+          status: "pending",
+          proposed_decision_target: "是否应该现在创业",
+          target_source_turn_id: "turn_gc_src",
+          target_source_statement: "我想改成是否创业",
+        },
+      ],
+      resolving_item_id: "gc_1",
+      clarification_plan: null,
+      clarification_plan_id: null,
+      last_resolved_turn_id: null,
+      entered_controlled_blueprint_update: false,
+      resolution_records: [],
+      uncertain_attempts_by_item: {},
+    } as never,
+  };
+}
+
+async function main() {
+  console.log("DI21-B / DI21-B-FU1 adaptive-turn integration");
+
+  await check("post-DC same-turn: first legal pref invalidated by AnswerEvent → second wins", async () => {
     let lunaCalls = 0;
     let interpretCalls = 0;
-    let understandingCalls = 0;
-    let legalAtCall: string[] = [];
+    let firstId = "";
+    let secondId = "";
+    let secondText = "";
     const turn = await runAdaptiveQuestionTurn({
       session: collectingSession(),
       statement: STATEMENT,
@@ -290,28 +459,35 @@ async function main() {
           throw new Error("legacy interpret must be 0");
         },
         understandingResponseModel: async () => {
-          understandingCalls += 1;
           throw new Error("legacy understanding must be 0");
         },
         primaryQaLunaCaller: async (input) => {
           lunaCalls += 1;
           const payload = parseUser(input.messages as Array<{ role: string; content: string }>);
-          legalAtCall = legalIds(payload);
-          assert.ok(legalAtCall.length >= 1);
-          const survivor = legalAtCall[0]!;
+          const cands = legalCands(payload);
+          assert.ok(cands.length >= 2, `need ≥2 legal pre-write cands, got ${cands.length}`);
+          const opt =
+            cands.find((c) => (c.dir_ids ?? []).includes("DIR-OPT-ON-TABLE")) ?? cands[0]!;
+          const other =
+            cands.find((c) => c.candidate_id !== opt.candidate_id) ?? cands[1]!;
+          firstId = opt.candidate_id;
+          secondId = other.candidate_id;
+          secondText = "如果暂时不换，你最想先改善哪一件事？";
+          assert.ok(cands.some((c) => c.candidate_id === firstId));
+          assert.ok(cands.some((c) => c.candidate_id === secondId));
           return lunaOk(
             jointJson({
               responseMarker: "PREF_OK:",
               prefs: [
                 {
-                  candidate_id: "cand_dead_prewrite_only",
-                  question_text: "这条在 DC 更新后应非法",
-                  rationale: "dead",
+                  candidate_id: firstId,
+                  question_text: "关于可选方案，还有哪条你想展开？",
+                  rationale: "prewrite_legal_will_die",
                 },
                 {
-                  candidate_id: survivor,
-                  question_text: "如果暂时不换，你最想先改善哪一件事？",
-                  rationale: "live",
+                  candidate_id: secondId,
+                  question_text: secondText,
+                  rationale: "survivor",
                 },
               ],
             }),
@@ -321,11 +497,78 @@ async function main() {
     });
     assert.equal(lunaCalls, 1);
     assert.equal(interpretCalls, 0);
-    assert.equal(understandingCalls, 0);
-    assert.ok(turn.model_response_text?.includes("PREF_OK:"));
-    assert.equal(turn.plan?.candidate_id, legalAtCall[0]);
-    assert.notEqual(turn.plan?.candidate_id, "cand_dead_prewrite_only");
-    assert.equal(turn.plan?.question_text, "如果暂时不换，你最想先改善哪一件事？");
+    assert.equal(
+      turn.outcome === "planned" || turn.outcome === "ready_no_question",
+      true,
+      `outcome=${turn.outcome} err=${turn.ask_error ?? ""}`,
+    );
+    assert.ok(
+      turn.model_response_text?.includes("PREF_OK:"),
+      `resp=${turn.model_response_text ?? ""} err=${turn.ask_error ?? ""}`,
+    );
+    assert.notEqual(turn.plan?.candidate_id, firstId);
+    assert.equal(turn.plan?.candidate_id, secondId);
+    assert.equal(turn.plan?.question_text, secondText);
+    // Post-write legality must have dropped the pre-write first preference.
+    const { buildIntakeCandidatesFromDc } = await import(
+      "../lib/poju/decision-context/production-intake-ask"
+    );
+    const postIds = new Set(
+      buildIntakeCandidatesFromDc(
+        turn.session.decision_context!,
+        turn.session.decision_blueprint!,
+      ).map((c) => c.candidate_id),
+    );
+    assert.equal(postIds.has(firstId), false, `firstId=${firstId} still legal post-write`);
+    assert.equal(postIds.has(secondId), true, `secondId=${secondId} missing post-write`);
+  });
+
+  await check("post-DC: all prefs illegal → code-owned plan, Primary=1, no 3rd LLM", async () => {
+    let lunaCalls = 0;
+    const turn = await runAdaptiveQuestionTurn({
+      session: collectingSession(),
+      statement: STATEMENT,
+      source_turn_id: "turn_b_all_illegal",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        dcCollectPersist: commitPersist(),
+        primaryQaLunaCaller: async (input) => {
+          lunaCalls += 1;
+          const payload = parseUser(input.messages as Array<{ role: string; content: string }>);
+          const cands = legalCands(payload);
+          assert.ok(cands.length >= 1);
+          // Prefer only the option-related cand(s); AnswerEvent answers that DIR.
+          const optCands = cands.filter((c) =>
+            (c.dir_ids ?? []).includes("DIR-OPT-ON-TABLE"),
+          );
+          const prefs = (optCands.length > 0 ? optCands : cands.slice(0, 1)).map((c) => ({
+            candidate_id: c.candidate_id,
+            question_text: `继续追问 ${c.candidate_id}`,
+            rationale: "will_be_illegal",
+          }));
+          return lunaOk(
+            jointJson({
+              responseMarker: "ALL_DEAD:",
+              prefs,
+            }),
+          );
+        },
+      },
+    });
+    assert.equal(lunaCalls, 1);
+    assert.ok(
+      turn.outcome === "planned" ||
+        turn.outcome === "ready_no_question" ||
+        turn.outcome === "planner_blocked",
+      `outcome=${turn.outcome} err=${turn.ask_error ?? ""}`,
+    );
+    // Prefs that only pointed at the now-answered option DIR must not remain authorized wording.
+    assert.notEqual(
+      turn.plan?.question_text?.startsWith("继续追问 ") ?? false,
+      true,
+      `plan q=${turn.plan?.question_text ?? ""} cand=${turn.plan?.candidate_id ?? ""}`,
+    );
   });
 
   await check("pickPreferenceAfterDcUpdate: drop illegal; readiness stop; empty → null", () => {
@@ -344,33 +587,9 @@ async function main() {
   await check("intake insight_mismatch uses Primary once; legacy interpret=0", async () => {
     let lunaCalls = 0;
     let interpretCalls = 0;
-    const base = collectingSession();
-    const withControl: POJUSessionState = {
-      ...base,
-      pending_intake_control: {
-        control_id: "ctl_b1",
-        status: "pending",
-        items: [
-          {
-            item_id: "ins_1",
-            kind: "insight_mismatch",
-            text: "你对我当前处境的理解不对",
-            source_turn_id: "turn_mismatch_src",
-            status: "pending",
-          },
-        ],
-        resolving_item_id: "ins_1",
-        clarification_plan: null,
-        clarification_plan_id: null,
-        last_resolved_turn_id: null,
-        entered_controlled_blueprint_update: false,
-        resolution_records: [],
-        uncertain_attempts_by_item: {},
-      } as never,
-    };
     const clarify = "其实我主要是高压加班，不是没方向。";
     const turn = await runAdaptiveQuestionTurn({
-      session: withControl,
+      session: withInsightControl(collectingSession()),
       statement: clarify,
       source_turn_id: "turn_b_insight",
       now: NOW,
@@ -385,7 +604,7 @@ async function main() {
         primaryQaLunaCaller: async (input) => {
           lunaCalls += 1;
           const payload = parseUser(input.messages as Array<{ role: string; content: string }>);
-          const ids = legalIds(payload);
+          const ids = legalCands(payload).map((c) => c.candidate_id);
           return lunaOk(
             jointJson({
               responseMarker: "INSIGHT:",
@@ -409,37 +628,150 @@ async function main() {
     assert.notEqual(turn.outcome, "answer_interpretation_failed");
   });
 
+  await check("intake unresolved_aspect uses Primary once", async () => {
+    let lunaCalls = 0;
+    const clarify = "大概是三个月内要做决定。";
+    const turn = await runAdaptiveQuestionTurn({
+      session: withUnresolvedControl(collectingSession()),
+      statement: clarify,
+      source_turn_id: "turn_b_ua",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        dcCollectPersist: commitPersist(),
+        intakeControlPersist: commitPersist(),
+        interpretAnswerModel: async () => {
+          throw new Error("unresolved must not use legacy interpret");
+        },
+        primaryQaLunaCaller: async (input) => {
+          lunaCalls += 1;
+          const payload = parseUser(input.messages as Array<{ role: string; content: string }>);
+          const ids = legalCands(payload).map((c) => c.candidate_id);
+          return lunaOk(
+            jointJson({
+              responseMarker: "UA:",
+              sourceQuote: clarify,
+              roleCodeHint: null,
+              prefs: ids[0]
+                ? [
+                    {
+                      candidate_id: ids[0],
+                      question_text: "三个月窗口里，你最先要锁定哪件事？",
+                      rationale: "ua",
+                    },
+                  ]
+                : [],
+            }),
+          );
+        },
+      },
+    });
+    assert.equal(lunaCalls, 1);
+    assert.notEqual(turn.outcome, "answer_interpretation_failed");
+  });
+
+  await check("goal_change target unresolved: Primary=1 extracts target; no Blueprint mutate", async () => {
+    let lunaCalls = 0;
+    const statement = "新的决策目标是：是否应该现在创业。";
+    const before = withGoalTargetUnresolved(collectingSession());
+    const bpBefore = before.decision_blueprint?.blueprint_id;
+    const qBefore =
+      before.decision_context?.definition?.decision_question ??
+      before.decision_blueprint?.decision_question;
+    const turn = await runAdaptiveQuestionTurn({
+      session: before,
+      statement,
+      source_turn_id: "turn_b_gc_extract",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        intakeControlPersist: commitPersist(),
+        interpretAnswerModel: async () => {
+          throw new Error("goal target extract must use Primary");
+        },
+        primaryQaLunaCaller: async (input) => {
+          lunaCalls += 1;
+          const payload = parseUser(input.messages as Array<{ role: string; content: string }>);
+          const ids = legalCands(payload).map((c) => c.candidate_id);
+          const prefId = ids[0] ?? "cq_dir_DIR-OPT-CONSTRAINTS";
+          return lunaOk(
+            JSON.stringify({
+              answer_interpretation: {
+                classification: "goal_change",
+                extracted_items: [
+                  {
+                    text: "是否应该现在创业",
+                    semantic_kind: "definition_patch",
+                    role_hint: null,
+                    role_code_hint: null,
+                    certainty: "explicit",
+                    // Quote must be the grounded span naming the new target.
+                    source_quote: "是否应该现在创业",
+                  },
+                ],
+                unresolved_aspects: [],
+                explanation: "proposed new decision target",
+              },
+              understanding: {
+                current_understanding_narrative: "用户提出更换决策目标，待确认。",
+                understood_labels: [],
+                need_to_understand: [],
+                problem_understanding_assessment: {
+                  statement: "问题边界已提出更换",
+                  supporting_fact_ids: [],
+                  unresolved_ambiguities: [],
+                  sufficient_proposal: false,
+                },
+                desired_outcome_assessment: {
+                  statement: "期望仍待确认",
+                  supporting_fact_ids: [],
+                  unresolved_ambiguities: [],
+                  sufficient_proposal: false,
+                },
+                report_coverage_assessment: { missing_required_sections: [], notes: "" },
+                current_intake_layer: "report_details",
+              },
+              question_preferences: [
+                {
+                  candidate_id: prefId,
+                  question_text: "确认目标前，你还想先弄清哪一件事？",
+                  rationale: "keep_parse_valid",
+                },
+              ],
+              response: {
+                response_text: "TARGET_EXTRACT:请确认是否更换决策目标。",
+                suggested_replies: [
+                  { label: "确认", value: "确认" },
+                  { label: "不改", value: "保持原来" },
+                  { label: "再想想", value: "不确定" },
+                ],
+              },
+            }),
+          );
+        },
+      },
+    });
+    assert.equal(lunaCalls, 1, `err=${turn.ask_error ?? turn.persist_error ?? ""}`);
+    const ctl = turn.session.pending_intake_control;
+    assert.ok(ctl, `outcome=${turn.outcome} err=${turn.ask_error ?? ""}`);
+    const item = ctl!.items.find((i) => i.item_id === "gc_tgt");
+    assert.ok(
+      item?.proposed_decision_target && /创业/.test(item.proposed_decision_target),
+      `target=${item?.proposed_decision_target ?? "none"} outcome=${turn.outcome}`,
+    );
+    assert.equal(
+      turn.session.decision_context?.definition?.decision_question ??
+        turn.session.decision_blueprint?.decision_question,
+      qBefore,
+    );
+    assert.equal(turn.session.decision_blueprint?.blueprint_id, bpBefore);
+    assert.equal(Boolean(turn.model_response_text?.includes("TARGET_EXTRACT:")), false);
+  });
+
   await check("goal_change confirm is deterministic: Primary invoke = 0", async () => {
     let lunaCalls = 0;
-    const base = collectingSession();
-    const withGoal: POJUSessionState = {
-      ...base,
-      pending_intake_control: {
-        control_id: "ctl_goal",
-        status: "pending",
-        items: [
-          {
-            item_id: "gc_1",
-            kind: "goal_change",
-            text: "我想改成是否创业",
-            source_turn_id: "turn_gc_src",
-            status: "pending",
-            proposed_decision_target: "是否应该现在创业",
-            target_source_turn_id: "turn_gc_src",
-            target_source_statement: "我想改成是否创业",
-          },
-        ],
-        resolving_item_id: "gc_1",
-        clarification_plan: null,
-        clarification_plan_id: null,
-        last_resolved_turn_id: null,
-        entered_controlled_blueprint_update: false,
-        resolution_records: [],
-        uncertain_attempts_by_item: {},
-      } as never,
-    };
     const turn = await runAdaptiveQuestionTurn({
-      session: withGoal,
+      session: withGoalResolvedPendingConfirm(collectingSession()),
       statement: "确认",
       source_turn_id: "turn_b_gc_confirm",
       now: NOW,
@@ -457,6 +789,296 @@ async function main() {
       },
     });
     assert.equal(lunaCalls, 0, `outcome=${turn.outcome} err=${turn.ask_error ?? turn.persist_error ?? ""}`);
+  });
+
+  await check("goal_change decline: Primary=0; Blueprint unchanged", async () => {
+    let lunaCalls = 0;
+    const before = withGoalResolvedPendingConfirm(collectingSession());
+    const qBefore =
+      before.decision_context?.definition?.decision_question ??
+      before.decision_blueprint?.decision_question;
+    const bpBefore = before.decision_blueprint?.blueprint_id;
+    const turn = await runAdaptiveQuestionTurn({
+      session: before,
+      statement: "保持原来",
+      source_turn_id: "turn_b_gc_decline",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        intakeControlPersist: commitPersist(),
+        primaryQaLunaCaller: async () => {
+          lunaCalls += 1;
+          throw new Error("decline must not call Primary");
+        },
+      },
+    });
+    assert.equal(lunaCalls, 0);
+    assert.equal(
+      turn.session.decision_context?.definition?.decision_question ??
+        turn.session.decision_blueprint?.decision_question,
+      qBefore,
+    );
+    assert.equal(turn.session.decision_blueprint?.blueprint_id, bpBefore);
+  });
+
+  await check("insight off-topic terminal close: Primary exactly 1; no second generation", async () => {
+    let lunaCalls = 0;
+    // Passes intake protection, but Primary classifies off_topic → discard + terminal close.
+    const statement = "我想先扯开去聊一部完全无关的电影推荐清单";
+    const turn = await runAdaptiveQuestionTurn({
+      session: withInsightControl(
+        collectingSession(),
+        CONTROL_ITEM_MAX_UNCERTAIN_ATTEMPTS - 1,
+      ),
+      statement,
+      source_turn_id: "turn_b_insight_term",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        dcCollectPersist: commitPersist(),
+        intakeControlPersist: commitPersist(),
+        primaryQaLunaCaller: async (input) => {
+          lunaCalls += 1;
+          const payload = parseUser(input.messages as Array<{ role: string; content: string }>);
+          const ids = legalCands(payload).map((c) => c.candidate_id);
+          return lunaOk(
+            jointJson({
+              classification: "off_topic",
+              responseMarker: "BAD_INSIGHT:",
+              sourceQuote: statement,
+              prefs: ids[0]
+                ? [
+                    {
+                      candidate_id: ids[0],
+                      question_text: "不该二次生成的问句",
+                      rationale: "discard",
+                    },
+                  ]
+                : [
+                    {
+                      candidate_id: "cq_dir_DIR-STATUS-QUO",
+                      question_text: "不该二次生成的问句",
+                      rationale: "discard",
+                    },
+                  ],
+              extractedItems: [],
+              roleCodeHint: null,
+            }),
+          );
+        },
+      },
+    });
+    assert.equal(lunaCalls, 1, `outcome=${turn.outcome} err=${turn.ask_error ?? ""}`);
+    assert.equal(Boolean(turn.model_response_text?.includes("BAD_INSIGHT:")), false);
+  });
+
+  await check("unresolved off-topic terminal close: Primary exactly 1", async () => {
+    let lunaCalls = 0;
+    const statement = "我想岔开去讨论晚餐菜单和周末出游安排";
+    const turn = await runAdaptiveQuestionTurn({
+      session: withUnresolvedControl(
+        collectingSession(),
+        CONTROL_ITEM_MAX_UNCERTAIN_ATTEMPTS - 1,
+      ),
+      statement,
+      source_turn_id: "turn_b_ua_term",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        dcCollectPersist: commitPersist(),
+        intakeControlPersist: commitPersist(),
+        primaryQaLunaCaller: async (input) => {
+          lunaCalls += 1;
+          const payload = parseUser(input.messages as Array<{ role: string; content: string }>);
+          const ids = legalCands(payload).map((c) => c.candidate_id);
+          return lunaOk(
+            jointJson({
+              classification: "invalid_input",
+              responseMarker: "BAD_UA:",
+              sourceQuote: statement,
+              prefs: ids[0]
+                ? [
+                    {
+                      candidate_id: ids[0],
+                      question_text: "不该二次生成的问句",
+                      rationale: "discard",
+                    },
+                  ]
+                : [
+                    {
+                      candidate_id: "cq_dir_DIR-STATUS-QUO",
+                      question_text: "不该二次生成的问句",
+                      rationale: "discard",
+                    },
+                  ],
+              extractedItems: [],
+              roleCodeHint: null,
+            }),
+          );
+        },
+      },
+    });
+    assert.equal(lunaCalls, 1, `outcome=${turn.outcome} err=${turn.ask_error ?? ""}`);
+    assert.equal(Boolean(turn.model_response_text?.includes("BAD_UA:")), false);
+  });
+
+  await check("goal_change target fail terminal: Primary exactly 1; no second generation", async () => {
+    let lunaCalls = 0;
+    const statement = "我想改目标，但说不出任何新的决策问题，只想继续闲聊近况";
+    const turn = await runAdaptiveQuestionTurn({
+      session: withGoalTargetUnresolved(
+        collectingSession(),
+        CONTROL_ITEM_MAX_UNCERTAIN_ATTEMPTS - 1,
+      ),
+      statement,
+      source_turn_id: "turn_b_gc_term",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        intakeControlPersist: commitPersist(),
+        primaryQaLunaCaller: async (input) => {
+          lunaCalls += 1;
+          const payload = parseUser(input.messages as Array<{ role: string; content: string }>);
+          const ids = legalCands(payload).map((c) => c.candidate_id);
+          return lunaOk(
+            jointJson({
+              classification: "vague_answer",
+              responseMarker: "BAD_GC:",
+              prefs: ids[0]
+                ? [
+                    {
+                      candidate_id: ids[0],
+                      question_text: "不该二次生成的问句",
+                      rationale: "discard",
+                    },
+                  ]
+                : [
+                    {
+                      candidate_id: "cq_dir_DIR-STATUS-QUO",
+                      question_text: "不该二次生成的问句",
+                      rationale: "discard",
+                    },
+                  ],
+              extractedItems: [],
+              roleCodeHint: null,
+              sourceQuote: statement,
+            }),
+          );
+        },
+      },
+    });
+    assert.equal(lunaCalls, 1, `outcome=${turn.outcome} err=${turn.ask_error ?? ""}`);
+    assert.equal(Boolean(turn.model_response_text?.includes("BAD_GC:")), false);
+  });
+
+  await check("intake-control C1 idempotent_skip: no enrich, Primary=1, no model reply", async () => {
+    let lunaCalls = 0;
+    const clarify = "其实我主要是高压加班，不是没方向。";
+    const authoritative = collectingSession();
+    const turn = await runAdaptiveQuestionTurn({
+      session: withInsightControl(authoritative),
+      statement: clarify,
+      source_turn_id: "turn_b_idem",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        intakeControlPersist: async (_prev, _next, _key) => ({
+          session: {
+            ...authoritative,
+            session_revision: (authoritative.session_revision ?? 0) + 9,
+            decision_context_idempotency_keys: [
+              ...(authoritative.decision_context_idempotency_keys ?? []),
+              `dc_collect:${authoritative.session_id}:turn_b_idem`,
+            ],
+          },
+          committed: false,
+          error: "idempotent_skip",
+        }),
+        primaryQaLunaCaller: async (input) => {
+          lunaCalls += 1;
+          const payload = parseUser(input.messages as Array<{ role: string; content: string }>);
+          const ids = legalCands(payload).map((c) => c.candidate_id);
+          return lunaOk(
+            jointJson({
+              responseMarker: "LOSER:",
+              sourceQuote: clarify,
+              prefs: ids[0]
+                ? [
+                    {
+                      candidate_id: ids[0],
+                      question_text: "不应该出现的重放问句",
+                      rationale: "loser",
+                    },
+                  ]
+                : [],
+            }),
+          );
+        },
+      },
+    });
+    assert.equal(lunaCalls, 1);
+    assert.equal(turn.outcome, "idempotent_replay");
+    assert.equal(turn.persist_error, "idempotent_skip");
+    assert.equal(turn.model_response_text, undefined);
+  });
+
+  await check("intake-control turn_already_mapped: replay, Primary=1, no enrich", async () => {
+    let lunaCalls = 0;
+    const base = collectingSession();
+    const withMapped: POJUSessionState = {
+      ...base,
+      decision_context: {
+        ...base.decision_context!,
+        reality_facts: [
+          {
+            fact_id: "rf_mapped",
+            statement: STATEMENT,
+            status: "known",
+            verification_level: "user_stated",
+            source_turn_id: "turn_b_mapped",
+            related_dir_ids: ["DIR-OPT-ON-TABLE"],
+            fact_roles: ["option"],
+            created_at: NOW,
+            updated_at: NOW,
+          } as never,
+        ],
+      },
+    };
+    const clarify = "其实我主要是高压加班，不是没方向。";
+    const turn = await runAdaptiveQuestionTurn({
+      session: withInsightControl(withMapped),
+      statement: clarify,
+      source_turn_id: "turn_b_mapped",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        intakeControlPersist: commitPersist(),
+        primaryQaLunaCaller: async (input) => {
+          lunaCalls += 1;
+          const payload = parseUser(input.messages as Array<{ role: string; content: string }>);
+          const ids = legalCands(payload).map((c) => c.candidate_id);
+          return lunaOk(
+            jointJson({
+              responseMarker: "MAPPED_LOSER:",
+              sourceQuote: clarify,
+              prefs: ids[0]
+                ? [
+                    {
+                      candidate_id: ids[0],
+                      question_text: "mapped loser ask",
+                      rationale: "x",
+                    },
+                  ]
+                : [],
+            }),
+          );
+        },
+      },
+    });
+    assert.equal(lunaCalls, 1);
+    assert.equal(turn.outcome, "idempotent_replay");
+    assert.equal(turn.persist_error, "turn_already_mapped");
+    assert.equal(turn.model_response_text, undefined);
   });
 
   await check("init_only: Primary=1, legacy=0", async () => {
@@ -482,7 +1104,7 @@ async function main() {
           lunaCalls += 1;
           const payload = parseUser(input.messages as Array<{ role: string; content: string }>);
           assert.equal("personal_profile" in payload, false);
-          const ids = legalIds(payload);
+          const ids = legalCands(payload).map((c) => c.candidate_id);
           return lunaOk(
             jointJson({
               responseMarker: "INIT:",
@@ -502,10 +1124,14 @@ async function main() {
     });
     assert.equal(lunaCalls, 1);
     assert.equal(interpretCalls, 0);
-    assert.ok(turn.model_response_text?.includes("INIT:") || turn.outcome === "planned" || turn.outcome === "ready_no_question");
+    assert.ok(
+      turn.model_response_text?.includes("INIT:") ||
+        turn.outcome === "planned" ||
+        turn.outcome === "ready_no_question",
+    );
   });
 
-  console.log(`\nDI21-B done: ${passed} passed, ${failed} failed`);
+  console.log(`\nDI21-B-FU1 done: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }
 

@@ -690,12 +690,35 @@ export type AdaptiveTurnTestHooks = {
 };
 
 /**
- * Request-scoped holder for this runAdaptiveQuestionTurn() call only.
+ * Request-scoped Primary lifecycle for this runAdaptiveQuestionTurn() call only.
  * Never module-global: early returns / concurrent replays must not leak or cross-read.
+ *
+ * Distinguishes "not yet invoked" from "invoked but discarded" so enrich cannot
+ * fire a second generation merely because primaryOutput was cleared.
  */
 type Di21PrimaryRequestScope = {
   primaryOutput: PrimaryQaModelOutput | null;
+  /** True after generatePrimaryQaTurn was attempted (success or failure). */
+  invoked: boolean;
 };
+
+function markPrimaryInvoked(scope: Di21PrimaryRequestScope): void {
+  scope.invoked = true;
+}
+
+function stashPrimaryOutput(
+  scope: Di21PrimaryRequestScope,
+  output: PrimaryQaModelOutput,
+): void {
+  scope.invoked = true;
+  scope.primaryOutput = output;
+}
+
+/** Clear usable output but keep invoked=true so enrich will not re-call Primary. */
+function discardPrimaryOutput(scope: Di21PrimaryRequestScope): void {
+  scope.invoked = true;
+  scope.primaryOutput = null;
+}
 
 type AdaptiveTurnInput = {
   session: POJUSessionState;
@@ -713,17 +736,21 @@ type AdaptiveTurnInput = {
 export async function runAdaptiveQuestionTurn(
   input: AdaptiveTurnInput,
 ): Promise<AdaptiveTurnResult> {
-  const primaryScope: Di21PrimaryRequestScope = { primaryOutput: null };
+  const primaryScope: Di21PrimaryRequestScope = {
+    primaryOutput: null,
+    invoked: false,
+  };
   try {
     const result = await runAdaptiveQuestionTurnInner(input, primaryScope);
     const closed = await closeBlockedClarifications(result, input);
     return await enrichOrdinaryTurnWithUnderstandingModel(
       closed,
       input,
-      primaryScope.primaryOutput,
+      primaryScope,
     );
   } finally {
     primaryScope.primaryOutput = null;
+    primaryScope.invoked = false;
   }
 }
 
@@ -999,7 +1026,7 @@ function buildLegalCandidatesForUnderstanding(input: {
 async function enrichOrdinaryTurnWithUnderstandingModel(
   result: AdaptiveTurnResult,
   input: AdaptiveTurnInput,
-  requestPrimary: PrimaryQaModelOutput | null,
+  primaryScope: Di21PrimaryRequestScope,
 ): Promise<AdaptiveTurnResult> {
   if (!shouldEnrichWithUnderstandingModel(result)) return result;
   const understanding = result.understanding!;
@@ -1020,17 +1047,31 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     "";
 
   // DI2.1 ordinary path: Primary already ran before DC update — apply only (no 2nd LLM).
-  // requestPrimary is request-scoped (passed from runAdaptiveQuestionTurn), never a module Map.
-  // Never invent a second Primary when this turn was an idempotent / early-exit path.
-  const stashed = requestPrimary;
+  // primaryScope is request-scoped (passed from runAdaptiveQuestionTurn), never a module Map.
+  // Never invent a second Primary when this turn was an idempotent / early-exit path,
+  // or when a special-path Primary was already invoked and then discarded.
+  const stashed = primaryScope.primaryOutput;
   if (stashed) {
     const readinessCanAsk =
       understanding.readiness.can_ask !== false && legalSet.size > 0;
-    const picked = pickPreferenceAfterDcUpdate(
+    let picked = pickPreferenceAfterDcUpdate(
       stashed.question_preferences,
       legalSet,
       readinessCanAsk,
     );
+    // If Primary only offered the offline placeholder template and the
+    // post-write code Gate plan is still legal, keep the Gate plan (empty
+    // prefs → continueEnrich). Real Primary wording is never this template.
+    const codeId = result.plan?.candidate_id?.trim() || null;
+    if (
+      picked &&
+      codeId &&
+      legalSet.has(codeId) &&
+      codeId !== picked.candidate_id &&
+      /^为推进当前决策理解，请补充与「/.test(picked.question_text)
+    ) {
+      picked = null;
+    }
     // Drop illegal prefs entirely — never keep a pre-write-only winner as top.
     // Empty prefs → continueEnrich keeps code-owned plan / stop (no 3rd LLM).
     const adjusted: PrimaryQaModelOutput = {
@@ -1043,6 +1084,14 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
             ),
           ]
         : [],
+      response: {
+        ...stashed.response,
+        // When falling back to Gate, do not surface placeholder Primary reply.
+        response_text:
+          picked || !/^为推进当前决策理解，请补充与「/.test(stashed.response.response_text)
+            ? stashed.response.response_text
+            : result.plan?.question_text || stashed.response.response_text,
+      },
     };
     const applied = applyPrimaryQaToUnderstandingState(
       understanding,
@@ -1060,8 +1109,15 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     });
   }
 
-  // init_only (or rare paths without stash): one Primary call — never legacy Understanding dual-call.
-  // Do not call here for committed-turn replays (shouldEnrich already false) or when Primary was cleared.
+  // Primary already attempted this request (special-path discard / failure) —
+  // keep code-owned plan; never fire a second generation for the same turn.
+  if (primaryScope.invoked) {
+    return result;
+  }
+
+  // init_only (or paths that have not yet invoked Primary): exactly one call.
+  // Never legacy Understanding dual-call. Never repair/retry on JSON failure.
+  markPrimaryInvoked(primaryScope);
   const primary = await generatePrimaryQaTurn({
     session: result.session,
     understanding,
@@ -1078,6 +1134,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
   });
 
   if (!primary.ok) {
+    discardPrimaryOutput(primaryScope);
     console.warn(
       "[di2-primary-qa] model failed; keeping DC + user answer; no code-plan ask masquerade",
       primary.reason,
@@ -1096,6 +1153,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       authorized_question: null,
     };
   }
+  stashPrimaryOutput(primaryScope, primary.output);
 
   {
     const readinessCanAskInit =
@@ -1263,7 +1321,12 @@ async function continueEnrichAfterPrimary(args: {
     }
     nextPlan = bindConflictClarificationToPlan(result.session, built.plan);
     const modelQ = modelResult.output.next_question.question_text?.trim();
-    if (modelQ) {
+    // Conflict clarification wording is code-owned. Also keep rebuilt Gate
+    // wording when the model emits the offline placeholder template.
+    const keepCodeWording =
+      Boolean(nextPlan.conflict_clarification) ||
+      /^为推进当前决策理解，请补充与「/.test(modelQ ?? "");
+    if (modelQ && !keepCodeWording) {
       nextPlan = {
         ...nextPlan,
         question_text: modelQ,
@@ -1683,7 +1746,7 @@ async function runAdaptiveQuestionTurnInner(
     current = refreshDecisionUnderstanding(current, { now: input.now });
     // Already-committed ordinary turn: replay without a second Primary generation.
     if (ordinarySourceTurnAlreadyApplied(current, input.source_turn_id)) {
-      primaryScope.primaryOutput = null;
+      discardPrimaryOutput(primaryScope);
       return idempotentOrdinaryReplayResult({
         session: current,
         source_turn_id: input.source_turn_id,
@@ -1709,6 +1772,7 @@ async function runAdaptiveQuestionTurnInner(
       intake_layer: understandingPre.current_intake_layer ?? null,
       locale: input.locale,
     });
+    markPrimaryInvoked(primaryScope);
     const primary = await generatePrimaryQaTurn({
       session: current,
       understanding: understandingPre,
@@ -1724,6 +1788,7 @@ async function runAdaptiveQuestionTurnInner(
       testLunaCaller: input.test_hooks?.primaryQaLunaCaller,
     });
     if (!primary.ok) {
+      discardPrimaryOutput(primaryScope);
       const mappedReason: Extract<ModelInterpretationResult, { ok: false }>["reason"] =
         primary.reason.includes("invalid_json")
           ? "invalid_json"
@@ -1737,7 +1802,7 @@ async function runAdaptiveQuestionTurnInner(
       });
     }
     // Request-scoped only — enrich reads this from the same call stack, never a module Map.
-    primaryScope.primaryOutput = primary.output;
+    stashPrimaryOutput(primaryScope, primary.output);
     const interpreted = {
       ok: true as const,
       draft: primary.output.answer_interpretation,
@@ -1768,7 +1833,7 @@ async function runAdaptiveQuestionTurnInner(
       answer_event.classification === "invalid_input"
     ) {
       // Drop request-scoped Primary so enrich cannot apply response_text / preferences.
-      primaryScope.primaryOutput = null;
+      discardPrimaryOutput(primaryScope);
       current = attachIntakeControlFromEvent(current, answer_event, statement, input.now);
       if (isActivePendingIntakeControl(current.pending_intake_control)) {
         return intakeControlOrchestrationResult({
@@ -1800,7 +1865,7 @@ async function runAdaptiveQuestionTurnInner(
       if (applied.skipped_reason === "turn_already_mapped") {
         // Idempotent replay: rebuild understanding/plan from existing DC, no dup writes.
         // M2.3-R2-FU2: preserve planner_blocked — do not drop nonterminal protection.
-        primaryScope.primaryOutput = null;
+        discardPrimaryOutput(primaryScope);
         current = activateNextBlueprintPriorityBand(current, input.now);
         const understanding = buildUnderstanding({
           session: current,
@@ -1863,7 +1928,7 @@ async function runAdaptiveQuestionTurnInner(
       }
       if (!applied.applied) {
         if (pendingUnresolved.length > 0 && applied.skipped_reason !== "turn_already_mapped") {
-          primaryScope.primaryOutput = null;
+          discardPrimaryOutput(primaryScope);
           current = finishPendingFromEvent(current, answer_event, statement, input.now);
           current = attachIntakeControlFromEvent(current, answer_event, statement, input.now);
           return pendingOrchestrationResult({
@@ -1876,7 +1941,7 @@ async function runAdaptiveQuestionTurnInner(
         }
         current = attachIntakeControlFromEvent(current, answer_event, statement, input.now);
         if (isActivePendingIntakeControl(current.pending_intake_control)) {
-          primaryScope.primaryOutput = null;
+          discardPrimaryOutput(primaryScope);
           return intakeControlOrchestrationResult({
             session: current,
             control: current.pending_intake_control!,
@@ -1930,7 +1995,7 @@ async function runAdaptiveQuestionTurnInner(
       const persisted = await persistFn(input.session, working, key);
       if (persisted.error === "idempotent_skip") {
         // C1 already has this turn — do not treat this request's Primary as a new commit.
-        primaryScope.primaryOutput = null;
+        discardPrimaryOutput(primaryScope);
         return idempotentOrdinaryReplayResult({
           session: {
             ...persisted.session,
@@ -1954,7 +2019,7 @@ async function runAdaptiveQuestionTurnInner(
           planFromState,
         });
       } else if (!persisted.committed) {
-        primaryScope.primaryOutput = null;
+        discardPrimaryOutput(primaryScope);
         return {
           session: failureSession,
           outcome: "dc_persist_failed",
@@ -1997,7 +2062,7 @@ async function runAdaptiveQuestionTurnInner(
 
       current = attachIntakeControlFromEvent(current, answer_event, statement, input.now);
       if (pendingUnresolved.length > 0) {
-        primaryScope.primaryOutput = null;
+        discardPrimaryOutput(primaryScope);
         current = finishPendingFromEvent(current, answer_event, statement, input.now);
         return pendingOrchestrationResult({
           session: current,
@@ -2008,7 +2073,7 @@ async function runAdaptiveQuestionTurnInner(
         });
       }
       if (isActivePendingIntakeControl(current.pending_intake_control)) {
-        primaryScope.primaryOutput = null;
+        discardPrimaryOutput(primaryScope);
         return intakeControlOrchestrationResult({
           session: current,
           control: current.pending_intake_control!,
@@ -2018,7 +2083,7 @@ async function runAdaptiveQuestionTurnInner(
         });
       }
     } catch (e) {
-      primaryScope.primaryOutput = null;
+      discardPrimaryOutput(primaryScope);
       return {
         session: failureSession,
         outcome: "dc_persist_threw",
@@ -3374,7 +3439,19 @@ async function applyAndPersistIntakeControlAnswer(input: {
     idempotency_key: string,
   ) => Promise<{ session: POJUSessionState; committed: boolean; error?: string }>;
 }): Promise<
-  | { ok: true; session: POJUSessionState }
+  | { ok: true; kind: "committed"; session: POJUSessionState }
+  | {
+      ok: true;
+      kind: "idempotent_replay";
+      session: POJUSessionState;
+      persist_error: "idempotent_skip" | "turn_already_mapped";
+    }
+  | {
+      ok: true;
+      kind: "no_dc_write";
+      session: POJUSessionState;
+      skipped_reason?: string;
+    }
   | {
       ok: false;
       outcome: "dc_persist_failed" | "dc_persist_threw";
@@ -3385,8 +3462,23 @@ async function applyAndPersistIntakeControlAnswer(input: {
     const applied = await applyAnswerEventToSessionDc(input.current, input.answer_event, {
       now: input.now,
     });
+    if (applied.skipped_reason === "turn_already_mapped") {
+      // Losing / replay request: keep authoritative current session; do not overlay local state.
+      return {
+        ok: true,
+        kind: "idempotent_replay",
+        session: input.current,
+        persist_error: "turn_already_mapped",
+      };
+    }
     if (!applied.applied) {
-      return { ok: true, session: input.current };
+      // No legal writes this turn (e.g. clarification without DC mutation) — continue control flow.
+      return {
+        ok: true,
+        kind: "no_dc_write",
+        session: input.current,
+        skipped_reason: applied.skipped_reason,
+      };
     }
     const key = `dc_collect:${input.current.session_id}:${input.source_turn_id}`;
     let working: POJUSessionState = {
@@ -3408,13 +3500,12 @@ async function applyAndPersistIntakeControlAnswer(input: {
     );
     const persisted = await input.persist(input.original, working, key);
     if (persisted.error === "idempotent_skip") {
+      // C1 already committed this turn elsewhere — retain authoritative persisted session.
       return {
         ok: true,
-        session: {
-          ...persisted.session,
-          decision_understanding:
-            working.decision_understanding ?? persisted.session.decision_understanding,
-        },
+        kind: "idempotent_replay",
+        session: persisted.session,
+        persist_error: "idempotent_skip",
       };
     }
     if (!persisted.committed) {
@@ -3447,7 +3538,7 @@ async function applyAndPersistIntakeControlAnswer(input: {
         persisted.session.pending_intake_control,
       decision_understanding: working.decision_understanding,
     };
-    return { ok: true, session: merged };
+    return { ok: true, kind: "committed", session: merged };
   } catch (e) {
     return {
       ok: false,
@@ -3559,7 +3650,7 @@ async function handlePendingIntakeControlTurn(input: {
     const pending = current.pending_answer_resolution;
     if (isActivePendingAnswerResolution(pending)) {
       // Stay on pending-bind surface — do not enrich with Primary preferences.
-      input.primaryScope.primaryOutput = null;
+      discardPrimaryOutput(input.primaryScope);
       return pendingOrchestrationResult({
         session: current,
         pending: pending!,
@@ -3571,7 +3662,7 @@ async function handlePendingIntakeControlTurn(input: {
     const ctl = current.pending_intake_control;
     const remaining = ctl ? nextPendingControlItem(ctl) : null;
     if (ctl && remaining) {
-      input.primaryScope.primaryOutput = null;
+      discardPrimaryOutput(input.primaryScope);
       return presentControl(ctl, remaining, persist_error, answer_event);
     }
     // Ordinary investigation resumes — keep request-scoped Primary for enrich.
@@ -3617,6 +3708,7 @@ async function handlePendingIntakeControlTurn(input: {
       intake_layer: understandingPre.current_intake_layer ?? null,
       locale: input.locale,
     });
+    markPrimaryInvoked(input.primaryScope);
     const primary = await generatePrimaryQaTurn({
       session: current,
       understanding: understandingPre,
@@ -3632,6 +3724,7 @@ async function handlePendingIntakeControlTurn(input: {
       testLunaCaller: input.test_hooks?.primaryQaLunaCaller,
     });
     if (!primary.ok) {
+      discardPrimaryOutput(input.primaryScope);
       const mappedReason: Extract<ModelInterpretationResult, { ok: false }>["reason"] =
         primary.reason.includes("invalid_json")
           ? "invalid_json"
@@ -3649,7 +3742,7 @@ async function handlePendingIntakeControlTurn(input: {
     }
     // Stash for possible ordinary enrich after control item closes; cleared if
     // the turn stays on a control/pending clarification surface.
-    input.primaryScope.primaryOutput = primary.output;
+    stashPrimaryOutput(input.primaryScope, primary.output);
     const interpreted = {
       ok: true as const,
       draft: primary.output.answer_interpretation,
@@ -3689,7 +3782,7 @@ async function handlePendingIntakeControlTurn(input: {
       if (!r.ok) return r.result;
       const extracted = extractGroundedProposedDecisionTarget(r.draft, input.statement);
       if (!extracted.proposed_decision_target) {
-        input.primaryScope.primaryOutput = null;
+        discardPrimaryOutput(input.primaryScope);
         return uncertainAttempt(r.event, "pending_intake_control_goal_change_target_unresolved");
       }
       const items = control.items.map((item) =>
@@ -3710,7 +3803,7 @@ async function handlePendingIntakeControlTurn(input: {
         clarification_plan_id: null,
       };
       // Confirmation UI is code-owned — do not enrich with Primary preferences.
-      input.primaryScope.primaryOutput = null;
+      discardPrimaryOutput(input.primaryScope);
       return presentControl(
         updated,
         items.find((item) => item.item_id === resolving.item_id) ?? resolving,
@@ -3788,7 +3881,7 @@ async function handlePendingIntakeControlTurn(input: {
     if (!r.ok) return r.result;
     const answer_event = r.event;
     if (notAnAnswer(answer_event)) {
-      input.primaryScope.primaryOutput = null;
+      discardPrimaryOutput(input.primaryScope);
       return uncertainAttempt(answer_event, `${answer_event.classification}_no_dc_write`);
     }
     const persisted = await applyAndPersistIntakeControlAnswer({
@@ -3800,7 +3893,7 @@ async function handlePendingIntakeControlTurn(input: {
       persist: persistFn,
     });
     if (!persisted.ok) {
-      input.primaryScope.primaryOutput = null;
+      discardPrimaryOutput(input.primaryScope);
       return {
         session: input.original,
         outcome: persisted.outcome,
@@ -3810,6 +3903,17 @@ async function handlePendingIntakeControlTurn(input: {
         authorized_question: null,
         persist_error: persisted.persist_error,
       };
+    }
+    if (persisted.kind === "idempotent_replay") {
+      discardPrimaryOutput(input.primaryScope);
+      return idempotentOrdinaryReplayResult({
+        session: persisted.session,
+        source_turn_id: input.source_turn_id,
+        now: input.now,
+        persist_error: persisted.persist_error,
+        buildUnderstanding: input.buildUnderstanding,
+        planFromState: input.planFromState,
+      });
     }
     current = persisted.session;
     if (answer_event.classification === "unknown" || answer_event.classification === "declined") {
@@ -3849,7 +3953,7 @@ async function handlePendingIntakeControlTurn(input: {
   if (!r.ok) return r.result;
   const answer_event = r.event;
   if (notAnAnswer(answer_event)) {
-    input.primaryScope.primaryOutput = null;
+    discardPrimaryOutput(input.primaryScope);
     return uncertainAttempt(answer_event, `${answer_event.classification}_no_dc_write`);
   }
   const persisted = await applyAndPersistIntakeControlAnswer({
@@ -3861,7 +3965,7 @@ async function handlePendingIntakeControlTurn(input: {
     persist: persistFn,
   });
   if (!persisted.ok) {
-    input.primaryScope.primaryOutput = null;
+    discardPrimaryOutput(input.primaryScope);
     return {
       session: input.original,
       outcome: persisted.outcome,
@@ -3871,6 +3975,17 @@ async function handlePendingIntakeControlTurn(input: {
       authorized_question: null,
       persist_error: persisted.persist_error,
     };
+  }
+  if (persisted.kind === "idempotent_replay") {
+    discardPrimaryOutput(input.primaryScope);
+    return idempotentOrdinaryReplayResult({
+      session: persisted.session,
+      source_turn_id: input.source_turn_id,
+      now: input.now,
+      persist_error: persisted.persist_error,
+      buildUnderstanding: input.buildUnderstanding,
+      planFromState: input.planFromState,
+    });
   }
   current = persisted.session;
   if (answer_event.classification === "unknown" || answer_event.classification === "declined") {

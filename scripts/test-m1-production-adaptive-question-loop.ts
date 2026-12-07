@@ -4628,13 +4628,16 @@ async function main() {
     });
 
 
-    await check("M2.4-R2 static: production path uses model interpretation before DC write", async () => {
+    await check("M2.4-R2 static: production path uses DI2.1 Primary before DC write", async () => {
       const adaptive = readFileSync(join(process.cwd(), "lib/poju/decision-intake/adaptive-turn.ts"), "utf8");
-      assert.match(adaptive, /interpretAnswerWithModel/);
-      assert.match(adaptive, /answerEventFromModelDraft/);
+      assert.match(adaptive, /generatePrimaryQaTurn/);
+      assert.match(adaptive, /answerEventFromModelDraft|eventFromInterpretation/);
       assert.match(adaptive, /answer_interpretation_failed/);
+      assert.equal(/interpretAnswerWithModel\s*\(/.test(adaptive), false);
+      assert.equal(/generateDecisionUnderstandingTurn\s*\(/.test(adaptive), false);
       const agentSrc = readFileSync(join(process.cwd(), "lib/poju/agent.ts"), "utf8");
       assert.match(agentSrc, /answer_interpretation_failed|未能完成语义理解/);
+    });
 
     function withAuthorizedRoleCodes(
       session: POJUSessionState,
@@ -8303,14 +8306,21 @@ async function main() {
       assert.equal(groundingRejectionsOf(replay).length, rejections1.length);
     });
 
-    const modelSrc = readFileSync(
+    await check("M2.4-R2 static: Answer Interpretation / Primary use callQaGptLunaJson", async () => {
+      const modelSrc = readFileSync(
         join(process.cwd(), "lib/poju/decision-intake/answer-interpretation-model.ts"),
         "utf8",
       );
-      assert.match(modelSrc, /openRouterChatCompletion/);
+      assert.match(modelSrc, /callQaGptLunaJson/);
       assert.match(modelSrc, /Decision Intake Answer Interpretation/);
       assert.match(modelSrc, /timeout_ms: ANSWER_INTERPRETATION_MODEL_TIMEOUT_MS/);
       assert.equal(/OPENROUTER_API_KEY|fetch\(OPENROUTER/.test(modelSrc), false);
+      const primarySrc = readFileSync(
+        join(process.cwd(), "lib/poju/decision-intake/primary-qa-model.ts"),
+        "utf8",
+      );
+      assert.match(primarySrc, /callQaGptLunaJson/);
+      assert.equal(/OPENROUTER_API_KEY|fetch\(OPENROUTER/.test(primarySrc), false);
     });
 
   } finally {
