@@ -30,6 +30,7 @@ That coupling made chat replies wait on a second model, mixed metaphysics into t
 | [`TURN-ORCHESTRATION.md`](./TURN-ORCHESTRATION.md) | Dual-task parallel turn; Primary Q&A once; post-DC candidate revalidation; **dual SSE lifecycles** (Primary-complete ≠ reader-done); trigger scope |
 | [`PRIMARY-QA-MODEL-CONTRACT.md`](./PRIMARY-QA-MODEL-CONTRACT.md) | Unified Primary Q&A I/O; no chart; no PPI; multilingual length; no hidden second call |
 | [`PRIMARY-QA-JOINT-SCHEMA.md`](./PRIMARY-QA-JOINT-SCHEMA.md) | Audited field inventory for merged Answer Interpretation + Understanding output |
+| [`DI21-B-IMPLEMENTATION-NOTES.md`](./DI21-B-IMPLEMENTATION-NOTES.md) | DI21-B route matrix, Primary call counts, post-DC revalidation, legacy inventory |
 | [`PERSONAL-FEATURE-ANALYSIS.md`](./PERSONAL-FEATURE-ANALYSIS.md) | Luna Pro config closed; independent per-turn analysis; full chart; plain + basis; term SSOT; model vs code statuses; no DC writes |
 | [`UI-AND-PRIVACY-CONTRACT.md`](./UI-AND-PRIVACY-CONTRACT.md) | Bubble corner states; `interrupted`; local side-store merge after Session snapshot; request filtering |
 | [`ACCEPTANCE-CRITERIA.md`](./ACCEPTANCE-CRITERIA.md) | Runtime AC including SSE split, interrupt/merge, model-config, trigger scope |

@@ -27,7 +27,6 @@ import {
   answerEventFromModelDraft,
   extractGroundedProposedDecisionTarget,
 } from "./answer-interpretation";
-import { interpretAnswerWithModel } from "./answer-interpretation-model";
 import { applyAnswerEventToSessionDc } from "./apply-answer-to-dc";
 import {
   applyPrimaryQaToUnderstandingState,
@@ -648,9 +647,10 @@ export type AdaptiveTurnTestHooks = {
     idempotency_key: string,
   ) => Promise<{ session: POJUSessionState; committed: boolean; error?: string }>;
   /**
-   * @internal Test-only model interpretation substitute.
-   * When omitted (production default), interpretAnswerWithModel calls OpenRouter.
-   * Must never be set outside tests. Not an environment bypass switch.
+   * @internal Test-only legacy Answer Interpretation substitute.
+   * Ordinary / intake-control semantic paths use primaryQaModel instead (DI21-B).
+   * Retained for any residual special-case hooks in older tests.
+   * Must never be set outside tests.
    */
   interpretAnswerModel?: import("./answer-interpretation-model").AnswerInterpretationModelHook;
   /**
@@ -750,6 +750,14 @@ function shouldEnrichWithUnderstandingModel(result: AdaptiveTurnResult): boolean
   // Off-topic / invalid: Primary may have run for classification, but must not author the next ask.
   const cls = result.answer_event?.classification;
   if (cls === "off_topic" || cls === "invalid_input") return false;
+  // Goal-change confirm/decline is deterministic in this turn — do not invent a Primary ask.
+  const pe = result.persist_error ?? "";
+  if (
+    pe.startsWith("goal_change_") ||
+    pe === "pending_intake_control_goal_change_declined"
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -1023,6 +1031,8 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       legalSet,
       readinessCanAsk,
     );
+    // Drop illegal prefs entirely — never keep a pre-write-only winner as top.
+    // Empty prefs → continueEnrich keeps code-owned plan / stop (no 3rd LLM).
     const adjusted: PrimaryQaModelOutput = {
       ...stashed,
       question_preferences: picked
@@ -1032,9 +1042,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
               (p) => p.candidate_id !== picked.candidate_id,
             ),
           ]
-        : readinessCanAsk
-          ? stashed.question_preferences
-          : [],
+        : [],
     };
     const applied = applyPrimaryQaToUnderstandingState(
       understanding,
@@ -1106,9 +1114,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
               (p) => p.candidate_id !== pickedInit.candidate_id,
             ),
           ]
-        : readinessCanAskInit
-          ? primary.output.question_preferences
-          : [],
+        : [],
     };
     const appliedInit = applyPrimaryQaToUnderstandingState(
       understanding,
@@ -1660,6 +1666,7 @@ async function runAdaptiveQuestionTurnInner(
         buildUnderstanding,
         planFromState,
         test_hooks: input.test_hooks,
+        primaryScope,
       });
     }
     if (
@@ -3463,6 +3470,7 @@ async function handlePendingIntakeControlTurn(input: {
   ) => UnderstandingState;
   planFromState: typeof planFromState;
   test_hooks?: AdaptiveTurnTestHooks;
+  primaryScope: Di21PrimaryRequestScope;
 }): Promise<AdaptiveTurnResult> {
   let current = input.current;
   const controlRaw = current.pending_intake_control;
@@ -3550,6 +3558,8 @@ async function handlePendingIntakeControlTurn(input: {
     }
     const pending = current.pending_answer_resolution;
     if (isActivePendingAnswerResolution(pending)) {
+      // Stay on pending-bind surface — do not enrich with Primary preferences.
+      input.primaryScope.primaryOutput = null;
       return pendingOrchestrationResult({
         session: current,
         pending: pending!,
@@ -3561,8 +3571,10 @@ async function handlePendingIntakeControlTurn(input: {
     const ctl = current.pending_intake_control;
     const remaining = ctl ? nextPendingControlItem(ctl) : null;
     if (ctl && remaining) {
+      input.primaryScope.primaryOutput = null;
       return presentControl(ctl, remaining, persist_error, answer_event);
     }
+    // Ordinary investigation resumes — keep request-scoped Primary for enrich.
     return continueOrdinary(answer_event, persist_error);
   };
 
@@ -3578,22 +3590,78 @@ async function handlePendingIntakeControlTurn(input: {
     return Promise.resolve(presentControl(attempt.control, resolving!, label, answer_event));
   };
 
+  /**
+   * DI21-B: semantic intake-control clarification uses Primary Q&A once
+   * (answer_interpretation + joint understanding/preferences). Deterministic
+   * goal-change confirm / decline never enters this helper.
+   */
   const interpret = async (): Promise<
     | { ok: true; event: AnswerEvent; draft: Extract<ModelInterpretationResult, { ok: true }>["draft"] }
     | { ok: false; result: AdaptiveTurnResult }
   > => {
     current = refreshDecisionUnderstanding(current, { now: input.now });
-    const interpreted = await interpretAnswerWithModel({
-      session: current,
-      statement: input.statement,
-      source_turn_id: input.source_turn_id,
-      locale: input.locale,
-      signal: input.signal,
-      testHook: input.test_hooks?.interpretAnswerModel,
-    });
-    if (!interpreted.ok) {
-      return { ok: false, result: interpretationFailureResult(input.original, interpreted) };
+    const understandingPre = current.decision_understanding;
+    if (!understandingPre) {
+      return {
+        ok: false,
+        result: interpretationFailureResult(input.original, {
+          ok: false,
+          reason: "call_failed",
+          detail: "understanding_missing_before_primary_qa_intake_control",
+        }),
+      };
     }
+    const legalPre = buildLegalCandidatesForUnderstanding({
+      session: current,
+      plan: liveNonClarificationPlan(current),
+      intake_layer: understandingPre.current_intake_layer ?? null,
+      locale: input.locale,
+    });
+    const primary = await generatePrimaryQaTurn({
+      session: current,
+      understanding: understandingPre,
+      plan: liveNonClarificationPlan(current),
+      legal_candidate_ids: legalPre.map((c) => c.candidate_id),
+      legal_candidates: legalPre,
+      locale: input.locale,
+      init_only: false,
+      user_statement: input.statement,
+      source_turn_id: input.source_turn_id,
+      signal: input.signal,
+      testHook: input.test_hooks?.primaryQaModel,
+      testLunaCaller: input.test_hooks?.primaryQaLunaCaller,
+    });
+    if (!primary.ok) {
+      const mappedReason: Extract<ModelInterpretationResult, { ok: false }>["reason"] =
+        primary.reason.includes("invalid_json")
+          ? "invalid_json"
+          : primary.reason.includes("invalid") || primary.reason.includes("schema")
+            ? "invalid_schema"
+            : "call_failed";
+      return {
+        ok: false,
+        result: interpretationFailureResult(input.original, {
+          ok: false,
+          reason: mappedReason,
+          detail: `${primary.reason}${primary.detail ? `:${primary.detail}` : ""}`,
+        }),
+      };
+    }
+    // Stash for possible ordinary enrich after control item closes; cleared if
+    // the turn stays on a control/pending clarification surface.
+    input.primaryScope.primaryOutput = primary.output;
+    const interpreted = {
+      ok: true as const,
+      draft: primary.output.answer_interpretation,
+      stripped_authority_fields: [] as string[],
+      call_meta: {
+        source: primary.call_meta.source,
+        provider: primary.call_meta.provider,
+        model: primary.call_meta.model,
+        finish_reason: null as string | null,
+        latency_ms: primary.call_meta.latency_ms,
+      },
+    };
     const event = eventFromInterpretation({
       session: current,
       statement: input.statement,
@@ -3621,6 +3689,7 @@ async function handlePendingIntakeControlTurn(input: {
       if (!r.ok) return r.result;
       const extracted = extractGroundedProposedDecisionTarget(r.draft, input.statement);
       if (!extracted.proposed_decision_target) {
+        input.primaryScope.primaryOutput = null;
         return uncertainAttempt(r.event, "pending_intake_control_goal_change_target_unresolved");
       }
       const items = control.items.map((item) =>
@@ -3640,6 +3709,8 @@ async function handlePendingIntakeControlTurn(input: {
         clarification_plan: null,
         clarification_plan_id: null,
       };
+      // Confirmation UI is code-owned — do not enrich with Primary preferences.
+      input.primaryScope.primaryOutput = null;
       return presentControl(
         updated,
         items.find((item) => item.item_id === resolving.item_id) ?? resolving,
@@ -3717,6 +3788,7 @@ async function handlePendingIntakeControlTurn(input: {
     if (!r.ok) return r.result;
     const answer_event = r.event;
     if (notAnAnswer(answer_event)) {
+      input.primaryScope.primaryOutput = null;
       return uncertainAttempt(answer_event, `${answer_event.classification}_no_dc_write`);
     }
     const persisted = await applyAndPersistIntakeControlAnswer({
@@ -3728,6 +3800,7 @@ async function handlePendingIntakeControlTurn(input: {
       persist: persistFn,
     });
     if (!persisted.ok) {
+      input.primaryScope.primaryOutput = null;
       return {
         session: input.original,
         outcome: persisted.outcome,
@@ -3776,6 +3849,7 @@ async function handlePendingIntakeControlTurn(input: {
   if (!r.ok) return r.result;
   const answer_event = r.event;
   if (notAnAnswer(answer_event)) {
+    input.primaryScope.primaryOutput = null;
     return uncertainAttempt(answer_event, `${answer_event.classification}_no_dc_write`);
   }
   const persisted = await applyAndPersistIntakeControlAnswer({
@@ -3787,6 +3861,7 @@ async function handlePendingIntakeControlTurn(input: {
     persist: persistFn,
   });
   if (!persisted.ok) {
+    input.primaryScope.primaryOutput = null;
     return {
       session: input.original,
       outcome: persisted.outcome,

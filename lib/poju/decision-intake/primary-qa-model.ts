@@ -467,8 +467,8 @@ export function primaryOutputToUnderstandingModelOutput(
 }
 
 /**
- * After DC update: pick first preference still in the post-update legal set.
- * DI21-B will harden; this is the A-path revalidation hook.
+ * After DC update: walk Primary preferences in order; pick the first still-legal
+ * candidate under post-write legality + Readiness. Never authorize from pre-write set.
  */
 export function pickPreferenceAfterDcUpdate(
   preferences: PrimaryQaQuestionPreference[],
@@ -477,8 +477,11 @@ export function pickPreferenceAfterDcUpdate(
 ): PrimaryQaQuestionPreference | null {
   if (!readinessCanAsk) return null;
   for (const p of preferences) {
-    if (postUpdateLegalIds.has(p.candidate_id) && p.question_text.trim()) {
-      return p;
+    const id = p.candidate_id.trim();
+    const text = p.question_text.trim();
+    if (!id || !text) continue;
+    if (postUpdateLegalIds.has(id)) {
+      return { ...p, candidate_id: id, question_text: text };
     }
   }
   return null;
