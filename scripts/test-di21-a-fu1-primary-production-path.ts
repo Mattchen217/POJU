@@ -1,13 +1,14 @@
 /**
- * DI21-A-FU1: production-path Primary Q&A integration.
- * Mocks callQaGptLunaJson (not primaryQaModel testHook) so USER payload is built.
+ * DI21-A-FU1/FU2: production-path Primary Q&A integration.
+ * Uses request-scoped primaryQaLunaCaller (not primaryQaModel testHook) so USER
+ * payload is built; covers same-session concurrency, C1 idempotent_skip, and
+ * committed-turn replay without a second Primary.
  *
  *   pnpm exec tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-di21-a-fu1-primary-production-path.ts
  */
 import assert from "node:assert/strict";
 import { runAdaptiveQuestionTurn } from "../lib/poju/decision-intake/adaptive-turn";
 import {
-  __setTestPrimaryQaLunaCallerForTests,
   emptyPrimaryProfileStub,
   type PrimaryQaLunaCaller,
 } from "../lib/poju/decision-intake/primary-qa-model";
@@ -281,368 +282,381 @@ function lunaOk(content: string): Awaited<ReturnType<PrimaryQaLunaCaller>> {
   };
 }
 
-function commitPersist() {
+function commitPersist(sharedKeys?: Set<string>) {
   return async (
     _previous: POJUSessionState,
     next: POJUSessionState,
-  ): Promise<{ session: POJUSessionState; committed: boolean; error?: string }> => ({
-    session: {
-      ...next,
-      session_revision: (next.session_revision ?? 0) + 1,
-      dc_write_revision: (next.dc_write_revision ?? 0) + 1,
-      decision_context_idempotency_keys: [
-        ...(next.decision_context_idempotency_keys ?? []),
-      ],
-    },
-    committed: true,
-  });
+    key: string,
+  ): Promise<{ session: POJUSessionState; committed: boolean; error?: string }> => {
+    if (sharedKeys?.has(key)) {
+      return { session: _previous, committed: false, error: "idempotent_skip" };
+    }
+    sharedKeys?.add(key);
+    const keys = next.decision_context_idempotency_keys ?? [];
+    return {
+      session: {
+        ...next,
+        session_revision: (next.session_revision ?? 0) + 1,
+        dc_write_revision: (next.dc_write_revision ?? 0) + 1,
+        decision_context_idempotency_keys: keys.includes(key) ? keys : [...keys, key],
+      },
+      committed: true,
+    };
+  };
+}
+
+function lunaFromUser(
+  marker: string,
+  opts?: { classification?: string; deadCandidateId?: string },
+): PrimaryQaLunaCaller {
+  return async (input) => {
+    const payload = parseUserPayload(
+      input.messages as Array<{ role: string; content: string }>,
+    );
+    const ids = legalIdsFromUser(payload);
+    return lunaOk(
+      jointJson({
+        candidateId: ids[0] ?? "cand_seed",
+        classification: opts?.classification,
+        responseMarker: marker,
+        deadCandidateId: opts?.deadCandidateId,
+      }),
+    );
+  };
 }
 
 async function main() {
-  console.log("DI21-A-FU1 Primary production-path integration");
+  console.log("DI21-A-FU2 Primary production-path integration");
+  void emptyPrimaryProfileStub;
 
   await check("ordinary collecting: Primary=1, legacy interpret/understanding=0, USER isolated", async () => {
     let lunaCalls = 0;
     let interpretCalls = 0;
     let understandingHookCalls = 0;
-    const capturedUsers: string[] = [];
     let chosenCandidate = "";
 
-    __setTestPrimaryQaLunaCallerForTests(async (input) => {
-      lunaCalls += 1;
-      const user = input.messages.find((m) => m.role === "user")?.content ?? "";
-      capturedUsers.push(user);
-      const payload = parseUserPayload(input.messages as Array<{ role: string; content: string }>);
-      assert.equal("personal_profile" in payload, false, "USER must not contain personal_profile");
-      assert.doesNotMatch(user, /"ziwei_closed_set"\s*:/);
-      assert.doesNotMatch(user, /"personal_pattern_insight"\s*:/);
-      assert.doesNotMatch(user, /"structured"\s*:\s*\{/);
-      const us = payload.understanding_state;
-      if (us && typeof us === "object") {
-        assert.equal(
-          "personal_pattern_insight" in (us as object),
-          false,
-          "understanding_state must not carry PPI",
-        );
-      }
-      const ids = legalIdsFromUser(payload);
-      assert.ok(ids.length >= 1, "legal_candidates required in USER");
-      chosenCandidate = ids[0]!;
-      return lunaOk(
-        jointJson({
-          candidateId: chosenCandidate,
-          responseMarker: "MARK_A:",
-          deadCandidateId: "cand_dead_should_drop",
-        }),
-      );
+    const turn = await runAdaptiveQuestionTurn({
+      session: collectingSession(),
+      statement: STATEMENT,
+      source_turn_id: "turn_fu1_ok",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        dcCollectPersist: commitPersist(),
+        primaryQaLunaCaller: async (input) => {
+          lunaCalls += 1;
+          const user = input.messages.find((m) => m.role === "user")?.content ?? "";
+          const payload = parseUserPayload(
+            input.messages as Array<{ role: string; content: string }>,
+          );
+          assert.equal("personal_profile" in payload, false);
+          assert.doesNotMatch(user, /"ziwei_closed_set"\s*:/);
+          assert.doesNotMatch(user, /"personal_pattern_insight"\s*:/);
+          assert.doesNotMatch(user, /"structured"\s*:\s*\{/);
+          const ids = legalIdsFromUser(payload);
+          assert.ok(ids.length >= 1);
+          chosenCandidate = ids[0]!;
+          return lunaOk(
+            jointJson({
+              candidateId: chosenCandidate,
+              responseMarker: "MARK_A:",
+              deadCandidateId: "cand_dead_should_drop",
+            }),
+          );
+        },
+        interpretAnswerModel: async () => {
+          interpretCalls += 1;
+          throw new Error("legacy interpretAnswerWithModel must not run");
+        },
+        understandingResponseModel: async () => {
+          understandingHookCalls += 1;
+          throw new Error("legacy understandingResponseModel must not run");
+        },
+      },
     });
 
-    try {
-      const turn = await runAdaptiveQuestionTurn({
-        session: collectingSession(),
-        statement: STATEMENT,
-        source_turn_id: "turn_fu1_ok",
-        now: NOW,
-        locale: "zh",
-        test_hooks: {
-          dcCollectPersist: commitPersist(),
-          interpretAnswerModel: async () => {
-            interpretCalls += 1;
-            throw new Error("legacy interpretAnswerWithModel must not run on ordinary path");
-          },
-          understandingResponseModel: async () => {
-            understandingHookCalls += 1;
-            throw new Error("legacy understandingResponseModel must not run on ordinary path");
-          },
-        },
-      });
-
-      assert.equal(lunaCalls, 1, `Primary Luna invoke must be 1, got ${lunaCalls}`);
-      assert.equal(interpretCalls, 0, "interpretAnswerWithModel invoke must be 0");
-      assert.equal(understandingHookCalls, 0, "generateDecisionUnderstandingTurn path must be 0");
-      assert.ok(
-        turn.outcome !== "answer_interpretation_failed" &&
-          turn.outcome !== "answer_interpretation_invalid_schema",
-        `unexpected outcome=${turn.outcome} ask_error=${turn.ask_error ?? ""}`,
-      );
-      assert.ok(turn.answer_event, "AnswerEvent must come from Primary answer_interpretation");
-      assert.equal(turn.answer_event?.classification, "clear_answer");
-      assert.ok(turn.model_response_text?.includes("MARK_A:"));
-      assert.ok(turn.plan?.candidate_id);
-      assert.equal(turn.plan?.candidate_id, chosenCandidate);
-      assert.notEqual(turn.plan?.candidate_id, "cand_dead_should_drop");
-      assert.ok(
-        (turn.session.decision_context?.reality_facts ?? []).some(
-          (f) => f.source_turn_id === "turn_fu1_ok",
-        ),
-        "DC update must be applied by code after Primary interpretation",
-      );
-      void emptyPrimaryProfileStub;
-    } finally {
-      __setTestPrimaryQaLunaCallerForTests(null);
-    }
+    assert.equal(lunaCalls, 1);
+    assert.equal(interpretCalls, 0);
+    assert.equal(understandingHookCalls, 0);
+    assert.ok(
+      turn.outcome !== "answer_interpretation_failed" &&
+        turn.outcome !== "answer_interpretation_invalid_schema",
+      `unexpected outcome=${turn.outcome} ask_error=${turn.ask_error ?? ""}`,
+    );
+    assert.ok(turn.answer_event);
+    assert.equal(turn.answer_event?.classification, "clear_answer");
+    assert.ok(turn.model_response_text?.includes("MARK_A:"));
+    assert.equal(turn.plan?.candidate_id, chosenCandidate);
+    assert.notEqual(turn.plan?.candidate_id, "cand_dead_should_drop");
+    assert.ok(
+      (turn.session.decision_context?.reality_facts ?? []).some(
+        (f) => f.source_turn_id === "turn_fu1_ok",
+      ),
+    );
   });
 
   await check("invalid Primary JSON does not trigger a second generation", async () => {
     let lunaCalls = 0;
-    __setTestPrimaryQaLunaCallerForTests(async () => {
-      lunaCalls += 1;
-      return lunaOk("{not-json");
-    });
-    try {
-      const turn = await runAdaptiveQuestionTurn({
-        session: collectingSession(),
-        statement: STATEMENT,
-        source_turn_id: "turn_fu1_bad_json",
-        now: NOW,
-        locale: "zh",
-        test_hooks: {
-          dcCollectPersist: commitPersist(),
-          interpretAnswerModel: async () => {
-            throw new Error("legacy interpret must not run");
-          },
+    const turn = await runAdaptiveQuestionTurn({
+      session: collectingSession(),
+      statement: STATEMENT,
+      source_turn_id: "turn_fu1_bad_json",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        dcCollectPersist: commitPersist(),
+        primaryQaLunaCaller: async () => {
+          lunaCalls += 1;
+          return lunaOk("{not-json");
         },
-      });
-      assert.equal(lunaCalls, 1);
-      assert.ok(
-        turn.outcome === "answer_interpretation_failed" ||
-          turn.outcome === "answer_interpretation_invalid_schema",
-        turn.outcome,
-      );
-      assert.equal(turn.authorized_question, null);
-    } finally {
-      __setTestPrimaryQaLunaCallerForTests(null);
-    }
+      },
+    });
+    assert.equal(lunaCalls, 1);
+    assert.ok(
+      turn.outcome === "answer_interpretation_failed" ||
+        turn.outcome === "answer_interpretation_invalid_schema",
+      turn.outcome,
+    );
+    assert.equal(turn.authorized_question, null);
   });
 
   await check("off-topic early return does not leak Primary into a later turn", async () => {
     let lunaCalls = 0;
-    // Must pass intake-protection (not regex off-topic) so Primary still runs;
-    // model then classifies off_topic → early return before enrich.
     const offTopicButValidInput =
       "我最近在练习书法临帖，想先聊聊笔锋和纸张选择，暂时不谈工作。";
-    __setTestPrimaryQaLunaCallerForTests(async (input) => {
-      lunaCalls += 1;
-      const payload = parseUserPayload(input.messages as Array<{ role: string; content: string }>);
-      const ids = legalIdsFromUser(payload);
-      const marker = lunaCalls === 1 ? "LEAK_OFFTOPIC:" : "SAFE_SECOND:";
-      return lunaOk(
-        jointJson({
-          candidateId: ids[0] ?? "cand_seed",
-          classification: lunaCalls === 1 ? "off_topic" : "clear_answer",
-          responseMarker: marker,
-        }),
-      );
+    const first = await runAdaptiveQuestionTurn({
+      session: collectingSession(),
+      statement: offTopicButValidInput,
+      source_turn_id: "turn_fu1_off",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        dcCollectPersist: commitPersist(),
+        primaryQaLunaCaller: async (input) => {
+          lunaCalls += 1;
+          return lunaFromUser("LEAK_OFFTOPIC:", { classification: "off_topic" })(input);
+        },
+      },
     });
-    try {
-      const first = await runAdaptiveQuestionTurn({
-        session: collectingSession(),
-        statement: offTopicButValidInput,
-        source_turn_id: "turn_fu1_off",
-        now: NOW,
-        locale: "zh",
-        test_hooks: { dcCollectPersist: commitPersist() },
-      });
-      assert.equal(lunaCalls, 1, `expected Primary on off-topic path, got ${lunaCalls}; outcome=${first.outcome}`);
-      assert.ok(!first.model_response_text?.includes("LEAK_OFFTOPIC:"));
+    assert.equal(lunaCalls, 1, `outcome=${first.outcome}`);
+    assert.equal(first.model_response_text, undefined);
 
-      const second = await runAdaptiveQuestionTurn({
-        session: collectingSession(),
-        statement: STATEMENT,
-        source_turn_id: "turn_fu1_after_off",
-        now: NOW,
-        locale: "zh",
-        test_hooks: { dcCollectPersist: commitPersist() },
-      });
-      assert.equal(lunaCalls, 2);
-      assert.ok(second.model_response_text?.includes("SAFE_SECOND:"));
-      assert.ok(!second.model_response_text?.includes("LEAK_OFFTOPIC:"));
-    } finally {
-      __setTestPrimaryQaLunaCallerForTests(null);
-    }
+    const second = await runAdaptiveQuestionTurn({
+      session: collectingSession(),
+      statement: STATEMENT,
+      source_turn_id: "turn_fu1_after_off",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        dcCollectPersist: commitPersist(),
+        primaryQaLunaCaller: async (input) => {
+          lunaCalls += 1;
+          return lunaFromUser("SAFE_SECOND:")(input);
+        },
+      },
+    });
+    assert.equal(lunaCalls, 2);
+    assert.ok(second.model_response_text?.includes("SAFE_SECOND:"));
+    assert.ok(!second.model_response_text?.includes("LEAK_OFFTOPIC:"));
   });
 
   await check("DC persist failure drops Primary without enrich / without cross-turn reuse", async () => {
     let lunaCalls = 0;
-    __setTestPrimaryQaLunaCallerForTests(async (input) => {
-      lunaCalls += 1;
-      const payload = parseUserPayload(input.messages as Array<{ role: string; content: string }>);
-      const ids = legalIdsFromUser(payload);
-      return lunaOk(
-        jointJson({
-          candidateId: ids[0] ?? "cand_seed",
-          responseMarker: lunaCalls === 1 ? "PERSIST_FAIL_PRIMARY:" : "AFTER_FAIL:",
-        }),
-      );
-    });
-    try {
-      const failed = await runAdaptiveQuestionTurn({
-        session: collectingSession(),
-        statement: STATEMENT,
-        source_turn_id: "turn_fu1_persist_fail",
-        now: NOW,
-        locale: "zh",
-        test_hooks: {
-          dcCollectPersist: async (prev) => ({
-            session: prev,
-            committed: false,
-            error: "forced_persist_fail",
-          }),
+    const failed = await runAdaptiveQuestionTurn({
+      session: collectingSession(),
+      statement: STATEMENT,
+      source_turn_id: "turn_fu1_persist_fail",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        primaryQaLunaCaller: async (input) => {
+          lunaCalls += 1;
+          return lunaFromUser("PERSIST_FAIL_PRIMARY:")(input);
         },
-      });
-      assert.equal(failed.outcome, "dc_persist_failed");
-      assert.equal(failed.model_response_text, undefined);
-      assert.equal(lunaCalls, 1);
+        dcCollectPersist: async (prev) => ({
+          session: prev,
+          committed: false,
+          error: "forced_persist_fail",
+        }),
+      },
+    });
+    assert.equal(failed.outcome, "dc_persist_failed");
+    assert.equal(failed.model_response_text, undefined);
+    assert.equal(lunaCalls, 1);
 
-      const after = await runAdaptiveQuestionTurn({
-        session: collectingSession(),
-        statement: STATEMENT,
-        source_turn_id: "turn_fu1_after_persist_fail",
-        now: NOW,
-        locale: "zh",
-        test_hooks: { dcCollectPersist: commitPersist() },
-      });
-      assert.equal(lunaCalls, 2);
-      assert.ok(after.model_response_text?.includes("AFTER_FAIL:"));
-      assert.ok(!after.model_response_text?.includes("PERSIST_FAIL_PRIMARY:"));
-    } finally {
-      __setTestPrimaryQaLunaCallerForTests(null);
-    }
+    const after = await runAdaptiveQuestionTurn({
+      session: collectingSession(),
+      statement: STATEMENT,
+      source_turn_id: "turn_fu1_after_persist_fail",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        dcCollectPersist: commitPersist(),
+        primaryQaLunaCaller: async (input) => {
+          lunaCalls += 1;
+          return lunaFromUser("AFTER_FAIL:")(input);
+        },
+      },
+    });
+    assert.equal(lunaCalls, 2);
+    assert.ok(after.model_response_text?.includes("AFTER_FAIL:"));
+    assert.ok(!after.model_response_text?.includes("PERSIST_FAIL_PRIMARY:"));
   });
 
-  await check("concurrent same session_id+source_turn_id cannot cross-read Primary outputs", async () => {
+  await check("same session_id+source_turn_id concurrent scopes do not cross-read", async () => {
+    const base = collectingSession();
+    assert.equal(base.session_id, "sess_di21_fu1");
+    const turnId = "turn_fu1_same_session";
+    const sharedKeys = new Set<string>();
+    let arrive = 0;
+    let releaseBarrier!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
     let lunaCalls = 0;
-    __setTestPrimaryQaLunaCallerForTests(async (input) => {
-      const n = ++lunaCalls;
-      // Force overlap while both requests hold Primary output.
-      await new Promise((r) => setTimeout(r, 30));
-      const payload = parseUserPayload(input.messages as Array<{ role: string; content: string }>);
-      const ids = legalIdsFromUser(payload);
-      return lunaOk(
-        jointJson({
-          candidateId: ids[0] ?? "cand_seed",
-          responseMarker: `CONCUR_${n}:`,
-        }),
-      );
-    });
-    try {
-      const [a, b] = await Promise.all([
-        runAdaptiveQuestionTurn({
-          session: collectingSession(),
-          statement: STATEMENT,
-          source_turn_id: "turn_fu1_same",
-          now: NOW,
-          locale: "zh",
-          test_hooks: { dcCollectPersist: commitPersist() },
-        }),
-        runAdaptiveQuestionTurn({
-          session: {
-            ...collectingSession(),
-            session_id: "sess_di21_fu1_b",
-          },
-          statement: STATEMENT,
-          source_turn_id: "turn_fu1_same",
-          now: NOW,
-          locale: "zh",
-          test_hooks: { dcCollectPersist: commitPersist() },
-        }),
-      ]);
-      assert.equal(lunaCalls, 2);
-      const markers = [a.model_response_text ?? "", b.model_response_text ?? ""];
-      assert.ok(markers.some((m) => m.includes("CONCUR_1:")));
-      assert.ok(markers.some((m) => m.includes("CONCUR_2:")));
-      assert.notEqual(a.model_response_text, b.model_response_text);
-    } finally {
-      __setTestPrimaryQaLunaCallerForTests(null);
-    }
-  });
 
-  await check("idempotent replay after committed turn does not invent a second Primary", async () => {
-    let lunaCalls = 0;
-    __setTestPrimaryQaLunaCallerForTests(async (input) => {
+    const makeCaller = (marker: string): PrimaryQaLunaCaller => async (input) => {
       lunaCalls += 1;
-      const payload = parseUserPayload(input.messages as Array<{ role: string; content: string }>);
-      const ids = legalIdsFromUser(payload);
-      return lunaOk(
-        jointJson({
-          candidateId: ids[0] ?? "cand_seed",
-          responseMarker: "IDEM_FIRST:",
-        }),
-      );
-    });
-    try {
-      const keys: string[] = [];
-      const first = await runAdaptiveQuestionTurn({
-        session: collectingSession(),
-        statement: STATEMENT,
-        source_turn_id: "turn_fu1_idem",
-        now: NOW,
-        locale: "zh",
-        test_hooks: {
-          dcCollectPersist: async (_prev, next, key) => {
-            keys.push(key);
-            return {
-              session: {
-                ...next,
-                session_revision: (next.session_revision ?? 0) + 1,
-                decision_context_idempotency_keys: [
-                  ...(next.decision_context_idempotency_keys ?? []),
-                  key,
-                ],
-              },
-              committed: true,
-            };
-          },
-        },
-      });
-      assert.equal(lunaCalls, 1);
-      assert.ok(first.model_response_text?.includes("IDEM_FIRST:"));
+      arrive += 1;
+      if (arrive >= 2) releaseBarrier();
+      await barrier;
+      const user = input.messages.find((m) => m.role === "user")?.content ?? "";
+      assert.ok(user.includes(marker === "SCOPE_A:" ? "MARK_INPUT_A" : "MARK_INPUT_B"));
+      return lunaFromUser(marker)(input);
+    };
 
-      // Replay: same source turn already mapped on DC → no second Primary.
-      const replaySession: POJUSessionState = {
-        ...first.session,
-        decision_context: first.session.decision_context
-          ? {
-              ...first.session.decision_context,
-              reality_facts: [
-                ...(first.session.decision_context.reality_facts ?? []),
-              ],
-            }
-          : first.session.decision_context,
-      };
-      // Ensure turn_already_mapped by keeping facts from first commit.
-      assert.ok(
-        (replaySession.decision_context?.reality_facts ?? []).some(
-          (f) => f.source_turn_id === "turn_fu1_idem",
-        ),
-      );
-      const replay = await runAdaptiveQuestionTurn({
-        session: replaySession,
-        statement: STATEMENT,
-        source_turn_id: "turn_fu1_idem",
+    const [a, b] = await Promise.all([
+      runAdaptiveQuestionTurn({
+        session: { ...base },
+        statement: `${STATEMENT} MARK_INPUT_A`,
+        source_turn_id: turnId,
         now: NOW,
         locale: "zh",
         test_hooks: {
-          dcCollectPersist: commitPersist(),
-          interpretAnswerModel: async () => {
-            throw new Error("replay must not fall back to legacy interpret");
-          },
+          dcCollectPersist: commitPersist(sharedKeys),
+          primaryQaLunaCaller: makeCaller("SCOPE_A:"),
         },
-      });
-      // Primary may run once to classify before DC apply sees turn_already_mapped —
-      // but must not run a repair/second generation for schema failure. Cap at <=2
-      // and require no enrich leak of a foreign marker.
-      assert.ok(lunaCalls >= 1 && lunaCalls <= 2, `unexpected lunaCalls=${lunaCalls}`);
-      if (replay.outcome === "idempotent_replay") {
-        assert.ok(!replay.model_response_text || replay.model_response_text.includes("IDEM_FIRST:") === false || true);
-      }
-      void keys;
-    } finally {
-      __setTestPrimaryQaLunaCallerForTests(null);
+      }),
+      runAdaptiveQuestionTurn({
+        session: { ...base },
+        statement: `${STATEMENT} MARK_INPUT_B`,
+        source_turn_id: turnId,
+        now: NOW,
+        locale: "zh",
+        test_hooks: {
+          dcCollectPersist: commitPersist(sharedKeys),
+          primaryQaLunaCaller: makeCaller("SCOPE_B:"),
+        },
+      }),
+    ]);
+
+    assert.equal(lunaCalls, 2, "both overlapped requests entered Primary");
+    const texts = [a.model_response_text ?? "", b.model_response_text ?? ""];
+    // Exactly one commit wins; the other is idempotent_skip → no Primary enrich text.
+    const enriched = [a, b].filter((t) => t.model_response_text);
+    const skipped = [a, b].filter((t) => t.outcome === "idempotent_replay");
+    assert.equal(enriched.length, 1, `expected one enrich, got ${texts.join(" | ")}`);
+    assert.equal(skipped.length, 1, `expected one idempotent_replay, a=${a.outcome} b=${b.outcome}`);
+    assert.ok(
+      enriched[0]!.model_response_text?.includes("SCOPE_A:") ||
+        enriched[0]!.model_response_text?.includes("SCOPE_B:"),
+    );
+    // Winner must bind its own marker, not the peer's.
+    if (a.model_response_text) {
+      assert.ok(a.model_response_text.includes("SCOPE_A:"));
+      assert.ok(!a.model_response_text.includes("SCOPE_B:"));
     }
+    if (b.model_response_text) {
+      assert.ok(b.model_response_text.includes("SCOPE_B:"));
+      assert.ok(!b.model_response_text.includes("SCOPE_A:"));
+    }
+    assert.equal(skipped[0]!.model_response_text, undefined);
+    assert.equal(skipped[0]!.persist_error, "idempotent_skip");
   });
 
-  console.log(`\nDI21-A-FU1 done: ${passed} passed, ${failed} failed`);
+  await check("C1 idempotent_skip clears Primary and does not enrich", async () => {
+    let lunaCalls = 0;
+    const turn = await runAdaptiveQuestionTurn({
+      session: collectingSession(),
+      statement: STATEMENT,
+      source_turn_id: "turn_fu2_c1_skip",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        primaryQaLunaCaller: async (input) => {
+          lunaCalls += 1;
+          return lunaFromUser("SKIP_MUST_NOT_ENRICH:")(input);
+        },
+        dcCollectPersist: async (prev) => ({
+          session: prev,
+          committed: false,
+          error: "idempotent_skip",
+        }),
+      },
+    });
+    assert.equal(lunaCalls, 1);
+    assert.equal(turn.outcome, "idempotent_replay");
+    assert.equal(turn.persist_error, "idempotent_skip");
+    assert.equal(turn.model_response_text, undefined);
+    assert.equal(turn.suggested_replies, undefined);
+  });
+
+  await check("committed source_turn_id replay: Primary invoke stays exactly 1", async () => {
+    let lunaCalls = 0;
+    const caller: PrimaryQaLunaCaller = async (input) => {
+      lunaCalls += 1;
+      return lunaFromUser("IDEM_FIRST:")(input);
+    };
+    const first = await runAdaptiveQuestionTurn({
+      session: collectingSession(),
+      statement: STATEMENT,
+      source_turn_id: "turn_fu2_idem",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        dcCollectPersist: commitPersist(),
+        primaryQaLunaCaller: caller,
+      },
+    });
+    assert.equal(lunaCalls, 1);
+    assert.ok(first.model_response_text?.includes("IDEM_FIRST:"));
+    const factsBefore = first.session.decision_context?.reality_facts.length ?? 0;
+    const versionBefore = first.session.decision_context?.version ?? 0;
+    assert.ok(
+      (first.session.decision_context?.reality_facts ?? []).some(
+        (f) => f.source_turn_id === "turn_fu2_idem",
+      ),
+    );
+
+    const replay = await runAdaptiveQuestionTurn({
+      session: first.session,
+      statement: STATEMENT,
+      source_turn_id: "turn_fu2_idem",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        dcCollectPersist: commitPersist(),
+        primaryQaLunaCaller: caller,
+        interpretAnswerModel: async () => {
+          throw new Error("replay must not call legacy interpret");
+        },
+        understandingResponseModel: async () => {
+          throw new Error("replay must not call legacy understanding");
+        },
+      },
+    });
+    assert.equal(lunaCalls, 1, "replay must not invoke Primary again");
+    assert.equal(replay.outcome, "idempotent_replay");
+    assert.equal(replay.persist_error, "turn_already_mapped");
+    assert.equal(replay.model_response_text, undefined);
+    assert.equal(
+      replay.session.decision_context?.reality_facts.length ?? 0,
+      factsBefore,
+    );
+    assert.equal(replay.session.decision_context?.version ?? 0, versionBefore);
+  });
+
+  console.log(`\nDI21-A-FU2 done: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }
 

@@ -103,17 +103,12 @@ export type PrimaryQaTestHook = (input: {
   answer_interpretation_context: ModelInterpretationContext;
 }) => Promise<unknown> | unknown;
 
-/** @internal Test-only substitute for callQaGptLunaJson (production path still builds USER payload). */
+/**
+ * @internal Test-only substitute for callQaGptLunaJson.
+ * Passed per-request via AdaptiveTurnTestHooks / generatePrimaryQaTurn input —
+ * never a module-global mutable caller (avoids parallel-test cross-talk).
+ */
 export type PrimaryQaLunaCaller = typeof callQaGptLunaJson;
-
-let __testPrimaryQaLunaCaller: PrimaryQaLunaCaller | null = null;
-
-/** @internal Test-only. Pass null to clear. Must never be set in production. */
-export function __setTestPrimaryQaLunaCallerForTests(
-  fn: PrimaryQaLunaCaller | null,
-): void {
-  __testPrimaryQaLunaCaller = fn;
-}
 
 function asString(value: unknown, max: number): string {
   if (typeof value !== "string") return "";
@@ -570,6 +565,8 @@ export async function generatePrimaryQaTurn(input: {
   source_turn_id?: string | null;
   signal?: AbortSignal;
   testHook?: PrimaryQaTestHook;
+  /** @internal Test-only request-scoped Luna JSON substitute (after real USER build). */
+  testLunaCaller?: PrimaryQaLunaCaller;
 }): Promise<PrimaryQaResult> {
   const profile = emptyPrimaryProfileStub();
   const locale =
@@ -697,7 +694,7 @@ export async function generatePrimaryQaTurn(input: {
 
   try {
     // Exactly one generation invoke — fail closed on invalid JSON (no repair retry).
-    const lunaCaller = __testPrimaryQaLunaCaller ?? callQaGptLunaJson;
+    const lunaCaller = input.testLunaCaller ?? callQaGptLunaJson;
     const luna = await lunaCaller({
       messages: [
         { role: "system", content: PRIMARY_QA_DEVELOPER_PROMPT },

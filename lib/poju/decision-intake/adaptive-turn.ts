@@ -33,6 +33,7 @@ import {
   applyPrimaryQaToUnderstandingState,
   generatePrimaryQaTurn,
   pickPreferenceAfterDcUpdate,
+  type PrimaryQaLunaCaller,
   type PrimaryQaModelOutput,
   type PrimaryQaTestHook,
 } from "./primary-qa-model";
@@ -672,6 +673,11 @@ export type AdaptiveTurnTestHooks = {
    */
   primaryQaModel?: PrimaryQaTestHook;
   /**
+   * @internal Test-only request-scoped substitute for callQaGptLunaJson after
+   * real USER payload build. Prefer this over any module-global mock.
+   */
+  primaryQaLunaCaller?: PrimaryQaLunaCaller;
+  /**
    * @internal Test-only C1 substitute for ordinary collect DC persist.
    * When omitted (production default), persistDcLifecycleChange is used.
    * Must never be set outside tests.
@@ -729,6 +735,12 @@ function shouldEnrichWithUnderstandingModel(result: AdaptiveTurnResult): boolean
     return false;
   }
   if (!result.understanding) return false;
+  if (
+    result.persist_error === "idempotent_skip" ||
+    result.persist_error === "turn_already_mapped"
+  ) {
+    return false;
+  }
   const plan = result.plan;
   if (plan && (isPendingClarificationPlan(plan) || isIntakeControlPlan(plan))) {
     return false;
@@ -739,6 +751,91 @@ function shouldEnrichWithUnderstandingModel(result: AdaptiveTurnResult): boolean
   const cls = result.answer_event?.classification;
   if (cls === "off_topic" || cls === "invalid_input") return false;
   return true;
+}
+
+/** True when this source_turn_id already wrote DC / was C1-committed — skip Primary. */
+function ordinarySourceTurnAlreadyApplied(
+  session: POJUSessionState,
+  sourceTurnId: string,
+): boolean {
+  const turnId = sourceTurnId.trim();
+  if (!turnId) return false;
+  const collectKey = `dc_collect:${session.session_id}:${turnId}`;
+  if ((session.decision_context_idempotency_keys ?? []).includes(collectKey)) {
+    return true;
+  }
+  const dc = session.decision_context;
+  if (!dc) return false;
+  if (dc.reality_facts.some((f) => f.source_turn_id === turnId)) return true;
+  if (dc.constraints.some((c) => c.source_turn_id === turnId)) return true;
+  return false;
+}
+
+async function idempotentOrdinaryReplayResult(input: {
+  session: POJUSessionState;
+  source_turn_id: string;
+  now: string;
+  persist_error: string;
+  buildUnderstanding: (
+    args: Parameters<typeof buildUnderstandingState>[0],
+  ) => UnderstandingState;
+  planFromState: typeof planFromState;
+}): Promise<AdaptiveTurnResult> {
+  let current = activateNextBlueprintPriorityBand(input.session, input.now);
+  const understanding = input.buildUnderstanding({
+    session: current,
+    blueprint: current.decision_blueprint!,
+    now: input.now,
+    last_answer_event_id:
+      current.decision_understanding?.last_answer_event_id ?? null,
+  });
+  const planned = await input.planFromState(current, understanding, input.now);
+  const lastSent =
+    current.decision_understanding?.last_sent_question ??
+    planned.understanding.last_sent_question ??
+    null;
+  const existingPlan =
+    current.adaptive_ask_plan ??
+    current.decision_understanding?.next_question_plan ??
+    null;
+  if (existingPlan && lastSent && lastSent.plan_id === existingPlan.plan_id) {
+    const recovered: UnderstandingState = {
+      ...planned.understanding,
+      next_question_plan: existingPlan,
+      last_sent_question: lastSent,
+      budget: current.decision_understanding?.budget ?? planned.understanding.budget,
+    };
+    return {
+      session: withUnderstanding(
+        current,
+        recovered,
+        existingPlan,
+        current.intake_ask_plan ?? null,
+      ),
+      outcome: "idempotent_replay",
+      answer_event: null,
+      understanding: recovered,
+      plan: existingPlan,
+      authorized_question: lastSent.question_text,
+      persist_error: input.persist_error,
+      model_response_text: undefined,
+      suggested_replies: undefined,
+    };
+  }
+  return {
+    session: planned.session,
+    outcome: "idempotent_replay",
+    answer_event: null,
+    understanding: planned.understanding,
+    plan: planned.plan,
+    authorized_question: planned.authorized_question,
+    persist_error: input.persist_error,
+    ask_error: planned.planner_block
+      ? `${planned.planner_block.reason_code}:${planned.planner_block.detail}`
+      : undefined,
+    model_response_text: undefined,
+    suggested_replies: undefined,
+  };
 }
 
 function buildLegalCandidatesForUnderstanding(input: {
@@ -916,6 +1013,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
 
   // DI2.1 ordinary path: Primary already ran before DC update — apply only (no 2nd LLM).
   // requestPrimary is request-scoped (passed from runAdaptiveQuestionTurn), never a module Map.
+  // Never invent a second Primary when this turn was an idempotent / early-exit path.
   const stashed = requestPrimary;
   if (stashed) {
     const readinessCanAsk =
@@ -955,6 +1053,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
   }
 
   // init_only (or rare paths without stash): one Primary call — never legacy Understanding dual-call.
+  // Do not call here for committed-turn replays (shouldEnrich already false) or when Primary was cleared.
   const primary = await generatePrimaryQaTurn({
     session: result.session,
     understanding,
@@ -967,6 +1066,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     source_turn_id: input.source_turn_id,
     signal: input.signal,
     testHook: input.test_hooks?.primaryQaModel,
+    testLunaCaller: input.test_hooks?.primaryQaLunaCaller,
   });
 
   if (!primary.ok) {
@@ -1574,6 +1674,18 @@ async function runAdaptiveQuestionTurnInner(
     }
 
     current = refreshDecisionUnderstanding(current, { now: input.now });
+    // Already-committed ordinary turn: replay without a second Primary generation.
+    if (ordinarySourceTurnAlreadyApplied(current, input.source_turn_id)) {
+      primaryScope.primaryOutput = null;
+      return idempotentOrdinaryReplayResult({
+        session: current,
+        source_turn_id: input.source_turn_id,
+        now: input.now,
+        persist_error: "turn_already_mapped",
+        buildUnderstanding,
+        planFromState,
+      });
+    }
     // DI2.1: one Primary Q&A call (answer interpretation + understanding + preferences).
     // Do not call interpretAnswerWithModel + generateDecisionUnderstandingTurn as a pair.
     const understandingPre = current.decision_understanding;
@@ -1602,6 +1714,7 @@ async function runAdaptiveQuestionTurnInner(
       source_turn_id: input.source_turn_id,
       signal: input.signal,
       testHook: input.test_hooks?.primaryQaModel,
+      testLunaCaller: input.test_hooks?.primaryQaLunaCaller,
     });
     if (!primary.ok) {
       const mappedReason: Extract<ModelInterpretationResult, { ok: false }>["reason"] =
@@ -1809,12 +1922,30 @@ async function runAdaptiveQuestionTurnInner(
         input.test_hooks?.dcCollectPersist ?? persistDcLifecycleChange;
       const persisted = await persistFn(input.session, working, key);
       if (persisted.error === "idempotent_skip") {
-        current = {
-          ...persisted.session,
-          decision_understanding:
-            working.decision_understanding ?? persisted.session.decision_understanding,
-        };
-        persist_error = "idempotent_skip";
+        // C1 already has this turn — do not treat this request's Primary as a new commit.
+        primaryScope.primaryOutput = null;
+        return idempotentOrdinaryReplayResult({
+          session: {
+            ...persisted.session,
+            decision_understanding:
+              persisted.session.decision_understanding ??
+              working.decision_understanding ??
+              current.decision_understanding,
+            adaptive_ask_plan:
+              persisted.session.adaptive_ask_plan ??
+              working.adaptive_ask_plan ??
+              current.adaptive_ask_plan,
+            intake_ask_plan:
+              persisted.session.intake_ask_plan ??
+              working.intake_ask_plan ??
+              current.intake_ask_plan,
+          },
+          source_turn_id: input.source_turn_id,
+          now: input.now,
+          persist_error: "idempotent_skip",
+          buildUnderstanding,
+          planFromState,
+        });
       } else if (!persisted.committed) {
         primaryScope.primaryOutput = null;
         return {
@@ -1859,6 +1990,7 @@ async function runAdaptiveQuestionTurnInner(
 
       current = attachIntakeControlFromEvent(current, answer_event, statement, input.now);
       if (pendingUnresolved.length > 0) {
+        primaryScope.primaryOutput = null;
         current = finishPendingFromEvent(current, answer_event, statement, input.now);
         return pendingOrchestrationResult({
           session: current,
@@ -1869,6 +2001,7 @@ async function runAdaptiveQuestionTurnInner(
         });
       }
       if (isActivePendingIntakeControl(current.pending_intake_control)) {
+        primaryScope.primaryOutput = null;
         return intakeControlOrchestrationResult({
           session: current,
           control: current.pending_intake_control!,
