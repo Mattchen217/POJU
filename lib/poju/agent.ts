@@ -1511,9 +1511,11 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
   const { resolveEffectiveAskPlan } = await import(
     "@/lib/poju/decision-intake/resolve-effective-ask-plan"
   );
-  const { resolveAuthorizedAskBubble } = await import(
-    "@/lib/poju/decision-intake/resolve-authorized-ask-bubble"
-  );
+  const {
+    resolveAuthorizedAskBubble,
+    M1_ASK_FAIL_CLOSED_BUBBLE,
+    renderAuthorizedAskAssistantBubble,
+  } = await import("@/lib/poju/decision-intake/resolve-authorized-ask-bubble");
   const m1EffectivePlan = m1CollectingTurn
     ? resolveEffectiveAskPlan({
         turn_plan: m1CollectingTurn.plan,
@@ -1570,14 +1572,20 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       stall_offer_pending: false,
     };
     let finalContent: string;
-    if (m1HasAuthorizedQuestion && m1EffectiveAuthorized) {
-      finalContent = m1EffectiveAuthorized;
-    } else if (m1AskFailClosed) {
-      // Effective plan present but its question_text cannot be validated —
-      // never surface unverified authorized_question / Primary leftovers.
-      finalContent =
-        "【系统】当前仍有未完成的必要调查项，但本轮未能生成合规的授权提问。会话仍在收集中，请重试或换一种表述。";
-      agent_v2.current_phase = "collecting_context";
+    if (m1AskBubble && (m1HasAuthorizedQuestion || m1AskFailClosed)) {
+      const rendered = renderAuthorizedAskAssistantBubble({
+        bubble: m1AskBubble,
+      });
+      finalContent = rendered.content;
+      if (rendered.kind === "fail_closed") {
+        // Effective plan present but its question_text cannot be validated —
+        // never surface unverified authorized_question / Primary leftovers,
+        // and never collapse into readiness 理解确认.
+        agent_v2.current_phase = "collecting_context";
+        if (finalContent !== M1_ASK_FAIL_CLOSED_BUBBLE) {
+          finalContent = M1_ASK_FAIL_CLOSED_BUBBLE;
+        }
+      }
     } else {
       // Readiness stop: never surface Primary question leftovers as the bubble.
       const summary =

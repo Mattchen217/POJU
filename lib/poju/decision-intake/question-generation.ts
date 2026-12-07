@@ -458,6 +458,80 @@ export function buildAdaptiveQuestionPlan(input: {
   return { plan, validation };
 }
 
+function isDeterministicClarificationOrControlPlan(
+  plan: AdaptiveQuestionPlan,
+): boolean {
+  if (plan.collection_mode === "clarification") return true;
+  const id = plan.plan_id ?? "";
+  if (
+    id.startsWith("qp_role_clarify") ||
+    id.startsWith("qp_certainty_clarify") ||
+    id.startsWith("qp_constraint_clarify") ||
+    id.startsWith("qp_defpatch_clarify") ||
+    /(?:^|_)clarify(?:_|$)/.test(id)
+  ) {
+    return true;
+  }
+  const reason = String(plan.ask_now_reason ?? "");
+  const path = String(plan.scoring_path ?? "");
+  return (
+    reason.includes("pending_answer_resolution") ||
+    reason.includes("pending_intake_control") ||
+    path.includes("pending_answer_resolution") ||
+    path.includes("pending_intake_control")
+  );
+}
+
+/**
+ * Validate that `plan.question_text` itself is anchored to this plan's
+ * investigation target (DIR / expected_info / role focus).
+ *
+ * Must NOT call `assertQuestionMatchesPlan(plan.question_text, plan)` — that
+ * helper's `planHit` is tautological when the candidate text *is* the plan ask.
+ *
+ * Deterministic pending clarification / intake-control plans are accepted when
+ * non-empty and interrogative — their wording is code-owned, not Gate NL.
+ */
+export function assertPlanQuestionTextValid(
+  plan: AdaptiveQuestionPlan,
+): { ok: true; text: string } | { ok: false; reason: string } {
+  const text = plan.question_text?.trim() ?? "";
+  if (!text) {
+    return { ok: false, reason: "empty_plan_question" };
+  }
+
+  // Code-owned pending clarification / intake-control asks are imperative menus
+  // ("请明确选择其中一项") and often omit `？`. Non-empty is sufficient here.
+  if (isDeterministicClarificationOrControlPlan(plan)) {
+    return { ok: true, text };
+  }
+
+  const dirHit = plan.dir_ids.some((id) => id.length >= 3 && text.includes(id));
+
+  const expected = plan.expected_info?.trim() ?? "";
+  const expectedHint = expected.slice(0, 12);
+  const expectedHit =
+    expectedHint.length >= 4 && text.includes(expectedHint);
+
+  const missing = plan.missing_info?.trim() ?? "";
+  const missingHit = missing.length >= 4 && text.includes(missing);
+
+  const roleHits = plan.fact_role_codes.some((code) => {
+    const m = /\/role\/([^/]+)$/.exec(code);
+    const role = m?.[1] ?? "";
+    if (!role) return false;
+    const focus = focusForRole(role, undefined);
+    // Require a meaningful stem from the role focus (not a single short token).
+    const stem = focus.slice(0, Math.min(10, focus.length));
+    return stem.length >= 4 && text.includes(stem);
+  });
+
+  if (dirHit || expectedHit || missingHit || roleHits) {
+    return { ok: true, text };
+  }
+  return { ok: false, reason: "plan_question_target_mismatch" };
+}
+
 /** Reject model phrasing that changes investigation target (DIR/need). */
 export function assertQuestionMatchesPlan(
   assistantText: string,
@@ -476,6 +550,22 @@ export function assertQuestionMatchesPlan(
     return { ok: true, text: plan.question_text };
   }
   return { ok: false, reason: "target_mismatch", text: plan.question_text };
+}
+
+/**
+ * After the authorized plan ask is embedded, reject a second investigation
+ * question in the remainder. Explanatory asides without `？`/`?` are allowed.
+ */
+export function primaryReplyHasSecondInvestigationQuestion(
+  modelReply: string,
+  planAsk: string,
+): boolean {
+  const ask = planAsk.trim();
+  const reply = modelReply.trim();
+  if (!ask || !reply.includes(ask)) return false;
+  const remainder = reply.split(ask).slice(1).join(ask).trim();
+  if (!remainder) return false;
+  return /[？?]/.test(remainder);
 }
 
 export { bumpBudgetAfterAsk };

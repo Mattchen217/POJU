@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| **Unit** | DI21-B Full adaptive-turn integration + **DI21-B-FU1..FU4** |
+| **Unit** | DI21-B Full adaptive-turn integration + **DI21-B-FU1..FU5** |
 | **DI21-B Implementation HEAD** | `5488ad13399e5c0fba0d0e4181acf02c854e5a90` |
 | **DI21-B tip (receipt fix)** | `4896211f1b1e781f1e0d33d45f0cc3c060cd2ad4` |
 | **FU1 Implementation HEAD** | `4085e73ecf1872fa5c56699ac08422a941ec5784` |
@@ -15,7 +15,10 @@
 | **FU3 Receipt / Final Tip** | `c607f7ad4d4b3e84fae991431842563cf3c60a60` |
 | **FU4 Start HEAD** | `c607f7ad4d4b3e84fae991431842563cf3c60a60` |
 | **FU4 Implementation HEAD** | `704261defb78ed6819903c7831261a3d13cd50d0` |
-| **FU4 Receipt / Final Tip** | _(this docs receipt commit; ≠ Implementation HEAD)_ |
+| **FU4 Receipt / Final Tip** | `f88da2956e2c5dc0f3d82f86a580d9b13ac10381` |
+| **FU5 Start HEAD** | `f88da2956e2c5dc0f3d82f86a580d9b13ac10381` |
+| **FU5 Implementation HEAD** | _(this FU5 implementation commit)_ |
+| **FU5 Receipt / Final Tip** | _(docs receipt; ≠ Implementation HEAD)_ |
 | **Normative** | TURN-ORCHESTRATION · PRIMARY-QA-MODEL-CONTRACT · JOINT-SCHEMA |
 
 ---
@@ -215,7 +218,7 @@ When all prefs die post-write, `response_text` falls back to the code Gate plan 
 |---|---|
 | Start HEAD | `c607f7ad4d4b3e84fae991431842563cf3c60a60` |
 | Implementation HEAD | `704261defb78ed6819903c7831261a3d13cd50d0` |
-| Receipt / Final Tip | _(this docs receipt commit; ≠ Implementation HEAD)_ |
+| Receipt / Final Tip | `f88da2956e2c5dc0f3d82f86a580d9b13ac10381` |
 | Parent | `c607f7ad4d4b3e84fae991431842563cf3c60a60` |
 
 ### Fixes
@@ -239,6 +242,44 @@ When all prefs die post-write, `response_text` falls back to the code Gate plan 
 | `test-m1-production-adaptive-question-loop` | mocked Primary + static | **189 PASS / 0 FAIL** |
 | `test-di21-b-fu4-resolve-effective-ask-plan` | mocked / static | PASS (12/12) |
 | `test-di21-b-fu4-authorized-ask-bubble` | mocked / static | PASS (7/7) |
+| Production build | build | PASS (exit 0) |
+
+**Explicit:** none of the above are live OpenRouter / Luna production E2E. · DI21-C/D/E **not started**.
+
+---
+
+## 11. DI21-B-FU5 — Plan ask self-validity + single-ask Primary
+
+| Field | Value |
+|---|---|
+| Start HEAD | `f88da2956e2c5dc0f3d82f86a580d9b13ac10381` |
+| Implementation HEAD | _(this FU5 implementation commit)_ |
+| Receipt / Final Tip | _(docs receipt; ≠ Implementation HEAD)_ |
+| Parent | `f88da2956e2c5dc0f3d82f86a580d9b13ac10381` |
+
+### Fixes
+
+1. **P1** — `assertPlanQuestionTextValid(plan)` replaces tautological `assertQuestionMatchesPlan(planText, plan)`.
+   - Ordinary plans must anchor to DIR / `expected_info` / `missing_info` / role-focus stem.
+   - Non-empty >16-char weather-style asks with unrelated targets → `plan_question_target_mismatch` fail-closed.
+   - Deterministic pending clarification / intake-control plans: non-empty code-owned wording is enough.
+2. **P1** — `renderAuthorizedAskAssistantBubble` + `M1_ASK_FAIL_CLOSED_BUBBLE`: invalid plan → `【系统】…` only; never `【理解确认】` / authQ / Primary residue.
+3. **P1** — `primaryReplyHasSecondInvestigationQuestion`: Primary may keep elaboration without a second `？`/`?`; a second investigation question falls back to plan ask only.
+4. **Tests** — `test-di21-b-fu5-plan-ask-validity.ts` (mocked / static).
+
+### Regression (FU5)
+
+| Suite | Kind | Result |
+|---|---|---|
+| `tsc --noEmit` | static | PASS |
+| `test-di21-b-adaptive-turn-integration` | mocked Primary | PASS (14/14) |
+| `test-di21-primary-qa-single-call` | schema / static | PASS |
+| `test-di21-a-fu1-primary-production-path` | mocked / path | PASS (7/7) |
+| Understanding alignment / context / feature-landing | mocked | PASS |
+| `test-m1-production-adaptive-question-loop` | mocked Primary + static | **189 PASS / 0 FAIL** |
+| `test-di21-b-fu4-resolve-effective-ask-plan` | mocked / static | PASS (12/12) |
+| `test-di21-b-fu4-authorized-ask-bubble` | mocked / static | PASS (7/7) |
+| `test-di21-b-fu5-plan-ask-validity` | mocked / static | PASS (7/7) |
 | Production build | build | PASS (exit 0) |
 
 **Explicit:** none of the above are live OpenRouter / Luna production E2E. · DI21-C/D/E **not started**.

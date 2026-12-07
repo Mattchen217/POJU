@@ -41,7 +41,7 @@ function plan(text: string, patch: Partial<AdaptiveQuestionPlan> = {}): Adaptive
     missing_info: "options",
     decision_value: "high",
     ask_now_reason: "gap",
-    expected_info: "list options on the table",
+    expected_info: "有哪些真实可选方案",
     depth: 1,
     budget_cost: 1,
     remaining_hard_budget: 8,
