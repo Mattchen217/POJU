@@ -125,7 +125,7 @@ Unchanged sequence; FU1 tests now prove **same-turn** invalidation:
 | Field | Value |
 |---|---|
 | Start HEAD | `4896211f1b1e781f1e0d33d45f0cc3c060cd2ad4` |
-| Final HEAD | _(filled after commit)_ |
+| Final HEAD | `4085e73ecf1872fa5c56699ac08422a941ec5784` |
 | Parent | `4896211f…` |
 | Changed files | See commit |
 | `public/sw.js` | Untouched |
