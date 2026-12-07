@@ -112,7 +112,7 @@ Primary USER continues to strip `personal_profile`, chart structured/ziwei, and 
 | Field | Value |
 |---|---|
 | Start HEAD | `39a2f81ef14d79550751c493f98e3c6ac19b8cdf` |
-| Final HEAD | `baaba36e24832f83b6a6532ad28f1e975f7c52af` |
+| Final HEAD | `5488ad13399e5c0fba0d0e4181acf02c854e5a90` |
 | Parent | `39a2f81ef14d79550751c493f98e3c6ac19b8cdf` |
 | Changed files | `adaptive-turn.ts`, `primary-qa-model.ts`, `DI21-B-IMPLEMENTATION-NOTES.md`, `README.md`, `test-di21-b-adaptive-turn-integration.ts` |
 | `public/sw.js` | Untouched |
