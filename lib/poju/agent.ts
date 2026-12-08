@@ -1306,8 +1306,11 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         // M2.3-R2-FU3: also fail-closed when Understanding could not be built
         // (ask_error carries understanding_exception / planner_exception) or when
         // readiness cannot be computed (understanding==null) with no authorized Q.
+        const m1NaturalReply =
+          m1CollectingTurn.model_response_text?.trim() || "";
         const m1UnderstandingFailClosed =
           !m1CollectingTurn.authorized_question &&
+          !m1NaturalReply &&
           (
             m1CollectingTurn.outcome === "planner_blocked" ||
             m1CollectingTurn.outcome === "understanding_model_failed" ||
@@ -1321,6 +1324,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           );
         if (m1UnderstandingFailClosed) {
           // M2.3-R2-FU / FU3: open P0/P1 or Understanding failure -- no confirm, no free-form ask.
+          // DI21-G: only when no independently validated natural reply exists.
           const blockReason =
             m1CollectingTurn.ask_error?.trim() ||
             "planner_blocked_open_p0_p1";
@@ -1521,26 +1525,35 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
   );
   const {
     resolveAuthorizedAskBubble,
-    M1_ASK_FAIL_CLOSED_BUBBLE,
-    renderAuthorizedAskAssistantBubble,
+    composeCollectingAssistantContent,
   } = await import("@/lib/poju/decision-intake/resolve-authorized-ask-bubble");
-  const m1EffectivePlan = m1CollectingTurn
-    ? resolveEffectiveAskPlan({
-        turn_plan: m1CollectingTurn.plan,
-        session: m1CollectingTurn.session,
-      })
-    : null;
+  const m1TurnAuthorizedAsk =
+    m1CollectingTurn?.authorized_question?.trim() || "";
+  const m1EffectivePlan =
+    m1CollectingTurn && m1TurnAuthorizedAsk
+      ? resolveEffectiveAskPlan({
+          turn_plan: m1CollectingTurn.plan,
+          session: m1CollectingTurn.session,
+        })
+      : null;
   const m1AskBubble = m1EffectivePlan
     ? resolveAuthorizedAskBubble({
         plan: m1EffectivePlan,
         authorized_question: m1CollectingTurn?.authorized_question,
         model_response_text: m1CollectingTurn?.model_response_text,
       })
-    : null;
+    : m1CollectingTurn?.ask_error && !m1TurnAuthorizedAsk
+      ? ({
+          kind: "fail_closed" as const,
+          reason: m1CollectingTurn.ask_error,
+        })
+      : null;
   const m1HasAuthorizedQuestion = m1AskBubble?.kind === "ask";
   const m1EffectiveAuthorized =
     m1AskBubble?.kind === "ask" ? m1AskBubble.text : null;
   const m1AskFailClosed = m1AskBubble?.kind === "fail_closed";
+  const m1NaturalReplyText =
+    m1CollectingTurn?.model_response_text?.trim() || "";
   const m1ReadinessSource =
     m1CollectingTurn?.understanding ??
     m1CollectingTurn?.session.decision_understanding ??
@@ -1548,7 +1561,6 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
   const m1HasReadinessConfirm =
     Boolean(m1CollectingTurn) &&
     m1CollectingTurn!.outcome !== "planner_blocked" &&
-    m1CollectingTurn!.outcome !== "understanding_model_failed" &&
     !m1HasAuthorizedQuestion &&
     !m1AskFailClosed &&
     Boolean(m1ReadinessSource) &&
@@ -1557,11 +1569,23 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       Boolean(m1CollectingTurn!.ask_error) &&
       (m1CollectingTurn!.ask_error!.includes("understanding_exception") ||
         m1CollectingTurn!.ask_error!.includes("planner_exception") ||
-        m1CollectingTurn!.ask_error!.includes("understanding_model_failed"))
+        // Ask-preference failures may keep a natural reply; readiness stop
+        // still applies when can_ask=false. Model-total failures without reply
+        // stay out of readiness confirm.
+        (m1CollectingTurn!.ask_error!.includes("understanding_model_failed") &&
+          !m1NaturalReplyText))
     );
+  const m1HasNaturalOnly =
+    Boolean(m1CollectingTurn) &&
+    Boolean(m1NaturalReplyText) &&
+    !m1HasAuthorizedQuestion &&
+    !m1HasReadinessConfirm;
   if (
     m1CollectingTurn &&
-    (m1HasAuthorizedQuestion || m1HasReadinessConfirm || m1AskFailClosed)
+    (m1HasAuthorizedQuestion ||
+      m1HasReadinessConfirm ||
+      m1AskFailClosed ||
+      m1HasNaturalOnly)
   ) {
     const nowIso = new Date().toISOString();
     const rollingExpiry = new Date(Date.now() + THIRTY_DAYS_MS).toISOString();
@@ -1576,35 +1600,25 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       }),
       current_phase: m1HasAuthorizedQuestion
         ? ("collecting_context" as const)
-        : ("awaiting_confirmation" as const),
+        : m1HasReadinessConfirm
+          ? ("awaiting_confirmation" as const)
+          : ("collecting_context" as const),
       stall_offer_pending: false,
     };
-    let finalContent: string;
-    if (m1AskBubble && (m1HasAuthorizedQuestion || m1AskFailClosed)) {
-      const rendered = renderAuthorizedAskAssistantBubble({
-        bubble: m1AskBubble,
-      });
-      finalContent = rendered.content;
-      if (rendered.kind === "fail_closed") {
-        // Effective plan present but its question_text cannot be validated —
-        // never surface unverified authorized_question / Primary leftovers,
-        // and never collapse into readiness 理解确认.
-        agent_v2.current_phase = "collecting_context";
-        if (finalContent !== M1_ASK_FAIL_CLOSED_BUBBLE) {
-          finalContent = M1_ASK_FAIL_CLOSED_BUBBLE;
-        }
-      }
-    } else {
-      // Readiness stop: never surface Primary question leftovers as the bubble.
-      const summary =
-        m1ReadinessSource?.current_understanding.summary?.trim() ||
-        m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
-        "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
-      finalContent =
-        "【理解确认】" +
-        summary +
-        "\n\n如果以上理解正确，请回复确认；如需补充，请直接说明。";
-    }
+    const readinessConfirmText = m1HasReadinessConfirm
+      ? "【理解确认】" +
+        (m1ReadinessSource?.current_understanding.summary?.trim() ||
+          m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
+          "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。") +
+        "\n\n如果以上理解正确，请回复确认；如需补充，请直接说明。"
+      : null;
+    const composed = composeCollectingAssistantContent({
+      model_response_text: m1NaturalReplyText || null,
+      ask_bubble: m1AskBubble,
+      readiness_confirm: readinessConfirmText,
+    });
+    // `let`: alreadySentPlan / clarification paths may reassign bubble text.
+    let finalContent = composed.content;
     const suggested =
       m1CollectingTurn.suggested_replies?.map((r) => r.value.trim()).filter(Boolean) ?? [];
     const replyOptions =
@@ -1625,10 +1639,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         m1Attestation = undefined;
       }
     }
-    const modelReplyUsed =
-      m1HasAuthorizedQuestion &&
-      Boolean(m1CollectingTurn.model_response_text?.trim()) &&
-      finalContent === m1CollectingTurn.model_response_text?.trim();
+    const modelReplyUsed = composed.natural_reply_displayed;
     const assistantMessage: POJUMessage = {
       role: "assistant",
       content: finalContent,
@@ -1644,17 +1655,22 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
                 m1CollectingTurn.understanding_model_status,
             }
           : {}),
-        ...(m1HasAuthorizedQuestion ? { m1_authorized_question: true as const } : {}),
+        ...(composed.authorized_ask_displayed
+          ? { m1_authorized_question: true as const }
+          : {}),
         ...(m1HasReadinessConfirm ? { m21_readiness_stop: true as const } : {}),
-        ...(m1AskFailClosed
+        ...(m1AskFailClosed ||
+        (m1HasNaturalOnly && m1CollectingTurn.ask_error)
           ? {
               m1_planner_blocked: true as const,
               m1_ask_error:
                 m1AskBubble?.kind === "fail_closed"
                   ? m1AskBubble.reason
-                  : "empty_plan_question",
+                  : m1CollectingTurn.ask_error || "ask_not_authorized",
             }
           : {}),
+        di2_natural_reply_displayed: composed.natural_reply_displayed,
+        di2_authorized_ask_displayed: composed.authorized_ask_displayed,
         ...(m1Attestation ? { assistant_history_attestation: m1Attestation } : {}),
         ...(m1CollectingTurn.profile_hash
           ? { di2_profile_hash: m1CollectingTurn.profile_hash }

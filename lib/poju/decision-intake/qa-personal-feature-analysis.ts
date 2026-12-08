@@ -171,7 +171,7 @@ export function markQaPersonalFeatureBasisText(
   if (!raw) return "";
   let marked = dedupeBareTermBeforeMarker(raw);
   marked = autoMarkBareTerms(marked, locale, {
-    maxPerPara: 8,
+    maxPerPara: Number.POSITIVE_INFINITY,
     oncePerText: false,
   });
   marked = wrapBarePillars(marked, locale);
@@ -179,7 +179,7 @@ export function markQaPersonalFeatureBasisText(
   marked = dedupeBareTermBeforeMarker(marked);
   marked = demoteWuxingMarkers(marked);
   return prepareTextForGlossaryRender(marked, locale, {
-    maxPerPara: 8,
+    maxPerPara: Number.POSITIVE_INFINITY,
     oncePerText: false,
   });
 }

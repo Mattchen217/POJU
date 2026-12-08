@@ -78,6 +78,11 @@ export type PrimaryQaResult =
   | {
       ok: true;
       output: PrimaryQaModelOutput;
+      /**
+       * When set, natural reply + understanding succeeded but question
+       * preferences failed validation. Ask must not be authorized from this.
+       */
+      preference_error?: string;
       /** Empty chart stub — Primary must not depend on metaphysics modules. */
       profile: PersonalProfileContext;
       call_meta: PrimaryQaCallMeta;
@@ -87,6 +92,8 @@ export type PrimaryQaResult =
       ok: false;
       reason: string;
       detail?: string;
+      /** Salvage natural reply when JSON/AI/understanding failed after a valid response_text parse. */
+      salvage_response_text?: string;
       profile: PersonalProfileContext;
       call_meta: PrimaryQaCallMeta;
       answer_interpretation_context: ModelInterpretationContext | null;
@@ -219,7 +226,13 @@ export function parsePrimaryQaModelOutput(
     codeLayer: IntakeLayerFocus | null;
     init_only: boolean;
   },
-): { ok: true; output: PrimaryQaModelOutput } | { ok: false; reason: string; detail?: string } {
+):
+  | {
+      ok: true;
+      output: PrimaryQaModelOutput;
+      preference_error?: string;
+    }
+  | { ok: false; reason: string; detail?: string; salvage_response_text?: string } {
   let value = raw;
   if (typeof raw === "string") {
     value = parseJsonObject(raw);
@@ -229,6 +242,14 @@ export function parsePrimaryQaModelOutput(
     return { ok: false, reason: "invalid_schema", detail: "root_not_object" };
   }
   const root = value as Record<string, unknown>;
+
+  // --- response (independent of ask preferences) ---
+  const responseRawEarly =
+    root.response && typeof root.response === "object"
+      ? (root.response as Record<string, unknown>)
+      : root;
+  const earlyResponseText = asString(responseRawEarly.response_text, 4000);
+  const earlyResponseOk = earlyResponseText.length >= 8;
 
   // --- answer_interpretation ---
   let answerRaw: unknown = root.answer_interpretation;
@@ -246,6 +267,7 @@ export function parsePrimaryQaModelOutput(
       ok: false,
       reason: `answer_interpretation_${draftParsed.reason}`,
       detail: draftParsed.detail,
+      ...(earlyResponseOk ? { salvage_response_text: earlyResponseText } : {}),
     };
   }
 
@@ -256,10 +278,18 @@ export function parsePrimaryQaModelOutput(
       : root;
   const narrative = asString(uRaw.current_understanding_narrative, 2000);
   if (narrative.length < 12) {
-    return { ok: false, reason: "empty_narrative" };
+    return {
+      ok: false,
+      reason: "empty_narrative",
+      ...(earlyResponseOk ? { salvage_response_text: earlyResponseText } : {}),
+    };
   }
   if (/^Decision:\s*/i.test(narrative) || /Open needs:\s*\d+/i.test(narrative)) {
-    return { ok: false, reason: "stats_summary_forbidden" };
+    return {
+      ok: false,
+      reason: "stats_summary_forbidden",
+      ...(earlyResponseOk ? { salvage_response_text: earlyResponseText } : {}),
+    };
   }
 
   const understood_labels = Array.isArray(uRaw.understood_labels)
@@ -387,11 +417,12 @@ export function parsePrimaryQaModelOutput(
     }
   }
 
-  // Drop illegal ids; fail only when can_ask and nothing legal remains.
+  // Drop illegal ids. Preference failure must not discard a valid natural reply.
   preferences = preferences.filter((p) => opts.legalCandidateIds.has(p.candidate_id));
+  let preference_error: string | undefined;
   if (opts.readinessCanAsk) {
     if (preferences.length === 0) {
-      return { ok: false, reason: "empty_question_preferences" };
+      preference_error = "empty_question_preferences";
     }
   } else {
     preferences = [];
@@ -422,6 +453,7 @@ export function parsePrimaryQaModelOutput(
 
   return {
     ok: true,
+    ...(preference_error ? { preference_error } : {}),
     output: {
       answer_interpretation: draftParsed.draft,
       understanding: {
@@ -598,10 +630,14 @@ export async function generatePrimaryQaTurn(input: {
   const fail = (
     reason: string,
     detail?: string,
+    salvage_response_text?: string,
   ): PrimaryQaResult => ({
     ok: false,
     reason,
     detail,
+    ...(salvage_response_text
+      ? { salvage_response_text }
+      : {}),
     profile,
     call_meta: {
       source: input.testHook ? "test_hook" : "openrouter",
@@ -643,11 +679,18 @@ export async function generatePrimaryQaTurn(input: {
         init_only,
       });
       if (!validated.ok) {
-        return fail(validated.reason, validated.detail);
+        return fail(
+          validated.reason,
+          validated.detail,
+          validated.salvage_response_text,
+        );
       }
       return {
         ok: true,
         output: validated.output,
+        ...(validated.preference_error
+          ? { preference_error: validated.preference_error }
+          : {}),
         profile,
         call_meta: {
           source: "test_hook",
@@ -655,6 +698,7 @@ export async function generatePrimaryQaTurn(input: {
           model: null,
           latency_ms: Date.now() - startedAt,
           attempt_count: 1,
+          // Natural reply / understanding parsed; preference_error is separate.
           model_status: "model_success",
         },
         answer_interpretation_context,
@@ -738,6 +782,9 @@ export async function generatePrimaryQaTurn(input: {
         ok: false,
         reason: validated.reason,
         detail: validated.detail,
+        ...(validated.salvage_response_text
+          ? { salvage_response_text: validated.salvage_response_text }
+          : {}),
         profile,
         call_meta,
         answer_interpretation_context,
@@ -746,6 +793,9 @@ export async function generatePrimaryQaTurn(input: {
     return {
       ok: true,
       output: validated.output,
+      ...(validated.preference_error
+        ? { preference_error: validated.preference_error }
+        : {}),
       profile,
       call_meta: { ...call_meta, model_status: "model_success" },
       answer_interpretation_context,

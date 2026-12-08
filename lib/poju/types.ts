@@ -203,6 +203,10 @@ export interface POJUMessage {
     m1_skipped_generic_chat_llm?: boolean;
     m1_authorized_question?: boolean;
     m21_readiness_stop?: boolean;
+    /** DI21-G: independently validated Primary natural reply was shown. */
+    di2_natural_reply_displayed?: boolean;
+    /** DI21-G: code-authorized formal ask was shown. */
+    di2_authorized_ask_displayed?: boolean;
     /**
      * Per-turn Decision Understanding box snapshot (user message).
      * Rendered under that user bubble; not a second fact store.

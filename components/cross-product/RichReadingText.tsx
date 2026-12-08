@@ -36,6 +36,13 @@ type Props = {
    * false（默认）：完全等于改动前 —— Glyph / Match / 底座不受影响。
    */
   dualLayer?: boolean;
+  /**
+   * Explicit mark layer. When set to `evidence`, every paragraph uses evidence
+   * rendering (unlimited TermMark hover) — required for PFA basis_text which
+   * is not wrapped in a 「依据」 LeadBlock.
+   * Omit to keep dualLayer / legacy defaults for all other call sites.
+   */
+  layer?: MarkLayer;
 };
 
 function LeadBlock({
@@ -151,8 +158,11 @@ export function RichReadingText({
   variant = "body",
   density = "default",
   dualLayer = false,
+  layer: layerProp,
 }: Props) {
-  const bodyLayer: MarkLayer = dualLayer ? "body" : "legacy";
+  const bodyLayer: MarkLayer =
+    layerProp ?? (dualLayer ? "body" : "legacy");
+  const forceEvidence = layerProp === "evidence";
   // Fresh Set each render — must not survive across StrictMode/re-renders (mutated during parse).
   const dedupeScope = new Set<string>();
   const reflowOpts: ReflowOptions | null =
@@ -173,7 +183,10 @@ export function RichReadingText({
     return (
       <div className={cn("reading-body", variant === "poem" && "reading-body--poem", className)}>
         {chunks.map((chunk, i) => (
-          <p key={i} className="reading-p">
+          <p
+            key={i}
+            className={cn("reading-p", forceEvidence && "reading-p--evidence")}
+          >
             <MarkedInline text={chunk} locale={locale} dedupeScope={dedupeScope} keyBase={i * 10} layer={bodyLayer} />
           </p>
         ))}
@@ -298,7 +311,10 @@ export function RichReadingText({
       default: {
         const chunks = asParagraphChunks(block.content);
         return chunks.map((chunk, j) => (
-          <p key={`${i}-${j}`} className="reading-p">
+          <p
+            key={`${i}-${j}`}
+            className={cn("reading-p", forceEvidence && "reading-p--evidence")}
+          >
             <MarkedInline
               text={chunk}
               locale={locale}

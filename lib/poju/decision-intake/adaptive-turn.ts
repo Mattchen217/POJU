@@ -1096,6 +1096,10 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     const legalPrefsOnly = stashed.question_preferences.filter((p) =>
       legalSet.has(p.candidate_id.trim()),
     );
+    const preferenceErrorPostDc =
+      readinessCanAsk && !picked
+        ? "empty_question_preferences_post_dc"
+        : undefined;
     const adjusted: PrimaryQaModelOutput = {
       ...stashed,
       question_preferences: picked
@@ -1106,15 +1110,10 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
             ),
           ]
         : [],
+      // DI21-G: keep validated natural reply even when prefs die post-write.
       response: {
         ...stashed.response,
-        // When every Primary pref dies post-write, the visible ask is the
-        // code Gate plan — never keep the pre-write Primary reply (agent would
-        // concatenate modelReply + authorized plan).
-        response_text: picked
-          ? stashed.response.response_text
-          : result.plan?.question_text?.trim() ||
-            stashed.response.response_text,
+        response_text: stashed.response.response_text,
       },
     };
     const applied = applyPrimaryQaToUnderstandingState(
@@ -1123,7 +1122,9 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       adjusted,
       decision_question_current,
     );
-    return continueEnrichAfterPrimary({
+    // Empty Primary prefs after DC: keep natural reply; continueEnrich may still
+    // authorize the code Gate plan (not a model preference).
+    const enrichStashed = await continueEnrichAfterPrimary({
       result,
       input,
       understanding: applied.understanding,
@@ -1131,6 +1132,23 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       legal_candidates,
       intake_layer,
     });
+    if (preferenceErrorPostDc && !enrichStashed.authorized_question) {
+      return {
+        ...enrichStashed,
+        outcome: "understanding_model_failed",
+        ask_error:
+          enrichStashed.ask_error ||
+          `understanding_model_failed:${preferenceErrorPostDc}`,
+        authorized_question: null,
+        plan: null,
+        model_response_text:
+          enrichStashed.model_response_text || stashed.response.response_text,
+        suggested_replies:
+          enrichStashed.suggested_replies || stashed.response.suggested_replies,
+        understanding_model_status: "model_success",
+      };
+    }
+    return enrichStashed;
   }
 
   // Primary already attempted this request (special-path discard / failure) —
@@ -1175,13 +1193,14 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       primary.reason,
       primary.call_meta.model_status ?? "model_failed",
     );
+    const salvage = primary.salvage_response_text?.trim() || undefined;
     return {
       ...result,
       outcome: "understanding_model_failed",
       ask_error: `understanding_model_failed:${primary.reason}${
         primary.detail ? `:${primary.detail}` : ""
       }`,
-      model_response_text: undefined,
+      model_response_text: salvage,
       suggested_replies: undefined,
       profile_hash: null,
       understanding_model_status: "model_failed",
@@ -1201,6 +1220,11 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     const legalPrefsOnlyInit = primary.output.question_preferences.filter((p) =>
       legalSet.has(p.candidate_id.trim()),
     );
+    const preferenceError =
+      primary.preference_error ||
+      (readinessCanAskInit && !pickedInit
+        ? "empty_question_preferences_post_dc"
+        : undefined);
     const adjustedInit: PrimaryQaModelOutput = {
       ...primary.output,
       question_preferences: pickedInit
@@ -1211,12 +1235,10 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
             ),
           ]
         : [],
+      // DI21-G: never replace a validated natural reply with plan ask text.
       response: {
         ...primary.output.response,
-        response_text: pickedInit
-          ? primary.output.response.response_text
-          : result.plan?.question_text?.trim() ||
-            primary.output.response.response_text,
+        response_text: primary.output.response.response_text,
       },
     };
     const appliedInit = applyPrimaryQaToUnderstandingState(
@@ -1225,7 +1247,9 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       adjustedInit,
       decision_question_current,
     );
-    return continueEnrichAfterPrimary({
+    // Preference parse failure: still keep natural reply. Code Gate plan (if any)
+    // may authorize via continueEnrich; model prefs must not invent an ask.
+    const enrichResult = await continueEnrichAfterPrimary({
       result,
       input,
       understanding: appliedInit.understanding,
@@ -1233,6 +1257,25 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       legal_candidates,
       intake_layer,
     });
+    if (preferenceError && !enrichResult.authorized_question) {
+      return {
+        ...enrichResult,
+        outcome: "understanding_model_failed",
+        ask_error:
+          enrichResult.ask_error ||
+          `understanding_model_failed:${preferenceError}`,
+        authorized_question: null,
+        plan: null,
+        model_response_text:
+          enrichResult.model_response_text ||
+          primary.output.response.response_text,
+        suggested_replies:
+          enrichResult.suggested_replies ||
+          primary.output.response.suggested_replies,
+        understanding_model_status: "model_success",
+      };
+    }
+    return enrichResult;
   }
 }
 
@@ -1280,42 +1323,40 @@ async function continueEnrichAfterPrimary(args: {
   const selectedId =
     modelResult.output.next_question.selected_candidate_id?.trim() || null;
 
+  const keepNaturalReply = {
+    model_response_text: modelResult.output.response_text,
+    suggested_replies: modelResult.output.suggested_replies,
+    understanding_model_status: "model_success" as const,
+  };
+  /** Ask auth failed: keep natural reply, clear plan so agent cannot surface it. */
+  const askAuthFailed = (ask_error: string): AdaptiveTurnResult => ({
+    ...result,
+    outcome: "understanding_model_failed",
+    ask_error,
+    authorized_question: null,
+    plan: null,
+    profile_hash: modelResult.profile.profile_hash,
+    ...keepNaturalReply,
+  });
+
   if (selectedId) {
     const hit = legal_candidates.find((c) => c.candidate_id === selectedId);
     if (!hit) {
-      return {
-        ...result,
-        outcome: "understanding_model_failed",
-        ask_error: "understanding_model_failed:illegal_candidate",
-        authorized_question: null,
-        profile_hash: modelResult.profile.profile_hash,
-      };
+      return askAuthFailed("understanding_model_failed:illegal_candidate");
     }
     if (
       intake_layer &&
       hit.intake_layer &&
       !candidateAllowedForIntakeLayer(hit.dir_ids, intake_layer)
     ) {
-      return {
-        ...result,
-        outcome: "understanding_model_failed",
-        ask_error: "understanding_model_failed:intake_layer_mismatch",
-        authorized_question: null,
-        profile_hash: modelResult.profile.profile_hash,
-      };
+      return askAuthFailed("understanding_model_failed:intake_layer_mismatch");
     }
 
     // Rebuild formal plan from model-selected candidate (full scope/budget validation).
     const dc = result.session.decision_context;
     const blueprint = result.session.decision_blueprint;
     if (!dc || !blueprint) {
-      return {
-        ...result,
-        outcome: "understanding_model_failed",
-        ask_error: "understanding_model_failed:missing_dc_or_blueprint",
-        authorized_question: null,
-        profile_hash: modelResult.profile.profile_hash,
-      };
+      return askAuthFailed("understanding_model_failed:missing_dc_or_blueprint");
     }
     const naValidation = await buildProductionNaValidationContextFromSession(
       result.session,
@@ -1337,13 +1378,9 @@ async function continueEnrichAfterPrimary(args: {
     const selectedRanked =
       ranked.ranked.find((r) => r.candidate.candidate_id === selectedId) ?? null;
     if (!selectedRanked) {
-      return {
-        ...result,
-        outcome: "understanding_model_failed",
-        ask_error: "understanding_model_failed:candidate_not_in_ranked_set",
-        authorized_question: null,
-        profile_hash: modelResult.profile.profile_hash,
-      };
+      return askAuthFailed(
+        "understanding_model_failed:candidate_not_in_ranked_set",
+      );
     }
     const built = buildAdaptiveQuestionPlan({
       dc,
@@ -1356,13 +1393,9 @@ async function continueEnrichAfterPrimary(args: {
       scoring_path: `${INTAKE_ASK_SCORING_PATH}→model_selected→buildAdaptiveQuestionPlan`,
     });
     if (!built.validation.ok) {
-      return {
-        ...result,
-        outcome: "understanding_model_failed",
-        ask_error: `understanding_model_failed:scope_budget_reject:${built.validation.reason_code}`,
-        authorized_question: null,
-        profile_hash: modelResult.profile.profile_hash,
-      };
+      return askAuthFailed(
+        `understanding_model_failed:scope_budget_reject:${built.validation.reason_code}`,
+      );
     }
     nextPlan = bindConflictClarificationToPlan(result.session, built.plan);
     const modelQ = modelResult.output.next_question.question_text?.trim();

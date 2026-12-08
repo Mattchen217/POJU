@@ -95,6 +95,7 @@ export function PersonalFeatureAnalysisCorner({
             <RichReadingText
               text={record.basis_text_marked.trim() || record.basis_text}
               locale={locale}
+              layer="evidence"
             />
           </div>
         ) : null}
