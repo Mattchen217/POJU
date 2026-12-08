@@ -35,8 +35,9 @@ export async function POST(req: Request) {
 
   try {
     if (action === "init") {
+      // DI21-E-FU4 — never adopt client-proposed session_id as a bearer capability.
+      // Server always mints; browser adopts the returned id.
       const record = await initializeAuthoritativeSession({
-        session_id: body.session_id,
         original_question: body.original_question,
         device_id: body.device_id ?? undefined,
         selected_stored_profile_id: body.selected_stored_profile_id,

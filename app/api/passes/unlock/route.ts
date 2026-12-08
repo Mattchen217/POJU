@@ -8,6 +8,8 @@ import {
 } from "@/lib/auth/supabase";
 import { isPassEnforceEnabled } from "@/lib/passes/consume-pass";
 import { consumePassSmart } from "@/lib/passes/consume-pass-smart";
+import { recordPivotUnlockDebitReceipt } from "@/lib/passes/pivot-unlock-debit-receipt";
+import { recoverPivotUnlockStamp } from "@/lib/passes/recover-pivot-unlock-stamp";
 import { isPassProduct, type PassProduct } from "@/lib/passes/types";
 
 export const runtime = "nodejs";
@@ -19,8 +21,9 @@ const BodySchema = z.object({
   /** Atmos only: which profile/record this 30-day window binds to */
   atmos_record_key: z.string().min(1).max(200).optional(),
   /**
-   * DI21-E-FU3 — idempotent recovery after PASS was consumed but durable shell
-   * stamp failed. Never charges again; only retries shell unlock stamp.
+   * DI21-E-FU3/FU4 — idempotent recovery after PASS was consumed but durable
+   * shell stamp failed. Never charges again. Requires durable debit proof —
+   * the client boolean alone is not evidence of payment.
    */
   recover_unlock_stamp: z.boolean().optional(),
 });
@@ -60,7 +63,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: false, error: "invalid_product" }, { status: 400 });
     }
 
-    // FU3 recovery: stamp-only, no second Pass debit.
+    // FU4 recovery: stamp-only, but only after durable PASS debit proof.
     if (parsed.data.recover_unlock_stamp === true) {
       if (product !== "pivot") {
         return NextResponse.json(
@@ -68,25 +71,29 @@ export async function POST(req: Request) {
           { status: 400 },
         );
       }
-      const stamp = await stampPivotOrFail(parsed.data.ref_id);
-      if (!stamp.ok) {
+      const recovered = await recoverPivotUnlockStamp({
+        userId: user.id,
+        refId: parsed.data.ref_id,
+      });
+      if (!recovered.ok) {
         return NextResponse.json(
           {
             ok: false,
-            error: "unlock_stamp_failed",
-            reason: stamp.reason,
+            error: recovered.error,
+            reason: recovered.reason,
             stamp_recovery: true,
-            pass_already_consumed: true,
+            pass_already_consumed: recovered.pass_already_consumed,
           },
-          { status: 503 },
+          { status: recovered.status },
         );
       }
       return NextResponse.json({
         ok: true,
         enforced: isPassEnforceEnabled(product),
-        reason: "stamp_recovered",
+        reason: recovered.reason,
         stamp_recovery: true,
         already_entitled: true,
+        debit_source: recovered.debit_source,
       });
     }
 
@@ -176,6 +183,15 @@ export async function POST(req: Request) {
       );
     }
 
+    if (product === "pivot") {
+      // Durable recovery receipt — stamp recovery must prove this, not a client flag.
+      await recordPivotUnlockDebitReceipt({
+        userId: user.id,
+        refId: parsed.data.ref_id,
+        via: consumed.via === "household" ? "household" : "user",
+      });
+    }
+
     let atmosEndsAt: string | null = null;
     if (product === "atmos" && isSupabaseAdminConfigured()) {
       const admin = createSupabaseAdminClient();
@@ -196,7 +212,7 @@ export async function POST(req: Request) {
     if (product === "pivot") {
       const stamp = await stampPivotOrFail(parsed.data.ref_id);
       if (!stamp.ok) {
-        // PASS already deducted — do not claim success; client must recover stamp.
+        // PASS already deducted — do not claim success; client recovers with debit proof.
         return NextResponse.json(
           {
             ok: false,

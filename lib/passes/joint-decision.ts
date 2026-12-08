@@ -9,7 +9,6 @@ import {
 } from "@/lib/auth/supabase";
 import { findAuthUserByEmail } from "@/lib/auth/find-user-by-email";
 import { normalizeEmail } from "@/lib/auth/auth-helpers";
-import { safeRandomUUID } from "@/lib/client/safe-crypto";
 import type { BirthInfo } from "@/lib/profile/types";
 import {
   JOINT_INVITE_TTL_MS,
@@ -360,7 +359,20 @@ export async function startJointSide(params: {
       };
     }
     chargedFrom = charge.passSource === "sub" ? "sub" : "flex";
-    if (!sessionId) sessionId = safeRandomUUID();
+    if (!sessionId) {
+      // DI21-E-FU4 — server-mint bearer Session id, then bind authoritative record.
+      const {
+        initializeAuthoritativeSession,
+        mintServerSessionCapabilityId,
+      } = await import("@/lib/poju/session-authority/lifecycle");
+      const minted = mintServerSessionCapabilityId();
+      const record = await initializeAuthoritativeSession({
+        prebound_server_mint: minted,
+        original_question: joint.shared_question,
+        device_id: "joint",
+      });
+      sessionId = record.session_id;
+    }
 
     const patch: Record<string, unknown> = {
       updated_at: new Date().toISOString(),
@@ -415,9 +427,19 @@ export async function startJointSide(params: {
     };
   }
 
-  // Ensure session ids exist for seed
+  // Ensure session ids exist for seed (server-mint + authoritative bind).
   if (!sessionId) {
-    sessionId = safeRandomUUID();
+    const {
+      initializeAuthoritativeSession,
+      mintServerSessionCapabilityId,
+    } = await import("@/lib/poju/session-authority/lifecycle");
+    const minted = mintServerSessionCapabilityId();
+    const record = await initializeAuthoritativeSession({
+      prebound_server_mint: minted,
+      original_question: joint.shared_question,
+      device_id: "joint",
+    });
+    sessionId = record.session_id;
     const sidPatch = isInitiator
       ? { pivot_session_id_a: sessionId }
       : { pivot_session_id_b: sessionId };

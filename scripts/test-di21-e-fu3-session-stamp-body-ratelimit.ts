@@ -21,7 +21,6 @@ import {
   __testOnlySetPersonalFeatureRetryRateLimitStore,
 } from "../lib/poju/decision-intake/personal-feature-analysis-retry-gate";
 import {
-  SessionAuthorityError,
   ensurePivotUnlockStamp,
   initializeAuthoritativeSession,
   isHighEntropySessionCapabilityId,
@@ -51,39 +50,28 @@ function rootRead(...parts: string[]): string {
 async function main() {
   console.log("DI21-E-FU3 session entropy / stamp / body / atomic rate\n");
 
-  // ——— P1-A ———
-  await check("isHighEntropySessionCapabilityId accepts UUID v4", () => {
+  // ——— P1-A (FU4: format helper ≠ capability trust; init always server-mints) ———
+  await check("isHighEntropySessionCapabilityId is UUID v4 shape only", () => {
     assert.equal(
       isHighEntropySessionCapabilityId("550e8400-e29b-41d4-a716-446655440000"),
       true,
     );
+    // Shape-only — NOT capability trust (FU4).
     assert.equal(
       isHighEntropySessionCapabilityId("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"),
       true,
     );
-  });
-
-  await check("rejects low-entropy ≥8 client strings", () => {
     assert.equal(isHighEntropySessionCapabilityId("shortid1"), false);
-    assert.equal(isHighEntropySessionCapabilityId("session_abc_def_01"), false);
-    assert.equal(
-      isHighEntropySessionCapabilityId("id_m1abc_xyzrandom"),
-      false,
-    );
-    assert.equal(isHighEntropySessionCapabilityId("not-a-uuid-at-all!!"), false);
+    assert.equal(isHighEntropySessionCapabilityId("id_m1abc_xyzrandom"), false);
   });
 
-  await check("initializeAuthoritativeSession rejects weak proposed id", async () => {
-    await assert.rejects(
-      () =>
-        initializeAuthoritativeSession({
-          session_id: "weak_sess_01",
-          original_question: "q",
-        }),
-      (e: unknown) =>
-        e instanceof SessionAuthorityError &&
-        e.code === "invalid_session_request",
-    );
+  await check("initializeAuthoritativeSession ignores weak proposed id (mints)", async () => {
+    const record = await initializeAuthoritativeSession({
+      session_id: "weak_sess_01",
+      original_question: "q",
+    });
+    assert.notEqual(record.session_id, "weak_sess_01");
+    assert.equal(isHighEntropySessionCapabilityId(record.session_id), true);
   });
 
   await check("initializeAuthoritativeSession mints UUID when omitted", async () => {
@@ -94,13 +82,13 @@ async function main() {
     assert.equal(record.session_snapshot.unlock_status, "preview");
   });
 
-  await check("initializeAuthoritativeSession accepts high-entropy UUID", async () => {
+  await check("initializeAuthoritativeSession ignores client UUID proposal", async () => {
     const id = crypto.randomUUID();
     const record = await initializeAuthoritativeSession({
       session_id: id,
-      original_question: "uuid ok",
+      original_question: "uuid ignored",
     });
-    assert.equal(record.session_id, id);
+    assert.notEqual(record.session_id, id);
   });
 
   // ——— P1-B ———

@@ -3,7 +3,6 @@
  * Client-submitted Session fields cannot create or restore this record.
  */
 
-import { safeRandomUUID } from "@/lib/client/safe-crypto";
 import { canonicalHash } from "@/lib/poju/decision-authority/hash";
 import { readLedgerHead } from "@/lib/poju/decision-authority/server/ledger-store";
 import { createNewCycle } from "@/lib/poju/cycle-manager";
@@ -253,34 +252,79 @@ export function buildInitialAuthoritativeSnapshot(input: {
 }
 
 /**
- * DI21-E-FU3 — bearer Session capability IDs must be high-entropy UUIDs.
- * Rejects arbitrary ≥8-char client strings (and weak `id_<time>_<rand>` fallbacks).
- * Joint / server-issued pivot IDs that are standard UUIDs remain accepted.
+ * DI21-E-FU4 — Session bearer capability IDs are server-minted only.
+ * UUID *syntax* is not proof of entropy; client-proposed IDs (even UUID-shaped)
+ * are never accepted as capabilities. Joint/server workflows pre-mint via
+ * `mintServerSessionCapabilityId()` then pass `prebound_server_mint`.
  */
-const HIGH_ENTROPY_SESSION_UUID_RE =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const SERVER_MINTED_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+/** @deprecated FU4 — kept as format helper; does NOT prove entropy / capability trust. */
 export function isHighEntropySessionCapabilityId(value: string): boolean {
-  return HIGH_ENTROPY_SESSION_UUID_RE.test(value.trim());
+  return SERVER_MINTED_UUID_RE.test(value.trim());
 }
 
-function normalizeProposedSessionId(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  if (!isHighEntropySessionCapabilityId(trimmed)) return null;
-  return trimmed;
-}
+/** In-process reservations for Joint (and similar) server pre-mints. */
+const serverMintReservations = new Map<string, number>();
+const SERVER_MINT_RESERVATION_TTL_MS = 5 * 60 * 1000;
 
-function mintServerSessionCapabilityId(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
+function pruneServerMintReservations(nowMs = Date.now()): void {
+  for (const [id, exp] of serverMintReservations) {
+    if (exp <= nowMs) serverMintReservations.delete(id);
   }
-  // Node always has crypto.randomUUID; keep safeRandomUUID only as last resort.
-  return safeRandomUUID();
+}
+
+/**
+ * Mint a CSPRNG UUID v4 and reserve it for a short window so Joint (or other
+ * server workflows) can initialize the authoritative record with that exact id.
+ * Never call this from browser code.
+ */
+export function mintServerSessionCapabilityId(): string {
+  if (typeof crypto === "undefined" || typeof crypto.randomUUID !== "function") {
+    throw new SessionAuthorityError(
+      "server_persistence_unavailable",
+      "crypto.randomUUID unavailable — cannot mint session capability",
+      { recoverable: true },
+    );
+  }
+  const id = crypto.randomUUID();
+  if (!SERVER_MINTED_UUID_RE.test(id)) {
+    throw new SessionAuthorityError(
+      "server_persistence_unavailable",
+      "minted session_id failed UUID v4 shape check",
+      { recoverable: true },
+    );
+  }
+  pruneServerMintReservations();
+  serverMintReservations.set(id, Date.now() + SERVER_MINT_RESERVATION_TTL_MS);
+  return id;
+}
+
+function consumeServerMintReservation(id: string): boolean {
+  pruneServerMintReservations();
+  const exp = serverMintReservations.get(id);
+  if (exp == null) return false;
+  serverMintReservations.delete(id);
+  return exp > Date.now();
+}
+
+/** @internal */
+export function __testOnlyClearServerMintReservations(): void {
+  serverMintReservations.clear();
 }
 
 export async function initializeAuthoritativeSession(input: {
+  /**
+   * Ignored for capability trust (FU4). Client-proposed IDs are never adopted.
+   * Use `prebound_server_mint` from `mintServerSessionCapabilityId()` only.
+   */
   session_id?: string | null;
+  /**
+   * Server-internal pre-mint (Joint). Must be an in-process reservation from
+   * `mintServerSessionCapabilityId()`. Predictable UUID strings are rejected.
+   */
+  prebound_server_mint?: string | null;
   original_question?: string;
   device_id?: string;
   selected_stored_profile_id?: string | null;
@@ -288,31 +332,28 @@ export async function initializeAuthoritativeSession(input: {
 }): Promise<ServerSessionRecord> {
   const now = input.now ?? new Date();
   const nowIso = now.toISOString();
-  const rawProposed =
-    typeof input.session_id === "string" && input.session_id.trim()
-      ? input.session_id.trim()
-      : null;
+  // FU4: never treat input.session_id as a bearer capability.
+  void input.session_id;
+
   let sessionId: string;
-  if (rawProposed) {
-    const normalized = normalizeProposedSessionId(rawProposed);
-    if (!normalized) {
+  const prebound =
+    typeof input.prebound_server_mint === "string" &&
+    input.prebound_server_mint.trim()
+      ? input.prebound_server_mint.trim()
+      : null;
+  if (prebound) {
+    if (!consumeServerMintReservation(prebound)) {
       throw new SessionAuthorityError(
         "invalid_session_request",
-        "session_id must be a high-entropy UUID bearer capability",
+        "prebound_server_mint is not a live server mint reservation",
         { recoverable: false },
       );
     }
-    sessionId = normalized;
+    sessionId = prebound;
   } else {
     sessionId = mintServerSessionCapabilityId();
-    if (!isHighEntropySessionCapabilityId(sessionId)) {
-      // Refuse weak fallbacks as bearer credentials.
-      throw new SessionAuthorityError(
-        "server_persistence_unavailable",
-        "unable to mint high-entropy session_id",
-        { recoverable: true },
-      );
-    }
+    // Reservation was created for external prebind; consume immediately for self-mint.
+    consumeServerMintReservation(sessionId);
   }
   const expiresAt = new Date(now.getTime() + SERVER_SESSION_TTL_MS).toISOString();
   const originalQuestion =

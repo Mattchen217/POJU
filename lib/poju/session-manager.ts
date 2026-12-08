@@ -1,4 +1,3 @@
-import { safeRandomUUID } from "@/lib/client/safe-crypto";
 import { decryptJson, encryptJson } from "@/lib/crypto";
 import { getPojuDb } from "@/lib/db/poju-db";
 import { ARCHIVE_UPDATED_EVENT } from "@/lib/archive/runtime-archive";
@@ -148,11 +147,17 @@ export async function createPOJUSession(input: {
   const deviceId = getPojuDeviceId();
   const ownerKey = await resolveLocalOwnerKey();
   const now = new Date();
-  const override =
+  /**
+   * DI21-E-FU4 — only adopt a pre-existing *server-issued* id (e.g. Joint).
+   * Ordinary creates omit this and adopt the id returned by server init.
+   * Never treat client safeRandomUUID() / legacy fallbacks as bearer capabilities.
+   */
+  const serverIssuedOverride =
     typeof input.session_id === "string" && input.session_id.trim().length >= 8
       ? input.session_id.trim()
       : null;
-  let sessionId = override ?? safeRandomUUID();
+  // Placeholder until server mint / fetch; never persisted as a client-chosen capability.
+  let sessionId = serverIssuedOverride ?? "pending_server_mint";
   const expiresAt = new Date(now.getTime() + THIRTY_DAYS_MS);
 
   const storedId =
@@ -221,32 +226,69 @@ export async function createPOJUSession(input: {
     // create uses the branch below (HTTP /api/poju/session). Node/tests use
     // this in-process path; do not remove webpackIgnore without a server-only
     // split or the marketing archive page build pulls node:crypto.
-    const { initializeAuthoritativeSession, toAuthoritativeEnvelope } = await import(
+    const {
+      initializeAuthoritativeSession,
+      requireAuthoritativeSession,
+      toAuthoritativeEnvelope,
+    } = await import(
       /* webpackIgnore: true */
       "@/lib/poju/session-authority/lifecycle"
     );
-    const record = await initializeAuthoritativeSession({
-      session_id: sessionId,
-      original_question: input.original_question.trim(),
-      device_id: deviceId,
-      selected_stored_profile_id: storedId,
-    });
+    // FU4: Joint override = fetch server-issued record; ordinary create = server mint.
+    const record = serverIssuedOverride
+      ? await requireAuthoritativeSession(serverIssuedOverride)
+      : await initializeAuthoritativeSession({
+          original_question: input.original_question.trim(),
+          device_id: deviceId,
+          selected_stored_profile_id: storedId,
+        });
     const envelope = toAuthoritativeEnvelope(record);
-    sessionState = envelope.session;
+    sessionState = {
+      ...sessionState,
+      ...envelope.session,
+      session_id: envelope.session_id,
+      // Keep local cycle bootstrap; durable shell is privacy-redacted.
+      cycles: sessionState.cycles,
+      active_cycle_id: sessionState.active_cycle_id,
+      original_question:
+        sessionState.original_question || envelope.session.original_question,
+      device_id: sessionState.device_id || envelope.session.device_id,
+      selected_stored_profile_id:
+        sessionState.selected_stored_profile_id ??
+        envelope.session.selected_stored_profile_id,
+      has_profile: sessionState.has_profile,
+    };
     sessionId = envelope.session_id;
     sessionState.session_revision = envelope.revision;
     sessionState.expires_at = envelope.expires_at;
   } else if (typeof window !== "undefined") {
-    const { initializeServerSessionFromClient } = await import(
-      "@/lib/poju/session-authority/client"
-    );
-    const envelope = await initializeServerSessionFromClient({
-      session_id: sessionId,
-      original_question: input.original_question.trim(),
-      device_id: deviceId,
-      selected_stored_profile_id: storedId,
-    });
-    sessionState = envelope.session;
+    const {
+      initializeServerSessionFromClient,
+      fetchAuthoritativeSessionFromClient,
+    } = await import("@/lib/poju/session-authority/client");
+    const envelope = serverIssuedOverride
+      ? await fetchAuthoritativeSessionFromClient(serverIssuedOverride)
+      : await initializeServerSessionFromClient({
+          // Omit client id — server mints bearer capability.
+          session_id: null,
+          original_question: input.original_question.trim(),
+          device_id: deviceId,
+          selected_stored_profile_id: storedId,
+        });
+    sessionState = {
+      ...sessionState,
+      ...envelope.session,
+      session_id: envelope.session_id,
+      cycles: sessionState.cycles,
+      active_cycle_id: sessionState.active_cycle_id,
+      original_question:
+        sessionState.original_question || envelope.session.original_question,
+      device_id: sessionState.device_id || envelope.session.device_id,
+      selected_stored_profile_id:
+        sessionState.selected_stored_profile_id ??
+        envelope.session.selected_stored_profile_id,
+      has_profile: sessionState.has_profile,
+    };
     sessionId = envelope.session_id;
     sessionState.session_revision = envelope.revision;
     sessionState.expires_at = envelope.expires_at;
