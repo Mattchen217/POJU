@@ -399,7 +399,7 @@ function parseOpts(session: POJUSessionState) {
 }
 
 async function main() {
-  console.log("DI21-G-R4 audit semantics");
+  console.log("DI21-G-R5 audit semantics (R4 suite + placeholder vs rejection)");
 
   await check("E1: short / empty natural response classification via parser", () => {
     const session = collectingSession();
@@ -461,9 +461,11 @@ async function main() {
     assert.equal(emptyParsed.primary_partial.natural_response, "unavailable");
   });
 
-  await check("helper: Code Gate audit preserves valid prefs after post-DC death", () => {
+  await check("helper: Code Gate audit clear_cause matrix (R5)", () => {
     assert.deepEqual(
-      auditWhenCodeGateAuthorized({ prefs_structurally_valid_at_parse: true }),
+      auditWhenCodeGateAuthorized({
+        clear_cause: "candidate_rejected_after_dc",
+      }),
       {
         question_preferences: "valid",
         post_dc_candidate_validation: "rejected",
@@ -471,7 +473,19 @@ async function main() {
       },
     );
     assert.deepEqual(
-      auditWhenCodeGateAuthorized({ prefs_structurally_valid_at_parse: false }),
+      auditWhenCodeGateAuthorized({
+        clear_cause: "gate_overrode_placeholder",
+      }),
+      {
+        question_preferences: "valid",
+        post_dc_candidate_validation: "passed",
+        formal_ask: "authorized",
+      },
+    );
+    assert.deepEqual(
+      auditWhenCodeGateAuthorized({
+        clear_cause: "parser_preferences_invalid",
+      }),
       {
         question_preferences: "invalid",
         post_dc_candidate_validation: "not_required",
@@ -529,14 +543,78 @@ async function main() {
     });
   });
 
-  await check("B: init_only valid prefs die vs Code Gate → valid/rejected/authorized", async () => {
-    // Init has no pre-DC Primary, so simulate post-pick death the same way the
-    // ordinary path drops offline-placeholder prefs when Gate remains legal:
-    // parser keeps a legal preference; pick clears it; Gate still authorizes.
+  await check("A2: ordinary placeholder override + Code Gate → valid/passed/authorized", async () => {
+    // Preference candidate remains legal post-DC; wording is offline placeholder;
+    // Gate deliberately replaces it. Not a candidate-membership rejection.
+    const turn = await runAdaptiveQuestionTurn({
+      session: collectingSession(),
+      statement: STATEMENT,
+      source_turn_id: "turn_r5_a2_placeholder",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        dcCollectPersist: commitPersist(),
+        primaryQaModel: async (ctx) => {
+          const gateId = ctx.plan?.candidate_id?.trim() || "";
+          const legalIds = new Set(
+            ctx.legal_candidate_ids.map((id) => id.trim()).filter(Boolean),
+          );
+          // Prefer a non-Gate legal id that will still be legal after DC update.
+          // Constraints DIR often survives option-fact commits.
+          const nonGate =
+            ctx.legal_candidates.find(
+              (c) =>
+                c.candidate_id.trim() !== gateId &&
+                legalIds.has(c.candidate_id.trim()) &&
+                (c.dir_ids ?? []).includes("DIR-OPT-CONSTRAINTS"),
+            ) ??
+            ctx.legal_candidates.find(
+              (c) =>
+                c.candidate_id.trim() !== gateId &&
+                legalIds.has(c.candidate_id.trim()),
+            );
+          assert.ok(gateId, "A2 needs Gate candidate_id");
+          assert.ok(nonGate, "A2 needs a non-Gate legal candidate");
+          return jointJson({
+            responseMarker: "R5_A2:",
+            prefs: [
+              {
+                candidate_id: nonGate.candidate_id,
+                question_text: `为推进当前决策理解，请补充与「${nonGate.candidate_id}」相关的关键信息`,
+                rationale: "placeholder_override",
+              },
+            ],
+          });
+        },
+      },
+    });
+    assert.ok(turn.model_response_text?.includes("R5_A2:"));
+    assert.ok(
+      turn.authorized_question,
+      `Code Gate must authorize placeholder override; outcome=${turn.outcome} err=${turn.ask_error}`,
+    );
+    assert.equal(
+      turn.authorized_question?.startsWith("为推进当前决策理解，请补充与「"),
+      false,
+    );
+    assert.ok(turn.plan?.candidate_id);
+    assertPartial(turn.primary_partial, {
+      question_preferences: "valid",
+      post_dc_candidate_validation: "passed",
+      formal_ask: "authorized",
+    });
+  });
+
+  await check("B: init_only placeholder override + Code Gate → valid/passed/authorized", async () => {
+    // Init Primary runs after DC — legal set is already current. This fixture is
+    // Gate overriding offline-placeholder wording, NOT genuine post-DC rejection.
+    // (Init has no pre-DC Primary / post-DC revalidation split.)
+    let prefCandidateId = "";
+    let gateCandidateId = "";
     const turn = await runAdaptiveQuestionTurn({
       session: collectingSession(),
       statement: "",
-      source_turn_id: "turn_r4_b_init",
+      source_turn_id: "turn_r5_b_init",
       now: NOW,
       locale: "zh",
       init_only: true,
@@ -544,25 +622,38 @@ async function main() {
         dcCollectPersist: commitPersist(),
         primaryQaModel: async (ctx) => {
           const gateId = ctx.plan?.candidate_id?.trim() || "";
+          const legalIds = new Set(
+            ctx.legal_candidate_ids.map((id) => id.trim()).filter(Boolean),
+          );
           const nonGate = ctx.legal_candidates.find(
-            (c) => c.candidate_id.trim() && c.candidate_id.trim() !== gateId,
+            (c) =>
+              c.candidate_id.trim() &&
+              c.candidate_id.trim() !== gateId &&
+              legalIds.has(c.candidate_id.trim()),
           );
           assert.ok(gateId, "init B needs Gate plan candidate_id");
           assert.ok(nonGate, "init B needs a non-Gate legal candidate");
+          assert.ok(
+            legalIds.has(nonGate.candidate_id.trim()),
+            "pref candidate must be in current legal set",
+          );
+          assert.ok(legalIds.has(gateId), "Gate candidate must be legal");
+          prefCandidateId = nonGate.candidate_id.trim();
+          gateCandidateId = gateId;
           return jointJson({
-            responseMarker: "R4_B:",
+            responseMarker: "R5_B:",
             prefs: [
               {
                 candidate_id: nonGate.candidate_id,
                 question_text: `为推进当前决策理解，请补充与「${nonGate.candidate_id}」相关的关键信息`,
-                rationale: "placeholder_dies_for_gate",
+                rationale: "placeholder_override_not_post_dc_reject",
               },
             ],
           });
         },
       },
     });
-    assert.ok(turn.model_response_text?.includes("R4_B:"));
+    assert.ok(turn.model_response_text?.includes("R5_B:"));
     assert.ok(
       turn.authorized_question,
       `Init Code Gate must authorize; outcome=${turn.outcome} err=${turn.ask_error}`,
@@ -571,9 +662,13 @@ async function main() {
       turn.authorized_question?.startsWith("为推进当前决策理解，请补充与「"),
       false,
     );
+    assert.ok(prefCandidateId);
+    assert.ok(gateCandidateId);
+    assert.equal(turn.plan?.candidate_id, gateCandidateId);
+    assert.notEqual(turn.plan?.candidate_id, prefCandidateId);
     assertPartial(turn.primary_partial, {
       question_preferences: "valid",
-      post_dc_candidate_validation: "rejected",
+      post_dc_candidate_validation: "passed",
       formal_ask: "authorized",
     });
   });
@@ -804,7 +899,7 @@ async function main() {
   });
 
   console.log(
-    `\nDI21-G-R4 audit semantics done: ${passed} passed, ${failed} failed`,
+    `\nDI21-G-R5 audit semantics done: ${passed} passed, ${failed} failed`,
   );
   if (failed > 0) process.exit(1);
 }
