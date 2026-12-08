@@ -1,8 +1,11 @@
 /**
- * DI21-G / G-R1 — PFA basis evidence-layer term hover.
+ * DI21-G / G-R1 / G-R2 — PFA basis evidence-layer term hover (RichReadingText SSR).
  *
  * Run:
  *   node -r ./scripts/css-cjs-stub.cjs --import tsx scripts/test-di21-g-pfa-evidence-terms.ts
+ *
+ * SSR proves interactive nodes exist; browser hover/click/keyboard/portal is
+ * NOT verified here.
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -12,6 +15,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { MarkedInline } from "../components/cross-product/GlossaryText";
 import { RichReadingText } from "../components/cross-product/RichReadingText";
 import { markQaPersonalFeatureBasisText } from "../lib/poju/decision-intake/qa-personal-feature-analysis";
+import { PEEL_SOFT_JOIN } from "../lib/poju/peel-term-cluster";
 import { glossOf, termOf } from "../lib/glossary/pojulife-terms";
 
 let passed = 0;
@@ -54,8 +58,16 @@ const MULTI_PARA_WITH_REPEATS = [
   "同段重复：⟦t:day_master|本元|个性的最深层内核⟧再⟦t:day_master|本元|个性的最深层内核⟧。",
 ].join("\n\n");
 
+/** Adjacent different markers — peel cluster (no vernacular between). */
+const ADJACENT_PEEL_CLUSTER =
+  "结构：⟦t:day_master|本元|个性的最深层内核⟧⟦t:strong_self|充沛|自身能量充沛⟧，权衡进取。";
+
+/** Closed-set-unknown raw marker — must not become authoritative button. */
+const UNKNOWN_RAW_MARKER =
+  "说明：⟦t:not_a_real_term_xyz|玄玄玄玄|伪造释义⟧不应权威悬停。";
+
 function main() {
-  console.log("DI21-G / R1 PFA evidence terms");
+  console.log("DI21-G / R1+R2 PFA evidence terms");
 
   check("server mark path keeps/creates markers for traditional inventory", () => {
     const traditionalHeavy =
@@ -86,7 +98,7 @@ function main() {
     assert.ok(countButtons(evidenceHtml) >= 5);
   });
 
-  check("RichReadingText layer=evidence full path + repeat terms stay interactive", () => {
+  check("RichReadingText evidence: same-id + cross-para repeats stay interactive", () => {
     const html = renderToStaticMarkup(
       React.createElement(RichReadingText, {
         text: MULTI_PARA_WITH_REPEATS,
@@ -96,12 +108,65 @@ function main() {
     );
     assert.equal(html.includes("⟦t:"), false);
     const buttons = countButtons(html);
-    // 3 unique in p1 + 2 in p2 (incl repeat day_master) + 2 same-para repeats = 7 markers
     assert.ok(
       buttons >= 6,
       `expected ≥6 interactive marks across repeats, got ${buttons}`,
     );
-    assert.ok(html.includes("reading-p--evidence") || buttons >= 6);
+    // Independent of button count — class must actually be present.
+    assert.ok(
+      html.includes("reading-p--evidence"),
+      "missing reading-p--evidence class",
+    );
+  });
+
+  check("RichReadingText evidence: >2 distinct terms in one paragraph", () => {
+    const onePara =
+      "⟦t:day_master|本元|内核⟧、⟦t:stem_geng|刚锋|刚⟧、⟦t:in_season|得时|季⟧并置。";
+    const html = renderToStaticMarkup(
+      React.createElement(RichReadingText, {
+        text: onePara,
+        locale: "zh",
+        layer: "evidence",
+      }),
+    );
+    assert.equal(html.includes("⟦t:"), false);
+    assert.ok(countButtons(html) >= 3);
+    assert.ok(html.includes("reading-p--evidence"));
+  });
+
+  check("RichReadingText evidence: adjacent peel cluster merges soft labels", () => {
+    const softA = termOf("day_master", "zh") || "本元";
+    const softB = termOf("strong_self", "zh") || "充沛";
+    const joined = `${softA}${PEEL_SOFT_JOIN}${softB}`;
+    const html = renderToStaticMarkup(
+      React.createElement(RichReadingText, {
+        text: ADJACENT_PEEL_CLUSTER,
+        locale: "zh",
+        layer: "evidence",
+      }),
+    );
+    assert.equal(html.includes("⟦t:"), false);
+    assert.ok(
+      html.includes(joined) || html.includes(PEEL_SOFT_JOIN),
+      `expected peel join ${joined}`,
+    );
+    // One cluster → one interactive node (not two separate buttons).
+    assert.equal(countButtons(html), 1);
+    assert.ok(html.includes("reading-p--evidence"));
+  });
+
+  check("RichReadingText evidence: unknown raw marker is plain fallback", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(RichReadingText, {
+        text: UNKNOWN_RAW_MARKER,
+        locale: "zh",
+        layer: "evidence",
+      }),
+    );
+    assert.equal(html.includes("⟦t:"), false);
+    assert.equal(html.includes("not_a_real_term_xyz"), false);
+    assert.equal(countButtons(html), 0);
+    assert.ok(html.includes("玄玄玄玄") || html.includes("说明"));
   });
 
   check("legacy still caps repeats / density", () => {
@@ -113,6 +178,25 @@ function main() {
     );
     // Default legacy: ≤2 per paragraph and first-occurrence global dedupe.
     assert.ok(countButtons(html) <= 4);
+  });
+
+  check("legacy/body still denser-capped than evidence on same peel+dense text", () => {
+    const dense = `${PREMARKED_BASIS}\n\n${ADJACENT_PEEL_CLUSTER}`;
+    const legacy = renderToStaticMarkup(
+      React.createElement(RichReadingText, {
+        text: dense,
+        locale: "zh",
+        layer: "legacy",
+      }),
+    );
+    const evidence = renderToStaticMarkup(
+      React.createElement(RichReadingText, {
+        text: dense,
+        locale: "zh",
+        layer: "evidence",
+      }),
+    );
+    assert.ok(countButtons(legacy) < countButtons(evidence));
   });
 
   check("premarked term ids resolve SSOT soft + non-empty definition", () => {
@@ -159,7 +243,7 @@ function main() {
   });
 
   console.log(
-    `\nDI21-G / R1 PFA evidence terms done: ${passed} passed, ${failed} failed`,
+    `\nDI21-G / R1+R2 PFA evidence terms done: ${passed} passed, ${failed} failed`,
   );
   if (failed > 0) process.exit(1);
 }

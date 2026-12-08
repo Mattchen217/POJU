@@ -4,7 +4,10 @@
  *   pnpm exec tsx scripts/test-di21-g-r1-ask-auth-session.ts
  */
 import assert from "node:assert/strict";
-import { buildAskAuthorizationRejectedResult } from "../lib/poju/decision-intake/invalidate-unauthorized-ask-plan";
+import {
+  buildAskAuthorizationRejectedResult,
+  makePrimaryPartialSubstatus,
+} from "../lib/poju/decision-intake/invalidate-unauthorized-ask-plan";
 import { resolveEffectiveAskPlan } from "../lib/poju/decision-intake/resolve-effective-ask-plan";
 import type {
   AdaptiveQuestionPlan,
@@ -12,6 +15,15 @@ import type {
   UnderstandingState,
 } from "../lib/poju/decision-intake/types";
 import type { POJUSessionState } from "../lib/poju/types";
+
+const REJECTED_CANDIDATE_PARTIAL = makePrimaryPartialSubstatus({
+  model: "model_success",
+  natural_response: "validated",
+  understanding: "validated",
+  question_preferences: "valid",
+  post_dc_candidate_validation: "rejected",
+  formal_ask: "rejected",
+});
 
 let passed = 0;
 let failed = 0;
@@ -151,6 +163,7 @@ function main() {
       model_response_text: NATURAL,
       suggested_replies: [],
       ask_error: "ask_authorization_rejected:illegal_candidate",
+      primary_partial: REJECTED_CANDIDATE_PARTIAL,
     });
 
     assert.equal(out.outcome, "ask_authorization_rejected");
@@ -170,11 +183,13 @@ function main() {
     assert.equal(out.primary_partial?.formal_ask, "rejected");
     assert.equal(out.primary_partial?.natural_response, "validated");
     assert.equal(out.primary_partial?.understanding, "validated");
+    assert.equal(out.primary_partial?.question_preferences, "valid");
+    assert.equal(out.primary_partial?.post_dc_candidate_validation, "rejected");
   });
 
   check("B: next turn resolveEffectiveAskPlan cannot revive rejected plan", () => {
     const updatedU = understanding({
-      next_question_plan: null,
+      next_question_plan: rejected,
       current_understanding_narrative: NARRATIVE,
       readiness: { verdict: "continue", can_ask: true, reasons: [] },
     });
@@ -185,12 +200,29 @@ function main() {
       last_interaction_at: NOW,
       expires_at: NOW,
       decision_understanding: updatedU,
-      adaptive_ask_plan: null,
+      adaptive_ask_plan: rejected,
     } as POJUSessionState;
+
+    const rejectedOut = buildAskAuthorizationRejectedResult({
+      base: {
+        session,
+        outcome: "planned",
+        answer_event: null,
+        understanding: updatedU,
+        plan: rejected,
+        authorized_question: rejected.question_text,
+      },
+      session,
+      understanding: updatedU,
+      rejected_plan: rejected,
+      model_response_text: NATURAL,
+      ask_error: "ask_authorization_rejected:illegal_candidate",
+      primary_partial: REJECTED_CANDIDATE_PARTIAL,
+    });
 
     const effective = resolveEffectiveAskPlan({
       turn_plan: null,
-      session,
+      session: rejectedOut.session,
     });
     assert.equal(effective, null);
   });
@@ -224,6 +256,7 @@ function main() {
       rejected_plan: rejected,
       model_response_text: NATURAL,
       ask_error: "ask_authorization_rejected:illegal_candidate",
+      primary_partial: REJECTED_CANDIDATE_PARTIAL,
     });
 
     assert.equal(out.session.adaptive_ask_plan?.plan_id, otherPending.plan_id);
@@ -266,6 +299,7 @@ function main() {
       rejected_plan: rejected,
       model_response_text: NATURAL,
       ask_error: "ask_authorization_rejected:scope_budget_reject:x",
+      primary_partial: REJECTED_CANDIDATE_PARTIAL,
     });
 
     assert.equal(
