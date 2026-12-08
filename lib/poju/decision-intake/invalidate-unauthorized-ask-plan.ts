@@ -52,6 +52,31 @@ export function makePrimaryPartialSubstatus(
 }
 
 /**
+ * DI21-G-R4 — when Code Gate authorizes despite model preference failure,
+ * preserve whether prefs were valid at parse and only died post-DC.
+ */
+export function auditWhenCodeGateAuthorized(input: {
+  /** Parser retained ≥1 structurally valid preference before post-DC filter. */
+  prefs_structurally_valid_at_parse: boolean;
+}): Pick<
+  PrimaryPartialSubstatus,
+  "question_preferences" | "post_dc_candidate_validation" | "formal_ask"
+> {
+  if (input.prefs_structurally_valid_at_parse) {
+    return {
+      question_preferences: "valid",
+      post_dc_candidate_validation: "rejected",
+      formal_ask: "authorized",
+    };
+  }
+  return {
+    question_preferences: "invalid",
+    post_dc_candidate_validation: "not_required",
+    formal_ask: "authorized",
+  };
+}
+
+/**
  * Build AdaptiveTurnResult for ask-authorization rejection with Session/plan
  * consistency. Pending intake-control / answer-resolution plans with a
  * different plan_id are left untouched.

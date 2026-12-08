@@ -1188,10 +1188,18 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       });
     }
     if (preferenceErrorPostDc && enrichStashed.authorized_question) {
-      // Code Gate authorized despite empty post-DC prefs — keep pref failure visible.
-      const { makePrimaryPartialSubstatus } = await import(
+      // Code Gate authorized. Preserve whether prefs were valid at parse and
+      // died post-DC (valid+rejected) vs never valid (invalid+not_required).
+      const {
+        makePrimaryPartialSubstatus,
+        auditWhenCodeGateAuthorized,
+      } = await import(
         "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
       );
+      const gateAudit = auditWhenCodeGateAuthorized({
+        prefs_structurally_valid_at_parse:
+          stashed.question_preferences.length > 0,
+      });
       return {
         ...enrichStashed,
         primary_partial: makePrimaryPartialSubstatus({
@@ -1200,9 +1208,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
             ? "validated"
             : "unavailable",
           understanding: "validated",
-          question_preferences: "invalid",
-          post_dc_candidate_validation: "not_required",
-          formal_ask: "authorized",
+          ...gateAudit,
         }),
       };
     }
@@ -1276,11 +1282,23 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
   {
     const readinessCanAskInit =
       understanding.readiness.can_ask !== false && legalSet.size > 0;
-    const pickedInit = pickPreferenceAfterDcUpdate(
+    let pickedInit = pickPreferenceAfterDcUpdate(
       primary.output.question_preferences,
       legalSet,
       readinessCanAskInit,
     );
+    // Same Gate-vs-placeholder rule as ordinary stash path: keep Code Gate when
+    // Primary only offered the offline template and Gate remains legal.
+    const codeIdInit = result.plan?.candidate_id?.trim() || null;
+    if (
+      pickedInit &&
+      codeIdInit &&
+      legalSet.has(codeIdInit) &&
+      codeIdInit !== pickedInit.candidate_id &&
+      /^为推进当前决策理解，请补充与「/.test(pickedInit.question_text)
+    ) {
+      pickedInit = null;
+    }
     const legalPrefsOnlyInit = primary.output.question_preferences.filter((p) =>
       legalSet.has(p.candidate_id.trim()),
     );
@@ -1372,18 +1390,24 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       });
     }
     if (preferenceError && enrichResult.authorized_question) {
-      const { makePrimaryPartialSubstatus } = await import(
+      // Code Gate authorized — same prefs/post-DC semantics as ordinary path.
+      const {
+        makePrimaryPartialSubstatus,
+        auditWhenCodeGateAuthorized,
+      } = await import(
         "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
       );
+      const gateAudit = auditWhenCodeGateAuthorized({
+        prefs_structurally_valid_at_parse:
+          !prefsInvalidAtParse && prefsStructurallyPresent,
+      });
       return {
         ...enrichResult,
         primary_partial: makePrimaryPartialSubstatus({
           model: "model_success",
           natural_response: "validated",
           understanding: "validated",
-          question_preferences: "invalid",
-          post_dc_candidate_validation: "not_required",
-          formal_ask: "authorized",
+          ...gateAudit,
         }),
       };
     }

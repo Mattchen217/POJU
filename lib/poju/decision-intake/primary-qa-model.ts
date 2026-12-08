@@ -220,12 +220,12 @@ export function emptyPrimaryProfileStub(): PersonalProfileContext {
   };
 }
 
-/** Map natural-reply validator outcome to audit enum (DI21-G-R3). */
+/** Map natural-reply validator outcome to audit enum (DI21-G-R3 / R4). */
 export function naturalResponseAuditFromValidation(
   validated: { ok: true; text: string } | { ok: false; reason: string },
 ): PrimaryPartialSubstatus["natural_response"] {
   if (validated.ok) return "validated";
-  // No usable body to validate → unavailable (not "invalid").
+  // No body at all → unavailable. Non-empty but rejected (incl. too short) → invalid.
   if (
     validated.reason === "response_not_string" ||
     validated.reason === "empty_response_text"
@@ -273,9 +273,16 @@ export function validatePrimaryNaturalResponse(
   if (typeof raw !== "string") {
     return { ok: false, reason: "response_not_string" };
   }
-  const text = raw.trim();
-  if (text.length < 8) {
+  // Distinguish no body (unavailable) from non-empty too-short body (invalid).
+  if (raw.length === 0) {
     return { ok: false, reason: "empty_response_text" };
+  }
+  const text = raw.trim();
+  if (text.length === 0) {
+    return { ok: false, reason: "empty_response_text" };
+  }
+  if (text.length < 8) {
+    return { ok: false, reason: "response_too_short" };
   }
   if (text.length > 4000) {
     return { ok: false, reason: "response_too_long" };
