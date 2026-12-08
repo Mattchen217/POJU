@@ -5,7 +5,7 @@
 | **Unit** | DI21-E-FU3 high-entropy session capability + PASS stamp recovery + streaming body limit + atomic INCR+TTL quota |
 | **Start HEAD** | `1cf2aa1c97b153a661fce56168d55fdef8ea4a65` |
 | **Implementation HEAD** | `853d5f4257101b535b82efd89cdb7dc42da25ac0` |
-| **Docs receipt** | _(docs receipt commit)_ |
+| **Docs receipt** | `e5d225805625dbdeaf5c0bf6d61a453f577cc973` |
 | **Receipt / Final Tip** | _(this docs tip-lock commit on main; ≠ Implementation HEAD)_ |
 | **Parent** | `1cf2aa1c97b153a661fce56168d55fdef8ea4a65` |
 | **Normative** | Independent review FU2 NEEDS FU3 · P1-A/B/C/D |
