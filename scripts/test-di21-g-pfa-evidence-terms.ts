@@ -1,8 +1,5 @@
 /**
- * DI21-G G3 — PFA basis_text evidence-layer term hover.
- *
- * Verifies SSOT marking + MarkedInline layer="evidence" produces interactive
- * TermMark nodes beyond the chat-mode 2-per-paragraph cap.
+ * DI21-G / G-R1 — PFA basis evidence-layer term hover.
  *
  * Run:
  *   node -r ./scripts/css-cjs-stub.cjs --import tsx scripts/test-di21-g-pfa-evidence-terms.ts
@@ -13,6 +10,7 @@ import { join } from "node:path";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MarkedInline } from "../components/cross-product/GlossaryText";
+import { RichReadingText } from "../components/cross-product/RichReadingText";
 import { markQaPersonalFeatureBasisText } from "../lib/poju/decision-intake/qa-personal-feature-analysis";
 import { glossOf, termOf } from "../lib/glossary/pojulife-terms";
 
@@ -31,9 +29,10 @@ function check(label: string, fn: () => void) {
   }
 }
 
-/** Pre-marked basis using real POJU_TERMS ids (screenshot soft labels).
- * Separators prevent peel-cluster collapsing adjacent markers into one TermMark.
- */
+const countButtons = (html: string) =>
+  (html.match(/role="button"/g) || []).length;
+
+/** Separators prevent peel-cluster collapsing adjacent markers into one TermMark. */
 const PREMARKED_BASIS = [
   "⟦t:day_master|本元|个性的最深层内核⟧与",
   "⟦t:stem_geng|刚锋|刚强果决的批判性能量⟧在",
@@ -47,21 +46,26 @@ const PREMARKED_BASIS = [
   "结构张力指向当前职业选择中的进取与守养权衡。",
 ].join("");
 
+const MULTI_PARA_WITH_REPEATS = [
+  "第一段：⟦t:day_master|本元|个性的最深层内核⟧与⟦t:stem_geng|刚锋|刚强果决⟧、⟦t:in_season|得时|当季⟧。",
+  "",
+  "第二段再次出现：⟦t:day_master|本元|个性的最深层内核⟧仍须可悬停；另有⟦t:stem_ji|润壤|滋养⟧。",
+  "",
+  "同段重复：⟦t:day_master|本元|个性的最深层内核⟧再⟦t:day_master|本元|个性的最深层内核⟧。",
+].join("\n\n");
+
 function main() {
-  console.log("DI21-G PFA evidence terms");
+  console.log("DI21-G / R1 PFA evidence terms");
 
   check("server mark path keeps/creates markers for traditional inventory", () => {
     const traditionalHeavy =
       "日主本元得时，庚金刚锋外展，己土润壤，辰土脉呈，丙火烛荧，丁火浮见，壬水核渊。";
     const marked = markQaPersonalFeatureBasisText(traditionalHeavy, "zh");
     assert.ok(marked.includes("⟦t:"));
-    assert.ok(
-      (marked.match(/⟦t:/g) || []).length >= 3,
-      `expected ≥3 markers, got ${marked}`,
-    );
+    assert.ok((marked.match(/⟦t:/g) || []).length >= 3);
   });
 
-  check("evidence layer exceeds chat 2-mark cap with interactive TermMarks", () => {
+  check("MarkedInline evidence exceeds chat 2-mark cap", () => {
     const legacyHtml = renderToStaticMarkup(
       React.createElement(MarkedInline, {
         text: PREMARKED_BASIS,
@@ -77,22 +81,38 @@ function main() {
       }),
     );
     assert.equal(evidenceHtml.includes("⟦t:"), false);
-    const countButtons = (html: string) =>
-      (html.match(/role="button"/g) || []).length;
-    const legacyButtons = countButtons(legacyHtml);
-    const evidenceButtons = countButtons(evidenceHtml);
-    assert.ok(
-      legacyButtons <= 2,
-      `legacy expected ≤2 interactive marks, got ${legacyButtons}`,
+    assert.ok(countButtons(legacyHtml) <= 2);
+    assert.ok(countButtons(evidenceHtml) > 2);
+    assert.ok(countButtons(evidenceHtml) >= 5);
+  });
+
+  check("RichReadingText layer=evidence full path + repeat terms stay interactive", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(RichReadingText, {
+        text: MULTI_PARA_WITH_REPEATS,
+        locale: "zh",
+        layer: "evidence",
+      }),
     );
+    assert.equal(html.includes("⟦t:"), false);
+    const buttons = countButtons(html);
+    // 3 unique in p1 + 2 in p2 (incl repeat day_master) + 2 same-para repeats = 7 markers
     assert.ok(
-      evidenceButtons > 2,
-      `evidence expected >2 interactive marks, got ${evidenceButtons}`,
+      buttons >= 6,
+      `expected ≥6 interactive marks across repeats, got ${buttons}`,
     );
-    assert.ok(
-      evidenceButtons >= 5,
-      `evidence should keep most premarked terms interactive, got ${evidenceButtons}`,
+    assert.ok(html.includes("reading-p--evidence") || buttons >= 6);
+  });
+
+  check("legacy still caps repeats / density", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(RichReadingText, {
+        text: MULTI_PARA_WITH_REPEATS,
+        locale: "zh",
+      }),
     );
+    // Default legacy: ≤2 per paragraph and first-occurrence global dedupe.
+    assert.ok(countButtons(html) <= 4);
   });
 
   check("premarked term ids resolve SSOT soft + non-empty definition", () => {
@@ -104,39 +124,26 @@ function main() {
       const gloss = glossOf(id, "zh") || "";
       if (soft && gloss.trim()) resolved += 1;
     }
-    // Soft-label ids may not all map 1:1 (palace_* placeholders); require majority.
-    assert.ok(
-      resolved >= 5,
-      `expected ≥5 SSOT-resolved ids, got ${resolved} / ${ids.length}`,
-    );
+    assert.ok(resolved >= 5);
   });
 
   check("unknown closed-set term is not forged into authoritative hover", () => {
     const fake = "这里出现一个闭集外词「玄玄玄玄」不应变成权威悬停。";
     const out = markQaPersonalFeatureBasisText(fake, "zh");
     assert.doesNotMatch(out, /⟦t:[^⟧]*玄玄玄玄/);
-    const html = renderToStaticMarkup(
-      React.createElement(MarkedInline, {
-        text: out,
-        locale: "zh",
-        layer: "evidence",
-      }),
-    );
-    assert.equal(html.includes("⟦t:"), false);
   });
 
-  check("PFA corner + RichReadingText source use layer evidence", () => {
+  check("PFA corner uses evidence; plain_analysis does not", () => {
     const corner = readFileSync(
       join(process.cwd(), "components/poju/PersonalFeatureAnalysisCorner.tsx"),
       "utf8",
     );
-    const rich = readFileSync(
-      join(process.cwd(), "components/cross-product/RichReadingText.tsx"),
-      "utf8",
-    );
     assert.match(corner, /layer=["']evidence["']/);
-    assert.match(rich, /layer\?: MarkLayer/);
-    assert.match(rich, /layerProp === "evidence"/);
+    assert.match(corner, /plain_analysis/);
+    assert.doesNotMatch(
+      corner,
+      /plain_analysis[\s\S]{0,120}layer=["']evidence["']/,
+    );
   });
 
   check("markQaPersonalFeatureBasisText uses Infinity cap", () => {
@@ -152,7 +159,7 @@ function main() {
   });
 
   console.log(
-    `\nDI21-G PFA evidence terms done: ${passed} passed, ${failed} failed`,
+    `\nDI21-G / R1 PFA evidence terms done: ${passed} passed, ${failed} failed`,
   );
   if (failed > 0) process.exit(1);
 }

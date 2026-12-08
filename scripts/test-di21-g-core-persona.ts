@@ -57,6 +57,20 @@ function main() {
     assert.match(EASTERN_OS_CORE_PERSONA, /不是用来给命理体系背书/);
   });
 
+  check("SSOT + final prompts include professional service boundaries", () => {
+    for (const [label, prompt] of [
+      ["SSOT", EASTERN_OS_CORE_PERSONA],
+      ["Primary", PRIMARY_QA_DEVELOPER_PROMPT],
+      ["PFA", QA_PERSONAL_FEATURE_ANALYSIS_DEVELOPER_PROMPT],
+    ] as const) {
+      assert.match(prompt, /心理治疗/, `${label} missing 心理治疗`);
+      assert.match(prompt, /法律/, `${label} missing 法律`);
+      assert.match(prompt, /医疗/, `${label} missing 医疗`);
+      assert.match(prompt, /财务/, `${label} missing 财务`);
+      assert.match(prompt, /不是.*替代品|不替代/, `${label} missing 替代品 boundary`);
+    }
+  });
+
   check("SSOT has advisor personality", () => {
     assert.match(EASTERN_OS_CORE_PERSONA, /高级决策顾问/);
     assert.match(EASTERN_OS_CORE_PERSONA, /判断力/);

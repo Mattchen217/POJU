@@ -263,6 +263,69 @@ function main() {
     assert.equal(parsed.output.response.response_text, NATURAL);
   });
 
+  check("J: answer_interpretation fail keeps salvage natural reply", () => {
+    const raw = {
+      answer_interpretation: { classification: "not_a_real_class" },
+      understanding: {
+        current_understanding_narrative:
+          "用户在比较收入稳定与工作适配，仍需核实现实可选路径与硬约束后再做判断。",
+      },
+      question_preferences: [],
+      response: { response_text: NATURAL, suggested_replies: [] },
+    };
+    const parsed = parsePrimaryQaModelOutput(raw, {
+      legalCandidateIds: legal,
+      readinessCanAsk: true,
+      session: minimalSession(),
+      codeLayer: "problem_understanding",
+      init_only: false,
+    });
+    assert.equal(parsed.ok, false);
+    if (parsed.ok) return;
+    assert.equal(parsed.salvage_response_text, NATURAL);
+    assert.match(parsed.reason, /answer_interpretation_/);
+  });
+
+  check("K: invalid response_text yields no salvage", () => {
+    const parsed = parsePrimaryQaModelOutput(
+      jointJson({
+        response_text: '{"candidate_id":"x"}',
+        preferences: [{ candidate_id: "cand_a", question_text: ask }],
+      }),
+      {
+        legalCandidateIds: legal,
+        readinessCanAsk: true,
+        session: minimalSession(),
+        codeLayer: "problem_understanding",
+        init_only: false,
+      },
+    );
+    assert.equal(parsed.ok, false);
+    if (parsed.ok) return;
+    assert.equal(parsed.salvage_response_text, undefined);
+  });
+
+  check("L: parser does not strip preference text from response_text", () => {
+    const withAsk = `${NATURAL}\n\n${ask}`;
+    const parsed = parsePrimaryQaModelOutput(
+      jointJson({
+        response_text: withAsk,
+        preferences: [{ candidate_id: "cand_a", question_text: ask }],
+      }),
+      {
+        legalCandidateIds: legal,
+        readinessCanAsk: true,
+        session: minimalSession(),
+        codeLayer: "problem_understanding",
+        init_only: false,
+      },
+    );
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) return;
+    assert.equal(parsed.output.response.response_text, withAsk);
+    assert.ok(parsed.output.response.response_text.includes(ask));
+  });
+
   console.log(
     `\nDI21-G Primary reply decouple done: ${passed} passed, ${failed} failed`,
   );
