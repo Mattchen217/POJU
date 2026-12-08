@@ -180,6 +180,18 @@ export {
   QA_PERSONAL_FEATURE_ANALYSIS_PHASE,
 } from "./qa-personal-feature-analysis-prompt";
 export {
+  createPersonalFeatureAnalysisBridge,
+  runWithPersonalFeatureAnalysisBridge,
+  runWithPersonalFeatureAnalysisBridgeAsync,
+  kickPersonalFeatureAnalysisParallel,
+  artifactToPersonalFeatureSseEvents,
+  getPersonalFeatureAnalysisBridge,
+} from "./personal-feature-analysis-bridge";
+export type {
+  PersonalFeatureAnalysisBridge,
+  PersonalFeatureAnalysisSseEvent,
+} from "./personal-feature-analysis-bridge";
+export {
   computeReadinessProgress,
   computeInformationCollectionProgress,
 } from "./understanding-state";

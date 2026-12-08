@@ -74,6 +74,25 @@ export type AuthoritativeChatClientInput = {
     call_id?: string | null;
     phase_name?: string | null;
   }) => void;
+  /**
+   * DI21-D Lifecycle A — fired when SSE `complete` arrives (Primary + CAS ok).
+   * Must unlock compose here; do not wait for stream close / analysis.
+   */
+  onPrimaryComplete?: (success: AuthoritativeChatClientSuccess) => void;
+  /**
+   * DI21-D Lifecycle B — personal analysis events after Primary complete.
+   * Must not flip a successful Primary into failure.
+   */
+  onPersonalAnalysisEvent?: (event: {
+    type: string;
+    source_turn_id: string | null;
+    analysis_id: string | null;
+    attempt_id: string | null;
+    assistant_message_id: string | null;
+    status: string;
+    artifact?: unknown;
+    reason?: string | null;
+  }) => void;
 };
 
 export type AuthoritativeChatClientSuccess = {
@@ -206,8 +225,23 @@ async function readSseAuthoritativeChat(
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let completePayload: Record<string, unknown> | null = null;
+  let primarySuccess: AuthoritativeChatClientSuccess | null = null;
+  let primaryCompleteNotified = false;
   let aborted = false;
   let streamError: Record<string, unknown> | null = null;
+  let sawAnalysisPending = false;
+  let sawAnalysisTerminal = false;
+
+  const notifyPrimaryComplete = (payload: Record<string, unknown>) => {
+    if (primaryCompleteNotified) return;
+    primarySuccess = successFromCompletePayload(payload, input.session.session_id);
+    primaryCompleteNotified = true;
+    try {
+      input.onPrimaryComplete?.(primarySuccess);
+    } catch {
+      /* UI unlock errors must not fail the stream reader */
+    }
+  };
 
   const handleEvent = (payload: Record<string, unknown>) => {
     const type = typeof payload.type === "string" ? payload.type : "";
@@ -287,6 +321,41 @@ async function readSseAuthoritativeChat(
     }
     if (type === "complete") {
       completePayload = payload;
+      // Lifecycle A: unlock compose immediately — do not wait for stream close.
+      notifyPrimaryComplete(payload);
+      return;
+    }
+    if (
+      type === "personal_analysis_pending" ||
+      type === "personal_analysis_completed" ||
+      type === "personal_analysis_none" ||
+      type === "personal_analysis_failed" ||
+      type === "personal_analysis_interrupted"
+    ) {
+      if (type === "personal_analysis_pending") sawAnalysisPending = true;
+      else sawAnalysisTerminal = true;
+      try {
+        input.onPersonalAnalysisEvent?.({
+          type,
+          source_turn_id:
+            typeof payload.source_turn_id === "string"
+              ? payload.source_turn_id
+              : null,
+          analysis_id:
+            typeof payload.analysis_id === "string" ? payload.analysis_id : null,
+          attempt_id:
+            typeof payload.attempt_id === "string" ? payload.attempt_id : null,
+          assistant_message_id:
+            typeof payload.assistant_message_id === "string"
+              ? payload.assistant_message_id
+              : null,
+          status: typeof payload.status === "string" ? payload.status : type,
+          artifact: payload.artifact ?? null,
+          reason: typeof payload.reason === "string" ? payload.reason : null,
+        });
+      } catch {
+        /* analysis UI errors must not fail Primary */
+      }
       return;
     }
     if (type === "aborted") {
@@ -294,6 +363,28 @@ async function readSseAuthoritativeChat(
       return;
     }
     if (type === "error") {
+      // After Primary complete, transport errors must not roll Primary back.
+      if (primarySuccess) {
+        sawAnalysisTerminal = true;
+        try {
+          input.onPersonalAnalysisEvent?.({
+            type: "personal_analysis_failed",
+            source_turn_id: null,
+            analysis_id: null,
+            attempt_id: null,
+            assistant_message_id: null,
+            status: "failed",
+            artifact: null,
+            reason:
+              typeof payload.message === "string"
+                ? payload.message
+                : "stream_error_after_primary_complete",
+          });
+        } catch {
+          /* ignore */
+        }
+        return;
+      }
       streamError = payload;
     }
   };
@@ -319,6 +410,32 @@ async function readSseAuthoritativeChat(
         /* ignore malformed frame */
       }
     }
+  }
+
+  // Stream closed while analysis was still pending → interrupted (never eternal pending).
+  if (primarySuccess && sawAnalysisPending && !sawAnalysisTerminal) {
+    try {
+      input.onPersonalAnalysisEvent?.({
+        type: "personal_analysis_interrupted",
+        source_turn_id: null,
+        analysis_id: null,
+        attempt_id: null,
+        assistant_message_id: null,
+        status: "interrupted",
+        artifact: null,
+        reason: "sse_reader_closed_while_pending",
+      });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (primarySuccess) {
+    // Lifecycle A already succeeded — abort/error after complete must not fail it.
+    if (aborted || input.signal?.aborted) {
+      return primarySuccess;
+    }
+    return primarySuccess;
   }
 
   if (aborted || input.signal?.aborted) {

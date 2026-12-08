@@ -12,6 +12,10 @@ import { POJUIntakeTerminalError } from "@/lib/poju/intake-terminal";
 import { executeAuthoritativeChatTurn } from "@/lib/poju/session-authority/chat";
 import { SessionAuthorityError } from "@/lib/poju/session-authority/lifecycle";
 import { buildQaWaitStatusText } from "@/lib/poju/qa-gpt-luna/wait-status";
+import {
+  createPersonalFeatureAnalysisBridge,
+  runWithPersonalFeatureAnalysisBridgeAsync,
+} from "@/lib/poju/decision-intake/personal-feature-analysis-bridge";
 
 type ChatBody = {
   locale?: string;
@@ -52,6 +56,9 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
         return;
       }
 
+      let analysisBridge: ReturnType<
+        typeof createPersonalFeatureAnalysisBridge
+      > | null = null;
       try {
         let lastContentText = "";
         const sessionLang = resolvePivotSessionLang(
@@ -74,105 +81,122 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
           phase_name: "chat_turn",
         });
         let emittedModelOutputStarted = false;
-        const turn = await executeAuthoritativeChatTurn(body, {
-          signal: reqSignal,
-          reasoning_summary: {
-            onDelta: (event) => {
-              // Summary deltas update the single-line UI only after client-side
-              // filter accepts them. Do NOT emit a Layer-1 stage that claims
-              // "final answer started" — that belongs to model_output_started.
-              send({
-                type: "reasoning_summary_delta",
-                call_id: event.call_id,
-                phase_name: event.phase_name,
-                request_id: event.request_id ?? null,
-                delta: event.delta,
-                item_id: event.item_id ?? null,
-                summary_index:
-                  typeof event.summary_index === "number"
-                    ? event.summary_index
-                    : null,
-                mode: event.mode ?? "append",
-              });
-            },
-            onDone: (event) => {
-              send({
-                type: "reasoning_summary_done",
-                call_id: event.call_id,
-                phase_name: event.phase_name,
-                request_id: event.request_id ?? null,
-              });
-            },
-            onReset: (event) => {
-              send({
-                type: "reasoning_summary_reset",
-                call_id: event.call_id,
-                phase_name: event.phase_name,
-                request_id: event.request_id ?? null,
-              });
-            },
-            onModelCall: (event) => {
-              send({
-                type:
-                  event.status === "started"
-                    ? "model_call_started"
-                    : event.status === "completed"
-                      ? "model_call_completed"
-                      : "model_call_failed",
-                call_id: event.call_id,
-                phase_name: event.phase_name,
-                request_id: event.request_id ?? null,
-                status: event.status,
-              });
-              if (event.status === "started") {
-                send({
-                  type: "wait_status",
-                  stage: "model_submitted",
-                  text: buildQaWaitStatusText({
-                    stage: "model_submitted",
-                    locale: sessionLang,
-                    user_statement: userStatement,
-                  }),
-                  request_id: event.request_id ?? null,
-                  call_id: event.call_id,
-                  phase_name: event.phase_name,
-                });
-              }
-            },
-            onModelOutputStarted: (event) => {
-              if (emittedModelOutputStarted) return;
-              emittedModelOutputStarted = true;
-              send({
-                type: "wait_status",
-                stage: "model_output_started",
-                text: buildQaWaitStatusText({
-                  stage: "model_output_started",
-                  locale: sessionLang,
-                  user_statement: userStatement,
-                }),
-                request_id: event.request_id ?? null,
-                call_id: event.call_id,
-                phase_name: event.phase_name,
-              });
-            },
-            onWaitStatus: (event) => {
-              send({
-                type: "wait_status",
-                stage: event.stage,
-                text: event.text,
-                request_id: event.request_id ?? null,
-                call_id: event.call_id ?? null,
-                phase_name: event.phase_name ?? null,
-              });
-            },
-          },
-        });
+        analysisBridge = createPersonalFeatureAnalysisBridge();
+        const turn = await runWithPersonalFeatureAnalysisBridgeAsync(
+          analysisBridge,
+          () =>
+            executeAuthoritativeChatTurn(body, {
+              signal: reqSignal,
+              reasoning_summary: {
+                onDelta: (event) => {
+                  // Summary deltas update the single-line UI only after client-side
+                  // filter accepts them. Do NOT emit a Layer-1 stage that claims
+                  // "final answer started" — that belongs to model_output_started.
+                  send({
+                    type: "reasoning_summary_delta",
+                    call_id: event.call_id,
+                    phase_name: event.phase_name,
+                    request_id: event.request_id ?? null,
+                    delta: event.delta,
+                    item_id: event.item_id ?? null,
+                    summary_index:
+                      typeof event.summary_index === "number"
+                        ? event.summary_index
+                        : null,
+                    mode: event.mode ?? "append",
+                  });
+                },
+                onDone: (event) => {
+                  send({
+                    type: "reasoning_summary_done",
+                    call_id: event.call_id,
+                    phase_name: event.phase_name,
+                    request_id: event.request_id ?? null,
+                  });
+                },
+                onReset: (event) => {
+                  send({
+                    type: "reasoning_summary_reset",
+                    call_id: event.call_id,
+                    phase_name: event.phase_name,
+                    request_id: event.request_id ?? null,
+                  });
+                },
+                onModelCall: (event) => {
+                  send({
+                    type:
+                      event.status === "started"
+                        ? "model_call_started"
+                        : event.status === "completed"
+                          ? "model_call_completed"
+                          : "model_call_failed",
+                    call_id: event.call_id,
+                    phase_name: event.phase_name,
+                    request_id: event.request_id ?? null,
+                    status: event.status,
+                  });
+                  if (event.status === "started") {
+                    send({
+                      type: "wait_status",
+                      stage: "model_submitted",
+                      text: buildQaWaitStatusText({
+                        stage: "model_submitted",
+                        locale: sessionLang,
+                        user_statement: userStatement,
+                      }),
+                      request_id: event.request_id ?? null,
+                      call_id: event.call_id,
+                      phase_name: event.phase_name,
+                    });
+                  }
+                },
+                onModelOutputStarted: (event) => {
+                  if (emittedModelOutputStarted) return;
+                  emittedModelOutputStarted = true;
+                  send({
+                    type: "wait_status",
+                    stage: "model_output_started",
+                    text: buildQaWaitStatusText({
+                      stage: "model_output_started",
+                      locale: sessionLang,
+                      user_statement: userStatement,
+                    }),
+                    request_id: event.request_id ?? null,
+                    call_id: event.call_id,
+                    phase_name: event.phase_name,
+                  });
+                },
+                onWaitStatus: (event) => {
+                  send({
+                    type: "wait_status",
+                    stage: event.stage,
+                    text: event.text,
+                    request_id: event.request_id ?? null,
+                    call_id: event.call_id ?? null,
+                    phase_name: event.phase_name ?? null,
+                  });
+                },
+              },
+            }),
+        );
         if (!turn.ok) {
+          analysisBridge.abandon("primary_or_cas_aborted");
           send({ type: "aborted" });
           return;
         }
         const llm = turn.llm;
 
+        // Bind Task B to the committed assistant bubble (never cloud-persist artifact).
+        const lastAssistant = [...(turn.session.messages ?? [])]
+          .reverse()
+          .find((m) => m.role === "assistant" && !m.is_rejected);
+        const assistantMessageId =
+          lastAssistant?.client_id?.trim() ||
+          lastAssistant?.timestamp?.trim() ||
+          null;
+        analysisBridge.attachAssistantMessageId(assistantMessageId);
+
+        // Lifecycle A — Primary + CAS succeeded. Unlock chat HERE; do not wait for Task B.
         send({
           type: "complete",
           ...attachDevStateLedger(
@@ -193,7 +217,49 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
           session_revision: turn.envelope.revision,
           turn_idempotent: turn.idempotent,
         });
+
+        // Lifecycle B — analysis may still be running; emit then close.
+        // Failures here must never roll back the Primary complete above.
+        if (analysisBridge.started()) {
+          send({
+            type: "personal_analysis_pending",
+            source_turn_id:
+              typeof body.client_turn_id === "string"
+                ? body.client_turn_id
+                : null,
+            analysis_id: null,
+            attempt_id: null,
+            assistant_message_id: assistantMessageId,
+            status: "pending",
+            artifact: null,
+            reason: null,
+          });
+          try {
+            const analysisEvents = await analysisBridge.drainForSse();
+            for (const ev of analysisEvents) {
+              send({ ...ev });
+            }
+          } catch (analysisErr) {
+            send({
+              type: "personal_analysis_failed",
+              source_turn_id:
+                typeof body.client_turn_id === "string"
+                  ? body.client_turn_id
+                  : null,
+              analysis_id: null,
+              attempt_id: null,
+              assistant_message_id: assistantMessageId,
+              status: "failed",
+              artifact: null,
+              reason:
+                analysisErr instanceof Error
+                  ? analysisErr.message
+                  : String(analysisErr),
+            });
+          }
+        }
       } catch (e) {
+        analysisBridge?.abandon("primary_or_cas_error");
         logPojuError("poju-chat-stream:callPOJULLM", e);
         if (e instanceof SessionAuthorityError) {
           send({ type: "error", ...e.toBody() });

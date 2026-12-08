@@ -36,6 +36,7 @@ import {
   type PrimaryQaModelOutput,
   type PrimaryQaTestHook,
 } from "./primary-qa-model";
+import { kickPersonalFeatureAnalysisParallel } from "./personal-feature-analysis-bridge";
 import {
   findClarifiedConflictForTurn,
   handleConflictClarificationAnswer,
@@ -1141,6 +1142,17 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
   // init_only (or paths that have not yet invoked Primary): exactly one call.
   // Never legacy Understanding dual-call. Never repair/retry on JSON failure.
   markPrimaryInvoked(primaryScope);
+  // DI21-D: start Personal Feature Analysis in parallel with Primary (no await).
+  kickPersonalFeatureAnalysisParallel({
+    session: result.session,
+    source_turn_id: input.source_turn_id,
+    user_statement: input.statement,
+    current_question:
+      understanding.current_understanding?.decision_question ?? null,
+    locale: input.locale,
+    signal: input.signal,
+    eligible: true,
+  });
   const primary = await generatePrimaryQaTurn({
     session: result.session,
     understanding,
@@ -1840,6 +1852,17 @@ async function runAdaptiveQuestionTurnInner(
       locale: input.locale,
     });
     markPrimaryInvoked(primaryScope);
+    // DI21-D: ordinary collecting — parallel Personal Feature Analysis (no await).
+    kickPersonalFeatureAnalysisParallel({
+      session: current,
+      source_turn_id: input.source_turn_id,
+      user_statement: statement,
+      current_question:
+        understandingPre.current_understanding?.decision_question ?? null,
+      locale: input.locale,
+      signal: input.signal,
+      eligible: true,
+    });
     const primary = await generatePrimaryQaTurn({
       session: current,
       understanding: understandingPre,
@@ -3787,6 +3810,15 @@ async function handlePendingIntakeControlTurn(input: {
       locale: input.locale,
     });
     markPrimaryInvoked(input.primaryScope);
+    // DI21-D: intake-control Primary is out of Task B trigger scope.
+    kickPersonalFeatureAnalysisParallel({
+      session: current,
+      source_turn_id: input.source_turn_id,
+      user_statement: input.statement,
+      locale: input.locale,
+      signal: input.signal,
+      eligible: false,
+    });
     const primary = await generatePrimaryQaTurn({
       session: current,
       understanding: understandingPre,

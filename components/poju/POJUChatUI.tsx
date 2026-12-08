@@ -1737,11 +1737,38 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
       } as const;
       resetReasoningSummaryStream();
       let authoritative;
+      let primaryUnlockedEarly = false;
+      const onPrimaryComplete = (
+        success: Awaited<ReturnType<typeof submitAuthoritativeChatTurn>>,
+      ) => {
+        // DI21-D Lifecycle A: unlock compose on SSE complete — do not wait for analysis.
+        if (ac.signal.aborted) return;
+        primaryUnlockedEarly = true;
+        const earlySession = preserveClientUnlockStatus(baseSession, success.session);
+        onSessionUpdate(earlySession);
+        const activityForReveal = resolveActivityForSend(baseSession);
+        if (!willRunDegradedDelivery(earlySession)) {
+          revealReplyFromActivity(activityForReveal, {
+            messages: earlySession.messages,
+          });
+        }
+        turnInFlightRef.current = false;
+        if (activeTurnKeyRef.current === turnKey) activeTurnKeyRef.current = null;
+        setSending(false);
+        stopWaitCopyCarousel();
+        if (!awaitingActivityDismissRef.current) {
+          setSlotActivity(null);
+          setSlotActivityFading(false);
+          setThinkingLiveLine(null);
+        }
+        void mirrorAuthoritativeSessionLocally(earlySession).catch(() => undefined);
+      };
       try {
         authoritative = await submitAuthoritativeChatTurn({
           session: baseSession,
           expected_revision: expectedRevision,
           ...chatTurnInput,
+          onPrimaryComplete,
         });
       } catch (authErr) {
         if (
@@ -1767,6 +1794,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
             session: baseSession,
             expected_revision: expectedRevision,
             ...chatTurnInput,
+            onPrimaryComplete,
           });
         } else {
           // Local welcome/unlock saves used to CAS-bump session_revision while the
@@ -1811,9 +1839,14 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
             session: retrySession,
             expected_revision: retryRevision,
             ...chatTurnInput,
+            onPrimaryComplete,
           });
         }
-      }      if (ac.signal.aborted || gen !== sendGenerationRef.current) return;
+      }
+      // After Primary complete, gen may advance for turn N+1 while this reader
+      // drains analysis — still apply persistence for this turn's snapshot.
+      if (ac.signal.aborted) return;
+      if (gen !== sendGenerationRef.current && !primaryUnlockedEarly) return;
 
       // Mirror only the CAS-committed snapshot — never mutate fields locally first.
       // Keep Pass unlock if the server snapshot still says preview.

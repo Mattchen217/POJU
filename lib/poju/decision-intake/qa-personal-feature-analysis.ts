@@ -105,7 +105,11 @@ export type QaPersonalFeatureCallMeta = {
 export type QaPersonalFeatureResult = {
   artifact: QaPersonalFeatureArtifact;
   call_meta: QaPersonalFeatureCallMeta;
-  /** Always a new object; never the input session reference. */
+  /**
+   * Read-only reference to the input session (same object identity).
+   * The service must not mutate decision-authority fields on it; callers
+   * must not treat this as a cloned snapshot.
+   */
   session_unchanged: POJUSessionState;
 };
 
