@@ -135,6 +135,7 @@ async function main() {
     const res = await handlePersonalFeatureRetryPost(
       makeReq({
         session_id: "missing_sess",
+        expected_revision: 1,
         session: baseSession({ session_id: "missing_sess" }),
         assistant_message_id: "msg_fu1",
       }),
@@ -169,6 +170,7 @@ async function main() {
     const res = await handlePersonalFeatureRetryPost(
       makeReq({
         session_id: "sess_a",
+        expected_revision: 3,
         session: baseSession({ session_id: "sess_b" }),
         assistant_message_id: "msg_fu1",
       }),
@@ -195,6 +197,7 @@ async function main() {
     const res = await handlePersonalFeatureRetryPost(
       makeReq({
         session_id: "sess_fu1_1",
+        expected_revision: 3,
         session: baseSession(),
         assistant_message_id: "not_in_messages",
       }),
@@ -243,6 +246,7 @@ async function main() {
     const res = await handlePersonalFeatureRetryPost(
       makeReq({
         session_id: "sess_fu1_1",
+        expected_revision: 3,
         session: baseSession(),
         assistant_message_id: "msg_fu1",
       }),
@@ -259,6 +263,7 @@ async function main() {
     const res = await handlePersonalFeatureRetryPost(
       makeReq({
         session_id: "sess_fu1_1",
+        expected_revision: 3,
         session: baseSession(),
         assistant_message_id: "msg_fu1",
         attempt_id: "attempt_retry_1",
@@ -271,6 +276,7 @@ async function main() {
             ...input,
             requireAuthoritativeSessionFn: async () => fakeRecord("sess_fu1_1"),
             assertRecordAllowsIntakeFn: async () => "active",
+            assertRateLimitFn: async () => ({ ok: true as const }),
           }),
         generate: async (genInput) => {
           modelCalls += 1;

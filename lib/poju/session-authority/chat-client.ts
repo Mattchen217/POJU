@@ -251,6 +251,15 @@ export async function readSseAuthoritativeChat(
   let streamError: Record<string, unknown> | null = null;
   let sawAnalysisPending = false;
   let sawAnalysisTerminal = false;
+  /** DI21-E-FU2 — last complete pending identity for synthesized terminals. */
+  let lastPendingIdentity: {
+    source_turn_id: string | null;
+    analysis_id: string | null;
+    attempt_id: string;
+    attempt_started_at: string | null;
+    attempt_seq: number | null;
+    assistant_message_id: string;
+  } | null = null;
 
   const notifyPrimaryComplete = (payload: Record<string, unknown>) => {
     if (primaryCompleteNotified) return;
@@ -260,6 +269,32 @@ export async function readSseAuthoritativeChat(
       input.onPrimaryComplete?.(primarySuccess);
     } catch {
       /* UI unlock errors must not fail the stream reader */
+    }
+  };
+
+  const emitAnalysisTerminalIfNeeded = (
+    type: "personal_analysis_failed" | "personal_analysis_interrupted",
+    reason: string,
+  ) => {
+    if (sawAnalysisTerminal) return;
+    // FU2: never forge a terminal without a prior pending identity.
+    if (!lastPendingIdentity) return;
+    sawAnalysisTerminal = true;
+    try {
+      input.onPersonalAnalysisEvent?.({
+        type,
+        source_turn_id: lastPendingIdentity.source_turn_id,
+        analysis_id: lastPendingIdentity.analysis_id,
+        attempt_id: lastPendingIdentity.attempt_id,
+        attempt_started_at: lastPendingIdentity.attempt_started_at,
+        attempt_seq: lastPendingIdentity.attempt_seq,
+        assistant_message_id: lastPendingIdentity.assistant_message_id,
+        status: type === "personal_analysis_interrupted" ? "interrupted" : "failed",
+        artifact: null,
+        reason,
+      });
+    } catch {
+      /* ignore */
     }
   };
 
@@ -352,32 +387,52 @@ export async function readSseAuthoritativeChat(
       type === "personal_analysis_failed" ||
       type === "personal_analysis_interrupted"
     ) {
-      if (type === "personal_analysis_pending") sawAnalysisPending = true;
-      else sawAnalysisTerminal = true;
+      const source_turn_id =
+        typeof payload.source_turn_id === "string"
+          ? payload.source_turn_id
+          : null;
+      const analysis_id =
+        typeof payload.analysis_id === "string" ? payload.analysis_id : null;
+      const attempt_id =
+        typeof payload.attempt_id === "string" ? payload.attempt_id.trim() : "";
+      const attempt_started_at =
+        typeof payload.attempt_started_at === "string"
+          ? payload.attempt_started_at
+          : null;
+      const attempt_seq =
+        typeof payload.attempt_seq === "number" &&
+        Number.isFinite(payload.attempt_seq)
+          ? Math.trunc(payload.attempt_seq)
+          : null;
+      const assistant_message_id =
+        typeof payload.assistant_message_id === "string"
+          ? payload.assistant_message_id.trim()
+          : "";
+      if (type === "personal_analysis_pending") {
+        sawAnalysisPending = true;
+        // Only remember a complete identity — never invent ids.
+        if (attempt_id && assistant_message_id) {
+          lastPendingIdentity = {
+            source_turn_id,
+            analysis_id,
+            attempt_id,
+            attempt_started_at,
+            attempt_seq,
+            assistant_message_id,
+          };
+        }
+      } else {
+        sawAnalysisTerminal = true;
+      }
       try {
         input.onPersonalAnalysisEvent?.({
           type,
-          source_turn_id:
-            typeof payload.source_turn_id === "string"
-              ? payload.source_turn_id
-              : null,
-          analysis_id:
-            typeof payload.analysis_id === "string" ? payload.analysis_id : null,
-          attempt_id:
-            typeof payload.attempt_id === "string" ? payload.attempt_id : null,
-          attempt_started_at:
-            typeof payload.attempt_started_at === "string"
-              ? payload.attempt_started_at
-              : null,
-          attempt_seq:
-            typeof payload.attempt_seq === "number" &&
-            Number.isFinite(payload.attempt_seq)
-              ? Math.trunc(payload.attempt_seq)
-              : null,
-          assistant_message_id:
-            typeof payload.assistant_message_id === "string"
-              ? payload.assistant_message_id
-              : null,
+          source_turn_id,
+          analysis_id,
+          attempt_id: attempt_id || null,
+          attempt_started_at,
+          attempt_seq,
+          assistant_message_id: assistant_message_id || null,
           status: typeof payload.status === "string" ? payload.status : type,
           artifact: payload.artifact ?? null,
           reason: typeof payload.reason === "string" ? payload.reason : null,
@@ -394,49 +449,15 @@ export async function readSseAuthoritativeChat(
     if (type === "error") {
       // After Primary complete, transport errors must not roll Primary back.
       if (primarySuccess) {
-        sawAnalysisTerminal = true;
-        try {
-          input.onPersonalAnalysisEvent?.({
-            type: "personal_analysis_failed",
-            source_turn_id: null,
-            analysis_id: null,
-            attempt_id: null,
-            assistant_message_id: null,
-            status: "failed",
-            artifact: null,
-            reason:
-              typeof payload.message === "string"
-                ? payload.message
-                : "stream_error_after_primary_complete",
-          });
-        } catch {
-          /* ignore */
-        }
+        emitAnalysisTerminalIfNeeded(
+          "personal_analysis_failed",
+          typeof payload.message === "string"
+            ? payload.message
+            : "stream_error_after_primary_complete",
+        );
         return;
       }
       streamError = payload;
-    }
-  };
-
-  const emitAnalysisTerminalIfNeeded = (
-    type: "personal_analysis_failed" | "personal_analysis_interrupted",
-    reason: string,
-  ) => {
-    if (sawAnalysisTerminal) return;
-    sawAnalysisTerminal = true;
-    try {
-      input.onPersonalAnalysisEvent?.({
-        type,
-        source_turn_id: null,
-        analysis_id: null,
-        attempt_id: null,
-        assistant_message_id: null,
-        status: type === "personal_analysis_interrupted" ? "interrupted" : "failed",
-        artifact: null,
-        reason,
-      });
-    } catch {
-      /* ignore */
     }
   };
 

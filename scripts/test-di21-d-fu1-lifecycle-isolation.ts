@@ -208,6 +208,9 @@ async function main() {
         sseFrame({
           type: "personal_analysis_pending",
           source_turn_id: "turn_1",
+          attempt_id: "attempt_fu1_1",
+          attempt_started_at: "2026-01-01T00:00:00.000Z",
+          attempt_seq: 1,
           assistant_message_id: "asst_1",
           status: "pending",
         }),
@@ -242,8 +245,10 @@ async function main() {
   await check("Primary complete then AbortSignal → Primary success + interrupted", async () => {
     const analysisEvents: string[] = [];
     const ac = new AbortController();
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
+        streamController = controller;
         const encoder = new TextEncoder();
         controller.enqueue(encoder.encode(sseFrame(completePayload("s_fu1", 2))));
         controller.enqueue(
@@ -251,14 +256,14 @@ async function main() {
             sseFrame({
               type: "personal_analysis_pending",
               source_turn_id: "turn_2",
+              attempt_id: "attempt_fu1_2",
+              attempt_started_at: "2026-01-01T00:00:00.000Z",
+              attempt_seq: 1,
+              assistant_message_id: "asst_2",
               status: "pending",
             }),
           ),
         );
-        queueMicrotask(() => {
-          ac.abort();
-          controller.error(Object.assign(new Error("aborted"), { name: "AbortError" }));
-        });
       },
     });
     const response = new Response(body, {
@@ -270,6 +275,13 @@ async function main() {
         signal: ac.signal,
         onPersonalAnalysisEvent: (e) => {
           analysisEvents.push(e.type);
+          // Abort only after pending identity is observed (FU2 requires it for terminal).
+          if (e.type === "personal_analysis_pending") {
+            ac.abort();
+            streamController?.error(
+              Object.assign(new Error("aborted"), { name: "AbortError" }),
+            );
+          }
         },
       }),
     );
@@ -299,6 +311,9 @@ async function main() {
       sseFrame({
         type: "personal_analysis_pending",
         source_turn_id: "turn_5",
+        attempt_id: "attempt_5",
+        attempt_started_at: "2026-01-01T00:00:00.000Z",
+        attempt_seq: 1,
         assistant_message_id: "asst_5",
         status: "pending",
       }),
@@ -307,6 +322,8 @@ async function main() {
         source_turn_id: "turn_5",
         analysis_id: "pfa_5",
         attempt_id: "attempt_5",
+        attempt_started_at: "2026-01-01T00:00:00.000Z",
+        attempt_seq: 1,
         assistant_message_id: "asst_5",
         status: "available",
         artifact: { analysis_id: "pfa_5", source_turn_id: "turn_5" },

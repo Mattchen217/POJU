@@ -1,10 +1,18 @@
 /**
- * DI21-E-FU1 — server-side authorization + rate limits for PFA retry.
- * Does not persist artifacts to cloud Session. Does not charge PASS again.
+ * DI21-E-FU1/FU2 — server-side authorization + durable atomic rate limits for PFA retry.
+ *
+ * Security model: `session_id` is a bearer capability (unpredictable UUID). This gate
+ * proves the server record exists, is unlocked on the durable shell, and matches
+ * revision — it is not a login-account ownership check. Client `unlock_status` is
+ * never sufficient alone. `assistantMessageBelongsToSession` is a client-payload
+ * consistency check only (privacy shell has empty messages).
+ *
+ * Does not persist PFA artifacts to cloud Session. Does not charge PASS again.
  */
 import type { NextResponse } from "next/server";
 import { NextResponse as NextResp } from "next/server";
-import { kv } from "@/lib/kv/client";
+import { durableKv } from "@/lib/kv/client";
+import { MemoryKv } from "@/lib/kv/memory-kv";
 import {
   assertRecordAllowsIntake,
   httpStatusForAuthorityError,
@@ -28,6 +36,7 @@ export const PFA_RETRY_SESSION_MAX = 8;
 export const PFA_RETRY_IP_WINDOW_SEC = 60 * 60;
 export const PFA_RETRY_IP_MAX = 40;
 export const PFA_RETRY_SESSION_LIFETIME_MAX = 25;
+export const PFA_RETRY_LIFETIME_TTL_SEC = 60 * 60 * 24 * 30;
 
 export type PersonalFeatureRetryGateFailure = {
   ok: false;
@@ -49,50 +58,70 @@ export type PersonalFeatureRetryAuthorized = {
   record: ServerSessionRecord;
 };
 
-type MemoryCounter = { count: number; resetAt: number };
+/** Shared durable counter store (Redis / MemoryKv with atomic incr). */
+export type PersonalFeatureRetryRateLimitStore = {
+  incr: (key: string) => Promise<number>;
+  expire: (key: string, seconds: number) => Promise<number>;
+  del?: (...keys: string[]) => Promise<number>;
+};
 
-const memoryCounters = new Map<string, MemoryCounter>();
+let testRateLimitStore: PersonalFeatureRetryRateLimitStore | null = null;
+
+/** @internal — inject shared store for multi-instance concurrency tests. */
+export function __testOnlySetPersonalFeatureRetryRateLimitStore(
+  store: PersonalFeatureRetryRateLimitStore | null,
+): void {
+  testRateLimitStore = store;
+}
 
 /** @internal */
 export function __testOnlyResetPersonalFeatureRetryRateLimits(): void {
-  memoryCounters.clear();
+  if (testRateLimitStore && typeof testRateLimitStore.del === "function") {
+    /* callers should del keys; keep hook for API compat */
+  }
+  if (testRateLimitStore instanceof MemoryKv) {
+    /* MemoryKv has no clear-all; tests create fresh instances */
+  }
+  testRateLimitStore = null;
 }
 
-function memoryBump(
-  key: string,
-  max: number,
-  windowSec: number,
-  nowMs: number,
-): { ok: true; count: number } | { ok: false; retryAfterSec: number } {
-  const row = memoryCounters.get(key);
-  if (!row || row.resetAt <= nowMs) {
-    memoryCounters.set(key, { count: 1, resetAt: nowMs + windowSec * 1000 });
-    return { ok: true, count: 1 };
-  }
-  if (row.count >= max) {
-    return {
-      ok: false,
-      retryAfterSec: Math.max(1, Math.ceil((row.resetAt - nowMs) / 1000)),
-    };
-  }
-  row.count += 1;
-  return { ok: true, count: row.count };
+function resolveRateLimitStore(): PersonalFeatureRetryRateLimitStore {
+  if (testRateLimitStore) return testRateLimitStore;
+  return durableKv() as PersonalFeatureRetryRateLimitStore;
 }
 
-async function kvBump(
-  key: string,
-  max: number,
-  windowSec: number,
-): Promise<{ ok: true; count: number } | { ok: false; retryAfterSec: number } | null> {
+/**
+ * Atomic INCR + window TTL. Fail closed on store errors (no process-local fallback).
+ */
+export async function durableAtomicRateBump(input: {
+  store?: PersonalFeatureRetryRateLimitStore;
+  key: string;
+  max: number;
+  windowSec: number;
+}): Promise<
+  | { ok: true; count: number }
+  | { ok: false; reason: "rate_limited"; retryAfterSec: number }
+  | { ok: false; reason: "rate_limit_unavailable" }
+> {
+  const store = input.store ?? resolveRateLimitStore();
   try {
-    const count = (await kv.get<number>(key)) ?? 0;
-    if (count >= max) {
-      return { ok: false, retryAfterSec: windowSec };
+    if (typeof store.incr !== "function" || typeof store.expire !== "function") {
+      return { ok: false, reason: "rate_limit_unavailable" };
     }
-    await kv.set(key, count + 1, { ex: windowSec });
-    return { ok: true, count: count + 1 };
+    const count = await store.incr(input.key);
+    if (count === 1) {
+      await store.expire(input.key, input.windowSec);
+    }
+    if (count > input.max) {
+      return {
+        ok: false,
+        reason: "rate_limited",
+        retryAfterSec: input.windowSec,
+      };
+    }
+    return { ok: true, count };
   } catch {
-    return null;
+    return { ok: false, reason: "rate_limit_unavailable" };
   }
 }
 
@@ -133,41 +162,42 @@ export async function assertPersonalFeatureRetryRateLimit(input: {
   session_id: string;
   ip: string;
   nowMs?: number;
+  store?: PersonalFeatureRetryRateLimitStore;
 }): Promise<{ ok: true } | PersonalFeatureRetryGateFailure> {
-  const nowMs = input.nowMs ?? Date.now();
+  void input.nowMs;
+  const store = input.store ?? resolveRateLimitStore();
   const sessionKey = `pfa:retry:session:${input.session_id}`;
   const ipKey = `pfa:retry:ip:${input.ip || "unknown"}`;
   const lifeKey = `pfa:retry:life:${input.session_id}`;
 
-  const lifeMem = memoryBump(
-    `mem:${lifeKey}`,
-    PFA_RETRY_SESSION_LIFETIME_MAX,
-    60 * 60 * 24 * 30,
-    nowMs,
-  );
-  if (!lifeMem.ok) {
+  const life = await durableAtomicRateBump({
+    store,
+    key: lifeKey,
+    max: PFA_RETRY_SESSION_LIFETIME_MAX,
+    windowSec: PFA_RETRY_LIFETIME_TTL_SEC,
+  });
+  if (!life.ok) {
+    if (life.reason === "rate_limit_unavailable") {
+      return { ok: false, status: 503, reason: "rate_limit_unavailable" };
+    }
     return {
       ok: false,
       status: 429,
       reason: "retry_limit_exceeded",
-      retryAfterSec: lifeMem.retryAfterSec,
+      retryAfterSec: life.retryAfterSec,
     };
   }
 
-  const sessionKv = await kvBump(
-    sessionKey,
-    PFA_RETRY_SESSION_MAX,
-    PFA_RETRY_SESSION_WINDOW_SEC,
-  );
-  const sessionRes =
-    sessionKv ??
-    memoryBump(
-      `mem:${sessionKey}`,
-      PFA_RETRY_SESSION_MAX,
-      PFA_RETRY_SESSION_WINDOW_SEC,
-      nowMs,
-    );
+  const sessionRes = await durableAtomicRateBump({
+    store,
+    key: sessionKey,
+    max: PFA_RETRY_SESSION_MAX,
+    windowSec: PFA_RETRY_SESSION_WINDOW_SEC,
+  });
   if (!sessionRes.ok) {
+    if (sessionRes.reason === "rate_limit_unavailable") {
+      return { ok: false, status: 503, reason: "rate_limit_unavailable" };
+    }
     return {
       ok: false,
       status: 429,
@@ -176,11 +206,16 @@ export async function assertPersonalFeatureRetryRateLimit(input: {
     };
   }
 
-  const ipKv = await kvBump(ipKey, PFA_RETRY_IP_MAX, PFA_RETRY_IP_WINDOW_SEC);
-  const ipRes =
-    ipKv ??
-    memoryBump(`mem:${ipKey}`, PFA_RETRY_IP_MAX, PFA_RETRY_IP_WINDOW_SEC, nowMs);
+  const ipRes = await durableAtomicRateBump({
+    store,
+    key: ipKey,
+    max: PFA_RETRY_IP_MAX,
+    windowSec: PFA_RETRY_IP_WINDOW_SEC,
+  });
   if (!ipRes.ok) {
+    if (ipRes.reason === "rate_limit_unavailable") {
+      return { ok: false, status: 503, reason: "rate_limit_unavailable" };
+    }
     return {
       ok: false,
       status: 429,
@@ -192,15 +227,32 @@ export async function assertPersonalFeatureRetryRateLimit(input: {
   return { ok: true };
 }
 
-function clientIpFromRequest(req: Request): string {
-  const xf = req.headers.get("x-forwarded-for");
-  if (xf) {
-    const first = xf.split(",")[0]?.trim();
-    if (first) return first;
+/**
+ * Prefer platform-trusted IP headers. Do not trust raw multi-hop XFF unless
+ * the request shows Vercel edge markers.
+ */
+export function clientIpFromRequest(req: Request): string {
+  const vercelFwd = req.headers
+    .get("x-vercel-forwarded-for")
+    ?.split(",")[0]
+    ?.trim();
+  if (vercelFwd) return vercelFwd;
+  const realIp = req.headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp;
+  if (
+    req.headers.get("x-vercel-id") ||
+    req.headers.get("x-vercel-deployment-url")
+  ) {
+    const xf = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+    if (xf) return xf;
   }
-  return req.headers.get("x-real-ip")?.trim() || "unknown";
+  return "unknown";
 }
 
+/**
+ * Client-payload consistency only — privacy shell messages are empty.
+ * Not a server-side message ownership proof.
+ */
 function assistantMessageBelongsToSession(
   session: POJUSessionState,
   assistantMessageId: string,
@@ -294,16 +346,28 @@ export async function authorizePersonalFeatureRetry(
     return { ok: false, status: 403, reason: "session_mismatch" };
   }
 
-  const expectedRevision =
+  // FU2: expected_revision is required — never skip revision compare via null.
+  const expectedRevisionRaw =
     typeof body.expected_revision === "number" &&
     Number.isFinite(body.expected_revision)
       ? Math.trunc(body.expected_revision)
       : typeof (sessionRaw as { session_revision?: unknown }).session_revision ===
-          "number"
+            "number" &&
+          Number.isFinite(
+            (sessionRaw as { session_revision: number }).session_revision,
+          )
         ? Math.trunc(
             (sessionRaw as { session_revision: number }).session_revision,
           )
         : null;
+  if (
+    expectedRevisionRaw == null ||
+    !Number.isInteger(expectedRevisionRaw) ||
+    expectedRevisionRaw < 0
+  ) {
+    return { ok: false, status: 400, reason: "expected_revision_required" };
+  }
+  const expectedRevision = expectedRevisionRaw;
 
   try {
     await assertIntake(record, expectedRevision, input.nowMs ?? Date.now());
@@ -331,13 +395,14 @@ export async function authorizePersonalFeatureRetry(
     return { ok: false, status: 403, reason: "session_mismatch" };
   }
 
+  // Consistency check on client payload only — not server message ownership.
   if (!assistantMessageBelongsToSession(session, assistantMessageId)) {
     return { ok: false, status: 403, reason: "assistant_message_not_in_session" };
   }
 
+  // FU2: durable shell unlock only — client unlock_status cannot authorize alone.
   const serverUnlocked = record.session_snapshot.unlock_status === "unlocked";
-  const clientUnlocked = session.unlock_status === "unlocked";
-  if (!serverUnlocked && !clientUnlocked) {
+  if (!serverUnlocked) {
     return { ok: false, status: 403, reason: "retry_requires_unlock" };
   }
 

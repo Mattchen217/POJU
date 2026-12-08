@@ -43,6 +43,23 @@ export async function POST(req: Request) {
     }
 
     if (!isPassEnforceEnabled(product)) {
+      // DI21-E-FU2: still stamp durable shell unlock for pivot so Retry gate
+      // can authorize from server entitlement (never client soft-claim alone).
+      if (product === "pivot") {
+        try {
+          const { markAuthoritativeSessionUnlocked } = await import(
+            "@/lib/poju/session-authority/lifecycle"
+          );
+          await markAuthoritativeSessionUnlocked(parsed.data.ref_id, {
+            unlock_via: "payment",
+          });
+        } catch (e) {
+          console.error(
+            "[passes/unlock] mark authoritative unlocked (enforce_off)",
+            e instanceof Error ? e.message : "unknown",
+          );
+        }
+      }
       return NextResponse.json({
         ok: true,
         enforced: false,
@@ -111,6 +128,22 @@ export async function POST(req: Request) {
       } else {
         const row = Array.isArray(data) ? data[0] : data;
         if (row?.ends_at) atmosEndsAt = String(row.ends_at);
+      }
+    }
+
+    if (product === "pivot") {
+      try {
+        const { markAuthoritativeSessionUnlocked } = await import(
+          "@/lib/poju/session-authority/lifecycle"
+        );
+        await markAuthoritativeSessionUnlocked(parsed.data.ref_id, {
+          unlock_via: "payment",
+        });
+      } catch (e) {
+        console.error(
+          "[passes/unlock] mark authoritative unlocked",
+          e instanceof Error ? e.message : "unknown",
+        );
       }
     }
 

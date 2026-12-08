@@ -508,7 +508,11 @@ export async function upsertFromSsePersonalAnalysisEvent(input: {
   return record;
 }
 
-/** Allocate a new local retry attempt (pending) before calling the Retry API. */
+/**
+ * Allocate a new local retry attempt (pending) before calling the Retry API.
+ * DI21-E-FU2: read existing rows + assign next attempt_seq + put inside ONE rw tx
+ * so concurrent tabs cannot mint the same seq.
+ */
 export async function beginLocalPersonalFeatureRetryAttempt(input: {
   session_id: string;
   assistant_message_id: string;
@@ -516,41 +520,55 @@ export async function beginLocalPersonalFeatureRetryAttempt(input: {
   locale?: string;
   prior?: PersonalFeatureLocalRecord | null;
 }): Promise<PersonalFeatureLocalRecord> {
+  if (typeof window === "undefined") {
+    throw new Error("beginLocalPersonalFeatureRetryAttempt requires browser IndexedDB");
+  }
   const ownerKey = await resolveLocalOwnerKey();
-  const rows = await listPersonalFeatureLocalBySession(input.session_id);
-  const sameMessage = rows.filter(
-    (r) => r.assistant_message_id === input.assistant_message_id,
+  const db = await ensurePojuDbReady();
+  return await db.transaction(
+    "rw",
+    db.personal_feature_analysis_local,
+    async () => {
+      const rows = await db.personal_feature_analysis_local
+        .where("[session_id+assistant_message_id]")
+        .equals([input.session_id, input.assistant_message_id])
+        .toArray();
+      const sameMessage = rows
+        .filter((r) => r.owner_key === ownerKey)
+        .map(normalizePersonalFeatureLocalRecord);
+      const attempt_id = mintPersonalFeatureAttemptId();
+      const attempt_started_at = new Date().toISOString();
+      const attempt_seq = nextPersonalFeatureAttemptSeq(sameMessage);
+      const record: PersonalFeatureLocalRecord = {
+        id: personalFeatureLocalRecordId({
+          session_id: input.session_id,
+          assistant_message_id: input.assistant_message_id,
+          attempt_id,
+        }),
+        owner_key: ownerKey,
+        session_id: input.session_id,
+        assistant_message_id: input.assistant_message_id,
+        analysis_id: "",
+        attempt_id,
+        attempt_started_at,
+        attempt_seq,
+        source_turn_id:
+          input.source_turn_id ?? input.prior?.source_turn_id ?? null,
+        status: "pending",
+        plain_analysis: "",
+        basis_text: "",
+        basis_text_marked: "",
+        source_fields: [],
+        profile_hash: null,
+        schema_version: null,
+        locale: input.locale ?? input.prior?.locale ?? "en",
+        reason: null,
+        updated_at: attempt_started_at,
+      };
+      await db.personal_feature_analysis_local.put(record);
+      return record;
+    },
   );
-  const attempt_id = mintPersonalFeatureAttemptId();
-  const attempt_started_at = new Date().toISOString();
-  const attempt_seq = nextPersonalFeatureAttemptSeq(sameMessage);
-  const record: PersonalFeatureLocalRecord = {
-    id: personalFeatureLocalRecordId({
-      session_id: input.session_id,
-      assistant_message_id: input.assistant_message_id,
-      attempt_id,
-    }),
-    owner_key: ownerKey,
-    session_id: input.session_id,
-    assistant_message_id: input.assistant_message_id,
-    analysis_id: "",
-    attempt_id,
-    attempt_started_at,
-    attempt_seq,
-    source_turn_id: input.source_turn_id ?? input.prior?.source_turn_id ?? null,
-    status: "pending",
-    plain_analysis: "",
-    basis_text: "",
-    basis_text_marked: "",
-    source_fields: [],
-    profile_hash: null,
-    schema_version: null,
-    locale: input.locale ?? input.prior?.locale ?? "en",
-    reason: null,
-    updated_at: attempt_started_at,
-  };
-  await upsertPersonalFeatureLocalRecord(record);
-  return record;
 }
 
 /** @internal — clear table between tests. */

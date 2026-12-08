@@ -638,6 +638,51 @@ export function bindAuthoritativeChatSession(
 }
 
 
+/**
+ * DI21-E-FU2 — persist unlock entitlement onto the durable server shell.
+ * Retry API authorizes from this server field only (never client unlock soft-claim).
+ * session_id remains a bearer capability; this marks the shell as PASS-unlocked.
+ */
+export async function markAuthoritativeSessionUnlocked(
+  sessionId: string,
+  opts?: { unlock_via?: POJUSessionState["unlock_via"]; maxAttempts?: number },
+): Promise<ServerSessionRecord | null> {
+  const id = sessionId.trim();
+  if (!id) return null;
+  const attempts = opts?.maxAttempts ?? 3;
+  for (let i = 0; i < attempts; i += 1) {
+    const current = await readAuthoritativeSession(id);
+    if (!current) return null;
+    if (current.session_snapshot.unlock_status === "unlocked") return current;
+    const snapshot: POJUSessionState = {
+      ...current.session_snapshot,
+      unlock_status: "unlocked",
+      unlock_via:
+        opts?.unlock_via ??
+        current.session_snapshot.unlock_via ??
+        "payment",
+    };
+    try {
+      return await commitAuthoritativeSessionUpdate({
+        sessionId: id,
+        expectedRevision: current.revision,
+        expectedGeneration: current.session_generation,
+        snapshot,
+        last_committed_turn_id: current.last_committed_turn_id,
+      });
+    } catch (e) {
+      if (
+        e instanceof SessionAuthorityError &&
+        (e.code === "session_cas_conflict" || e.code === "session_revision_conflict")
+      ) {
+        continue;
+      }
+      throw e;
+    }
+  }
+  return readAuthoritativeSession(id);
+}
+
 export async function commitAuthoritativeSessionUpdate(input: {
   sessionId: string;
   expectedRevision: number;

@@ -258,6 +258,26 @@ export class MemoryKv {
   }
 
   /**
+   * Redis-compatible INCR — atomic in-process (no await between read/write).
+   * Creates the key at 0 when missing/expired, then increments.
+   */
+  async incr(key: string): Promise<number> {
+    const cur = this.read(key);
+    const n =
+      typeof cur === "number" && Number.isFinite(cur)
+        ? Math.trunc(cur)
+        : typeof cur === "string" && /^-?\d+$/.test(cur.trim())
+          ? Number.parseInt(cur.trim(), 10)
+          : 0;
+    const next = n + 1;
+    const hit = this.store.get(key);
+    const expiresAt =
+      hit && hit.expiresAt != null && hit.expiresAt > now() ? hit.expiresAt : null;
+    this.store.set(key, { value: next, expiresAt });
+    return next;
+  }
+
+  /**
    * In-process atomic multi-key section (MemoryKv counterpart to Redis Lua).
    * Callback must not await — all ops are synchronous.
    */
