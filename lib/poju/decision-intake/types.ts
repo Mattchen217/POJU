@@ -769,14 +769,24 @@ export type AdaptiveTurnSuggestedReply = {
   value: string;
 };
 
-/** DI21-G-R1 — subtask status for partial Primary success (audit / meta only). */
+/**
+ * DI21-G-R1 / R2 — subtask audit for partial Primary success (meta only).
+ * Enums only — never chart bodies, PFA text, or user facts.
+ * Do not conflate preference parse failure with post-DC candidate rejection.
+ */
 export type PrimaryPartialSubstatus = {
   model: "model_success" | "model_failed";
   natural_response: "validated" | "invalid" | "unavailable";
-  understanding: "validated" | "invalid" | "unavailable";
+  understanding: "validated" | "invalid" | "not_evaluated" | "unavailable";
   question_preferences:
     | "valid"
     | "invalid"
+    | "not_required"
+    | "not_evaluated";
+  /** Independent of preference parse — membership / layer / ranked / scope-budget. */
+  post_dc_candidate_validation:
+    | "passed"
+    | "rejected"
     | "not_required"
     | "not_evaluated";
   formal_ask: "authorized" | "rejected" | "not_required";

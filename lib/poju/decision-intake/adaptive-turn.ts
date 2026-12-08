@@ -1132,10 +1132,18 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       legal_candidates,
       intake_layer,
     });
+    // Stashed Primary output only exists after validatePrimaryNaturalResponse passed.
+    const stashedNaturalValidated = true;
     if (preferenceErrorPostDc && !enrichStashed.authorized_question) {
-      const { buildAskAuthorizationRejectedResult } = await import(
+      const {
+        buildAskAuthorizationRejectedResult,
+        makePrimaryPartialSubstatus,
+      } = await import(
         "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
       );
+      // Prefs may have parsed earlier but none survived post-DC legal set.
+      const prefsWereStructurallyPresent =
+        stashed.question_preferences.length > 0;
       return buildAskAuthorizationRejectedResult({
         base: enrichStashed,
         session: enrichStashed.session,
@@ -1150,7 +1158,40 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
           `ask_authorization_rejected:${preferenceErrorPostDc}`,
         profile_hash: enrichStashed.profile_hash,
         answer_event: enrichStashed.answer_event,
+        primary_partial: makePrimaryPartialSubstatus({
+          model: "model_success",
+          natural_response: stashedNaturalValidated
+            ? "validated"
+            : "unavailable",
+          understanding: "validated",
+          question_preferences: prefsWereStructurallyPresent
+            ? "valid"
+            : "invalid",
+          post_dc_candidate_validation: prefsWereStructurallyPresent
+            ? "rejected"
+            : "not_evaluated",
+          formal_ask: "rejected",
+        }),
       });
+    }
+    if (preferenceErrorPostDc && enrichStashed.authorized_question) {
+      // Code Gate authorized despite empty post-DC prefs — keep pref failure visible.
+      const { makePrimaryPartialSubstatus } = await import(
+        "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
+      );
+      return {
+        ...enrichStashed,
+        primary_partial: makePrimaryPartialSubstatus({
+          model: "model_success",
+          natural_response: stashedNaturalValidated
+            ? "validated"
+            : "unavailable",
+          understanding: "validated",
+          question_preferences: "invalid",
+          post_dc_candidate_validation: "not_required",
+          formal_ask: "authorized",
+        }),
+      };
     }
     return enrichStashed;
   }
@@ -1197,7 +1238,11 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       primary.reason,
       primary.call_meta.model_status ?? "model_failed",
     );
+    // salvage_response_text is only set when validatePrimaryNaturalResponse passed.
     const salvage = primary.salvage_response_text?.trim() || undefined;
+    const { makePrimaryPartialSubstatus } = await import(
+      "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
+    );
     return {
       ...result,
       outcome: "understanding_model_failed",
@@ -1209,6 +1254,14 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       profile_hash: null,
       understanding_model_status: "model_failed",
       authorized_question: null,
+      primary_partial: makePrimaryPartialSubstatus({
+        model: "model_failed",
+        natural_response: salvage ? "validated" : "invalid",
+        understanding: "invalid",
+        question_preferences: "not_evaluated",
+        post_dc_candidate_validation: "not_evaluated",
+        formal_ask: "rejected",
+      }),
     };
   }
   stashPrimaryOutput(primaryScope, primary.output);
@@ -1261,10 +1314,28 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       legal_candidates,
       intake_layer,
     });
+    // primary.ok ⇒ response_text already passed validatePrimaryNaturalResponse.
+    const initNaturalValidated = true;
+    const prefsInvalidAtParse = Boolean(primary.preference_error);
+    const prefsStructurallyPresent =
+      primary.output.question_preferences.length > 0 ||
+      Boolean(pickedInit);
     if (preferenceError && !enrichResult.authorized_question) {
-      const { buildAskAuthorizationRejectedResult } = await import(
+      const {
+        buildAskAuthorizationRejectedResult,
+        makePrimaryPartialSubstatus,
+      } = await import(
         "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
       );
+      const prefsStatus = prefsInvalidAtParse
+        ? ("invalid" as const)
+        : prefsStructurallyPresent
+          ? ("valid" as const)
+          : ("invalid" as const);
+      const candidateStatus =
+        prefsStatus === "valid"
+          ? ("rejected" as const)
+          : ("not_evaluated" as const);
       return buildAskAuthorizationRejectedResult({
         base: enrichResult,
         session: enrichResult.session,
@@ -1281,7 +1352,33 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
           `ask_authorization_rejected:${preferenceError}`,
         profile_hash: enrichResult.profile_hash,
         answer_event: enrichResult.answer_event,
+        primary_partial: makePrimaryPartialSubstatus({
+          model: "model_success",
+          natural_response: initNaturalValidated
+            ? "validated"
+            : "unavailable",
+          understanding: "validated",
+          question_preferences: prefsStatus,
+          post_dc_candidate_validation: candidateStatus,
+          formal_ask: "rejected",
+        }),
       });
+    }
+    if (preferenceError && enrichResult.authorized_question) {
+      const { makePrimaryPartialSubstatus } = await import(
+        "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
+      );
+      return {
+        ...enrichResult,
+        primary_partial: makePrimaryPartialSubstatus({
+          model: "model_success",
+          natural_response: "validated",
+          understanding: "validated",
+          question_preferences: "invalid",
+          post_dc_candidate_validation: "not_required",
+          formal_ask: "authorized",
+        }),
+      };
     }
     return enrichResult;
   }
@@ -1331,10 +1428,19 @@ async function continueEnrichAfterPrimary(args: {
   const selectedId =
     modelResult.output.next_question.selected_candidate_id?.trim() || null;
 
-  const { buildAskAuthorizationRejectedResult } = await import(
+  const {
+    buildAskAuthorizationRejectedResult,
+    makePrimaryPartialSubstatus,
+  } = await import(
     "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
   );
-  /** Ask auth failed: keep natural reply + Primary understanding; invalidate rejected plan in Session. */
+  // primaryOutput arrived via successful parse → natural reply already validated.
+  const naturalValidated = true;
+  /**
+   * Candidate-path ask auth failed: prefs were selected (valid) but post-DC
+   * candidate validation rejected. Keep natural reply + Understanding; clear
+   * rejected plan_id in Session.
+   */
   const askAuthFailed = (ask_error: string): AdaptiveTurnResult =>
     buildAskAuthorizationRejectedResult({
       base: result,
@@ -1346,6 +1452,14 @@ async function continueEnrichAfterPrimary(args: {
       ask_error,
       profile_hash: modelResult.profile.profile_hash,
       answer_event: result.answer_event,
+      primary_partial: makePrimaryPartialSubstatus({
+        model: "model_success",
+        natural_response: naturalValidated ? "validated" : "unavailable",
+        understanding: "validated",
+        question_preferences: "valid",
+        post_dc_candidate_validation: "rejected",
+        formal_ask: "rejected",
+      }),
     });
 
   if (selectedId) {
@@ -1451,6 +1565,48 @@ async function continueEnrichAfterPrimary(args: {
     askSnap,
   );
 
+  const readinessBlocksAsk = understanding.readiness.can_ask === false;
+  let primary_partial: import("./types").PrimaryPartialSubstatus;
+  if (readinessBlocksAsk && !nextPlan) {
+    primary_partial = makePrimaryPartialSubstatus({
+      model: "model_success",
+      natural_response: "validated",
+      understanding: "validated",
+      question_preferences: "not_required",
+      post_dc_candidate_validation: "not_required",
+      formal_ask: "not_required",
+    });
+  } else if (nextPlan && selectedId) {
+    primary_partial = makePrimaryPartialSubstatus({
+      model: "model_success",
+      natural_response: "validated",
+      understanding: "validated",
+      question_preferences: "valid",
+      post_dc_candidate_validation: "passed",
+      formal_ask: "authorized",
+    });
+  } else if (nextPlan && !selectedId) {
+    // Code Gate / existing plan authorized without a model preference pick.
+    primary_partial = makePrimaryPartialSubstatus({
+      model: "model_success",
+      natural_response: "validated",
+      understanding: "validated",
+      question_preferences:
+        primaryOutput.question_preferences.length > 0 ? "valid" : "invalid",
+      post_dc_candidate_validation: "not_required",
+      formal_ask: "authorized",
+    });
+  } else {
+    primary_partial = makePrimaryPartialSubstatus({
+      model: "model_success",
+      natural_response: "validated",
+      understanding: "validated",
+      question_preferences: "not_evaluated",
+      post_dc_candidate_validation: "not_evaluated",
+      formal_ask: "not_required",
+    });
+  }
+
   return {
     ...result,
     session: nextSession,
@@ -1462,6 +1618,7 @@ async function continueEnrichAfterPrimary(args: {
     profile_hash: modelResult.profile.profile_hash,
     understanding_model_status: "model_success",
     outcome: nextPlan ? "planned" : "ready_no_question",
+    primary_partial,
   };
 }
 type ClarificationBlock = "budget_exhausted" | "depth_exhausted";

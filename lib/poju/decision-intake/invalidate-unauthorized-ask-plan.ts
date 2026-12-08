@@ -1,7 +1,8 @@
 /**
- * DI21-G-R1 — when formal ask authorization fails for this turn, keep Primary
- * natural reply + updated Understanding, but invalidate only the rejected plan
- * by plan_id (do not wipe unrelated pending control / resolution plans).
+ * DI21-G-R1 / R2 — when formal ask authorization fails for this turn, keep
+ * Primary natural reply + updated Understanding, but invalidate only the
+ * rejected plan by plan_id (do not wipe unrelated pending control / resolution
+ * plans). Partial audit enums must distinguish preference vs candidate failure.
  */
 
 import type { POJUSessionState } from "@/lib/poju/types";
@@ -9,6 +10,7 @@ import type {
   AdaptiveQuestionPlan,
   AdaptiveTurnResult,
   AdaptiveTurnSuggestedReply,
+  PrimaryPartialSubstatus,
   UnderstandingState,
 } from "@/lib/poju/decision-intake/types";
 
@@ -25,6 +27,12 @@ export type InvalidateUnauthorizedAskPlanInput = {
   answer_event?: AdaptiveTurnResult["answer_event"];
   /** Preserve other AdaptiveTurnResult fields from the pre-enrich result. */
   base: AdaptiveTurnResult;
+  /**
+   * Explicit partial audit from the call site. `natural_response: "validated"`
+   * must mean `validatePrimaryNaturalResponse` already passed — never inferred
+   * from non-empty trim alone inside this helper.
+   */
+  primary_partial: PrimaryPartialSubstatus;
 };
 
 function clearMatchingPlan<T extends { plan_id?: string } | null | undefined>(
@@ -34,6 +42,13 @@ function clearMatchingPlan<T extends { plan_id?: string } | null | undefined>(
   if (!plan || !rejectedId) return plan ?? null;
   if (plan.plan_id === rejectedId) return null;
   return plan;
+}
+
+/** Construct audit enums without side effects or privacy payloads. */
+export function makePrimaryPartialSubstatus(
+  partial: PrimaryPartialSubstatus,
+): PrimaryPartialSubstatus {
+  return { ...partial };
 }
 
 /**
@@ -76,14 +91,6 @@ export function buildAskAuthorizationRejectedResult(
       input.answer_event !== undefined
         ? input.answer_event
         : input.base.answer_event,
-    primary_partial: {
-      model: "model_success",
-      natural_response: input.model_response_text?.trim()
-        ? "validated"
-        : "unavailable",
-      understanding: "validated",
-      question_preferences: "invalid",
-      formal_ask: "rejected",
-    },
+    primary_partial: makePrimaryPartialSubstatus(input.primary_partial),
   };
 }
