@@ -473,7 +473,7 @@ export async function saveCoreJudgmentsForProfile(input: {
   dispatchBaseLayer1Ready(input.profile_id);
 }
 
-export async function saveBaseAnalysisFromStream(input: {
+export type SaveBaseAnalysisFromStreamInput = {
   profile_id: string;
   display_text: string;
   structured: import("@/lib/calculations/build-profile-structured").ProfileStructured;
@@ -484,25 +484,141 @@ export async function saveBaseAnalysisFromStream(input: {
   content?: string;
   /** Server-expanded Layer-1 (refs code-filled). */
   core_judgments?: CoreJudgments;
-}): Promise<void> {
+};
+
+/** @internal Test hook — pause after encrypt, before first-write IndexedDB claim. */
+let firstWriteBaseAnalysisTestHook: {
+  beforeClaimWrite?: (input: { profile_id: string }) => Promise<void>;
+} | null = null;
+
+export function __testOnlySetFirstWriteBaseAnalysisHook(
+  hook: {
+    beforeClaimWrite?: (input: { profile_id: string }) => Promise<void>;
+  } | null,
+): void {
+  firstWriteBaseAnalysisTestHook = hook;
+}
+
+/**
+ * DI21-D-FU4 — claim Layer-1 first-write under an IndexedDB rw transaction.
+ * Uses plaintext `has_base_analysis` as the atomic gate (multi-tab safe).
+ * Returns false when another writer already claimed the profile.
+ */
+async function tryClaimAndSaveCoreJudgmentsForProfile(input: {
+  profile_id: string;
+  structured: import("@/lib/calculations/build-profile-structured").ProfileStructured;
+  locale: string;
+  generated_at?: string;
+  core_judgments?: CoreJudgments;
+  /** Optional provenance retained on Layer-1 even if narrative gate fails later. */
+  stream_meta?: Record<string, unknown>;
+}): Promise<boolean> {
   assertBrowser();
-  const normalizedDisplay = stripMetaSectionForStorage(input.display_text.trim());
+  const db = getPojuDb();
+  const record = await db.stored_profiles.get(input.profile_id);
+  if (!record) throw new Error("profile not found");
 
-  const fromMeta =
+  // Optimistic reject before encrypt work.
+  if (record.has_base_analysis) return false;
+
+  const data = await decryptJson<StoredProfileData>(STORED_PROFILES_SECRET, {
+    iv: record.iv,
+    cipher: record.encrypted_data,
+  });
+  if (storedLayer1Present(data.base_analysis)) {
+    // Flag lag — repair index without overwriting blob.
+    await db.stored_profiles.update(input.profile_id, {
+      has_base_analysis: true,
+      base_analysis_at: record.base_analysis_at ?? new Date(),
+    });
+    return false;
+  }
+
+  const core_judgments =
     input.core_judgments ??
-    (input.meta && isCoreJudgments(input.meta.core_judgments)
-      ? input.meta.core_judgments
-      : undefined);
+    buildCoreJudgmentsFromStructured(input.structured, input.locale || "zh");
+  const generated_at = input.generated_at ?? new Date().toISOString();
+  const prev = data.base_analysis;
 
-  // Layer 1 first — never blocked by narrative compliance (products keep working).
-  await saveCoreJudgmentsForProfile({
-    profile_id: input.profile_id,
+  let metaphysics_pack = prev?.metaphysics_pack;
+  let element_scores_raw = prev?.element_scores_raw ?? null;
+  try {
+    const { buildMetaphysicsPackFromProfileWithRaw } = await import(
+      "@/lib/calculations/metaphysics-pack"
+    );
+    const built = buildMetaphysicsPackFromProfileWithRaw(data.user_profile);
+    metaphysics_pack = built.pack;
+    element_scores_raw = built.element_scores_raw;
+  } catch (err) {
+    console.error(
+      "[tryClaimAndSaveCoreJudgmentsForProfile] metaphysics_pack failed (Layer1 continues)",
+      err instanceof Error ? err.name : "unknown",
+    );
+  }
+
+  data.base_analysis = {
+    generated_at: prev?.generated_at ?? generated_at,
+    model: prev?.model ?? "v5_structured_judgments_display",
+    tokens_used: prev?.tokens_used ?? 0,
     structured: input.structured,
+    metaphysics_pack,
+    element_scores_raw,
+    core_judgments,
+    display_text: prev?.display_text,
+    content: prev?.content ?? prev?.display_text ?? "",
+    used_true_solar_time: prev?.used_true_solar_time ?? data.user_profile.used_true_solar_time,
+    tst_meta: prev?.tst_meta,
+    stream_meta: input.stream_meta ?? prev?.stream_meta,
     locale: input.locale,
-    generated_at: input.generated_at,
-    core_judgments: fromMeta,
+    computation_version: "v5_structured_judgments_display",
+  };
+
+  const enc = await encryptJson(STORED_PROFILES_SECRET, data);
+
+  await firstWriteBaseAnalysisTestHook?.beforeClaimWrite?.({
+    profile_id: input.profile_id,
   });
 
+  let claimed = false;
+  const claim = async () => {
+    const latest = await db.stored_profiles.get(input.profile_id);
+    if (!latest) throw new Error("profile not found");
+    // Atomic first-write gate — do not decrypt inside the tx (crypto is non-IDB).
+    if (latest.has_base_analysis) {
+      claimed = false;
+      return;
+    }
+    await db.stored_profiles.update(input.profile_id, {
+      encrypted_data: enc.cipher,
+      iv: enc.iv,
+      last_used_at: new Date(),
+      has_base_analysis: true,
+      base_analysis_at: latest.base_analysis_at ?? new Date(),
+    });
+    claimed = true;
+  };
+
+  if (typeof db.transaction === "function") {
+    await db.transaction("rw", db.stored_profiles, claim);
+  } else {
+    await claim();
+  }
+
+  if (claimed) {
+    console.log(
+      "[tryClaimAndSaveCoreJudgmentsForProfile] Layer-1 first-write claimed",
+      input.profile_id,
+    );
+    dispatchBaseLayer1Ready(input.profile_id);
+  }
+  return claimed;
+}
+
+async function writeBaseAnalysisNarrativeFromStream(
+  input: SaveBaseAnalysisFromStreamInput,
+  normalizedDisplay: string,
+  fromMeta: CoreJudgments | undefined,
+): Promise<void> {
   assertBaseAnalysisDeliveryGate(normalizedDisplay, input.locale, input.structured);
 
   const db = getPojuDb();
@@ -515,15 +631,15 @@ export async function saveBaseAnalysisFromStream(input: {
   });
 
   const displayText = normalizedDisplay;
-  const tst_meta =
-    tstMetaFromProfile(
-      normalizeStoredBirthInfo(data.birth_info as unknown as Record<string, unknown>),
-      data.user_profile,
-    );
+  const tst_meta = tstMetaFromProfile(
+    normalizeStoredBirthInfo(data.birth_info as unknown as Record<string, unknown>),
+    data.user_profile,
+  );
   const used_true_solar_time = data.user_profile.used_true_solar_time ?? false;
 
   // Preserve birth_location — only update base_analysis (+ tst_meta on birth_info).
-  const preservedBirthLocation = data.user_profile.birth?.birth_location ?? data.birth_info.birth_location;
+  const preservedBirthLocation =
+    data.user_profile.birth?.birth_location ?? data.birth_info.birth_location;
 
   const core_judgments =
     fromMeta ??
@@ -569,6 +685,70 @@ export async function saveBaseAnalysisFromStream(input: {
   });
 
   console.log("[saveBaseAnalysisFromStream] saved profile", input.profile_id);
+}
+
+export async function saveBaseAnalysisFromStream(
+  input: SaveBaseAnalysisFromStreamInput,
+): Promise<void> {
+  assertBrowser();
+  const normalizedDisplay = stripMetaSectionForStorage(input.display_text.trim());
+
+  const fromMeta =
+    input.core_judgments ??
+    (input.meta && isCoreJudgments(input.meta.core_judgments)
+      ? input.meta.core_judgments
+      : undefined);
+
+  // Layer 1 first — never blocked by narrative compliance (products keep working).
+  await saveCoreJudgmentsForProfile({
+    profile_id: input.profile_id,
+    structured: input.structured,
+    locale: input.locale,
+    generated_at: input.generated_at,
+    core_judgments: fromMeta,
+  });
+
+  await writeBaseAnalysisNarrativeFromStream(input, normalizedDisplay, fromMeta);
+}
+
+/**
+ * DI21-D-FU4 — POJU report backfill first-write path.
+ * Claims Layer-1 atomically; losers return false without overwriting.
+ * Layer-1 remains saved even if the narrative gate later fails.
+ */
+export async function trySaveBaseAnalysisFromStreamFirstWrite(
+  input: SaveBaseAnalysisFromStreamInput,
+): Promise<boolean> {
+  assertBrowser();
+  const normalizedDisplay = stripMetaSectionForStorage(input.display_text.trim());
+
+  const fromMeta =
+    input.core_judgments ??
+    (input.meta && isCoreJudgments(input.meta.core_judgments)
+      ? input.meta.core_judgments
+      : undefined);
+
+  const claimed = await tryClaimAndSaveCoreJudgmentsForProfile({
+    profile_id: input.profile_id,
+    structured: input.structured,
+    locale: input.locale,
+    generated_at: input.generated_at,
+    core_judgments: fromMeta,
+    stream_meta: input.meta,
+  });
+  if (!claimed) return false;
+
+  // Winner only — narrative may throw; Layer-1 claim already durable (req 6).
+  try {
+    await writeBaseAnalysisNarrativeFromStream(input, normalizedDisplay, fromMeta);
+  } catch (e) {
+    console.warn(
+      "[trySaveBaseAnalysisFromStreamFirstWrite] narrative gate/write failed; Layer-1 kept",
+      input.profile_id,
+      e instanceof Error ? e.message : e,
+    );
+  }
+  return true;
 }
 
 export async function saveBaseAnalysis(
