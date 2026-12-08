@@ -1398,11 +1398,13 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             ...m1AuditFields(m1CollectingTurn.session, blockedSession),
           });
         }
-        // Every M1 answer turn ends in an authorized question or a readiness
-        // stop; anything else fails closed instead of falling back to free asking.
+        // Every M1 answer turn ends in an authorized question, a readiness stop,
+        // or an independently validated Primary natural reply (DI21-G). Anything
+        // else fails closed instead of falling back to free asking.
         if (
           !m1CollectingTurn.authorized_question &&
-          m1CollectingTurn.understanding?.readiness.can_ask !== false
+          m1CollectingTurn.understanding?.readiness.can_ask !== false &&
+          !m1CollectingTurn.model_response_text?.trim()
         ) {
           const noPlanReason =
             m1CollectingTurn.ask_error?.trim() ||

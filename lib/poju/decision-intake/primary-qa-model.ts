@@ -24,6 +24,7 @@ import type {
   AdaptiveQuestionPlan,
   IntakeLayerFocus,
   ModelAnswerDraft,
+  PrimaryPartialSubstatus,
   UnderstandingState,
 } from "./types";
 import {
@@ -94,6 +95,12 @@ export type PrimaryQaResult =
       detail?: string;
       /** Salvage natural reply when JSON/AI/understanding failed after a valid response_text parse. */
       salvage_response_text?: string;
+      /**
+       * Stage-accurate audit from the parser / transport failure path.
+       * Unexecuted stages stay not_evaluated; formal_ask is not_required unless
+       * ask authorization actually ran (it does not on Primary fail).
+       */
+      primary_partial: PrimaryPartialSubstatus;
       profile: PersonalProfileContext;
       call_meta: PrimaryQaCallMeta;
       answer_interpretation_context: ModelInterpretationContext | null;
@@ -213,6 +220,49 @@ export function emptyPrimaryProfileStub(): PersonalProfileContext {
   };
 }
 
+/** Map natural-reply validator outcome to audit enum (DI21-G-R3). */
+export function naturalResponseAuditFromValidation(
+  validated: { ok: true; text: string } | { ok: false; reason: string },
+): PrimaryPartialSubstatus["natural_response"] {
+  if (validated.ok) return "validated";
+  // No usable body to validate → unavailable (not "invalid").
+  if (
+    validated.reason === "response_not_string" ||
+    validated.reason === "empty_response_text"
+  ) {
+    return "unavailable";
+  }
+  return "invalid";
+}
+
+/** Primary-fail audit when transport / hook never reached stage validation. */
+export function primaryTransportFailurePartial(): PrimaryPartialSubstatus {
+  return {
+    model: "model_failed",
+    natural_response: "unavailable",
+    understanding: "not_evaluated",
+    question_preferences: "not_evaluated",
+    post_dc_candidate_validation: "not_evaluated",
+    formal_ask: "not_required",
+  };
+}
+
+function parseFailurePartial(input: {
+  natural_response: PrimaryPartialSubstatus["natural_response"];
+  understanding: PrimaryPartialSubstatus["understanding"];
+  question_preferences?: PrimaryPartialSubstatus["question_preferences"];
+}): PrimaryPartialSubstatus {
+  return {
+    model: "model_failed",
+    natural_response: input.natural_response,
+    understanding: input.understanding,
+    question_preferences: input.question_preferences ?? "not_evaluated",
+    post_dc_candidate_validation: "not_evaluated",
+    // Primary fail never reached formal ask authorization.
+    formal_ask: "not_required",
+  };
+}
+
 /**
  * Independent natural-reply validation (DI21-G-R1).
  * Does not depend on question_preferences or Understanding fields.
@@ -268,14 +318,37 @@ export function parsePrimaryQaModelOutput(
       output: PrimaryQaModelOutput;
       preference_error?: string;
     }
-  | { ok: false; reason: string; detail?: string; salvage_response_text?: string } {
+  | {
+      ok: false;
+      reason: string;
+      detail?: string;
+      salvage_response_text?: string;
+      primary_partial: PrimaryPartialSubstatus;
+    } {
   let value = raw;
   if (typeof raw === "string") {
     value = parseJsonObject(raw);
-    if (!value) return { ok: false, reason: "invalid_json" };
+    if (!value) {
+      return {
+        ok: false,
+        reason: "invalid_json",
+        primary_partial: parseFailurePartial({
+          natural_response: "unavailable",
+          understanding: "not_evaluated",
+        }),
+      };
+    }
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return { ok: false, reason: "invalid_schema", detail: "root_not_object" };
+    return {
+      ok: false,
+      reason: "invalid_schema",
+      detail: "root_not_object",
+      primary_partial: parseFailurePartial({
+        natural_response: "unavailable",
+        understanding: "not_evaluated",
+      }),
+    };
   }
   const root = value as Record<string, unknown>;
 
@@ -291,6 +364,7 @@ export function parsePrimaryQaModelOutput(
   );
   const earlyResponseOk = earlyValidated.ok;
   const earlyResponseText = earlyValidated.ok ? earlyValidated.text : "";
+  const earlyNaturalAudit = naturalResponseAuditFromValidation(earlyValidated);
 
   // --- answer_interpretation ---
   let answerRaw: unknown = root.answer_interpretation;
@@ -309,6 +383,11 @@ export function parsePrimaryQaModelOutput(
       reason: `answer_interpretation_${draftParsed.reason}`,
       detail: draftParsed.detail,
       ...(earlyResponseOk ? { salvage_response_text: earlyResponseText } : {}),
+      primary_partial: parseFailurePartial({
+        natural_response: earlyNaturalAudit,
+        // Understanding stage not reached yet.
+        understanding: "not_evaluated",
+      }),
     };
   }
 
@@ -323,6 +402,10 @@ export function parsePrimaryQaModelOutput(
       ok: false,
       reason: "empty_narrative",
       ...(earlyResponseOk ? { salvage_response_text: earlyResponseText } : {}),
+      primary_partial: parseFailurePartial({
+        natural_response: earlyNaturalAudit,
+        understanding: "invalid",
+      }),
     };
   }
   if (/^Decision:\s*/i.test(narrative) || /Open needs:\s*\d+/i.test(narrative)) {
@@ -330,6 +413,10 @@ export function parsePrimaryQaModelOutput(
       ok: false,
       reason: "stats_summary_forbidden",
       ...(earlyResponseOk ? { salvage_response_text: earlyResponseText } : {}),
+      primary_partial: parseFailurePartial({
+        natural_response: earlyNaturalAudit,
+        understanding: "invalid",
+      }),
     };
   }
 
@@ -480,7 +567,22 @@ export function parsePrimaryQaModelOutput(
       : "",
   );
   if (!responseValidated.ok) {
-    return { ok: false, reason: responseValidated.reason };
+    // Understanding + prefs already evaluated; natural failed final gate.
+    return {
+      ok: false,
+      reason: responseValidated.reason,
+      primary_partial: parseFailurePartial({
+        natural_response: naturalResponseAuditFromValidation(responseValidated),
+        understanding: "validated",
+        question_preferences: preference_error
+          ? "invalid"
+          : preferences.length > 0
+            ? "valid"
+            : opts.readinessCanAsk
+              ? "invalid"
+              : "not_required",
+      }),
+    };
   }
   const response_text = responseValidated.text;
   const normalizedReplies = normalizeSuggestedReplies(responseRaw.suggested_replies);
@@ -665,6 +767,7 @@ export async function generatePrimaryQaTurn(input: {
     reason: string,
     detail?: string,
     salvage_response_text?: string,
+    primary_partial?: PrimaryPartialSubstatus,
   ): PrimaryQaResult => ({
     ok: false,
     reason,
@@ -672,6 +775,7 @@ export async function generatePrimaryQaTurn(input: {
     ...(salvage_response_text
       ? { salvage_response_text }
       : {}),
+    primary_partial: primary_partial ?? primaryTransportFailurePartial(),
     profile,
     call_meta: {
       source: input.testHook ? "test_hook" : "openrouter",
@@ -717,6 +821,7 @@ export async function generatePrimaryQaTurn(input: {
           validated.reason,
           validated.detail,
           validated.salvage_response_text,
+          validated.primary_partial,
         );
       }
       return {
@@ -819,6 +924,7 @@ export async function generatePrimaryQaTurn(input: {
         ...(validated.salvage_response_text
           ? { salvage_response_text: validated.salvage_response_text }
           : {}),
+        primary_partial: validated.primary_partial,
         profile,
         call_meta,
         answer_interpretation_context,

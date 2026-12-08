@@ -172,6 +172,10 @@ function eventFromInterpretation(input: {
 function interpretationFailureResult(
   failureSession: POJUSessionState,
   interpreted: Extract<ModelInterpretationResult, { ok: false }>,
+  extras?: {
+    model_response_text?: string;
+    primary_partial?: import("./types").PrimaryPartialSubstatus;
+  },
 ): AdaptiveTurnResult {
   return {
     session: failureSession,
@@ -184,6 +188,15 @@ function interpretationFailureResult(
     plan: null,
     authorized_question: null,
     ask_error: `${interpreted.reason}:${interpreted.detail}`,
+    ...(extras?.model_response_text
+      ? { model_response_text: extras.model_response_text }
+      : {}),
+    ...(extras?.primary_partial
+      ? {
+          primary_partial: extras.primary_partial,
+          understanding_model_status: "model_failed" as const,
+        }
+      : {}),
   };
 }
 
@@ -1238,11 +1251,11 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       primary.reason,
       primary.call_meta.model_status ?? "model_failed",
     );
-    // salvage_response_text is only set when validatePrimaryNaturalResponse passed.
-    const salvage = primary.salvage_response_text?.trim() || undefined;
-    const { makePrimaryPartialSubstatus } = await import(
-      "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
-    );
+    // salvage only when validatePrimaryNaturalResponse passed (parser sets it).
+    const salvage =
+      primary.primary_partial.natural_response === "validated"
+        ? primary.salvage_response_text?.trim() || undefined
+        : undefined;
     return {
       ...result,
       outcome: "understanding_model_failed",
@@ -1254,14 +1267,8 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       profile_hash: null,
       understanding_model_status: "model_failed",
       authorized_question: null,
-      primary_partial: makePrimaryPartialSubstatus({
-        model: "model_failed",
-        natural_response: salvage ? "validated" : "invalid",
-        understanding: "invalid",
-        question_preferences: "not_evaluated",
-        post_dc_candidate_validation: "not_evaluated",
-        formal_ask: "rejected",
-      }),
+      // Stage-accurate audit from parser / transport — do not invent rejected ask.
+      primary_partial: primary.primary_partial,
     };
   }
   stashPrimaryOutput(primaryScope, primary.output);
@@ -2084,11 +2091,22 @@ async function runAdaptiveQuestionTurnInner(
           : primary.reason.includes("invalid") || primary.reason.includes("schema")
             ? "invalid_schema"
             : "call_failed";
-      return interpretationFailureResult(failureSession, {
-        ok: false,
-        reason: mappedReason,
-        detail: `${primary.reason}${primary.detail ? `:${primary.detail}` : ""}`,
-      });
+      const salvage =
+        primary.primary_partial.natural_response === "validated"
+          ? primary.salvage_response_text?.trim() || undefined
+          : undefined;
+      return interpretationFailureResult(
+        failureSession,
+        {
+          ok: false,
+          reason: mappedReason,
+          detail: `${primary.reason}${primary.detail ? `:${primary.detail}` : ""}`,
+        },
+        {
+          model_response_text: salvage,
+          primary_partial: primary.primary_partial,
+        },
+      );
     }
     // Request-scoped only — enrich reads this from the same call stack, never a module Map.
     stashPrimaryOutput(primaryScope, primary.output);
@@ -4040,13 +4058,24 @@ async function handlePendingIntakeControlTurn(input: {
           : primary.reason.includes("invalid") || primary.reason.includes("schema")
             ? "invalid_schema"
             : "call_failed";
+      const salvage =
+        primary.primary_partial.natural_response === "validated"
+          ? primary.salvage_response_text?.trim() || undefined
+          : undefined;
       return {
         ok: false,
-        result: interpretationFailureResult(input.original, {
-          ok: false,
-          reason: mappedReason,
-          detail: `${primary.reason}${primary.detail ? `:${primary.detail}` : ""}`,
-        }),
+        result: interpretationFailureResult(
+          input.original,
+          {
+            ok: false,
+            reason: mappedReason,
+            detail: `${primary.reason}${primary.detail ? `:${primary.detail}` : ""}`,
+          },
+          {
+            model_response_text: salvage,
+            primary_partial: primary.primary_partial,
+          },
+        ),
       };
     }
     // Stash for possible ordinary enrich after control item closes; cleared if
