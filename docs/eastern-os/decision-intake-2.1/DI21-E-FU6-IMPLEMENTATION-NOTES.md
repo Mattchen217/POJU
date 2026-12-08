@@ -5,7 +5,7 @@
 | **Unit** | DI21-E-FU6 household_id-bound recovery receipts + idempotent debit household binding |
 | **Start HEAD** | `1d45b3d36930a434f1a534a376f9ead83e4ca70b` |
 | **Implementation HEAD** | `de1e072a859ed453000edd8820e1b7429afc9a1f` |
-| **Docs receipt** | _(docs receipt commit)_ |
+| **Docs receipt** | `af09659b314a286ed408a33d4bf6ca0d901e50f6` |
 | **Receipt / Final Tip** | _(this docs tip-lock commit on main; ≠ Implementation HEAD)_ |
 | **Parent** | `1d45b3d36930a434f1a534a376f9ead83e4ca70b` |
 | **Normative** | Independent review FU5 NEEDS FU6 · P1-B2a/B2b |
