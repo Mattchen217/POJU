@@ -9,8 +9,8 @@
 | Implementation | `a0652fc98de9a9773eaa9e30364f56049e33c8c2` |
 | Test | `b2c5be52db1bf5720d7d192f917963e8c57b5f56` |
 | Docs | `bee449251bbb33a89cc6efee9105c0192453dabd` |
-| Final Tip | `23b78b4dda006eff2b3824a344cf9ace2f737a37` |
-| Parent chain | `8ead9451` → `a0652fc9` → `b2c5be52` → `bee44925` → `d5f1d4a0` → `23b78b4d` |
+| Final Tip | `e8356715784bd50f286babf9e2eb9f64b68d3a90` |
+| Parent chain | `8ead9451` → `a0652fc9` → `b2c5be52` → `bee44925` → `d5f1d4a0` → `23b78b4d` → `e8356715` |
 
 ## 1. G1 — Professional service boundaries
 
