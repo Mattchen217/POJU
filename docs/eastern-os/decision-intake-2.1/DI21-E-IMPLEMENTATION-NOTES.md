@@ -5,7 +5,8 @@
 | **Unit** | DI21-E MessageBubble UI + IndexedDB binding + outbound strip / rehydrate |
 | **Start HEAD** | `fb4d5bc0e7b2c76221951997642cad44e5fe5321` |
 | **Implementation HEAD** | `cdd736b9c2d2e2331eb0b46866523877420a8844` |
-| **Receipt / Final Tip** | `16f613c2f9adfb1a6e0e47559ff330362b8f13b3` |
+| **Docs receipt** | `cbe6e12613006cb10fd640e7346d2ef56432d6a5` |
+| **Receipt / Final Tip** | _(this docs tip-lock commit on main; ≠ Implementation HEAD)_ |
 | **Parent** | `fb4d5bc0e7b2c76221951997642cad44e5fe5321` |
 | **Normative** | `UI-AND-PRIVACY-CONTRACT.md` · `PERSONAL-FEATURE-ANALYSIS.md` · `ACCEPTANCE-CRITERIA.md` F1–F21 |
 
