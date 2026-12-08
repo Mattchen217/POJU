@@ -8,10 +8,10 @@
 | Start HEAD | `18c74f437244b03002b72bd3702fdf84b137823e` |
 | Implementation | `901a856e419858ae9218c6f4b072cdeca206774d` |
 | Test | `2e7954e29ef4469676328cf2dbf36ed54a1d1620` |
-| Docs | _(this docs commit)_ |
-| Final Tip | **delivery Git HEAD** (not self-embedded) |
+| Docs | `25e5aa30288d27bc1f98a7299df1570b52963257` |
+| Final Tip | **see delivery receipt Git HEAD** (not self-embedded) |
 
-**Parent chain through Docs:** `18c74f43` → `901a856e` → `2e7954e2` → Docs → Tip(HEAD).
+**Parent chain through Docs:** `18c74f43` → `901a856e` → `2e7954e2` → `25e5aa30` → Tip(HEAD).
 
 ## G2 — Primary failure partial audit
 
