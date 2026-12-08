@@ -65,6 +65,7 @@ import { handleUserActionUpdate, tryHandleRuleRejection } from "@/lib/poju/phase
 import {
   submitAuthoritativeChatTurn,
   isRecoverableSessionAuthorityCode,
+  shouldApplyAuthoritativeSessionAfterSseDrain,
 } from "@/lib/poju/session-authority/chat-client";
 import { loadSessionProfileBundle } from "@/lib/poju/session-profile";
 import {
@@ -1737,13 +1738,13 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
       } as const;
       resetReasoningSummaryStream();
       let authoritative;
-      let primaryUnlockedEarly = false;
       const onPrimaryComplete = (
         success: Awaited<ReturnType<typeof submitAuthoritativeChatTurn>>,
       ) => {
         // DI21-D Lifecycle A: unlock compose on SSE complete — do not wait for analysis.
+        // DI21-D-FU1: never apply a stale turn's Primary snapshot after gen advanced.
         if (ac.signal.aborted) return;
-        primaryUnlockedEarly = true;
+        if (gen !== sendGenerationRef.current) return;
         const earlySession = preserveClientUnlockStatus(baseSession, success.session);
         onSessionUpdate(earlySession);
         const activityForReveal = resolveActivityForSend(baseSession);
@@ -1843,13 +1844,23 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           });
         }
       }
-      // After Primary complete, gen may advance for turn N+1 while this reader
-      // drains analysis — still apply persistence for this turn's snapshot.
-      if (ac.signal.aborted) return;
-      if (gen !== sendGenerationRef.current && !primaryUnlockedEarly) return;
+      // DI21-D-FU1: after Task B drain, never re-apply this turn's authoritative
+      // session once gen advanced (N+1 owns the live Session). Primary Session
+      // commit already happened in onPrimaryComplete for this generation.
+      if (
+        !shouldApplyAuthoritativeSessionAfterSseDrain({
+          aborted: ac.signal.aborted,
+          turnGeneration: gen,
+          currentGeneration: sendGenerationRef.current,
+        })
+      ) {
+        return;
+      }
 
       // Mirror only the CAS-committed snapshot — never mutate fields locally first.
       // Keep Pass unlock if the server snapshot still says preview.
+      // Same generation only: safe to re-apply this turn's authoritative.session
+      // (includes soft-infra / degraded paths that need the drained payload).
       let toPersist = preserveClientUnlockStatus(baseSession, authoritative.session);
       setSessionRows((prev) =>
         prev.map((x) =>
@@ -2065,10 +2076,11 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           );
         })();
       }
-      turnInFlightRef.current = false;
-      if (activeTurnKeyRef.current === turnKey) activeTurnKeyRef.current = null;
       if (sendAbortRef.current === ac) sendAbortRef.current = null;
       if (gen === sendGenerationRef.current) {
+        // Still the live turn — clear flight/sending for this generation.
+        turnInFlightRef.current = false;
+        if (activeTurnKeyRef.current === turnKey) activeTurnKeyRef.current = null;
         setSending(false);
         if (!awaitingActivityDismissRef.current) {
           setSlotActivity(null);
@@ -2079,6 +2091,9 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         if (!pendingSilent) {
           stopWaitCopyCarousel();
         }
+      } else {
+        // Stale Lifecycle B drain after N+1 started — do not clear N+1 flight flags.
+        if (activeTurnKeyRef.current === turnKey) activeTurnKeyRef.current = null;
       }
     }
   }

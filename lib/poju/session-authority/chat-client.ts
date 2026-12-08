@@ -213,7 +213,22 @@ function successFromCompletePayload(
   };
 }
 
-async function readSseAuthoritativeChat(
+/**
+ * DI21-D-FU1 — gate for post-drain Session apply in the chat UI.
+ * Stale generations must never re-apply an older authoritative.session.
+ */
+export function shouldApplyAuthoritativeSessionAfterSseDrain(input: {
+  aborted: boolean;
+  turnGeneration: number;
+  currentGeneration: number;
+}): boolean {
+  if (input.aborted) return false;
+  if (input.turnGeneration !== input.currentGeneration) return false;
+  return true;
+}
+
+/** @internal Exported for DI21-D dual-lifecycle SSE reader tests. */
+export async function readSseAuthoritativeChat(
   response: Response,
   input: AuthoritativeChatClientInput,
 ): Promise<AuthoritativeChatClientSuccess> {
@@ -389,50 +404,105 @@ async function readSseAuthoritativeChat(
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
-    while (true) {
-      const sep = buffer.indexOf("\n\n");
-      if (sep < 0) break;
-      const block = buffer.slice(0, sep);
-      buffer = buffer.slice(sep + 2);
-      if (!block.trim() || block.startsWith(":")) continue;
-      const dataLines: string[] = [];
-      for (const line of block.split("\n")) {
-        if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
-      }
-      if (dataLines.length === 0) continue;
-      try {
-        handleEvent(JSON.parse(dataLines.join("\n")) as Record<string, unknown>);
-      } catch {
-        /* ignore malformed frame */
-      }
-    }
-  }
-
-  // Stream closed while analysis was still pending → interrupted (never eternal pending).
-  if (primarySuccess && sawAnalysisPending && !sawAnalysisTerminal) {
+  const emitAnalysisTerminalIfNeeded = (
+    type: "personal_analysis_failed" | "personal_analysis_interrupted",
+    reason: string,
+  ) => {
+    if (sawAnalysisTerminal) return;
+    sawAnalysisTerminal = true;
     try {
       input.onPersonalAnalysisEvent?.({
-        type: "personal_analysis_interrupted",
+        type,
         source_turn_id: null,
         analysis_id: null,
         attempt_id: null,
         assistant_message_id: null,
-        status: "interrupted",
+        status: type === "personal_analysis_interrupted" ? "interrupted" : "failed",
         artifact: null,
-        reason: "sse_reader_closed_while_pending",
+        reason,
       });
     } catch {
       /* ignore */
     }
+  };
+
+  try {
+    while (true) {
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await reader.read();
+      } catch (readErr) {
+        // DI21-D-FU1 P1-B: after Primary complete, reader/network/abort must not
+        // reject the whole turn as a Primary failure.
+        if (primarySuccess) {
+          const abortedRead =
+            input.signal?.aborted ||
+            (readErr instanceof Error &&
+              (readErr.name === "AbortError" || /abort/i.test(readErr.message)));
+          emitAnalysisTerminalIfNeeded(
+            abortedRead
+              ? "personal_analysis_interrupted"
+              : "personal_analysis_failed",
+            abortedRead
+              ? "sse_reader_aborted_after_primary_complete"
+              : readErr instanceof Error
+                ? readErr.message
+                : "sse_reader_error_after_primary_complete",
+          );
+          return primarySuccess;
+        }
+        throw readErr;
+      }
+      const { done, value } = chunk;
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      while (true) {
+        const sep = buffer.indexOf("\n\n");
+        if (sep < 0) break;
+        const block = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        if (!block.trim() || block.startsWith(":")) continue;
+        const dataLines: string[] = [];
+        for (const line of block.split("\n")) {
+          if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+        }
+        if (dataLines.length === 0) continue;
+        try {
+          handleEvent(JSON.parse(dataLines.join("\n")) as Record<string, unknown>);
+        } catch {
+          /* ignore malformed frame */
+        }
+      }
+    }
+  } catch (loopErr) {
+    if (primarySuccess) {
+      emitAnalysisTerminalIfNeeded(
+        "personal_analysis_failed",
+        loopErr instanceof Error
+          ? loopErr.message
+          : "sse_loop_error_after_primary_complete",
+      );
+      return primarySuccess;
+    }
+    throw loopErr;
+  }
+
+  // Stream closed while analysis was still pending → interrupted (never eternal pending).
+  // If Task B never started (no pending event), do not invent an interrupted state.
+  if (primarySuccess && sawAnalysisPending && !sawAnalysisTerminal) {
+    emitAnalysisTerminalIfNeeded(
+      "personal_analysis_interrupted",
+      "sse_reader_closed_while_pending",
+    );
   }
 
   if (primarySuccess) {
     // Lifecycle A already succeeded — abort/error after complete must not fail it.
     if (aborted || input.signal?.aborted) {
+      emitAnalysisTerminalIfNeeded(
+        "personal_analysis_interrupted",
+        "aborted_after_primary_complete",
+      );
       return primarySuccess;
     }
     return primarySuccess;
