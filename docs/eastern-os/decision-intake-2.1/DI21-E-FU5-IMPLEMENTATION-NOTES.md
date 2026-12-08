@@ -5,7 +5,7 @@
 | **Unit** | DI21-E-FU5 authoritative PASS debit proof + household shared-pool recovery authz |
 | **Start HEAD** | `c72ac26b5260f20f9ddcee19c99d72a3c288ccff` |
 | **Implementation HEAD** | `34fc4a2c56fb4059087a49c8239a59a66c7d8ed1` |
-| **Docs receipt** | _(docs receipt commit)_ |
+| **Docs receipt** | `ab4262a1ff0851799465191c0ff1dacf469849af` |
 | **Receipt / Final Tip** | _(this docs tip-lock commit on main; ≠ Implementation HEAD)_ |
 | **Parent** | `c72ac26b5260f20f9ddcee19c99d72a3c288ccff` |
 | **Normative** | Independent review FU4 NEEDS FU5 · P1-B1/B2 |
