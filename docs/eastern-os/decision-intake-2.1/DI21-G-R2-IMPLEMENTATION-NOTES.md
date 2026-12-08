@@ -8,10 +8,10 @@
 | Start HEAD | `15eaf92b9a54621faadd7eb8f1882d2658514d82` |
 | Implementation | `af1122a607990be0843a27f40167b8426224e846` |
 | Test | `979154b59f7df541c6063b5d650f5ac19f33f6d2` |
-| Docs | _(this docs commit SHA; Tip follows)_ |
-| Final Tip | **delivery Git HEAD** (not self-embedded in this file) |
+| Docs | `649fc99600aed243744c538332df6343992be1bc` |
+| Final Tip | **see delivery receipt Git HEAD** (not self-embedded here) |
 
-**Parent chain through Docs:** `15eaf92b` → `af1122a6` → `979154b5` → Docs → Tip(HEAD).
+**Parent chain through Docs:** `15eaf92b` → `af1122a6` → `979154b5` → `649fc996` → Tip(HEAD).
 
 ## R1 tip receipt correction
 
