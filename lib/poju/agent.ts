@@ -1671,6 +1671,9 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           : {}),
         di2_natural_reply_displayed: composed.natural_reply_displayed,
         di2_authorized_ask_displayed: composed.authorized_ask_displayed,
+        ...(m1CollectingTurn.primary_partial
+          ? { di2_primary_partial: m1CollectingTurn.primary_partial }
+          : {}),
         ...(m1Attestation ? { assistant_history_attestation: m1Attestation } : {}),
         ...(m1CollectingTurn.profile_hash
           ? { di2_profile_hash: m1CollectingTurn.profile_hash }

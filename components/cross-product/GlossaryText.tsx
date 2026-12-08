@@ -349,6 +349,11 @@ function parseMarkedText(
   /** evidence: tooltip always SSOT glossOf (ignore model situational slot). */
   tooltipMode: "contextual" | "gloss" = "contextual",
   bracketSoft = false,
+  /**
+   * DI21-G-R1: evidence allows the same term id to stay interactive on every
+   * occurrence; legacy/body keep first-occurrence-only density dedupe.
+   */
+  suppressRepeatMarks = true,
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
   const glossaryLocale = toGlossaryLocale(locale);
@@ -445,7 +450,8 @@ function parseMarkedText(
       const anySeen = atoms.some((a) => seenInParagraph.has(a.termId));
       for (const a of atoms) seenInParagraph.add(a.termId);
 
-      if (anySeen || parenMarks >= maxParenMarks) {
+      const repeatBlocked = suppressRepeatMarks && anySeen;
+      if (repeatBlocked || parenMarks >= maxParenMarks) {
         nodes.push(
           <span key={`t-dup-${keyBase}-${keyIdx++}`}>{softOnly}</span>,
         );
@@ -517,9 +523,11 @@ export function MarkedInline({
     typeof bracketSoft === "boolean" ? bracketSoft : layer === "evidence";
   const hasMarkers = prepared.includes("⟦t:") || prepared.includes("⟦g|");
 
-  // Paragraph-scoped density: ≤2 paren marks / paragraph; first occurrence only.
+  // Paragraph-scoped density: ≤2 paren marks / paragraph for legacy/body.
+  // Evidence: unlimited marks; repeats stay interactive (DI21-G-R1).
   const paragraphs = prepared.split(/(\n\n+)/);
   const globalSeen = dedupeScope ?? new Set<string>();
+  const suppressRepeatMarks = layer !== "evidence";
   const nodes: ReactNode[] = [];
   let kb = keyBase;
   for (let i = 0; i < paragraphs.length; i++) {
@@ -528,7 +536,11 @@ export function MarkedInline({
       nodes.push(<span key={`para-sep-${kb++}`}>{chunk}</span>);
       continue;
     }
-    const paraSeen = new Set<string>(globalSeen);
+    // Evidence: fresh per-paragraph set so cross-paragraph repeats stay interactive.
+    // Legacy/body: inherit globalSeen for first-occurrence density.
+    const paraSeen = suppressRepeatMarks
+      ? new Set<string>(globalSeen)
+      : new Set<string>();
     nodes.push(
       ...parseMarkedText(
         chunk,
@@ -538,9 +550,12 @@ export function MarkedInline({
         maxParenMarks,
         tooltipMode,
         useBracketSoft,
+        suppressRepeatMarks,
       ),
     );
-    for (const id of paraSeen) globalSeen.add(id);
+    if (suppressRepeatMarks) {
+      for (const id of paraSeen) globalSeen.add(id);
+    }
   }
 
   if (!hasMarkers) {

@@ -1,0 +1,89 @@
+/**
+ * DI21-G-R1 — when formal ask authorization fails for this turn, keep Primary
+ * natural reply + updated Understanding, but invalidate only the rejected plan
+ * by plan_id (do not wipe unrelated pending control / resolution plans).
+ */
+
+import type { POJUSessionState } from "@/lib/poju/types";
+import type {
+  AdaptiveQuestionPlan,
+  AdaptiveTurnResult,
+  AdaptiveTurnSuggestedReply,
+  UnderstandingState,
+} from "@/lib/poju/decision-intake/types";
+
+export type InvalidateUnauthorizedAskPlanInput = {
+  session: POJUSessionState;
+  /** Understanding already updated by Primary this turn (must be preserved). */
+  understanding: UnderstandingState;
+  /** Rejected ordinary investigation plan (if any). */
+  rejected_plan: AdaptiveQuestionPlan | null;
+  model_response_text?: string;
+  suggested_replies?: AdaptiveTurnSuggestedReply[];
+  ask_error: string;
+  profile_hash?: string | null;
+  answer_event?: AdaptiveTurnResult["answer_event"];
+  /** Preserve other AdaptiveTurnResult fields from the pre-enrich result. */
+  base: AdaptiveTurnResult;
+};
+
+function clearMatchingPlan<T extends { plan_id?: string } | null | undefined>(
+  plan: T,
+  rejectedId: string | null,
+): T | null {
+  if (!plan || !rejectedId) return plan ?? null;
+  if (plan.plan_id === rejectedId) return null;
+  return plan;
+}
+
+/**
+ * Build AdaptiveTurnResult for ask-authorization rejection with Session/plan
+ * consistency. Pending intake-control / answer-resolution plans with a
+ * different plan_id are left untouched.
+ */
+export function buildAskAuthorizationRejectedResult(
+  input: InvalidateUnauthorizedAskPlanInput,
+): AdaptiveTurnResult {
+  const rejectedId = input.rejected_plan?.plan_id?.trim() || null;
+  const nextUnderstanding: UnderstandingState = {
+    ...input.understanding,
+    next_question_plan: clearMatchingPlan(
+      input.understanding.next_question_plan,
+      rejectedId,
+    ),
+  };
+  const nextSession: POJUSessionState = {
+    ...input.session,
+    decision_understanding: nextUnderstanding,
+    adaptive_ask_plan: clearMatchingPlan(
+      input.session.adaptive_ask_plan,
+      rejectedId,
+    ),
+  };
+  return {
+    ...input.base,
+    session: nextSession,
+    understanding: nextUnderstanding,
+    plan: null,
+    authorized_question: null,
+    outcome: "ask_authorization_rejected",
+    ask_error: input.ask_error,
+    model_response_text: input.model_response_text,
+    suggested_replies: input.suggested_replies,
+    profile_hash: input.profile_hash ?? input.base.profile_hash,
+    understanding_model_status: "model_success",
+    answer_event:
+      input.answer_event !== undefined
+        ? input.answer_event
+        : input.base.answer_event,
+    primary_partial: {
+      model: "model_success",
+      natural_response: input.model_response_text?.trim()
+        ? "validated"
+        : "unavailable",
+      understanding: "validated",
+      question_preferences: "invalid",
+      formal_ask: "rejected",
+    },
+  };
+}

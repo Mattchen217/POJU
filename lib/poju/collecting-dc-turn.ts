@@ -18,6 +18,7 @@ import type {
   AdaptiveQuestionPlan,
   AdaptiveTurnSuggestedReply,
   AnswerEvent,
+  PrimaryPartialSubstatus,
   UnderstandingState,
 } from "@/lib/poju/decision-intake/types";
 import type {
@@ -42,6 +43,11 @@ export type CollectingDcTurnOutcome =
   | "planner_blocked"
   /** Understanding / response model failed; do not fall back to template chat. */
   | "understanding_model_failed"
+  /**
+   * Primary natural reply / Understanding ok; formal ask authorization rejected.
+   * Must keep validated reply + understanding; must not revive rejected plan.
+   */
+  | "ask_authorization_rejected"
   /** Model answer interpretation call failed (timeout / transport / throw). */
   | "answer_interpretation_failed"
   /** Model returned invalid JSON or a schema-invalid draft. */
@@ -77,6 +83,8 @@ export type CollectingDcTurnResult = {
     | "model_success"
     | "model_retry_succeeded"
     | "model_failed";
+  /** DI21-G-R1 partial-success audit (never includes chart/PFA bodies). */
+  primary_partial?: PrimaryPartialSubstatus;
 };
 
 function mapAdaptiveOutcome(turn: {
@@ -97,6 +105,7 @@ function mapAdaptiveOutcome(turn: {
     | "model_success"
     | "model_retry_succeeded"
     | "model_failed";
+  primary_partial?: PrimaryPartialSubstatus;
 }, initOnly: boolean): CollectingDcTurnResult {
   const session = {
     ...turn.session,
@@ -114,6 +123,7 @@ function mapAdaptiveOutcome(turn: {
     suggested_replies: turn.suggested_replies,
     profile_hash: turn.profile_hash,
     understanding_model_status: turn.understanding_model_status,
+    primary_partial: turn.primary_partial,
   };
 
   if (turn.outcome === "dc_persist_failed") {
@@ -205,6 +215,20 @@ function mapAdaptiveOutcome(turn: {
       authorized_question: null,
       model_response_text: undefined,
       suggested_replies: undefined,
+    };
+  }
+  if (turn.outcome === "ask_authorization_rejected") {
+    // Keep validated Primary natural reply + Understanding; never revive the
+    // rejected plan via resolveEffectiveAskPlan recovery below.
+    return {
+      session,
+      outcome: "ask_authorization_rejected",
+      ask_planned: false,
+      persist_error: turn.persist_error,
+      ...common,
+      ask_error: turn.ask_error ?? "ask_authorization_rejected",
+      authorized_question: null,
+      plan: null,
     };
   }
   if (turn.outcome === "idempotent_replay") {

@@ -769,6 +769,19 @@ export type AdaptiveTurnSuggestedReply = {
   value: string;
 };
 
+/** DI21-G-R1 — subtask status for partial Primary success (audit / meta only). */
+export type PrimaryPartialSubstatus = {
+  model: "model_success" | "model_failed";
+  natural_response: "validated" | "invalid" | "unavailable";
+  understanding: "validated" | "invalid" | "unavailable";
+  question_preferences:
+    | "valid"
+    | "invalid"
+    | "not_required"
+    | "not_evaluated";
+  formal_ask: "authorized" | "rejected" | "not_required";
+};
+
 export type AdaptiveTurnResult = {
   session: import("@/lib/poju/types").POJUSessionState;
   outcome:
@@ -780,6 +793,8 @@ export type AdaptiveTurnResult = {
     | "answer_interpretation_failed"
     | "answer_interpretation_invalid_schema"
     | "understanding_model_failed"
+    /** Primary reply/understanding ok; formal ask authorization rejected. */
+    | "ask_authorization_rejected"
     | "not_applicable_phase"
     | "idempotent_replay"
     | "intake_warned"
@@ -815,4 +830,6 @@ export type AdaptiveTurnResult = {
     | "model_success"
     | "model_retry_succeeded"
     | "model_failed";
+  /** Optional DI21-G-R1 partial-success audit (never includes chart/PFA bodies). */
+  primary_partial?: PrimaryPartialSubstatus;
 };

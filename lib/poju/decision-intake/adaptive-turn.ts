@@ -1133,20 +1133,24 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       intake_layer,
     });
     if (preferenceErrorPostDc && !enrichStashed.authorized_question) {
-      return {
-        ...enrichStashed,
-        outcome: "understanding_model_failed",
-        ask_error:
-          enrichStashed.ask_error ||
-          `understanding_model_failed:${preferenceErrorPostDc}`,
-        authorized_question: null,
-        plan: null,
+      const { buildAskAuthorizationRejectedResult } = await import(
+        "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
+      );
+      return buildAskAuthorizationRejectedResult({
+        base: enrichStashed,
+        session: enrichStashed.session,
+        understanding: applied.understanding,
+        rejected_plan: enrichStashed.plan ?? result.plan,
         model_response_text:
           enrichStashed.model_response_text || stashed.response.response_text,
         suggested_replies:
           enrichStashed.suggested_replies || stashed.response.suggested_replies,
-        understanding_model_status: "model_success",
-      };
+        ask_error:
+          enrichStashed.ask_error ||
+          `ask_authorization_rejected:${preferenceErrorPostDc}`,
+        profile_hash: enrichStashed.profile_hash,
+        answer_event: enrichStashed.answer_event,
+      });
     }
     return enrichStashed;
   }
@@ -1258,22 +1262,26 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       intake_layer,
     });
     if (preferenceError && !enrichResult.authorized_question) {
-      return {
-        ...enrichResult,
-        outcome: "understanding_model_failed",
-        ask_error:
-          enrichResult.ask_error ||
-          `understanding_model_failed:${preferenceError}`,
-        authorized_question: null,
-        plan: null,
+      const { buildAskAuthorizationRejectedResult } = await import(
+        "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
+      );
+      return buildAskAuthorizationRejectedResult({
+        base: enrichResult,
+        session: enrichResult.session,
+        understanding: appliedInit.understanding,
+        rejected_plan: enrichResult.plan ?? result.plan,
         model_response_text:
           enrichResult.model_response_text ||
           primary.output.response.response_text,
         suggested_replies:
           enrichResult.suggested_replies ||
           primary.output.response.suggested_replies,
-        understanding_model_status: "model_success",
-      };
+        ask_error:
+          enrichResult.ask_error ||
+          `ask_authorization_rejected:${preferenceError}`,
+        profile_hash: enrichResult.profile_hash,
+        answer_event: enrichResult.answer_event,
+      });
     }
     return enrichResult;
   }
@@ -1323,40 +1331,41 @@ async function continueEnrichAfterPrimary(args: {
   const selectedId =
     modelResult.output.next_question.selected_candidate_id?.trim() || null;
 
-  const keepNaturalReply = {
-    model_response_text: modelResult.output.response_text,
-    suggested_replies: modelResult.output.suggested_replies,
-    understanding_model_status: "model_success" as const,
-  };
-  /** Ask auth failed: keep natural reply, clear plan so agent cannot surface it. */
-  const askAuthFailed = (ask_error: string): AdaptiveTurnResult => ({
-    ...result,
-    outcome: "understanding_model_failed",
-    ask_error,
-    authorized_question: null,
-    plan: null,
-    profile_hash: modelResult.profile.profile_hash,
-    ...keepNaturalReply,
-  });
+  const { buildAskAuthorizationRejectedResult } = await import(
+    "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
+  );
+  /** Ask auth failed: keep natural reply + Primary understanding; invalidate rejected plan in Session. */
+  const askAuthFailed = (ask_error: string): AdaptiveTurnResult =>
+    buildAskAuthorizationRejectedResult({
+      base: result,
+      session: result.session,
+      understanding,
+      rejected_plan: result.plan,
+      model_response_text: modelResult.output.response_text,
+      suggested_replies: modelResult.output.suggested_replies,
+      ask_error,
+      profile_hash: modelResult.profile.profile_hash,
+      answer_event: result.answer_event,
+    });
 
   if (selectedId) {
     const hit = legal_candidates.find((c) => c.candidate_id === selectedId);
     if (!hit) {
-      return askAuthFailed("understanding_model_failed:illegal_candidate");
+      return askAuthFailed("ask_authorization_rejected:illegal_candidate");
     }
     if (
       intake_layer &&
       hit.intake_layer &&
       !candidateAllowedForIntakeLayer(hit.dir_ids, intake_layer)
     ) {
-      return askAuthFailed("understanding_model_failed:intake_layer_mismatch");
+      return askAuthFailed("ask_authorization_rejected:intake_layer_mismatch");
     }
 
     // Rebuild formal plan from model-selected candidate (full scope/budget validation).
     const dc = result.session.decision_context;
     const blueprint = result.session.decision_blueprint;
     if (!dc || !blueprint) {
-      return askAuthFailed("understanding_model_failed:missing_dc_or_blueprint");
+      return askAuthFailed("ask_authorization_rejected:missing_dc_or_blueprint");
     }
     const naValidation = await buildProductionNaValidationContextFromSession(
       result.session,
@@ -1379,7 +1388,7 @@ async function continueEnrichAfterPrimary(args: {
       ranked.ranked.find((r) => r.candidate.candidate_id === selectedId) ?? null;
     if (!selectedRanked) {
       return askAuthFailed(
-        "understanding_model_failed:candidate_not_in_ranked_set",
+        "ask_authorization_rejected:candidate_not_in_ranked_set",
       );
     }
     const built = buildAdaptiveQuestionPlan({
@@ -1394,7 +1403,7 @@ async function continueEnrichAfterPrimary(args: {
     });
     if (!built.validation.ok) {
       return askAuthFailed(
-        `understanding_model_failed:scope_budget_reject:${built.validation.reason_code}`,
+        `ask_authorization_rejected:scope_budget_reject:${built.validation.reason_code}`,
       );
     }
     nextPlan = bindConflictClarificationToPlan(result.session, built.plan);

@@ -184,6 +184,7 @@ export interface POJUMessage {
       | "persist_threw"
       | "planner_blocked"
       | "understanding_model_failed"
+      | "ask_authorization_rejected"
       | "answer_interpretation_failed"
       | "answer_interpretation_invalid_schema"
       /** Turn produced neither an authorized question nor a readiness stop. */
@@ -207,6 +208,8 @@ export interface POJUMessage {
     di2_natural_reply_displayed?: boolean;
     /** DI21-G: code-authorized formal ask was shown. */
     di2_authorized_ask_displayed?: boolean;
+    /** DI21-G-R1: Primary subtask audit (enums only; no chart/PFA bodies). */
+    di2_primary_partial?: import("./decision-intake/types").PrimaryPartialSubstatus;
     /**
      * Per-turn Decision Understanding box snapshot (user message).
      * Rendered under that user bubble; not a second fact store.

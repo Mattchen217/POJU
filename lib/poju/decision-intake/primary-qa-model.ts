@@ -214,6 +214,42 @@ export function emptyPrimaryProfileStub(): PersonalProfileContext {
 }
 
 /**
+ * Independent natural-reply validation (DI21-G-R1).
+ * Does not depend on question_preferences or Understanding fields.
+ */
+export function validatePrimaryNaturalResponse(
+  raw: unknown,
+): { ok: true; text: string } | { ok: false; reason: string } {
+  if (typeof raw !== "string") {
+    return { ok: false, reason: "response_not_string" };
+  }
+  const text = raw.trim();
+  if (text.length < 8) {
+    return { ok: false, reason: "empty_response_text" };
+  }
+  if (text.length > 4000) {
+    return { ok: false, reason: "response_too_long" };
+  }
+  if (/^```/.test(text) || /```(?:json)?\s*$/i.test(text)) {
+    return { ok: false, reason: "response_markdown_fence" };
+  }
+  if (/^\s*[\{\[]/.test(text) && /[\}\]]\s*$/.test(text) && /"\w+"\s*:/.test(text)) {
+    return { ok: false, reason: "response_looks_like_json" };
+  }
+  if (/⟦t:|⟦w:|⟦g\|/.test(text)) {
+    return { ok: false, reason: "response_contains_term_markers" };
+  }
+  if (
+    /\b(system prompt|openrouter|candidate_id|dir_id|ddr_id|realityfact|max_tokens|reasoning_effort)\b/i.test(
+      text,
+    )
+  ) {
+    return { ok: false, reason: "response_internal_leak" };
+  }
+  return { ok: true, text: asString(text, 4000) };
+}
+
+/**
  * Parse joint Primary JSON. Fail closed — no repair.
  * Accepts legacy next_question as a one-item preferences compat shim.
  */
@@ -243,13 +279,18 @@ export function parsePrimaryQaModelOutput(
   }
   const root = value as Record<string, unknown>;
 
-  // --- response (independent of ask preferences) ---
+  // --- response (independent of ask preferences / understanding) ---
   const responseRawEarly =
     root.response && typeof root.response === "object"
       ? (root.response as Record<string, unknown>)
       : root;
-  const earlyResponseText = asString(responseRawEarly.response_text, 4000);
-  const earlyResponseOk = earlyResponseText.length >= 8;
+  const earlyValidated = validatePrimaryNaturalResponse(
+    typeof responseRawEarly.response_text === "string"
+      ? responseRawEarly.response_text
+      : "",
+  );
+  const earlyResponseOk = earlyValidated.ok;
+  const earlyResponseText = earlyValidated.ok ? earlyValidated.text : "";
 
   // --- answer_interpretation ---
   let answerRaw: unknown = root.answer_interpretation;
@@ -428,27 +469,20 @@ export function parsePrimaryQaModelOutput(
     preferences = [];
   }
 
-  // --- response ---
+  // --- response (never rewritten from question_preferences) ---
   const responseRaw =
     root.response && typeof root.response === "object"
       ? (root.response as Record<string, unknown>)
       : root;
-  let response_text = asString(responseRaw.response_text, 4000);
-  if (response_text.length < 8) {
-    return { ok: false, reason: "empty_response_text" };
+  const responseValidated = validatePrimaryNaturalResponse(
+    typeof responseRaw.response_text === "string"
+      ? responseRaw.response_text
+      : "",
+  );
+  if (!responseValidated.ok) {
+    return { ok: false, reason: responseValidated.reason };
   }
-  const topPref = preferences[0]?.question_text ?? null;
-  if (topPref && topPref.length >= 8 && response_text.includes(topPref)) {
-    response_text = response_text
-      .split(topPref)
-      .join("")
-      .replace(/\n{3,}/g, "\n\n")
-      .replace(/[ \t]{2,}/g, " ")
-      .trim();
-    if (response_text.length < 8) {
-      response_text = asString(responseRaw.response_text, 4000);
-    }
-  }
+  const response_text = responseValidated.text;
   const normalizedReplies = normalizeSuggestedReplies(responseRaw.suggested_replies);
 
   return {
