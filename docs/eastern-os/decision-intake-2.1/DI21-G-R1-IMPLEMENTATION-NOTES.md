@@ -9,8 +9,9 @@
 | Implementation | `a0652fc98de9a9773eaa9e30364f56049e33c8c2` |
 | Test | `b2c5be52db1bf5720d7d192f917963e8c57b5f56` |
 | Docs | `bee449251bbb33a89cc6efee9105c0192453dabd` |
-| Final Tip | `e8356715784bd50f286babf9e2eb9f64b68d3a90` |
-| Parent chain | `8ead9451` → `a0652fc9` → `b2c5be52` → `bee44925` → `d5f1d4a0` → `23b78b4d` → `e8356715` |
+| Final Tip | `15eaf92b9a54621faadd7eb8f1882d2658514d82` (actual main HEAD; was mis-documented as `e8356715`) |
+| Parent chain | `8ead9451` → `a0652fc9` → `b2c5be52` → `bee44925` → `d5f1d4a0` → `23b78b4d` → `e8356715` → `15eaf92b` |
+| Diff note | GitHub Compare `8ead9451...15eaf92b` = **14 files, +800 / −63** (receipt −109 was wrong) |
 
 ## 1. G1 — Professional service boundaries
 
