@@ -10,8 +10,9 @@
 | Implementation | `9a38e0af8189192908498f7aedeb1483b7fc72c5` |
 | Test | `af79bd8b338778463d308e3c7ee3d768c54fdc75` |
 | Docs | `a9dca694074ae76070cb121e22e79a4e8234e473` |
-| Final Tip | `c59ba320efc218535a5d678465ba6bd9998f203c`
-| Parent chain | `1f84f623` → `9a38e0af` → `af79bd8b` → `a9dca694` → `c59ba320efc218535a5d678465ba6bd9998f203c` |
+| Tip-lock | `2cc58b42456d56414cc59585ba7d0144b9c446ed` |
+| Final Tip | `9e60566ecef6752356da34154840bf8e9bfca059` |
+| Parent chain | `1f84f623` → `9a38e0af` → `af79bd8b` → `a9dca694` → `2cc58b42` → `9e60566ecef6752356da34154840bf8e9bfca059` |
 
 ## G1 — Unified Eastern OS core persona
 
