@@ -252,10 +252,31 @@ export function buildInitialAuthoritativeSnapshot(input: {
   };
 }
 
+/**
+ * DI21-E-FU3 — bearer Session capability IDs must be high-entropy UUIDs.
+ * Rejects arbitrary ≥8-char client strings (and weak `id_<time>_<rand>` fallbacks).
+ * Joint / server-issued pivot IDs that are standard UUIDs remain accepted.
+ */
+const HIGH_ENTROPY_SESSION_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function isHighEntropySessionCapabilityId(value: string): boolean {
+  return HIGH_ENTROPY_SESSION_UUID_RE.test(value.trim());
+}
+
 function normalizeProposedSessionId(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
-  return trimmed.length >= 8 ? trimmed : null;
+  if (!isHighEntropySessionCapabilityId(trimmed)) return null;
+  return trimmed;
+}
+
+function mintServerSessionCapabilityId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  // Node always has crypto.randomUUID; keep safeRandomUUID only as last resort.
+  return safeRandomUUID();
 }
 
 export async function initializeAuthoritativeSession(input: {
@@ -267,7 +288,32 @@ export async function initializeAuthoritativeSession(input: {
 }): Promise<ServerSessionRecord> {
   const now = input.now ?? new Date();
   const nowIso = now.toISOString();
-  const sessionId = normalizeProposedSessionId(input.session_id) ?? safeRandomUUID();
+  const rawProposed =
+    typeof input.session_id === "string" && input.session_id.trim()
+      ? input.session_id.trim()
+      : null;
+  let sessionId: string;
+  if (rawProposed) {
+    const normalized = normalizeProposedSessionId(rawProposed);
+    if (!normalized) {
+      throw new SessionAuthorityError(
+        "invalid_session_request",
+        "session_id must be a high-entropy UUID bearer capability",
+        { recoverable: false },
+      );
+    }
+    sessionId = normalized;
+  } else {
+    sessionId = mintServerSessionCapabilityId();
+    if (!isHighEntropySessionCapabilityId(sessionId)) {
+      // Refuse weak fallbacks as bearer credentials.
+      throw new SessionAuthorityError(
+        "server_persistence_unavailable",
+        "unable to mint high-entropy session_id",
+        { recoverable: true },
+      );
+    }
+  }
   const expiresAt = new Date(now.getTime() + SERVER_SESSION_TTL_MS).toISOString();
   const originalQuestion =
     typeof input.original_question === "string" ? input.original_question.trim() : "";
@@ -639,7 +685,7 @@ export function bindAuthoritativeChatSession(
 
 
 /**
- * DI21-E-FU2 — persist unlock entitlement onto the durable server shell.
+ * DI21-E-FU2/FU3 — persist unlock entitlement onto the durable server shell.
  * Retry API authorizes from this server field only (never client unlock soft-claim).
  * session_id remains a bearer capability; this marks the shell as PASS-unlocked.
  */
@@ -681,6 +727,28 @@ export async function markAuthoritativeSessionUnlocked(
     }
   }
   return readAuthoritativeSession(id);
+}
+
+/**
+ * DI21-E-FU3 — verify durable shell is unlocked after stamp (or no-op if already).
+ * Callers must not report unlock success unless this returns ok.
+ */
+export async function ensurePivotUnlockStamp(sessionId: string): Promise<
+  | { ok: true; record: ServerSessionRecord }
+  | { ok: false; reason: "session_not_found" | "stamp_failed" }
+> {
+  try {
+    const record = await markAuthoritativeSessionUnlocked(sessionId, {
+      unlock_via: "payment",
+    });
+    if (!record) return { ok: false, reason: "session_not_found" };
+    if (record.session_snapshot.unlock_status !== "unlocked") {
+      return { ok: false, reason: "stamp_failed" };
+    }
+    return { ok: true, record };
+  } catch {
+    return { ok: false, reason: "stamp_failed" };
+  }
 }
 
 export async function commitAuthoritativeSessionUpdate(input: {

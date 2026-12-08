@@ -18,11 +18,29 @@ const BodySchema = z.object({
   description: z.string().max(500).optional(),
   /** Atmos only: which profile/record this 30-day window binds to */
   atmos_record_key: z.string().min(1).max(200).optional(),
+  /**
+   * DI21-E-FU3 — idempotent recovery after PASS was consumed but durable shell
+   * stamp failed. Never charges again; only retries shell unlock stamp.
+   */
+  recover_unlock_stamp: z.boolean().optional(),
 });
+
+async function stampPivotOrFail(refId: string): Promise<
+  | { ok: true }
+  | { ok: false; reason: "session_not_found" | "stamp_failed" }
+> {
+  const { ensurePivotUnlockStamp } = await import(
+    "@/lib/poju/session-authority/lifecycle"
+  );
+  const stamp = await ensurePivotUnlockStamp(refId);
+  if (!stamp.ok) return { ok: false, reason: stamp.reason };
+  return { ok: true };
+}
 
 /**
  * Unlock a product delivery by consuming 1 Pass.
  * Atmos also grants a 30-day entitlement for the given record.
+ * Pivot: durable Session shell must be stamped unlocked before ok:true.
  */
 export async function POST(req: Request) {
   try {
@@ -42,21 +60,49 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: false, error: "invalid_product" }, { status: 400 });
     }
 
+    // FU3 recovery: stamp-only, no second Pass debit.
+    if (parsed.data.recover_unlock_stamp === true) {
+      if (product !== "pivot") {
+        return NextResponse.json(
+          { ok: false, error: "recover_stamp_pivot_only" },
+          { status: 400 },
+        );
+      }
+      const stamp = await stampPivotOrFail(parsed.data.ref_id);
+      if (!stamp.ok) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error: "unlock_stamp_failed",
+            reason: stamp.reason,
+            stamp_recovery: true,
+            pass_already_consumed: true,
+          },
+          { status: 503 },
+        );
+      }
+      return NextResponse.json({
+        ok: true,
+        enforced: isPassEnforceEnabled(product),
+        reason: "stamp_recovered",
+        stamp_recovery: true,
+        already_entitled: true,
+      });
+    }
+
     if (!isPassEnforceEnabled(product)) {
-      // DI21-E-FU2: still stamp durable shell unlock for pivot so Retry gate
-      // can authorize from server entitlement (never client soft-claim alone).
       if (product === "pivot") {
-        try {
-          const { markAuthoritativeSessionUnlocked } = await import(
-            "@/lib/poju/session-authority/lifecycle"
-          );
-          await markAuthoritativeSessionUnlocked(parsed.data.ref_id, {
-            unlock_via: "payment",
-          });
-        } catch (e) {
-          console.error(
-            "[passes/unlock] mark authoritative unlocked (enforce_off)",
-            e instanceof Error ? e.message : "unknown",
+        const stamp = await stampPivotOrFail(parsed.data.ref_id);
+        if (!stamp.ok) {
+          return NextResponse.json(
+            {
+              ok: false,
+              error: "unlock_stamp_failed",
+              reason: stamp.reason,
+              stamp_recovery: true,
+              pass_already_consumed: false,
+            },
+            { status: 503 },
           );
         }
       }
@@ -89,6 +135,22 @@ export async function POST(req: Request) {
           already_entitled: true,
           reason: "atmos_entitled",
           atmos_ends_at: endsAt,
+        });
+      }
+    }
+
+    // Pivot: if shell already unlocked, do not charge again.
+    if (product === "pivot") {
+      const { readAuthoritativeSession } = await import(
+        "@/lib/poju/session-authority/lifecycle"
+      );
+      const existing = await readAuthoritativeSession(parsed.data.ref_id);
+      if (existing?.session_snapshot.unlock_status === "unlocked") {
+        return NextResponse.json({
+          ok: true,
+          enforced: true,
+          already_entitled: true,
+          reason: "shell_already_unlocked",
         });
       }
     }
@@ -132,17 +194,21 @@ export async function POST(req: Request) {
     }
 
     if (product === "pivot") {
-      try {
-        const { markAuthoritativeSessionUnlocked } = await import(
-          "@/lib/poju/session-authority/lifecycle"
-        );
-        await markAuthoritativeSessionUnlocked(parsed.data.ref_id, {
-          unlock_via: "payment",
-        });
-      } catch (e) {
-        console.error(
-          "[passes/unlock] mark authoritative unlocked",
-          e instanceof Error ? e.message : "unknown",
+      const stamp = await stampPivotOrFail(parsed.data.ref_id);
+      if (!stamp.ok) {
+        // PASS already deducted — do not claim success; client must recover stamp.
+        return NextResponse.json(
+          {
+            ok: false,
+            error: "unlock_stamp_failed",
+            reason: stamp.reason,
+            stamp_recovery: true,
+            pass_already_consumed: true,
+            flex_balance: consumed.flexAfter,
+            sub_balance: consumed.subAfter,
+            pass_balance: consumed.balanceAfter,
+          },
+          { status: 503 },
         );
       }
     }

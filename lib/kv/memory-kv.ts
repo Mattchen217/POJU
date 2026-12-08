@@ -278,6 +278,30 @@ export class MemoryKv {
   }
 
   /**
+   * DI21-E-FU3 — atomic INCR + ensure TTL (MemoryKv counterpart to Redis Lua).
+   * First create sets TTL; keys without TTL are repaired.
+   */
+  async incrWithExpire(key: string, windowSec: number): Promise<number> {
+    const cur = this.read(key);
+    const missing = cur == null;
+    const n =
+      typeof cur === "number" && Number.isFinite(cur)
+        ? Math.trunc(cur)
+        : typeof cur === "string" && /^-?\d+$/.test(cur.trim())
+          ? Number.parseInt(cur.trim(), 10)
+          : 0;
+    const next = n + 1;
+    const hit = this.store.get(key);
+    const hadTtl = hit != null && hit.expiresAt != null && hit.expiresAt > now();
+    const expiresAt =
+      missing || !hadTtl
+        ? now() + Math.max(1, windowSec) * 1000
+        : hit!.expiresAt;
+    this.store.set(key, { value: next, expiresAt });
+    return next;
+  }
+
+  /**
    * In-process atomic multi-key section (MemoryKv counterpart to Redis Lua).
    * Callback must not await — all ops are synchronous.
    */
@@ -291,6 +315,26 @@ export class MemoryKv {
         const expiresAt =
           exSeconds != null && exSeconds > 0 ? now() + exSeconds * 1000 : null;
         self.store.set(key, { value, expiresAt });
+      },
+      incrWithExpire(key: string, windowSec: number): number {
+        const cur = self.read(key);
+        const missing = cur == null;
+        const n =
+          typeof cur === "number" && Number.isFinite(cur)
+            ? Math.trunc(cur)
+            : typeof cur === "string" && /^-?\d+$/.test(cur.trim())
+              ? Number.parseInt(cur.trim(), 10)
+              : 0;
+        const next = n + 1;
+        const hit = self.store.get(key);
+        const hadTtl =
+          hit != null && hit.expiresAt != null && hit.expiresAt > now();
+        const expiresAt =
+          missing || !hadTtl
+            ? now() + Math.max(1, windowSec) * 1000
+            : hit!.expiresAt;
+        self.store.set(key, { value: next, expiresAt });
+        return next;
       },
       del(key: string): void {
         self.store.delete(key);
@@ -312,6 +356,8 @@ export class MemoryKv {
 export type MemoryKvAtomicOps = {
   getJson: (key: string) => unknown | null;
   setJson: (key: string, value: unknown, exSeconds?: number) => void;
+  /** Sync INCR + ensure TTL (used inside runAtomic). */
+  incrWithExpire: (key: string, windowSec: number) => number;
   del: (key: string) => void;
   rpush: (key: string, value: unknown) => void;
   lrange: (key: string) => unknown[];

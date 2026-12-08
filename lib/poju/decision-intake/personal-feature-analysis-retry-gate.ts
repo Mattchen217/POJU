@@ -30,6 +30,10 @@ import {
 } from "@/lib/poju/decision-intake/qa-personal-feature-analysis";
 import { artifactToPersonalFeatureSseEvents } from "@/lib/poju/decision-intake/personal-feature-analysis-bridge";
 
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
 export const PFA_RETRY_MAX_BODY_BYTES = 512_000;
 export const PFA_RETRY_SESSION_WINDOW_SEC = 60 * 60;
 export const PFA_RETRY_SESSION_MAX = 8;
@@ -58,12 +62,62 @@ export type PersonalFeatureRetryAuthorized = {
   record: ServerSessionRecord;
 };
 
-/** Shared durable counter store (Redis / MemoryKv with atomic incr). */
+/**
+ * Shared durable counter store.
+ * Prefer incrWithExpire / eval Lua so INCR+TTL cannot leave orphan keys.
+ */
 export type PersonalFeatureRetryRateLimitStore = {
-  incr: (key: string) => Promise<number>;
-  expire: (key: string, seconds: number) => Promise<number>;
+  incrWithExpire?: (key: string, windowSec: number) => Promise<number>;
+  incr?: (key: string) => Promise<number>;
+  expire?: (key: string, seconds: number) => Promise<number>;
+  get?: <T = unknown>(key: string) => Promise<T | null>;
+  eval?: (script: string, keys: string[], args: string[]) => Promise<unknown>;
+  runAtomic?: MemoryKv["runAtomic"];
   del?: (...keys: string[]) => Promise<number>;
 };
+
+/** Redis Lua: INCR + ensure TTL in one round-trip (repairs missing TTL). */
+export const PFA_RETRY_INCR_EXPIRE_LUA = `
+local n = redis.call("INCR", KEYS[1])
+local ttl = redis.call("TTL", KEYS[1])
+if ttl < 0 then
+  redis.call("EXPIRE", KEYS[1], tonumber(ARGV[1]))
+end
+return n
+`;
+
+/**
+ * Redis Lua: peek all three quota keys; bump all only when every dimension allows.
+ * Avoids burning session/lifetime when IP (or another dim) is already exhausted.
+ * KEYS = life, session, ip
+ * ARGV = lifeMax, sessionMax, ipMax, lifeTtl, sessionTtl, ipTtl
+ */
+export const PFA_RETRY_CONSUME_QUOTA_LUA = `
+local function cnt(k)
+  local v = redis.call("GET", k)
+  if not v then return 0 end
+  return tonumber(v) or 0
+end
+local life = cnt(KEYS[1])
+local sess = cnt(KEYS[2])
+local ip = cnt(KEYS[3])
+local lifeMax = tonumber(ARGV[1])
+local sessMax = tonumber(ARGV[2])
+local ipMax = tonumber(ARGV[3])
+if life >= lifeMax then return {"deny", "life", life, sess, ip} end
+if sess >= sessMax then return {"deny", "session", life, sess, ip} end
+if ip >= ipMax then return {"deny", "ip", life, sess, ip} end
+local function bump(k, ttl)
+  local n = redis.call("INCR", k)
+  local t = redis.call("TTL", k)
+  if t < 0 then redis.call("EXPIRE", k, tonumber(ttl)) end
+  return n
+end
+local ln = bump(KEYS[1], ARGV[4])
+local sn = bump(KEYS[2], ARGV[5])
+local inn = bump(KEYS[3], ARGV[6])
+return {"ok", "ok", ln, sn, inn}
+`;
 
 let testRateLimitStore: PersonalFeatureRetryRateLimitStore | null = null;
 
@@ -76,12 +130,6 @@ export function __testOnlySetPersonalFeatureRetryRateLimitStore(
 
 /** @internal */
 export function __testOnlyResetPersonalFeatureRetryRateLimits(): void {
-  if (testRateLimitStore && typeof testRateLimitStore.del === "function") {
-    /* callers should del keys; keep hook for API compat */
-  }
-  if (testRateLimitStore instanceof MemoryKv) {
-    /* MemoryKv has no clear-all; tests create fresh instances */
-  }
   testRateLimitStore = null;
 }
 
@@ -90,8 +138,38 @@ function resolveRateLimitStore(): PersonalFeatureRetryRateLimitStore {
   return durableKv() as PersonalFeatureRetryRateLimitStore;
 }
 
+async function incrWithTtlAtomic(
+  store: PersonalFeatureRetryRateLimitStore,
+  key: string,
+  windowSec: number,
+): Promise<number> {
+  if (typeof store.incrWithExpire === "function") {
+    return store.incrWithExpire(key, windowSec);
+  }
+  if (typeof store.eval === "function") {
+    const raw = await store.eval(PFA_RETRY_INCR_EXPIRE_LUA, [key], [
+      String(windowSec),
+    ]);
+    const n = typeof raw === "number" ? raw : Number(raw);
+    if (!Number.isFinite(n)) {
+      throw new Error("incr_expire_lua_invalid_result");
+    }
+    return Math.trunc(n);
+  }
+  throw new Error("rate_limit_store_missing_atomic_incr_expire");
+}
+
+function peekCount(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value)) return Math.trunc(value);
+  if (typeof value === "string" && /^-?\d+$/.test(value.trim())) {
+    return Number.parseInt(value.trim(), 10);
+  }
+  return 0;
+}
+
 /**
- * Atomic INCR + window TTL. Fail closed on store errors (no process-local fallback).
+ * Atomic INCR + TTL. Fail closed on store errors (no process-local fallback).
+ * Never leaves a permanent counter without TTL when the atomic path succeeds.
  */
 export async function durableAtomicRateBump(input: {
   store?: PersonalFeatureRetryRateLimitStore;
@@ -105,13 +183,7 @@ export async function durableAtomicRateBump(input: {
 > {
   const store = input.store ?? resolveRateLimitStore();
   try {
-    if (typeof store.incr !== "function" || typeof store.expire !== "function") {
-      return { ok: false, reason: "rate_limit_unavailable" };
-    }
-    const count = await store.incr(input.key);
-    if (count === 1) {
-      await store.expire(input.key, input.windowSec);
-    }
+    const count = await incrWithTtlAtomic(store, input.key, input.windowSec);
     if (count > input.max) {
       return {
         ok: false,
@@ -122,6 +194,155 @@ export async function durableAtomicRateBump(input: {
     return { ok: true, count };
   } catch {
     return { ok: false, reason: "rate_limit_unavailable" };
+  }
+}
+
+type QuotaConsumeResult =
+  | { ok: true }
+  | {
+      ok: false;
+      reason: "retry_limit_exceeded" | "rate_limited" | "rate_limit_unavailable";
+      retryAfterSec?: number;
+    };
+
+function denyFromDimension(
+  dim: string,
+): Extract<QuotaConsumeResult, { ok: false }> {
+  if (dim === "life") {
+    return {
+      ok: false,
+      reason: "retry_limit_exceeded",
+      retryAfterSec: PFA_RETRY_LIFETIME_TTL_SEC,
+    };
+  }
+  return {
+    ok: false,
+    reason: "rate_limited",
+    retryAfterSec:
+      dim === "session" ? PFA_RETRY_SESSION_WINDOW_SEC : PFA_RETRY_IP_WINDOW_SEC,
+  };
+}
+
+/**
+ * Consume life+session+ip only when all three are under max (atomic when possible).
+ */
+export async function consumePersonalFeatureRetryQuota(input: {
+  session_id: string;
+  ip: string;
+  store?: PersonalFeatureRetryRateLimitStore;
+}): Promise<QuotaConsumeResult> {
+  const store = input.store ?? resolveRateLimitStore();
+  const lifeKey = `pfa:retry:life:${input.session_id}`;
+  const sessionKey = `pfa:retry:session:${input.session_id}`;
+  const ipKey = `pfa:retry:ip:${input.ip || "unknown"}`;
+
+  try {
+    if (store instanceof MemoryKv || typeof store.runAtomic === "function") {
+      const runAtomic = (store as MemoryKv).runAtomic.bind(store);
+      const result = runAtomic((ops) => {
+        const life = peekCount(ops.getJson(lifeKey));
+        const sess = peekCount(ops.getJson(sessionKey));
+        const ip = peekCount(ops.getJson(ipKey));
+        if (life >= PFA_RETRY_SESSION_LIFETIME_MAX) {
+          return { ok: false as const, dim: "life" };
+        }
+        if (sess >= PFA_RETRY_SESSION_MAX) {
+          return { ok: false as const, dim: "session" };
+        }
+        if (ip >= PFA_RETRY_IP_MAX) {
+          return { ok: false as const, dim: "ip" };
+        }
+        ops.incrWithExpire(lifeKey, PFA_RETRY_LIFETIME_TTL_SEC);
+        ops.incrWithExpire(sessionKey, PFA_RETRY_SESSION_WINDOW_SEC);
+        ops.incrWithExpire(ipKey, PFA_RETRY_IP_WINDOW_SEC);
+        return { ok: true as const };
+      });
+      if (!result.ok) return denyFromDimension(result.dim);
+      return { ok: true };
+    }
+
+    if (typeof store.eval === "function") {
+      const raw = await store.eval(
+        PFA_RETRY_CONSUME_QUOTA_LUA,
+        [lifeKey, sessionKey, ipKey],
+        [
+          String(PFA_RETRY_SESSION_LIFETIME_MAX),
+          String(PFA_RETRY_SESSION_MAX),
+          String(PFA_RETRY_IP_MAX),
+          String(PFA_RETRY_LIFETIME_TTL_SEC),
+          String(PFA_RETRY_SESSION_WINDOW_SEC),
+          String(PFA_RETRY_IP_WINDOW_SEC),
+        ],
+      );
+      const row = Array.isArray(raw) ? raw : null;
+      const status = row && typeof row[0] === "string" ? row[0] : null;
+      if (status === "ok") return { ok: true };
+      if (status === "deny") {
+        const dim = typeof row?.[1] === "string" ? row[1] : "ip";
+        return denyFromDimension(dim);
+      }
+      throw new Error("consume_quota_lua_invalid_result");
+    }
+
+    throw new Error("rate_limit_store_missing_atomic_quota");
+  } catch {
+    return { ok: false, reason: "rate_limit_unavailable" };
+  }
+}
+
+/**
+ * Read body with a real byte cap before buffering the whole request.
+ * Uses Content-Length fast-path, then streams req.body until the limit.
+ */
+export async function readRequestBodyWithByteLimit(
+  req: Request,
+  maxBytes: number,
+): Promise<
+  | { ok: true; text: string; bytes: number }
+  | { ok: false; reason: "body_too_large" | "body_read_failed" }
+> {
+  const clRaw = req.headers.get("content-length");
+  if (clRaw) {
+    const cl = Number(clRaw);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      return { ok: false, reason: "body_too_large" };
+    }
+  }
+  if (!req.body) {
+    return { ok: true, text: "", bytes: 0 };
+  }
+  try {
+    const reader = req.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          /* ignore */
+        }
+        return { ok: false, reason: "body_too_large" };
+      }
+      chunks.push(value);
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    return {
+      ok: true,
+      text: new TextDecoder("utf-8").decode(merged),
+      bytes: total,
+    };
+  } catch {
+    return { ok: false, reason: "body_read_failed" };
   }
 }
 
@@ -165,66 +386,29 @@ export async function assertPersonalFeatureRetryRateLimit(input: {
   store?: PersonalFeatureRetryRateLimitStore;
 }): Promise<{ ok: true } | PersonalFeatureRetryGateFailure> {
   void input.nowMs;
-  const store = input.store ?? resolveRateLimitStore();
-  const sessionKey = `pfa:retry:session:${input.session_id}`;
-  const ipKey = `pfa:retry:ip:${input.ip || "unknown"}`;
-  const lifeKey = `pfa:retry:life:${input.session_id}`;
-
-  const life = await durableAtomicRateBump({
-    store,
-    key: lifeKey,
-    max: PFA_RETRY_SESSION_LIFETIME_MAX,
-    windowSec: PFA_RETRY_LIFETIME_TTL_SEC,
+  const consumed = await consumePersonalFeatureRetryQuota({
+    session_id: input.session_id,
+    ip: input.ip,
+    store: input.store,
   });
-  if (!life.ok) {
-    if (life.reason === "rate_limit_unavailable") {
-      return { ok: false, status: 503, reason: "rate_limit_unavailable" };
-    }
+  if (consumed.ok) return { ok: true };
+  if (consumed.reason === "rate_limit_unavailable") {
+    return { ok: false, status: 503, reason: "rate_limit_unavailable" };
+  }
+  if (consumed.reason === "retry_limit_exceeded") {
     return {
       ok: false,
       status: 429,
       reason: "retry_limit_exceeded",
-      retryAfterSec: life.retryAfterSec,
+      retryAfterSec: consumed.retryAfterSec,
     };
   }
-
-  const sessionRes = await durableAtomicRateBump({
-    store,
-    key: sessionKey,
-    max: PFA_RETRY_SESSION_MAX,
-    windowSec: PFA_RETRY_SESSION_WINDOW_SEC,
-  });
-  if (!sessionRes.ok) {
-    if (sessionRes.reason === "rate_limit_unavailable") {
-      return { ok: false, status: 503, reason: "rate_limit_unavailable" };
-    }
-    return {
-      ok: false,
-      status: 429,
-      reason: "rate_limited",
-      retryAfterSec: sessionRes.retryAfterSec,
-    };
-  }
-
-  const ipRes = await durableAtomicRateBump({
-    store,
-    key: ipKey,
-    max: PFA_RETRY_IP_MAX,
-    windowSec: PFA_RETRY_IP_WINDOW_SEC,
-  });
-  if (!ipRes.ok) {
-    if (ipRes.reason === "rate_limit_unavailable") {
-      return { ok: false, status: 503, reason: "rate_limit_unavailable" };
-    }
-    return {
-      ok: false,
-      status: 429,
-      reason: "rate_limited",
-      retryAfterSec: ipRes.retryAfterSec,
-    };
-  }
-
-  return { ok: true };
+  return {
+    ok: false,
+    status: 429,
+    reason: "rate_limited",
+    retryAfterSec: consumed.retryAfterSec,
+  };
 }
 
 /**
@@ -285,7 +469,8 @@ export async function authorizePersonalFeatureRetry(
   const originGate = assertOrigin(input.req);
   if (!originGate.ok) return originGate;
 
-  if (input.bodyText.length > PFA_RETRY_MAX_BODY_BYTES) {
+  // Belt-and-suspenders after streaming read; use UTF-8 bytes, not string.length.
+  if (utf8ByteLength(input.bodyText) > PFA_RETRY_MAX_BODY_BYTES) {
     return { ok: false, status: 413, reason: "body_too_large" };
   }
 
@@ -462,9 +647,19 @@ export async function handlePersonalFeatureRetryPost(
   req: Request,
   deps: HandlePersonalFeatureRetryDeps = {},
 ): Promise<NextResponse> {
-  const bodyText = await req.text();
+  const bodyRead = await readRequestBodyWithByteLimit(
+    req,
+    PFA_RETRY_MAX_BODY_BYTES,
+  );
+  if (!bodyRead.ok) {
+    const status = bodyRead.reason === "body_too_large" ? 413 : 400;
+    return NextResp.json(
+      { ok: false, reason: bodyRead.reason },
+      { status },
+    );
+  }
   const authorize = deps.authorize ?? authorizePersonalFeatureRetry;
-  const gate = await authorize({ req, bodyText });
+  const gate = await authorize({ req, bodyText: bodyRead.text });
   if (!gate.ok) {
     const headers: Record<string, string> = {};
     if (typeof gate.retryAfterSec === "number") {
