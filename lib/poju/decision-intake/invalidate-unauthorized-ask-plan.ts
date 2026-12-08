@@ -52,28 +52,45 @@ export function makePrimaryPartialSubstatus(
 }
 
 /**
- * DI21-G-R4 — when Code Gate authorizes despite model preference failure,
- * preserve whether prefs were valid at parse and only died post-DC.
+ * Why model prefs were cleared before Code Gate authorization (DI21-G-R5).
+ * Do not collapse placeholder override into post-DC candidate rejection.
+ */
+export type CodeGatePrefClearCause =
+  | "candidate_rejected_after_dc"
+  | "gate_overrode_placeholder"
+  | "parser_preferences_invalid";
+
+/**
+ * DI21-G-R5 — when Code Gate authorizes after model prefs were cleared,
+ * map the *reason* prefs were cleared (not merely that the array is empty).
  */
 export function auditWhenCodeGateAuthorized(input: {
-  /** Parser retained ≥1 structurally valid preference before post-DC filter. */
-  prefs_structurally_valid_at_parse: boolean;
+  clear_cause: CodeGatePrefClearCause;
 }): Pick<
   PrimaryPartialSubstatus,
   "question_preferences" | "post_dc_candidate_validation" | "formal_ask"
 > {
-  if (input.prefs_structurally_valid_at_parse) {
-    return {
-      question_preferences: "valid",
-      post_dc_candidate_validation: "rejected",
-      formal_ask: "authorized",
-    };
+  switch (input.clear_cause) {
+    case "candidate_rejected_after_dc":
+      return {
+        question_preferences: "valid",
+        post_dc_candidate_validation: "rejected",
+        formal_ask: "authorized",
+      };
+    case "gate_overrode_placeholder":
+      // Candidate membership passed; wording was deliberately replaced by Gate.
+      return {
+        question_preferences: "valid",
+        post_dc_candidate_validation: "passed",
+        formal_ask: "authorized",
+      };
+    case "parser_preferences_invalid":
+      return {
+        question_preferences: "invalid",
+        post_dc_candidate_validation: "not_required",
+        formal_ask: "authorized",
+      };
   }
-  return {
-    question_preferences: "invalid",
-    post_dc_candidate_validation: "not_required",
-    formal_ask: "authorized",
-  };
 }
 
 /**
