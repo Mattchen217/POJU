@@ -5,7 +5,7 @@
 | **Unit** | DI21-E-FU1 Retry API auth + pending lifecycle + atomic attempt ordering |
 | **Start HEAD** | `49d14becb32efd47cf1c366d5bd7436f99ffeb2d` |
 | **Implementation HEAD** | `1d0f6ab143856fc2e25a5eea51d94d30e409fb18` |
-| **Docs receipt** | _(docs receipt commit)_ |
+| **Docs receipt** | `6229fe1960240ee23136ec0764c08b7d4051c6f3` |
 | **Receipt / Final Tip** | _(this docs tip-lock commit on main; ≠ Implementation HEAD)_ |
 | **Parent** | `49d14becb32efd47cf1c366d5bd7436f99ffeb2d` |
 | **Normative** | Independent review NEEDS FU1 · `UI-AND-PRIVACY-CONTRACT.md` · P1-A/B/C |
