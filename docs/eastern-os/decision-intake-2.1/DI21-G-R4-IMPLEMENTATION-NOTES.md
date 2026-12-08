@@ -8,7 +8,7 @@
 | Start HEAD | `f77f2d2b44bb7e1301de2fc2d144ee66daa9604a` |
 | Implementation | `ec20bb7bb781196886f72df2798a609e96d8a5c3` |
 | Test | `becf182a963e805317ee0b5b6aef7cdec65bc71f` |
-| Docs | *(this commit)* |
+| Docs | `f40bbd8c28321d196809a6e9865ce45125ee952f` |
 | Final Tip | **see delivery receipt Git HEAD** (not self-embedded) |
 
 ## G2 — Short body `invalid` vs empty `unavailable`
