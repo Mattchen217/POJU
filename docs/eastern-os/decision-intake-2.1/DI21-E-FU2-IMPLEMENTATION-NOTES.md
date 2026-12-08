@@ -5,7 +5,7 @@
 | **Unit** | DI21-E-FU2 server unlock auth + SSE terminal identity + atomic attempt_seq + durable rate limits |
 | **Start HEAD** | `bdffe81ba5261572a1f3d89db016d7b1f98ec62a` |
 | **Implementation HEAD** | `c76391afa6ecef2f110037d8bd72e81123ee7235` |
-| **Docs receipt** | _(docs receipt commit)_ |
+| **Docs receipt** | `f035d417b1803e9bf90d6c9a2044a0a3fad87425` |
 | **Receipt / Final Tip** | _(this docs tip-lock commit on main; ≠ Implementation HEAD)_ |
 | **Parent** | `bdffe81ba5261572a1f3d89db016d7b1f98ec62a` |
 | **Normative** | Independent review NEEDS FU2 · P1-A/B/C/D |
