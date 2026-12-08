@@ -43,7 +43,13 @@ export async function consumePassSmart(params: {
         description: params.description,
       });
       if (hhResult.ok) {
-        const sharedPool = hhResult.passSource === "household";
+        // FU6: only same-household shared debits (RPC-bound debit_household_id).
+        // Foreign-household already_consumed returns pass_source flex — do not
+        // mint an H2 peer receipt from an H1 shared debit.
+        const sharedPool =
+          hhResult.passSource === "household" &&
+          typeof hhResult.debitHouseholdId === "string" &&
+          hhResult.debitHouseholdId === hh.id;
         return {
           ok: true,
           reason: hhResult.reason,
@@ -51,7 +57,7 @@ export async function consumePassSmart(params: {
           passSource: hhResult.passSource === "flex" ? "flex" : "sub",
           via: "household",
           debitPool: sharedPool ? "household_shared" : "personal",
-          householdId: sharedPool ? hh.id : null,
+          householdId: sharedPool ? hhResult.debitHouseholdId : null,
         };
       }
       // Joint and solo: fall through to personal flex when shared pool is empty.

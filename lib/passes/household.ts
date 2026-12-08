@@ -650,6 +650,12 @@ export type ConsumeHouseholdResult = {
   reason?: string;
   balanceAfter?: number;
   passSource?: "household" | "flex" | null;
+  /**
+   * DI21-E-FU6 — household_id recorded on the authoritative debit row when
+   * passSource is household (same-household shared pool). Null for personal /
+   * foreign-household already_consumed.
+   */
+  debitHouseholdId?: string | null;
 };
 
 export async function consumeHouseholdPass(params: {
@@ -680,7 +686,12 @@ export async function consumeHouseholdPass(params: {
       reason?: string;
       balance_after?: number;
       pass_source?: string | null;
+      debit_household_id?: string | null;
     } | null;
+    const debitHouseholdId =
+      typeof row?.debit_household_id === "string" && row.debit_household_id.trim()
+        ? row.debit_household_id.trim()
+        : null;
     return {
       ok: Boolean(row?.ok),
       reason: typeof row?.reason === "string" ? row.reason : undefined,
@@ -689,6 +700,7 @@ export async function consumeHouseholdPass(params: {
         row?.pass_source === "household" || row?.pass_source === "flex"
           ? row.pass_source
           : null,
+      debitHouseholdId,
     };
   } catch (e) {
     console.error("[household] consume", e instanceof Error ? e.name : "unknown");

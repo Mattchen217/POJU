@@ -270,6 +270,7 @@ async function main() {
       userId: "seat_a",
       refId: created.session_id,
       via: "household",
+      householdId: "hh_fu4",
       store: receiptStore,
     });
     const recovered = await recoverPivotUnlockStamp({
@@ -294,6 +295,7 @@ async function main() {
       userId: "seat_a",
       refId: created.session_id,
       via: "household",
+      householdId: "hh_fu4",
       store: receiptStore,
     });
     const recovered = await recoverPivotUnlockStamp({

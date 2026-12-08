@@ -199,13 +199,16 @@ export async function POST(req: Request) {
     }
 
     if (product === "pivot") {
-      // Only after authoritative debit. Shared-pool → via household (+ household_id).
-      const shared = consumed.debitPool === "household_shared";
+      // Only after authoritative debit. Shared-pool → via household (+ required household_id).
+      const shared =
+        consumed.debitPool === "household_shared" &&
+        typeof consumed.householdId === "string" &&
+        Boolean(consumed.householdId.trim());
       await recordPivotUnlockDebitReceipt({
         userId: user.id,
         refId: parsed.data.ref_id,
         via: shared ? "household" : "user",
-        householdId: shared ? consumed.householdId ?? null : null,
+        householdId: shared ? consumed.householdId!.trim() : null,
       });
     }
 

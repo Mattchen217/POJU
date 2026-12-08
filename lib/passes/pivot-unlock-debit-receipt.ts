@@ -1,11 +1,13 @@
 /**
- * DI21-E-FU4/FU5 — durable proof that a Pivot PASS debit occurred for a ref_id.
+ * DI21-E-FU4/FU5/FU6 — durable proof that a Pivot PASS debit occurred for a ref_id.
  * Unlock stamp recovery must verify this — never trust a client boolean alone.
  *
- * FU5:
+ * FU5/FU6:
  * - Receipts are only written after authoritative debits (not admin_unconfigured).
- * - Household peers recover only with via:"household" receipt OR pass_usage rows
- *   marked debit_pool=household_shared for their household — never generic peer usage.
+ * - Household peers recover only with via:"household" receipt that carries a
+ *   non-empty household_id matching the caller's household, OR pass_usage rows
+ *   marked debit_pool=household_shared for that household.
+ * - Legacy FU4 via:household receipts without household_id must not authorize peers.
  */
 import { durableKv } from "@/lib/kv/client";
 import {
@@ -62,17 +64,22 @@ export async function recordPivotUnlockDebitReceipt(input: {
   store?: PivotDebitReceiptStore;
 }): Promise<PivotUnlockDebitReceipt> {
   const refId = input.refId.trim();
-  const via = input.via ?? "user";
+  let via: "user" | "household" = input.via ?? "user";
+  const householdId =
+    typeof input.householdId === "string" && input.householdId.trim()
+      ? input.householdId.trim()
+      : null;
+  // FU6: never persist a peer-capable household receipt without household_id.
+  if (via === "household" && !householdId) {
+    via = "user";
+  }
   const receipt: PivotUnlockDebitReceipt = {
     v: 1,
     user_id: input.userId,
     product: "pivot",
     ref_id: refId,
     via,
-    household_id:
-      via === "household" && input.householdId
-        ? input.householdId
-        : null,
+    household_id: via === "household" ? householdId : null,
     created_at: new Date().toISOString(),
   };
   const store = input.store ?? resolveStore();
@@ -194,19 +201,27 @@ export async function verifyPivotPassDebitForRecovery(input: {
     raw.ref_id === refId &&
     typeof raw.user_id === "string"
   ) {
+    // Payer may recover from their own receipt even if legacy/missing household_id.
     if (raw.user_id === input.userId) {
       return { ok: true, source: "receipt" };
     }
     if (raw.via === "household") {
+      const receiptHh =
+        typeof raw.household_id === "string" && raw.household_id.trim()
+          ? raw.household_id.trim()
+          : "";
+      // FU6: legacy FU4 household receipts without household_id cannot authorize peers.
+      if (!receiptHh) {
+        return { ok: false, reason: "debit_user_mismatch" };
+      }
       const hh = await findHh(input.userId);
       if (
         hh &&
+        receiptHh === hh.id &&
         (hh.seat_a_user_id === input.userId ||
           hh.seat_b_user_id === input.userId) &&
         (hh.seat_a_user_id === raw.user_id ||
-          hh.seat_b_user_id === raw.user_id) &&
-        // If receipt carries household_id, it must match caller's household.
-        (!raw.household_id || raw.household_id === hh.id)
+          hh.seat_b_user_id === raw.user_id)
       ) {
         return { ok: true, source: "household_receipt" };
       }
