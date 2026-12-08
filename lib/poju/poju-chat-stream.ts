@@ -221,14 +221,19 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
         // Lifecycle B — analysis may still be running; emit then close.
         // Failures here must never roll back the Primary complete above.
         if (analysisBridge.started()) {
+          // DI21-E-FU1: pending must carry server-minted attempt_id (analysis_id may still be null).
+          const pendingFields = analysisBridge.getPendingSseFields();
           send({
             type: "personal_analysis_pending",
             source_turn_id:
-              typeof body.client_turn_id === "string"
+              pendingFields.source_turn_id ??
+              (typeof body.client_turn_id === "string"
                 ? body.client_turn_id
-                : null,
+                : null),
             analysis_id: null,
-            attempt_id: null,
+            attempt_id: pendingFields.attempt_id,
+            attempt_started_at: pendingFields.attempt_started_at,
+            attempt_seq: pendingFields.attempt_seq,
             assistant_message_id: assistantMessageId,
             status: "pending",
             artifact: null,
@@ -240,14 +245,18 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
               send({ ...ev });
             }
           } catch (analysisErr) {
+            const failFields = analysisBridge.getPendingSseFields();
             send({
               type: "personal_analysis_failed",
               source_turn_id:
-                typeof body.client_turn_id === "string"
+                failFields.source_turn_id ??
+                (typeof body.client_turn_id === "string"
                   ? body.client_turn_id
-                  : null,
-              analysis_id: null,
-              attempt_id: null,
+                  : null),
+              analysis_id: failFields.analysis_id,
+              attempt_id: failFields.attempt_id,
+              attempt_started_at: failFields.attempt_started_at,
+              attempt_seq: failFields.attempt_seq,
               assistant_message_id: assistantMessageId,
               status: "failed",
               artifact: null,

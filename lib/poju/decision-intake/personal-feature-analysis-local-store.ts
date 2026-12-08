@@ -1,6 +1,9 @@
 /**
- * DI21-E — local IndexedDB side store for per-turn Personal Feature Analysis.
+ * DI21-E / FU1 — local IndexedDB side store for per-turn Personal Feature Analysis.
  * Never uploaded to cloud Session / Redis / DB / Inngest.
+ *
+ * Record identity = session_id + assistant_message_id + attempt_id (one row per attempt).
+ * UI selects the current attempt by attempt_seq / attempt_started_at (not arrival time).
  */
 import { ensurePojuDbReady, getPojuDb } from "@/lib/db/poju-db";
 import type { QaPersonalFeatureArtifact } from "@/lib/poju/decision-intake/qa-personal-feature-analysis";
@@ -16,13 +19,18 @@ export type PersonalFeatureUiStatus =
   | "interrupted";
 
 export type PersonalFeatureLocalRecord = {
-  /** Composite primary key: session_id|assistant_message_id|analysis_id */
+  /** Composite primary key: session_id|assistant_message_id|attempt_id */
   id: string;
   owner_key: string;
   session_id: string;
   assistant_message_id: string;
+  /** Empty string while pending before analysis_id exists. */
   analysis_id: string;
   attempt_id: string;
+  /** Server/client mint time for this attempt — ordering authority. */
+  attempt_started_at: string;
+  /** Monotonic per assistant message; higher wins for UI. */
+  attempt_seq: number;
   source_turn_id: string | null;
   status: PersonalFeatureUiStatus;
   plain_analysis: string;
@@ -48,21 +56,15 @@ export const PERSONAL_FEATURE_META_KEYS = [
 export function personalFeatureLocalRecordId(input: {
   session_id: string;
   assistant_message_id: string;
-  analysis_id: string;
+  attempt_id: string;
 }): string {
-  return `${input.session_id}|${input.assistant_message_id}|${input.analysis_id}`;
+  return `${input.session_id}|${input.assistant_message_id}|${input.attempt_id}`;
 }
 
 export function isTerminalPersonalFeatureStatus(
   status: PersonalFeatureUiStatus,
 ): boolean {
-  return (
-    status === "available" ||
-    status === "none" ||
-    status === "unavailable" ||
-    status === "failed" ||
-    status === "interrupted"
-  );
+  return status !== "pending";
 }
 
 export function isCompletedPersonalFeatureStatus(
@@ -71,27 +73,88 @@ export function isCompletedPersonalFeatureStatus(
   return status === "available" || status === "none";
 }
 
-/** Prefer newest attempt; never let pending overwrite completed. */
+export function isSuccessPersonalFeatureStatus(
+  status: PersonalFeatureUiStatus,
+): boolean {
+  return status === "available" || status === "none";
+}
+
+/**
+ * Same-attempt state machine. Cross-attempt rows are separate ids;
+ * UI picks current attempt via attempt_seq — not this helper.
+ */
 export function shouldAcceptPersonalFeatureLocalWrite(input: {
-  incoming: Pick<PersonalFeatureLocalRecord, "status" | "attempt_id" | "updated_at">;
-  existing: Pick<PersonalFeatureLocalRecord, "status" | "attempt_id" | "updated_at"> | null;
+  incoming: Pick<
+    PersonalFeatureLocalRecord,
+    "status" | "attempt_id" | "attempt_seq" | "attempt_started_at" | "updated_at"
+  >;
+  existing: Pick<
+    PersonalFeatureLocalRecord,
+    "status" | "attempt_id" | "attempt_seq" | "attempt_started_at" | "updated_at"
+  > | null;
 }): boolean {
   if (!input.existing) return true;
+  // Defense: id should already match attempt; if not, reject clobber.
+  if (input.existing.attempt_id !== input.incoming.attempt_id) return false;
+
+  const existingTerminal = isTerminalPersonalFeatureStatus(input.existing.status);
+  const incomingPending = input.incoming.status === "pending";
+
+  if (existingTerminal && incomingPending) return false;
   if (
-    isCompletedPersonalFeatureStatus(input.existing.status) &&
-    input.incoming.status === "pending"
+    isSuccessPersonalFeatureStatus(input.existing.status) &&
+    !isSuccessPersonalFeatureStatus(input.incoming.status)
   ) {
     return false;
   }
   if (
-    isCompletedPersonalFeatureStatus(input.existing.status) &&
-    !isCompletedPersonalFeatureStatus(input.incoming.status) &&
-    input.existing.attempt_id !== input.incoming.attempt_id
+    existingTerminal &&
+    isTerminalPersonalFeatureStatus(input.incoming.status) &&
+    !isSuccessPersonalFeatureStatus(input.incoming.status) &&
+    isSuccessPersonalFeatureStatus(input.existing.status) === false &&
+    input.existing.status !== input.incoming.status
   ) {
-    // Older racing failed/interrupted must not clobber completed.
-    if (input.incoming.updated_at < input.existing.updated_at) return false;
+    // failed/interrupted stay; do not flip between failure terminals via late race.
+    if (
+      (input.existing.status === "failed" ||
+        input.existing.status === "interrupted" ||
+        input.existing.status === "unavailable") &&
+      (input.incoming.status === "failed" ||
+        input.incoming.status === "interrupted" ||
+        input.incoming.status === "unavailable") &&
+      input.existing.status !== input.incoming.status
+    ) {
+      return false;
+    }
   }
   return true;
+}
+
+/** Compare attempts for UI currency — seq first, then started_at. */
+export function comparePersonalFeatureAttemptCurrency(
+  a: Pick<PersonalFeatureLocalRecord, "attempt_seq" | "attempt_started_at">,
+  b: Pick<PersonalFeatureLocalRecord, "attempt_seq" | "attempt_started_at">,
+): number {
+  if (a.attempt_seq !== b.attempt_seq) return a.attempt_seq - b.attempt_seq;
+  return a.attempt_started_at.localeCompare(b.attempt_started_at);
+}
+
+export function nextPersonalFeatureAttemptSeq(
+  rowsForMessage: PersonalFeatureLocalRecord[],
+): number {
+  let max = 0;
+  for (const row of rowsForMessage) {
+    if (row.attempt_seq > max) max = row.attempt_seq;
+  }
+  return max + 1;
+}
+
+export function mintPersonalFeatureAttemptId(): string {
+  const c = globalThis.crypto as { randomUUID?: () => string } | undefined;
+  if (c && typeof c.randomUUID === "function") {
+    return `attempt_${c.randomUUID()}`;
+  }
+  return `attempt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
 export function recordFromArtifact(input: {
@@ -99,19 +162,26 @@ export function recordFromArtifact(input: {
   assistant_message_id: string;
   owner_key: string;
   status?: PersonalFeatureUiStatus;
+  attempt_started_at?: string;
+  attempt_seq?: number;
 }): PersonalFeatureLocalRecord {
   const status = (input.status ?? input.artifact.status) as PersonalFeatureUiStatus;
+  const attempt_id = input.artifact.attempt_id;
   return {
     id: personalFeatureLocalRecordId({
       session_id: input.artifact.session_id,
       assistant_message_id: input.assistant_message_id,
-      analysis_id: input.artifact.analysis_id,
+      attempt_id,
     }),
     owner_key: input.owner_key,
     session_id: input.artifact.session_id,
     assistant_message_id: input.assistant_message_id,
     analysis_id: input.artifact.analysis_id,
-    attempt_id: input.artifact.attempt_id,
+    attempt_id,
+    attempt_started_at:
+      input.attempt_started_at ??
+      new Date().toISOString(),
+    attempt_seq: input.attempt_seq ?? 1,
     source_turn_id: input.artifact.source_turn_id,
     status,
     plain_analysis: input.artifact.plain_analysis ?? "",
@@ -128,22 +198,31 @@ export function recordFromArtifact(input: {
   };
 }
 
+/**
+ * Atomic read/compare/put inside one IndexedDB rw transaction (same attempt id).
+ */
 export async function upsertPersonalFeatureLocalRecord(
   record: PersonalFeatureLocalRecord,
 ): Promise<"written" | "skipped"> {
   if (typeof window === "undefined") return "skipped";
   const db = await ensurePojuDbReady();
-  const existing = await db.personal_feature_analysis_local.get(record.id);
-  if (
-    !shouldAcceptPersonalFeatureLocalWrite({
-      incoming: record,
-      existing: existing ?? null,
-    })
-  ) {
-    return "skipped";
-  }
-  await db.personal_feature_analysis_local.put(record);
-  return "written";
+  return await db.transaction(
+    "rw",
+    db.personal_feature_analysis_local,
+    async () => {
+      const existing = await db.personal_feature_analysis_local.get(record.id);
+      if (
+        !shouldAcceptPersonalFeatureLocalWrite({
+          incoming: record,
+          existing: existing ?? null,
+        })
+      ) {
+        return "skipped";
+      }
+      await db.personal_feature_analysis_local.put(record);
+      return "written";
+    },
+  );
 }
 
 export async function listPersonalFeatureLocalBySession(
@@ -156,7 +235,38 @@ export async function listPersonalFeatureLocalBySession(
     .where("session_id")
     .equals(sessionId)
     .toArray();
-  return rows.filter((r) => r.owner_key === ownerKey);
+  return rows
+    .filter((r) => r.owner_key === ownerKey)
+    .map(normalizePersonalFeatureLocalRecord);
+}
+
+function normalizePersonalFeatureLocalRecord(
+  row: PersonalFeatureLocalRecord,
+): PersonalFeatureLocalRecord {
+  return {
+    ...row,
+    analysis_id: typeof row.analysis_id === "string" ? row.analysis_id : "",
+    attempt_started_at:
+      typeof row.attempt_started_at === "string" && row.attempt_started_at
+        ? row.attempt_started_at
+        : row.updated_at,
+    attempt_seq:
+      typeof row.attempt_seq === "number" && Number.isFinite(row.attempt_seq)
+        ? row.attempt_seq
+        : 1,
+  };
+}
+
+export function pickCurrentPersonalFeatureLocalForMessage(
+  rows: PersonalFeatureLocalRecord[],
+  assistantMessageId: string,
+): PersonalFeatureLocalRecord | null {
+  const matches = rows.filter(
+    (r) => r.assistant_message_id === assistantMessageId,
+  );
+  if (matches.length === 0) return null;
+  matches.sort((a, b) => comparePersonalFeatureAttemptCurrency(a, b));
+  return matches[matches.length - 1] ?? null;
 }
 
 export async function getLatestPersonalFeatureLocalForMessage(input: {
@@ -164,44 +274,52 @@ export async function getLatestPersonalFeatureLocalForMessage(input: {
   assistant_message_id: string;
 }): Promise<PersonalFeatureLocalRecord | null> {
   const rows = await listPersonalFeatureLocalBySession(input.session_id);
-  const matches = rows.filter(
-    (r) => r.assistant_message_id === input.assistant_message_id,
+  return pickCurrentPersonalFeatureLocalForMessage(
+    rows,
+    input.assistant_message_id,
   );
-  if (matches.length === 0) return null;
-  matches.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
-  return matches[0] ?? null;
 }
 
 /**
- * On refresh / remount: pending with no live SSE task → interrupted.
+ * On refresh / remount: pending with no live SSE/retry task → interrupted.
+ * Live message ids (current page Task B / retry) are preserved as pending.
  */
 export async function convertOrphanPendingPersonalFeatureToInterrupted(
   sessionId: string,
+  opts?: { liveAssistantMessageIds?: ReadonlySet<string> | null },
 ): Promise<number> {
+  const live = opts?.liveAssistantMessageIds ?? null;
   const rows = await listPersonalFeatureLocalBySession(sessionId);
   let n = 0;
   for (const row of rows) {
     if (row.status !== "pending") continue;
+    if (live && live.has(row.assistant_message_id)) continue;
     const next: PersonalFeatureLocalRecord = {
       ...row,
       status: "interrupted",
       reason: row.reason ?? "sse_or_page_lifecycle_lost",
       updated_at: new Date().toISOString(),
     };
-    await upsertPersonalFeatureLocalRecord(next);
-    n += 1;
+    const result = await upsertPersonalFeatureLocalRecord(next);
+    if (result === "written") n += 1;
   }
   return n;
 }
 
-/** Index latest record per assistant_message_id for UI. */
+/** Index current attempt per assistant_message_id for UI. */
 export function indexPersonalFeatureLocalByMessage(
   rows: PersonalFeatureLocalRecord[],
 ): Record<string, PersonalFeatureLocalRecord> {
   const out: Record<string, PersonalFeatureLocalRecord> = {};
-  const sorted = [...rows].sort((a, b) => a.updated_at.localeCompare(b.updated_at));
-  for (const row of sorted) {
-    out[row.assistant_message_id] = row;
+  const byMessage = new Map<string, PersonalFeatureLocalRecord[]>();
+  for (const row of rows) {
+    const list = byMessage.get(row.assistant_message_id) ?? [];
+    list.push(row);
+    byMessage.set(row.assistant_message_id, list);
+  }
+  for (const [mid, list] of byMessage) {
+    const current = pickCurrentPersonalFeatureLocalForMessage(list, mid);
+    if (current) out[mid] = current;
   }
   return out;
 }
@@ -222,7 +340,6 @@ export function stripPersonalFeatureAnalysisFromMessages(
         touched = true;
       }
     }
-    // Nested convenience blob
     if (meta.personal_feature && typeof meta.personal_feature === "object") {
       delete meta.personal_feature;
       touched = true;
@@ -257,6 +374,8 @@ export function attachPersonalFeatureMetaToMessage(
       personal_feature: {
         analysis_id: record.analysis_id,
         attempt_id: record.attempt_id,
+        attempt_seq: record.attempt_seq,
+        attempt_started_at: record.attempt_started_at,
         status: record.status,
         plain_analysis: record.plain_analysis,
         basis_text: record.basis_text,
@@ -297,6 +416,8 @@ export async function upsertFromSsePersonalAnalysisEvent(input: {
   source_turn_id: string | null;
   analysis_id: string | null;
   attempt_id: string | null;
+  attempt_started_at?: string | null;
+  attempt_seq?: number | null;
   assistant_message_id: string | null;
   status: string;
   artifact?: unknown;
@@ -304,48 +425,130 @@ export async function upsertFromSsePersonalAnalysisEvent(input: {
 }): Promise<PersonalFeatureLocalRecord | null> {
   if (typeof window === "undefined") return null;
   const assistantId = input.assistant_message_id?.trim();
-  const analysisId = input.analysis_id?.trim();
-  if (!assistantId || !analysisId) return null;
+  const attemptId = input.attempt_id?.trim();
+  if (!assistantId || !attemptId) return null;
 
   const ownerKey = await resolveLocalOwnerKey();
+  const existingRows = await listPersonalFeatureLocalBySession(input.session_id);
+  const sameMessage = existingRows.filter(
+    (r) => r.assistant_message_id === assistantId,
+  );
+  const sameAttempt = sameMessage.find((r) => r.attempt_id === attemptId);
+
+  const attempt_started_at =
+    (typeof input.attempt_started_at === "string" &&
+      input.attempt_started_at.trim()) ||
+    sameAttempt?.attempt_started_at ||
+    new Date().toISOString();
+  const attempt_seq =
+    typeof input.attempt_seq === "number" && Number.isFinite(input.attempt_seq)
+      ? Math.trunc(input.attempt_seq)
+      : sameAttempt?.attempt_seq ?? nextPersonalFeatureAttemptSeq(sameMessage);
+
   const artifact = parseArtifactFromUnknown(input.artifact);
-  const status = (input.status || "failed") as PersonalFeatureUiStatus;
+  let status = (input.status || "failed") as PersonalFeatureUiStatus;
+  if (input.type === "personal_analysis_pending") status = "pending";
+  if (input.type === "personal_analysis_interrupted") status = "interrupted";
+  if (input.type === "personal_analysis_failed") status = "failed";
+  if (input.type === "personal_analysis_completed") status = "available";
+  if (input.type === "personal_analysis_none") {
+    status =
+      artifact?.status === "unavailable" || input.status === "unavailable"
+        ? "unavailable"
+        : "none";
+  }
+
+  const analysisId =
+    (artifact?.analysis_id || input.analysis_id || sameAttempt?.analysis_id || "").trim();
 
   const record: PersonalFeatureLocalRecord = artifact
-    ? recordFromArtifact({
-        artifact: { ...artifact, session_id: input.session_id },
-        assistant_message_id: assistantId,
-        owner_key: ownerKey,
-        status,
-      })
+    ? {
+        ...recordFromArtifact({
+          artifact: { ...artifact, session_id: input.session_id },
+          assistant_message_id: assistantId,
+          owner_key: ownerKey,
+          status,
+          attempt_started_at,
+          attempt_seq,
+        }),
+      }
     : {
         id: personalFeatureLocalRecordId({
           session_id: input.session_id,
           assistant_message_id: assistantId,
-          analysis_id: analysisId,
+          attempt_id: attemptId,
         }),
         owner_key: ownerKey,
         session_id: input.session_id,
         assistant_message_id: assistantId,
         analysis_id: analysisId,
-        attempt_id: input.attempt_id?.trim() || "unknown",
+        attempt_id: attemptId,
+        attempt_started_at,
+        attempt_seq,
         source_turn_id: input.source_turn_id,
         status,
-        plain_analysis: "",
-        basis_text: "",
-        basis_text_marked: "",
-        source_fields: [],
-        profile_hash: null,
-        schema_version: null,
-        locale: "en",
+        plain_analysis: sameAttempt?.plain_analysis ?? "",
+        basis_text: sameAttempt?.basis_text ?? "",
+        basis_text_marked: sameAttempt?.basis_text_marked ?? "",
+        source_fields: sameAttempt?.source_fields ?? [],
+        profile_hash: sameAttempt?.profile_hash ?? null,
+        schema_version: sameAttempt?.schema_version ?? null,
+        locale: sameAttempt?.locale ?? "en",
         reason: input.reason ?? null,
         updated_at: new Date().toISOString(),
       };
 
   if (input.type === "personal_analysis_pending") {
     record.status = "pending";
+    // Pending must not invent analysis_id.
+    if (!analysisId) record.analysis_id = "";
   }
 
+  await upsertPersonalFeatureLocalRecord(record);
+  return record;
+}
+
+/** Allocate a new local retry attempt (pending) before calling the Retry API. */
+export async function beginLocalPersonalFeatureRetryAttempt(input: {
+  session_id: string;
+  assistant_message_id: string;
+  source_turn_id?: string | null;
+  locale?: string;
+  prior?: PersonalFeatureLocalRecord | null;
+}): Promise<PersonalFeatureLocalRecord> {
+  const ownerKey = await resolveLocalOwnerKey();
+  const rows = await listPersonalFeatureLocalBySession(input.session_id);
+  const sameMessage = rows.filter(
+    (r) => r.assistant_message_id === input.assistant_message_id,
+  );
+  const attempt_id = mintPersonalFeatureAttemptId();
+  const attempt_started_at = new Date().toISOString();
+  const attempt_seq = nextPersonalFeatureAttemptSeq(sameMessage);
+  const record: PersonalFeatureLocalRecord = {
+    id: personalFeatureLocalRecordId({
+      session_id: input.session_id,
+      assistant_message_id: input.assistant_message_id,
+      attempt_id,
+    }),
+    owner_key: ownerKey,
+    session_id: input.session_id,
+    assistant_message_id: input.assistant_message_id,
+    analysis_id: "",
+    attempt_id,
+    attempt_started_at,
+    attempt_seq,
+    source_turn_id: input.source_turn_id ?? input.prior?.source_turn_id ?? null,
+    status: "pending",
+    plain_analysis: "",
+    basis_text: "",
+    basis_text_marked: "",
+    source_fields: [],
+    profile_hash: null,
+    schema_version: null,
+    locale: input.locale ?? input.prior?.locale ?? "en",
+    reason: null,
+    updated_at: attempt_started_at,
+  };
   await upsertPersonalFeatureLocalRecord(record);
   return record;
 }

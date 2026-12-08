@@ -1503,13 +1503,16 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- dedupe / migrate welcome when messages change
   }, [session.session_id, session.messages, session.matrix_payload, locale]);
 
-  // DI21-E — restore local analysis; orphan pending → interrupted (F11/F18).
+  // DI21-E / FU1 — restore local analysis; orphan pending → interrupted (F11/F18).
+  // Live Task B / retry message ids are not converted to interrupted on remount.
   useEffect(() => {
     let cancelled = false;
     const sid = session.session_id;
     void (async () => {
       try {
-        const index = await loadPersonalFeatureUiIndexForSession(sid);
+        const index = await loadPersonalFeatureUiIndexForSession(sid, {
+          liveAssistantMessageIds: livePersonalFeatureMessageIdsRef.current,
+        });
         if (cancelled) return;
         setPersonalFeatureByMessageId(index);
       } catch (e) {
@@ -1763,6 +1766,8 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         source_turn_id: string | null;
         analysis_id: string | null;
         attempt_id: string | null;
+        attempt_started_at?: string | null;
+        attempt_seq?: number | null;
         assistant_message_id: string | null;
         status: string;
         artifact?: unknown;
@@ -1783,7 +1788,16 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         }
         void applyPersonalFeatureSseEventToLocalStore({
           session_id: baseSession.session_id,
-          ...event,
+          type: event.type,
+          source_turn_id: event.source_turn_id,
+          analysis_id: event.analysis_id,
+          attempt_id: event.attempt_id,
+          attempt_started_at: event.attempt_started_at ?? null,
+          attempt_seq: event.attempt_seq ?? null,
+          assistant_message_id: event.assistant_message_id,
+          status: event.status,
+          artifact: event.artifact,
+          reason: event.reason,
         })
           .then((index) => {
             if (gen !== sendGenerationRef.current) return;
@@ -4457,27 +4471,39 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
       if (personalFeatureRetryBusyId) return;
       setPersonalFeatureRetryBusyId(messageId);
       livePersonalFeatureMessageIdsRef.current.add(messageId);
-      setPersonalFeatureByMessageId((prev) => ({
-        ...prev,
-        [messageId]: {
-          ...prior,
-          status: "pending",
-          reason: null,
-          updated_at: new Date().toISOString(),
-        },
-      }));
+      let pendingAttempt: PersonalFeatureLocalRecord | null = null;
       try {
-        const { stripPersonalFeatureAnalysisFromSession } = await import(
+        const {
+          beginLocalPersonalFeatureRetryAttempt,
+          stripPersonalFeatureAnalysisFromSession,
+        } = await import(
           "@/lib/poju/decision-intake/personal-feature-analysis-local-store"
         );
+        // FU1: mint a new current attempt (seq++) and persist pending before Luna returns.
+        pendingAttempt = await beginLocalPersonalFeatureRetryAttempt({
+          session_id: session.session_id,
+          assistant_message_id: messageId,
+          source_turn_id: prior.source_turn_id,
+          locale: processLocale(session),
+          prior,
+        });
+        setPersonalFeatureByMessageId((prev) => ({
+          ...prev,
+          [messageId]: pendingAttempt!,
+        }));
         const res = await fetch("/api/poju/personal-feature-analysis", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
           body: JSON.stringify({
             session: stripPersonalFeatureAnalysisFromSession(session),
             session_id: session.session_id,
+            expected_revision: session.session_revision ?? null,
             assistant_message_id: messageId,
             source_turn_id: prior.source_turn_id,
+            attempt_id: pendingAttempt.attempt_id,
+            attempt_started_at: pendingAttempt.attempt_started_at,
+            attempt_seq: pendingAttempt.attempt_seq,
             locale: processLocale(session),
           }),
         });
@@ -4487,6 +4513,8 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           status?: string;
           analysis_id?: string;
           attempt_id?: string;
+          attempt_started_at?: string;
+          attempt_seq?: number;
           artifact?: unknown;
           reason?: string | null;
         } | null;
@@ -4500,11 +4528,10 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
                 : "personal_analysis_failed",
           source_turn_id: prior.source_turn_id,
           analysis_id:
-            (typeof data?.analysis_id === "string" && data.analysis_id) ||
-            prior.analysis_id,
-          attempt_id:
-            (typeof data?.attempt_id === "string" && data.attempt_id) ||
-            prior.attempt_id,
+            (typeof data?.analysis_id === "string" && data.analysis_id) || null,
+          attempt_id: pendingAttempt.attempt_id,
+          attempt_started_at: pendingAttempt.attempt_started_at,
+          attempt_seq: pendingAttempt.attempt_seq,
           assistant_message_id: messageId,
           status:
             (typeof data?.status === "string" && data.status) ||
@@ -4515,12 +4542,15 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         setPersonalFeatureByMessageId(index);
       } catch (e) {
         console.warn("[di21-e] personal feature retry failed", e);
+        const failTarget = pendingAttempt ?? prior;
         const index = await applyPersonalFeatureSseEventToLocalStore({
           session_id: session.session_id,
           type: "personal_analysis_failed",
           source_turn_id: prior.source_turn_id,
-          analysis_id: prior.analysis_id,
-          attempt_id: prior.attempt_id,
+          analysis_id: failTarget.analysis_id || null,
+          attempt_id: failTarget.attempt_id,
+          attempt_started_at: failTarget.attempt_started_at,
+          attempt_seq: failTarget.attempt_seq,
           assistant_message_id: messageId,
           status: "failed",
           reason: e instanceof Error ? e.message : "retry_failed",

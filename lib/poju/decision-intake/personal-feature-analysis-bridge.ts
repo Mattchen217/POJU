@@ -32,6 +32,10 @@ export type PersonalFeatureAnalysisSseEvent = {
   source_turn_id: string | null;
   analysis_id: string | null;
   attempt_id: string | null;
+  /** ISO mint time for this attempt — client ordering authority (not arrival time). */
+  attempt_started_at: string | null;
+  /** Monotonic sequence within the request/attempt mint (1 for primary Task B). */
+  attempt_seq: number | null;
   assistant_message_id: string | null;
   status: QaPersonalFeatureArtifact["status"] | "pending" | "interrupted";
   /** Present for completed available artifacts — display only; not Session authority. */
@@ -59,6 +63,15 @@ export type PersonalFeatureAnalysisBridge = {
   drainForSse: () => Promise<PersonalFeatureAnalysisSseEvent[]>;
   /** True when beginParallel was called this request. */
   started: () => boolean;
+  /** Fields for the initial pending SSE (attempt_id minted at beginParallel). */
+  getPendingSseFields: () => {
+    source_turn_id: string | null;
+    attempt_id: string | null;
+    attempt_started_at: string | null;
+    attempt_seq: number | null;
+    assistant_message_id: string | null;
+    analysis_id: string | null;
+  };
 };
 
 type BridgeState = {
@@ -66,6 +79,8 @@ type BridgeState = {
   abandoned: boolean;
   source_turn_id: string | null;
   attempt_id: string | null;
+  attempt_started_at: string | null;
+  attempt_seq: number | null;
   analysis_id: string | null;
   assistant_message_id: string | null;
   detached_from_request_abort: boolean;
@@ -145,6 +160,8 @@ export function artifactToPersonalFeatureSseEvents(input: {
     source_turn_id: artifact.source_turn_id,
     analysis_id: artifact.analysis_id,
     attempt_id: artifact.attempt_id,
+    attempt_started_at: null as string | null,
+    attempt_seq: null as number | null,
     assistant_message_id,
   };
   if (artifact.status === "available") {
@@ -209,6 +226,8 @@ export function createPersonalFeatureAnalysisBridge(): PersonalFeatureAnalysisBr
     abandoned: false,
     source_turn_id: null,
     attempt_id: null,
+    attempt_started_at: null,
+    attempt_seq: null,
     analysis_id: null,
     assistant_message_id: null,
     detached_from_request_abort: false,
@@ -220,12 +239,23 @@ export function createPersonalFeatureAnalysisBridge(): PersonalFeatureAnalysisBr
 
   return {
     started: () => state.started,
+    getPendingSseFields: () => ({
+      source_turn_id: state.source_turn_id,
+      attempt_id: state.attempt_id,
+      attempt_started_at: state.attempt_started_at,
+      attempt_seq: state.attempt_seq,
+      assistant_message_id: state.assistant_message_id,
+      analysis_id: state.analysis_id,
+    }),
     beginParallel: (input) => {
       if (state.started || state.abandoned) return;
       state.started = true;
       state.source_turn_id = input.source_turn_id?.trim() || null;
+      const attempt_started_at = new Date().toISOString();
       const attempt_id = `attempt_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
       state.attempt_id = attempt_id;
+      state.attempt_started_at = attempt_started_at;
+      state.attempt_seq = 1;
 
       const requestSignal = input.signal ?? null;
       state.requestSignal = requestSignal;
@@ -298,6 +328,8 @@ export function createPersonalFeatureAnalysisBridge(): PersonalFeatureAnalysisBr
             source_turn_id: state.source_turn_id,
             analysis_id: state.analysis_id,
             attempt_id: state.attempt_id,
+            attempt_started_at: state.attempt_started_at,
+            attempt_seq: state.attempt_seq,
             assistant_message_id: state.assistant_message_id,
             status: "failed",
             artifact: null,
@@ -313,6 +345,8 @@ export function createPersonalFeatureAnalysisBridge(): PersonalFeatureAnalysisBr
             source_turn_id: state.source_turn_id,
             analysis_id: state.analysis_id,
             attempt_id: state.attempt_id,
+            attempt_started_at: state.attempt_started_at,
+            attempt_seq: state.attempt_seq,
             assistant_message_id: state.assistant_message_id,
             status: "interrupted",
             artifact: null,
@@ -320,10 +354,15 @@ export function createPersonalFeatureAnalysisBridge(): PersonalFeatureAnalysisBr
           },
         ];
       }
-      return artifactToPersonalFeatureSseEvents({
+      const events = artifactToPersonalFeatureSseEvents({
         artifact: result.artifact,
         assistant_message_id: state.assistant_message_id,
       });
+      return events.map((ev) => ({
+        ...ev,
+        attempt_started_at: state.attempt_started_at,
+        attempt_seq: state.attempt_seq,
+      }));
     },
   };
 }

@@ -1,5 +1,5 @@
 /**
- * DI21-E — client hook helpers for Personal Feature Analysis UI state.
+ * DI21-E / FU1 — client helpers for Personal Feature Analysis UI state.
  * Kept free of React imports so unit tests can exercise merge/strip without JSX.
  */
 import type { PersonalFeatureLocalRecord } from "@/lib/poju/decision-intake/personal-feature-analysis-local-store";
@@ -12,8 +12,11 @@ import {
 
 export async function loadPersonalFeatureUiIndexForSession(
   sessionId: string,
+  opts?: { liveAssistantMessageIds?: ReadonlySet<string> | null },
 ): Promise<Record<string, PersonalFeatureLocalRecord>> {
-  await convertOrphanPendingPersonalFeatureToInterrupted(sessionId);
+  await convertOrphanPendingPersonalFeatureToInterrupted(sessionId, {
+    liveAssistantMessageIds: opts?.liveAssistantMessageIds ?? null,
+  });
   const rows = await listPersonalFeatureLocalBySession(sessionId);
   return indexPersonalFeatureLocalByMessage(rows);
 }
@@ -24,6 +27,8 @@ export async function applyPersonalFeatureSseEventToLocalStore(input: {
   source_turn_id: string | null;
   analysis_id: string | null;
   attempt_id: string | null;
+  attempt_started_at?: string | null;
+  attempt_seq?: number | null;
   assistant_message_id: string | null;
   status: string;
   artifact?: unknown;

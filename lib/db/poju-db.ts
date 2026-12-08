@@ -302,8 +302,8 @@ export class PojuDb extends Dexie {
     "id"
   >;
   /**
-   * DI21-E — local Personal Feature Analysis side store (Never Stored server-side).
-   * Keyed by session_id + assistant_message_id + analysis_id.
+   * DI21-E / FU1 — local Personal Feature Analysis side store (Never Stored server-side).
+   * Keyed by session_id + assistant_message_id + attempt_id (one row per attempt).
    */
   personal_feature_analysis_local!: EntityTable<
     import("@/lib/poju/decision-intake/personal-feature-analysis-local-store").PersonalFeatureLocalRecord,
@@ -529,6 +529,32 @@ export class PojuDb extends Dexie {
       local_delivery_reports: "id, session_id, job_id, verified_at, created_at",
       personal_feature_analysis_local:
         "id, owner_key, session_id, assistant_message_id, analysis_id, status, updated_at, [session_id+assistant_message_id]",
+    });
+    // v15 — DI21-E-FU1 attempt-keyed rows (attempt_id / attempt_seq / attempt_started_at).
+    this.version(15).stores({
+      userProfiles: "id, updatedAt",
+      glyphHistory: "id, updatedAt",
+      syncroCache: "id, updatedAt",
+      pojuSessions: "id, updatedAt",
+      usage: "id, dayKey, product, updatedAt",
+      pojuSessionRecords:
+        "session_id, owner_key, device_id, status, expires_at, last_interaction_at, active_cycle_id, [owner_key+status]",
+      pojuSessionArchive: "session_id, owner_key, device_id, archived_at",
+      stored_profiles:
+        "profile_id, owner_key, device_id, birth_info_hash, last_used_at, has_base_analysis",
+      archive: "archive_id, owner_key, device_id, type, session_id, created_at, product",
+      device_usage: "id, owner_key, device_id, product, last_used_at",
+      syncro_sessions: "session_id, owner_key, device_id, profile_id, created_at, expires_at",
+      match_sessions: "match_id, owner_key, device_id, a_profile_id, b_profile_id, created_at",
+      poju_cycles:
+        "cycle_id, session_id, owner_key, device_id, cycle_index, is_active, is_delivered, started_at, delivery_completed_at",
+      poju_tool_suggestions:
+        "suggestion_id, session_id, cycle_id, owner_key, tool, user_action, suggested_at, tool_completed_at",
+      base_analysis_v2_checkpoints: "profile_id, updated_at",
+      report_task_credentials: "id, session_id, job_id, updated_at",
+      local_delivery_reports: "id, session_id, job_id, verified_at, created_at",
+      personal_feature_analysis_local:
+        "id, owner_key, session_id, assistant_message_id, analysis_id, attempt_id, attempt_seq, attempt_started_at, status, updated_at, [session_id+assistant_message_id], [session_id+assistant_message_id+attempt_id]",
     });
   }
 }

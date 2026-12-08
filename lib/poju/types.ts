@@ -223,6 +223,8 @@ export interface POJUMessage {
     personal_feature?: {
       analysis_id: string;
       attempt_id: string;
+      attempt_seq?: number;
+      attempt_started_at?: string;
       status: string;
       plain_analysis: string;
       basis_text: string;

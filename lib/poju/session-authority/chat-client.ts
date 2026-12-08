@@ -89,6 +89,8 @@ export type AuthoritativeChatClientInput = {
     source_turn_id: string | null;
     analysis_id: string | null;
     attempt_id: string | null;
+    attempt_started_at?: string | null;
+    attempt_seq?: number | null;
     assistant_message_id: string | null;
     status: string;
     artifact?: unknown;
@@ -363,6 +365,15 @@ export async function readSseAuthoritativeChat(
             typeof payload.analysis_id === "string" ? payload.analysis_id : null,
           attempt_id:
             typeof payload.attempt_id === "string" ? payload.attempt_id : null,
+          attempt_started_at:
+            typeof payload.attempt_started_at === "string"
+              ? payload.attempt_started_at
+              : null,
+          attempt_seq:
+            typeof payload.attempt_seq === "number" &&
+            Number.isFinite(payload.attempt_seq)
+              ? Math.trunc(payload.attempt_seq)
+              : null,
           assistant_message_id:
             typeof payload.assistant_message_id === "string"
               ? payload.assistant_message_id

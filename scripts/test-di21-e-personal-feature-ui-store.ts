@@ -43,22 +43,24 @@ async function check(label: string, fn: () => void | Promise<void>) {
 
 function baseRecord(
   overrides: Partial<PersonalFeatureLocalRecord> &
-    Pick<PersonalFeatureLocalRecord, "assistant_message_id" | "analysis_id" | "status">,
+    Pick<PersonalFeatureLocalRecord, "assistant_message_id" | "attempt_id" | "status">,
 ): PersonalFeatureLocalRecord {
   const session_id = overrides.session_id ?? "sess_di21_e_1";
   const assistant_message_id = overrides.assistant_message_id;
-  const analysis_id = overrides.analysis_id;
+  const attempt_id = overrides.attempt_id;
   return {
     id: personalFeatureLocalRecordId({
       session_id,
       assistant_message_id,
-      analysis_id,
+      attempt_id,
     }),
     owner_key: "guest:dev_di21_e_pfa",
     session_id,
     assistant_message_id,
-    analysis_id,
-    attempt_id: overrides.attempt_id ?? "att_1",
+    analysis_id: overrides.analysis_id ?? "an_1",
+    attempt_id,
+    attempt_started_at: overrides.attempt_started_at ?? "2026-01-01T00:00:00.000Z",
+    attempt_seq: overrides.attempt_seq ?? 1,
     source_turn_id: overrides.source_turn_id ?? "turn_1",
     status: overrides.status,
     plain_analysis: overrides.plain_analysis ?? "plain",
@@ -81,12 +83,14 @@ async function main() {
       shouldAcceptPersonalFeatureLocalWrite({
         existing: baseRecord({
           assistant_message_id: "m1",
+          attempt_id: "att_1",
           analysis_id: "a1",
           status: "available",
           updated_at: "2026-01-01T00:00:00.000Z",
         }),
         incoming: baseRecord({
           assistant_message_id: "m1",
+          attempt_id: "att_1",
           analysis_id: "a1",
           status: "pending",
           updated_at: "2026-01-02T00:00:00.000Z",
@@ -101,6 +105,7 @@ async function main() {
     await ensurePojuDbReady();
     const r1 = baseRecord({
       assistant_message_id: "msg_a",
+      attempt_id: "att_1",
       analysis_id: "an_1",
       status: "pending",
       updated_at: "2026-01-01T00:00:00.000Z",
@@ -108,13 +113,13 @@ async function main() {
     assert.equal(await upsertPersonalFeatureLocalRecord(r1), "written");
     const r2 = baseRecord({
       assistant_message_id: "msg_a",
+      attempt_id: "att_1",
       analysis_id: "an_1",
       status: "available",
       plain_analysis: "final plain",
       updated_at: "2026-01-02T00:00:00.000Z",
     });
     assert.equal(await upsertPersonalFeatureLocalRecord(r2), "written");
-    // Late pending must skip.
     assert.equal(
       await upsertPersonalFeatureLocalRecord({
         ...r1,
@@ -134,7 +139,8 @@ async function main() {
     await upsertPersonalFeatureLocalRecord(
       baseRecord({
         assistant_message_id: "msg_b",
-        analysis_id: "an_2",
+        attempt_id: "att_2",
+        analysis_id: "",
         status: "pending",
       }),
     );
@@ -192,13 +198,11 @@ async function main() {
         current_intake_layer: "problem_understanding",
       },
     } as unknown as POJUSessionState;
-    // projectDecisionUnderstandingBox may need more fields — catch soft.
     try {
       const box = projectDecisionUnderstandingBox(session);
       assert.equal(box.show_personal_pattern, false);
       assert.equal(box.personal_pattern_insights.length, 0);
     } catch {
-      // If projection requires fuller DC, assert source still hard-codes false.
       const src = readFileSync(
         join(process.cwd(), "lib/poju/decision-intake/ui-projection.ts"),
         "utf8",
@@ -231,8 +235,7 @@ async function main() {
       join(process.cwd(), "app/api/poju/personal-feature-analysis/route.ts"),
       "utf8",
     );
-    assert.match(route, /generateQaPersonalFeatureAnalysis/);
-    assert.match(route, /stripPersonalFeatureAnalysisFromSession/);
+    assert.match(route, /handlePersonalFeatureRetryPost/);
   });
 
   console.log(`\nDI21-E done: ${passed} passed, ${failed} failed`);
