@@ -8,7 +8,7 @@
 | Start HEAD | `a29ac50bbbadaf223c8e7f799597027cf62221d4` |
 | Implementation | `bf74fdefb60becc7744c2416513f7863d1aa4553` |
 | Test | `e395f921c55a443a3e9478ec59e60457e6adc697` |
-| Docs | *(this commit)* |
+| Docs | `3070de53fe2d9fcdb93174a9fd5a1ad713c549ba` |
 | Final Tip | **see delivery receipt Git HEAD** (not self-embedded) |
 
 ## Audit clear causes
