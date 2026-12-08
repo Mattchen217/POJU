@@ -2,13 +2,16 @@
 
 | Field | Value |
 |---|---|
-| **Unit** | DI21-D Parallel start + dual SSE lifecycle + **DI21-D-FU1** |
+| **Unit** | DI21-D Parallel start + dual SSE lifecycle + **DI21-D-FU1..FU2** |
 | **Start HEAD** | `8677ca55ff3befac60035b0706a3eab950678ba0` |
 | **Implementation HEAD** | `b0a3982702bd0e9669b0bf320e6013716721c074` |
 | **Receipt / Final Tip** | `f14cc2ce810c7ad396da6396bcd752c0976d2e8e` |
 | **FU1 Start HEAD** | `f14cc2ce810c7ad396da6396bcd752c0976d2e8e` |
 | **FU1 Implementation HEAD** | `5a36e87479cf0c8b82d9e3dd9a23daf8d88c9a49` |
-| **FU1 Receipt / Final Tip** | _(this docs receipt commit; ≠ Implementation HEAD)_ |
+| **FU1 Receipt / Final Tip** | `280d26706a84c1b1cea523544c6a8cab40b540cc` |
+| **FU2 Start HEAD** | `280d26706a84c1b1cea523544c6a8cab40b540cc` |
+| **FU2 Implementation HEAD** | `001d0d052faa946ebe62ffd002a40d7afe32b3ce` |
+| **FU2 Receipt / Final Tip** | _(this docs receipt commit; ≠ Implementation HEAD)_ |
 | **Parent** | `8677ca55ff3befac60035b0706a3eab950678ba0` |
 | **Normative** | `TURN-ORCHESTRATION.md` §1/§5 · `UI-AND-PRIVACY-CONTRACT.md` §6 · `ACCEPTANCE-CRITERIA.md` A2–A4/A12–A14/F10/F13–F18 |
 
@@ -69,7 +72,7 @@
 |---|---|
 | Start HEAD | `f14cc2ce810c7ad396da6396bcd752c0976d2e8e` |
 | Implementation HEAD | `5a36e87479cf0c8b82d9e3dd9a23daf8d88c9a49` |
-| Receipt / Final Tip | _(this docs receipt commit; ≠ Implementation HEAD)_ |
+| Receipt / Final Tip | `280d26706a84c1b1cea523544c6a8cab40b540cc` |
 | Parent | `f14cc2ce810c7ad396da6396bcd752c0976d2e8e` |
 
 ### Fixes
@@ -82,6 +85,38 @@
 | Suite | Kind | Result |
 |---|---|---|
 | `tsc --noEmit` | static | PASS |
+| `test-di21-d-fu1-lifecycle-isolation` | mocked SSE reader + gate | PASS (8/8) |
+| `test-di21-d-parallel-sse-lifecycle` | mocked / static | PASS (6/6) |
+| `test-di21-c-personal-feature-analysis` | mocked / static | PASS (9/9) |
+| `test-di21-b-adaptive-turn-integration` | mocked Primary | PASS (14/14) |
+| `test-m1-production-adaptive-question-loop` | mocked Primary + static | **189 PASS / 0 FAIL** |
+| Production build | build | PASS (exit 0) |
+
+**Explicit:** none of the above are live OpenRouter / Luna production E2E. · DI21-E **not started**.
+
+---
+
+## 5. DI21-D-FU2 — Async local mirror revision race after Primary unlock
+
+| Field | Value |
+|---|---|
+| Start HEAD | `280d26706a84c1b1cea523544c6a8cab40b540cc` |
+| Implementation HEAD | `001d0d052faa946ebe62ffd002a40d7afe32b3ce` |
+| Receipt / Final Tip | _(this docs receipt commit; ≠ Implementation HEAD)_ |
+| Parent | `280d26706a84c1b1cea523544c6a8cab40b540cc` |
+
+### Fixes
+
+1. **P1** — `writeLocalAuthorityMirror` uses a per-`session_id` serial queue and rejects writes when `incoming session_revision < existing` (IndexedDB transaction + memory path). Stale N mirrors cannot overwrite N+1.
+2. Skipped mirrors do not run post-commit side effects.
+3. Primary unlock remains immediate — does not await IndexedDB.
+
+### Regression (FU2)
+
+| Suite | Kind | Result |
+|---|---|---|
+| `tsc --noEmit` | static | PASS |
+| `test-di21-d-fu2-mirror-revision-race` | fake-indexeddb persist path | PASS (7/7) |
 | `test-di21-d-fu1-lifecycle-isolation` | mocked SSE reader + gate | PASS (8/8) |
 | `test-di21-d-parallel-sse-lifecycle` | mocked / static | PASS (6/6) |
 | `test-di21-c-personal-feature-analysis` | mocked / static | PASS (9/9) |
