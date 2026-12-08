@@ -67,6 +67,13 @@ import {
   isRecoverableSessionAuthorityCode,
   shouldApplyAuthoritativeSessionAfterSseDrain,
 } from "@/lib/poju/session-authority/chat-client";
+import { PersonalFeatureAnalysisCorner } from "@/components/poju/PersonalFeatureAnalysisCorner";
+import type { PersonalFeatureLocalRecord } from "@/lib/poju/decision-intake/personal-feature-analysis-local-store";
+import {
+  applyPersonalFeatureSseEventToLocalStore,
+  loadPersonalFeatureUiIndexForSession,
+  remergePersonalFeatureUiAfterAuthoritativeSession,
+} from "@/lib/poju/decision-intake/use-personal-feature-analysis-ui";
 import { loadSessionProfileBundle } from "@/lib/poju/session-profile";
 import {
   ClientSessionAuthorityError,
@@ -333,6 +340,14 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   /** After confirm-gate "supplement": guide free-text entry until next send. */
   const [gateSupplementPrompt, setGateSupplementPrompt] = useState(false);
   const [sending, setSending] = useState(false);
+  /** DI21-E — local Personal Feature Analysis index by assistant message id. */
+  const [personalFeatureByMessageId, setPersonalFeatureByMessageId] = useState<
+    Record<string, PersonalFeatureLocalRecord>
+  >({});
+  const [personalFeatureRetryBusyId, setPersonalFeatureRetryBusyId] = useState<string | null>(
+    null,
+  );
+  const livePersonalFeatureMessageIdsRef = useRef<Set<string>>(new Set());
   const [partnerBirthOpen, setPartnerBirthOpen] = useState(false);
   const [partnerBirthBusy, setPartnerBirthBusy] = useState(false);
   const [expiryDialogOpen, setExpiryDialogOpen] = useState(false);
@@ -1488,6 +1503,24 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- dedupe / migrate welcome when messages change
   }, [session.session_id, session.messages, session.matrix_payload, locale]);
 
+  // DI21-E — restore local analysis; orphan pending → interrupted (F11/F18).
+  useEffect(() => {
+    let cancelled = false;
+    const sid = session.session_id;
+    void (async () => {
+      try {
+        const index = await loadPersonalFeatureUiIndexForSession(sid);
+        if (cancelled) return;
+        setPersonalFeatureByMessageId(index);
+      } catch (e) {
+        console.warn("[di21-e] load personal feature local store failed", e);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [session.session_id]);
+
   // In-range language request → website locale switched → resume turn in new locale.
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -1725,6 +1758,39 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
       // Lifecycle / DC / Freeze / CAS remain server-authoritative.
       const profileBundle = await loadSessionProfileBundle(baseSession);
       const chatLocale = processLocale(baseSession);
+      const onPersonalAnalysisEvent = (event: {
+        type: string;
+        source_turn_id: string | null;
+        analysis_id: string | null;
+        attempt_id: string | null;
+        assistant_message_id: string | null;
+        status: string;
+        artifact?: unknown;
+        reason?: string | null;
+      }) => {
+        const mid = event.assistant_message_id?.trim();
+        if (mid && event.type === "personal_analysis_pending") {
+          livePersonalFeatureMessageIdsRef.current.add(mid);
+        }
+        if (
+          mid &&
+          (event.type === "personal_analysis_completed" ||
+            event.type === "personal_analysis_none" ||
+            event.type === "personal_analysis_failed" ||
+            event.type === "personal_analysis_interrupted")
+        ) {
+          livePersonalFeatureMessageIdsRef.current.delete(mid);
+        }
+        void applyPersonalFeatureSseEventToLocalStore({
+          session_id: baseSession.session_id,
+          ...event,
+        })
+          .then((index) => {
+            if (gen !== sendGenerationRef.current) return;
+            setPersonalFeatureByMessageId(index);
+          })
+          .catch(() => undefined);
+      };
       const chatTurnInput = {
         user_message: userMessage,
         client_turn_id: clientTurnId,
@@ -1734,6 +1800,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         profile: profileBundle.profile,
         base_analysis: profileBundle.base_analysis,
         claimed_stored_profile_id: profileBundle.resolved_profile_id,
+        onPersonalAnalysisEvent,
         ...reasoningSummaryStreamHandlers,
       } as const;
       resetReasoningSummaryStream();
@@ -1921,6 +1988,15 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
       // Adopt the committed server snapshot into the local mirror (exact revisions).
       toPersist = await mirrorAuthoritativeSessionLocally(toPersist);
       onSessionUpdate(toPersist);
+      // DI21-E F19 — authoritative snapshot must not wipe local analysis; re-merge index.
+      void remergePersonalFeatureUiAfterAuthoritativeSession({
+        session_id: toPersist.session_id,
+      })
+        .then((index) => {
+          if (gen !== sendGenerationRef.current) return;
+          setPersonalFeatureByMessageId(index);
+        })
+        .catch(() => undefined);
       if (toPersist.main_delivery_done && !baseSession.main_delivery_done) {
         setSituationNotice(t("final_delivery_done"));
         notifyPivotDeliveryVaultItem(toPersist.session_id);
@@ -4376,6 +4452,88 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     di2Failure,
   ]);
 
+  const handlePersonalFeatureRetry = useCallback(
+    async (messageId: string, prior: PersonalFeatureLocalRecord) => {
+      if (personalFeatureRetryBusyId) return;
+      setPersonalFeatureRetryBusyId(messageId);
+      livePersonalFeatureMessageIdsRef.current.add(messageId);
+      setPersonalFeatureByMessageId((prev) => ({
+        ...prev,
+        [messageId]: {
+          ...prior,
+          status: "pending",
+          reason: null,
+          updated_at: new Date().toISOString(),
+        },
+      }));
+      try {
+        const { stripPersonalFeatureAnalysisFromSession } = await import(
+          "@/lib/poju/decision-intake/personal-feature-analysis-local-store"
+        );
+        const res = await fetch("/api/poju/personal-feature-analysis", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            session: stripPersonalFeatureAnalysisFromSession(session),
+            session_id: session.session_id,
+            assistant_message_id: messageId,
+            source_turn_id: prior.source_turn_id,
+            locale: processLocale(session),
+          }),
+        });
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          type?: string;
+          status?: string;
+          analysis_id?: string;
+          attempt_id?: string;
+          artifact?: unknown;
+          reason?: string | null;
+        } | null;
+        const index = await applyPersonalFeatureSseEventToLocalStore({
+          session_id: session.session_id,
+          type:
+            typeof data?.type === "string"
+              ? data.type
+              : res.ok
+                ? "personal_analysis_completed"
+                : "personal_analysis_failed",
+          source_turn_id: prior.source_turn_id,
+          analysis_id:
+            (typeof data?.analysis_id === "string" && data.analysis_id) ||
+            prior.analysis_id,
+          attempt_id:
+            (typeof data?.attempt_id === "string" && data.attempt_id) ||
+            prior.attempt_id,
+          assistant_message_id: messageId,
+          status:
+            (typeof data?.status === "string" && data.status) ||
+            (res.ok ? "available" : "failed"),
+          artifact: data?.artifact,
+          reason: data?.reason ?? (res.ok ? null : "retry_failed"),
+        });
+        setPersonalFeatureByMessageId(index);
+      } catch (e) {
+        console.warn("[di21-e] personal feature retry failed", e);
+        const index = await applyPersonalFeatureSseEventToLocalStore({
+          session_id: session.session_id,
+          type: "personal_analysis_failed",
+          source_turn_id: prior.source_turn_id,
+          analysis_id: prior.analysis_id,
+          attempt_id: prior.attempt_id,
+          assistant_message_id: messageId,
+          status: "failed",
+          reason: e instanceof Error ? e.message : "retry_failed",
+        });
+        setPersonalFeatureByMessageId(index);
+      } finally {
+        livePersonalFeatureMessageIdsRef.current.delete(messageId);
+        setPersonalFeatureRetryBusyId((cur) => (cur === messageId ? null : cur));
+      }
+    },
+    [personalFeatureRetryBusyId, session],
+  );
+
   const pojuMessages = useMemo(() => {
     // Delivery page: empty transcript — book owns the center.
     if (deliveryPageActive) return [];
@@ -4622,6 +4780,24 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         );
       }
       if (m.role === "assistant" && !m.is_rejected) {
+        const pfa = personalFeatureByMessageId[mid];
+        if (pfa) {
+          followUps[mid] = (
+            <>
+              {followUps[mid]}
+              <PersonalFeatureAnalysisCorner
+                record={pfa}
+                locale={locale}
+                retryBusy={personalFeatureRetryBusyId === mid}
+                onRetry={
+                  pfa.status === "failed" || pfa.status === "interrupted"
+                    ? () => void handlePersonalFeatureRetry(mid, pfa)
+                    : undefined
+                }
+              />
+            </>
+          );
+        }
         const below: ReactNode[] = [];
         if (showStateDebug && m.meta?.llm_debug) {
           footers[mid] = (
@@ -4757,6 +4933,9 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     di2Failure,
     showUnderstandingDock,
     paintPendingUser,
+    personalFeatureByMessageId,
+    personalFeatureRetryBusyId,
+    handlePersonalFeatureRetry,
   ]);
 
   const activeComposerOptions = useMemo(() => {

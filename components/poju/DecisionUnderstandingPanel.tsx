@@ -53,10 +53,6 @@ export function DecisionUnderstandingPanel({
   const needTitle = isZh ? "\u8fd8\u9700\u8981\u4e86\u89e3" : "Still need to understand";
   const focusTitle = isZh ? "\u5f53\u524d\u7126\u70b9" : "Current focus";
   const conflictTitle = isZh ? "\u5c1a\u5f85\u6f84\u6e05\u7684\u77db\u76fe" : "Open conflicts";
-  const insightTitle = isZh ? "\u4e2a\u4eba\u7279\u5f81\u5206\u6790" : "Personal trait analysis";
-  const insightNature = isZh
-    ? "\u8fd9\u662f\u57fa\u4e8e\u4e2a\u4eba\u672c\u5730\u4f20\u7edf\u547d\u7406\u6570\u636e\u5f62\u6210\u7684\u5206\u6790\u89c6\u89d2\uff0c\u4e0d\u7b49\u540c\u4e8e\u5df2\u786e\u8ba4\u7684\u73b0\u5b9e\u4e8b\u5b9e\u3002"
-    : "An analysis lens from your local traditional chart data — not confirmed real-world facts.";
   const naMarker = isZh ? "\u5df2\u786e\u8ba4\u4e0d\u9002\u7528" : "Not applicable";
   const progressHint = isZh
     ? "\u6309\u5f53\u524d\u9002\u7528\u5fc5\u8981\u4fe1\u606f\u9879\u7684\u5b9e\u9645\u6536\u96c6/\u660e\u786e\u5904\u7f6e\u6bd4\u4f8b\u8ba1\u7b97\uff1b100%\u4ec5\u8868\u793a\u5f53\u524d\u5fc5\u8981\u9879\u5df2\u6709\u56de\u5e94\u6216\u5904\u7f6e\uff0c\u4e0d\u4ee3\u8868\u62a5\u544a\u5df2\u53ef\u4ea4\u4ed8\u3002"
@@ -215,17 +211,7 @@ export function DecisionUnderstandingPanel({
               ) : null}
             </div>
           ) : null}
-          {box.show_personal_pattern ? (
-            <div>
-              <div className="pchat__understanding-box__label">{insightTitle}</div>
-              <div className="pchat__understanding-box__hint">{insightNature}</div>
-              <ul>
-                {box.personal_pattern_insights.map((item) => (
-                  <li key={item}>{item}</li>
-                ))}
-              </ul>
-            </div>
-          ) : null}
+          {/* DI21-E: live personal-pattern / PPI removed — MessageBubble corner owns DI2.1 analysis. */}
           {/* Current question lives in the chat bubble (model response), not duplicated here. */}
           {confirmHint ? <div className="pchat__understanding-box__hint">{confirmHint}</div> : null}
         </div>

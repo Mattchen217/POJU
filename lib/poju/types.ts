@@ -208,6 +208,27 @@ export interface POJUMessage {
      * Rendered under that user bubble; not a second fact store.
      */
     decision_understanding_box?: import("./decision-intake/ui-projection").DecisionUnderstandingBoxView;
+    /**
+     * DI21-E — optional UI convenience mirror of local Personal Feature Analysis.
+     * Must be stripped from outbound chat posts (F12/F20); IndexedDB side store is authority.
+     */
+    personal_feature_analysis_id?: string;
+    personal_feature_status?:
+      | "pending"
+      | "available"
+      | "none"
+      | "unavailable"
+      | "failed"
+      | "interrupted";
+    personal_feature?: {
+      analysis_id: string;
+      attempt_id: string;
+      status: string;
+      plain_analysis: string;
+      basis_text: string;
+      basis_text_marked: string;
+      reason: string | null;
+    };
   };
   is_rejected?: boolean;
   rejection_type?: "too_long" | "jailbreak" | "spam";

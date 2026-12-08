@@ -757,6 +757,16 @@
       "hero_tagline": "Déconstruisez votre matrice. Brisez l'impasse."
     },
     "chat": {
+      "personal_feature_analysis": {
+        "pending": "Génération de l’analyse de traits personnels…",
+        "view": "Voir l’analyse de traits personnels",
+        "title": "Analyse de traits personnels",
+        "basis_label": "Fondement",
+        "failed": "Échec de l’analyse de traits personnels",
+        "interrupted": "Analyse de traits personnels interrompue",
+        "retry": "Réessayer",
+        "retrying": "Nouvelle tentative…"
+      },
       "question_label": "Votre question",
       "archive_link": "Sessions et archive",
       "input_placeholder": "Écris le problème ou le dilemme auquel tu fais face en ce moment",

@@ -606,13 +606,8 @@ export function projectDecisionUnderstandingBox(
   const conflicts = ui.open_conflicts
     .map((c) => userFacingText(c.statements.filter(Boolean).join(" \u2194 ")))
     .filter((text) => text && !stillNeedFiltered.includes(text));
-  // Personal pattern is an analysis lens from local traditional data — never RealityFacts.
-  const insights =
-    ui.personal_pattern_status === "available"
-      ? ui.personal_pattern_insights
-          .map((item) => userFacingText(item.text))
-          .filter(Boolean)
-      : [];
+  // DI21-E — live PPI / personal_pattern must not drive DecisionUnderstandingPanel.
+  // Per-turn Personal Feature Analysis lives on MessageBubble corner + local side store.
   return {
     progress_percent: percent,
     progress_complete: complete,
@@ -622,8 +617,8 @@ export function projectDecisionUnderstandingBox(
     still_need_groups: stillNeedGroups,
     current_focus_label: currentFocusLabel,
     conflicts,
-    personal_pattern_insights: insights,
-    show_personal_pattern: insights.length > 0,
+    personal_pattern_insights: [],
+    show_personal_pattern: false,
     current_question: userFacingText(ui.current_question) || null,
     current_intake_layer: ui.current_intake_layer,
   };

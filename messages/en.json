@@ -1321,6 +1321,16 @@
       "tool_result_resume_user": "I'm back from the tool — let's continue."
     },
     "chat": {
+      "personal_feature_analysis": {
+        "pending": "Generating personal feature analysis…",
+        "view": "View personal feature analysis",
+        "title": "Personal feature analysis",
+        "basis_label": "Basis",
+        "failed": "Personal feature analysis failed",
+        "interrupted": "Personal feature analysis interrupted",
+        "retry": "Retry",
+        "retrying": "Retrying…"
+      },
       "question_label": "Your question",
       "archive_link": "Sessions & archive",
       "input_placeholder": "Write the problem or dilemma you're facing right now",

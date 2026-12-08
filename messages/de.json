@@ -753,6 +753,16 @@
       "hero_tagline": "Dekonstruiere deine Matrix. Durchbrich die Sackgasse."
     },
     "chat": {
+      "personal_feature_analysis": {
+        "pending": "Persönlichkeitsanalyse wird erstellt…",
+        "view": "Persönlichkeitsanalyse ansehen",
+        "title": "Persönlichkeitsanalyse",
+        "basis_label": "Grundlage",
+        "failed": "Persönlichkeitsanalyse fehlgeschlagen",
+        "interrupted": "Persönlichkeitsanalyse unterbrochen",
+        "retry": "Erneut versuchen",
+        "retrying": "Wird wiederholt…"
+      },
       "question_label": "Deine Frage",
       "archive_link": "Sessions & Archiv",
       "input_placeholder": "Schreibe das Problem oder Dilemma, dem du gerade gegenüberstehst",

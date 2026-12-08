@@ -2455,3 +2455,98 @@ body.pchat-page-lock .pchat:not(.tool-preview-chat) {
     drop-shadow(0 0 4px rgba(191, 149, 63, 0.5));
   opacity: 1;
 }
+
+/* DI21-E — Personal Feature Analysis corner (low contrast; not a card) */
+.pchat__pfa-corner {
+  margin-top: 0.55rem;
+  font-size: 0.78rem;
+  line-height: 1.35;
+  color: rgba(196, 165, 116, 0.72);
+}
+.pchat__pfa-corner--pending {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  pointer-events: none;
+  user-select: none;
+}
+.pchat__pfa-corner__ellipsis {
+  display: inline-flex;
+  gap: 0.18rem;
+}
+.pchat__pfa-corner__ellipsis > span {
+  width: 0.22rem;
+  height: 0.22rem;
+  border-radius: 50%;
+  background: rgba(196, 165, 116, 0.55);
+  animation: pchat-pfa-ellipsis 1.2s ease-in-out infinite;
+}
+.pchat__pfa-corner__ellipsis > span:nth-child(2) {
+  animation-delay: 0.2s;
+}
+.pchat__pfa-corner__ellipsis > span:nth-child(3) {
+  animation-delay: 0.4s;
+}
+@keyframes pchat-pfa-ellipsis {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+    transform: translateY(0);
+  }
+  40% {
+    opacity: 1;
+    transform: translateY(-1px);
+  }
+}
+.pchat__pfa-corner__view,
+.pchat__pfa-corner__collapse,
+.pchat__pfa-corner__retry {
+  background: none;
+  border: none;
+  padding: 0;
+  margin: 0;
+  color: rgba(196, 165, 116, 0.88);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+.pchat__pfa-corner__view:hover,
+.pchat__pfa-corner__collapse:hover,
+.pchat__pfa-corner__retry:hover {
+  color: rgba(232, 208, 154, 0.95);
+}
+.pchat__pfa-corner__retry:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.pchat__pfa-corner--failed {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+}
+.pchat__pfa-corner--expanded {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  max-width: 36rem;
+}
+.pchat__pfa-corner__body {
+  color: rgba(232, 220, 198, 0.88);
+  font-size: 0.86rem;
+}
+.pchat__pfa-corner__plain {
+  white-space: pre-wrap;
+}
+.pchat__pfa-corner__basis {
+  margin-top: 0.55rem;
+  padding-top: 0.45rem;
+  border-top: 1px solid rgba(196, 165, 116, 0.18);
+}
+.pchat__pfa-corner__basis-label {
+  margin-bottom: 0.3rem;
+  color: rgba(196, 165, 116, 0.7);
+  font-size: 0.72rem;
+  letter-spacing: 0.02em;
+}

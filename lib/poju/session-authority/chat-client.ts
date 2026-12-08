@@ -8,6 +8,7 @@
 
 import type { POJUActionRecommendationsData } from "@/lib/archive/archive-service";
 import type { PojuChatAttachment } from "@/lib/poju/attachments/types";
+import { stripPersonalFeatureAnalysisFromSession } from "@/lib/poju/decision-intake/personal-feature-analysis-local-store";
 import type { POJUSessionState } from "@/lib/poju/types";
 import type { UserProfile } from "@/lib/profile/types";
 import type {
@@ -117,13 +118,15 @@ function isAuthoritativeEnvelope(value: unknown): value is AuthoritativeSessionE
 }
 
 function buildRequestBody(input: AuthoritativeChatClientInput): Record<string, unknown> {
+  // DI21-E / F12 / F20 — never upload Personal Feature Analysis bodies or meta.
+  const sessionForUpload = stripPersonalFeatureAnalysisFromSession({
+    ...input.session,
+    session_revision: input.expected_revision,
+  });
   return {
     // Client snapshot is only for turn identity / revision hint. The server
     // loads its own stored Session and binds the turn onto that snapshot.
-    session: {
-      ...input.session,
-      session_revision: input.expected_revision,
-    },
+    session: sessionForUpload,
     user_message: input.user_message,
     client_turn_id: input.client_turn_id,
     expected_revision: input.expected_revision,

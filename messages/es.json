@@ -757,6 +757,16 @@
       "hero_tagline": "Deconstruye tu matriz. Rompe el bloqueo."
     },
     "chat": {
+      "personal_feature_analysis": {
+        "pending": "Generando análisis de rasgos personales…",
+        "view": "Ver análisis de rasgos personales",
+        "title": "Análisis de rasgos personales",
+        "basis_label": "Base",
+        "failed": "Falló el análisis de rasgos personales",
+        "interrupted": "Análisis de rasgos personales interrumpido",
+        "retry": "Reintentar",
+        "retrying": "Reintentando…"
+      },
       "question_label": "Tu pregunta",
       "archive_link": "Sesiones y archivo",
       "input_placeholder": "Escribe el problema o dilema que estás enfrentando ahora",

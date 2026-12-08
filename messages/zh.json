@@ -1321,6 +1321,16 @@
       "tool_result_resume_user": "我从工具回来了，我们继续聊。"
     },
     "chat": {
+      "personal_feature_analysis": {
+        "pending": "正在生成个人特征分析…",
+        "view": "点击查看个人特征分析",
+        "title": "个人特征分析",
+        "basis_label": "依据",
+        "failed": "个人特征分析失败",
+        "interrupted": "个人特征分析已中断",
+        "retry": "重试",
+        "retrying": "重试中…"
+      },
       "question_label": "你的问题",
       "archive_link": "会话与归档",
       "input_placeholder": "请写下你此刻遇到的问题或困境",

@@ -11,8 +11,10 @@ import {
   FixedEasternOsWelcome,
   MatrixNarrativeReply,
 } from "@/components/poju/MatrixNarrativeReply";
+import { PersonalFeatureAnalysisCorner } from "@/components/poju/PersonalFeatureAnalysisCorner";
 import { PojuEnergyMatrix } from "@/components/poju/PojuEnergyMatrix";
 import { ToolSuggestionCard } from "@/components/poju/ToolSuggestionCard";
+import type { PersonalFeatureLocalRecord } from "@/lib/poju/decision-intake/personal-feature-analysis-local-store";
 import "@/styles/poju-energy-matrix.css";
 import "@/styles/reading-typography.css";
 
@@ -29,6 +31,10 @@ export interface MessageBubbleProps {
   cycleId?: string;
   toolSuggestionResponse?: "accepted" | "declined" | null;
   onToolResponse?: (tool: ToolName, action: "accepted" | "declined") => void;
+  /** DI21-E — local Personal Feature Analysis for this assistant message. */
+  personalFeature?: PersonalFeatureLocalRecord | null;
+  onPersonalFeatureRetry?: () => void;
+  personalFeatureRetryBusy?: boolean;
 }
 
 export const MessageBubble = memo(function MessageBubble({
@@ -44,6 +50,9 @@ export const MessageBubble = memo(function MessageBubble({
   cycleId,
   toolSuggestionResponse = null,
   onToolResponse,
+  personalFeature = null,
+  onPersonalFeatureRetry,
+  personalFeatureRetryBusy = false,
 }: MessageBubbleProps) {
   const locale = useLocale();
   const tReport = useTranslations("base_analysis_view");
@@ -121,6 +130,14 @@ export const MessageBubble = memo(function MessageBubble({
   return (
     <div className="pchat__msg pchat__msg--ai">
       <RichReadingText text={message.content} locale={locale} />
+      {personalFeature ? (
+        <PersonalFeatureAnalysisCorner
+          record={personalFeature}
+          locale={locale}
+          onRetry={onPersonalFeatureRetry}
+          retryBusy={personalFeatureRetryBusy}
+        />
+      ) : null}
       {message.meta?.suggest_refund && sessionId ? (
         <RefundOfferAction sessionId={sessionId} variant="message" />
       ) : null}
@@ -156,7 +173,11 @@ function messageBubblePropsEqual(prev: MessageBubbleProps, next: MessageBubblePr
     prev.message.meta?.contains_delivery === next.message.meta?.contains_delivery &&
     prev.message.meta?.suggest_refund === next.message.meta?.suggest_refund &&
     prev.message.meta?.kind === next.message.meta?.kind &&
-    prev.message.meta?.tool_suggestion === next.message.meta?.tool_suggestion
+    prev.message.meta?.tool_suggestion === next.message.meta?.tool_suggestion &&
+    prev.personalFeature?.id === next.personalFeature?.id &&
+    prev.personalFeature?.status === next.personalFeature?.status &&
+    prev.personalFeature?.updated_at === next.personalFeature?.updated_at &&
+    prev.personalFeatureRetryBusy === next.personalFeatureRetryBusy
   );
 }
 
