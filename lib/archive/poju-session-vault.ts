@@ -28,6 +28,8 @@ export interface POJUSessionVaultData {
   messages: POJUSessionVaultMessage[];
   delivery_excerpt?: string;
   actions: PojuVaultArchiveAction[];
+  /** DI21-D-FU3 — encrypted copy of session_revision for vault content provenance. */
+  session_revision?: number;
 }
 
 function notifyArchiveUpdated(): void {
@@ -63,6 +65,10 @@ function buildVaultActions(session: POJUSessionState): PojuVaultArchiveAction[] 
 export function buildPojuSessionVaultData(session: POJUSessionState): POJUSessionVaultData {
   const now = new Date().toISOString();
   const profileId = session.selected_stored_profile_id ?? session.agent_v2?.selected_profile_id ?? "";
+  const session_revision =
+    typeof session.session_revision === "number" && Number.isFinite(session.session_revision)
+      ? session.session_revision
+      : 0;
   return {
     session_id: session.session_id,
     profile_id: profileId,
@@ -73,7 +79,27 @@ export function buildPojuSessionVaultData(session: POJUSessionState): POJUSessio
     messages: serializeVaultMessages(session),
     delivery_excerpt: buildDeliveryExcerpt(session),
     actions: buildVaultActions(session),
+    session_revision,
   };
+}
+
+/** @internal Test hook — pause Archive put to simulate stale side-effect races. */
+let vaultArchiveTestHook: {
+  beforePut?: (input: {
+    session_id: string;
+    session_revision: number;
+  }) => Promise<void>;
+} | null = null;
+
+export function __testOnlySetVaultArchiveHook(
+  hook: {
+    beforePut?: (input: {
+      session_id: string;
+      session_revision: number;
+    }) => Promise<void>;
+  } | null,
+): void {
+  vaultArchiveTestHook = hook;
 }
 
 async function findPojuVaultRecordForSession(sessionId: string): Promise<ArchiveRecord | undefined> {
@@ -84,47 +110,108 @@ async function findPojuVaultRecordForSession(sessionId: string): Promise<Archive
   return matches.find((r) => r.type === "poju_session") ?? matches[0];
 }
 
+/** @internal Test helper — locate poju_session vault row by session_id. */
+export async function findPojuVaultRecordForSessionForTests(
+  sessionId: string,
+): Promise<ArchiveRecord | undefined> {
+  return findPojuVaultRecordForSession(sessionId);
+}
+
 /** Upsert encrypted POJU session transcript into the cross-product archive vault. */
 export async function syncPojuSessionVaultArchive(
   session: POJUSessionState,
   locale = "en",
 ): Promise<string> {
+  const { shouldAcceptLocalAuthorityMirrorRevision } = await import(
+    "@/lib/poju/session-mutation"
+  );
   const deviceId = getPojuDeviceId();
   const ownerKey = await resolveLocalOwnerKey();
   const db = await ensurePojuDbReady();
   const existing = await findPojuVaultRecordForSession(session.session_id);
   const now = new Date();
   const data = buildPojuSessionVaultData(session);
+  const incomingRevision =
+    typeof data.session_revision === "number" && Number.isFinite(data.session_revision)
+      ? data.session_revision
+      : 0;
   const archiveId = existing?.archive_id ?? session.action_plan_archive_id ?? safeRandomUUID();
   const title = formatVaultTitle(session.original_question, locale);
   const { cipher, iv } = await encryptJson(ARCHIVE_SECRET, data);
 
-  await db.archive.put({
-    archive_id: archiveId,
-    device_id: deviceId,
-    owner_key: ownerKey,
-    type: "poju_session",
+  // DI21-D-FU3: pause point for stale side-effect race tests (after encrypt, before CAS put).
+  await vaultArchiveTestHook?.beforePut?.({
     session_id: session.session_id,
-    profile_id: data.profile_id || undefined,
-    title,
-    encrypted_data: cipher,
-    iv,
-    created_at: existing?.created_at ?? now,
-    product: "poju",
+    session_revision: incomingRevision,
   });
+
+  let written = false;
+  let writtenArchiveId = archiveId;
+  const putIfNewer = async () => {
+    // Re-read inside the write path so a late N cannot overwrite N+1 that landed
+    // after this call started encrypting. Keep lookups on this `db` handle so
+    // Dexie transactions stay live (no nested ensurePojuDbReady).
+    let latest = await db.archive.get(archiveId);
+    if (!latest) {
+      const rows = await db.archive.where("owner_key").equals(ownerKey).toArray();
+      const matches = rows.filter(
+        (r) => r.product === "poju" && r.session_id === session.session_id,
+      );
+      latest = matches.find((r) => r.type === "poju_session") ?? matches[0];
+    }
+    const existingRev =
+      typeof latest?.session_revision === "number" && Number.isFinite(latest.session_revision)
+        ? latest.session_revision
+        : 0;
+    if (
+      !shouldAcceptLocalAuthorityMirrorRevision({
+        incomingRevision,
+        existingRevision: existingRev,
+      })
+    ) {
+      written = false;
+      return;
+    }
+    writtenArchiveId = latest?.archive_id ?? archiveId;
+    await db.archive.put({
+      archive_id: writtenArchiveId,
+      device_id: deviceId,
+      owner_key: ownerKey,
+      type: "poju_session",
+      session_id: session.session_id,
+      profile_id: data.profile_id || undefined,
+      title,
+      encrypted_data: cipher,
+      iv,
+      created_at: latest?.created_at ?? existing?.created_at ?? now,
+      product: "poju",
+      session_revision: incomingRevision,
+    });
+    written = true;
+  };
+
+  if (typeof window !== "undefined" && typeof db.transaction === "function") {
+    await db.transaction("rw", db.archive, putIfNewer);
+  } else {
+    await putIfNewer();
+  }
+
+  if (!written) {
+    return writtenArchiveId;
+  }
 
   const dupes = (await db.archive.where("owner_key").equals(ownerKey).toArray()).filter(
     (r) =>
       r.product === "poju" &&
       r.session_id === session.session_id &&
-      r.archive_id !== archiveId,
+      r.archive_id !== writtenArchiveId,
   );
   for (const row of dupes) {
     await db.archive.delete(row.archive_id);
   }
 
   notifyArchiveUpdated();
-  return archiveId;
+  return writtenArchiveId;
 }
 
 /** Delete live POJU session + any matching vault rows (sidebar history). */

@@ -20,6 +20,7 @@ import type { DecisionContext } from "@/lib/poju/decision-context";
 import {
   casWritePOJUSessionFromCandidate,
   createPOJUSessionRecordIfAbsent,
+  enqueueLocalAuthorityMirrorWrite,
   mutatePOJUSession,
   resolveRevisionMirror,
   writeLocalAuthorityMirror,
@@ -376,17 +377,27 @@ export async function savePOJUSession(state: POJUSessionState): Promise<void> {
 /**
  * Persist a server-committed authoritative Session into the local mirror.
  * Exact revisions are kept (no local CAS bump / no ledger re-append).
+ *
+ * DI21-D-FU3: the per-session queue covers mirror write AND post-commit side
+ * effects (Vault Archive / profile sync). Queue releases only after side
+ * effects finish, so a stale Archive upsert cannot land after a newer
+ * revision's Archive. Callers must not nest another enqueue for the same
+ * session_id inside this lifecycle (`writeLocalAuthorityMirror` uses
+ * `alreadyQueued: true`). Primary/UI unlock still fires without awaiting this.
  */
 export async function mirrorAuthoritativeSessionLocally(
   state: POJUSessionState,
 ): Promise<POJUSessionState> {
-  const mirrored = await writeLocalAuthorityMirror(state);
-  // DI21-D-FU2: stale-revision skips must not run post-commit side effects
-  // (would re-apply older turn effects after a newer mirror won).
-  if (mirrored.written) {
-    await runPOJUSessionPostCommitSideEffects(mirrored.state);
-  }
-  return mirrored.state;
+  const sessionId = state.session_id;
+  return enqueueLocalAuthorityMirrorWrite(sessionId, async () => {
+    const mirrored = await writeLocalAuthorityMirror(state, { alreadyQueued: true });
+    // DI21-D-FU2: stale-revision skips must not run post-commit side effects
+    // (would re-apply older turn effects after a newer mirror won).
+    if (mirrored.written) {
+      await runPOJUSessionPostCommitSideEffects(mirrored.state);
+    }
+    return mirrored.state;
+  });
 }
 
 /**

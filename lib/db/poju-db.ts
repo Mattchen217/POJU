@@ -192,6 +192,11 @@ export interface ArchiveRecord {
   iv: string;
   created_at: Date;
   product: "poju" | "glyph" | "syncro" | "match" | "atmos";
+  /**
+   * DI21-D-FU3 — plaintext monotonicity index for poju_session vault rows.
+   * Optional for legacy rows (treated as 0). Not indexed; no Dexie version bump.
+   */
+  session_revision?: number;
 }
 
 /** Match v5 — encrypted match report row (plaintext index + encrypted blob). */
