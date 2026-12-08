@@ -166,7 +166,11 @@ function main() {
     assert.equal(html.includes("⟦t:"), false);
     assert.equal(html.includes("not_a_real_term_xyz"), false);
     assert.equal(countButtons(html), 0);
-    assert.ok(html.includes("玄玄玄玄") || html.includes("说明"));
+    // Fallback must surface the unknown marker's visible slot — not surrounding copy alone.
+    assert.ok(
+      html.includes("玄玄玄玄"),
+      "expected unknown-marker soft/fallback text 玄玄玄玄",
+    );
   });
 
   check("legacy still caps repeats / density", () => {
