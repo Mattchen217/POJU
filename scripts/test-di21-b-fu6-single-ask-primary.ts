@@ -139,7 +139,7 @@ async function main() {
     }
   });
 
-  await check("bubble: elaboration without extra ? → may keep Primary", () => {
+  await check("bubble: DI21-G ask helper returns plan ask only (natural reply composed elsewhere)", () => {
     const primary =
       `${liveAsk}\n\n（补充：请尽量列出现有 offer / 内部调岗 / 观望）`;
     const bubble = resolveAuthorizedAskBubble({
@@ -149,7 +149,9 @@ async function main() {
     });
     assert.equal(bubble.kind, "ask");
     if (bubble.kind === "ask") {
-      assert.equal(bubble.text, primary);
+      // Ask authorization no longer embeds Primary elaboration into the ask text.
+      assert.equal(bubble.text, liveAsk);
+      assert.equal(bubble.text.includes("补充"), false);
     }
   });
 

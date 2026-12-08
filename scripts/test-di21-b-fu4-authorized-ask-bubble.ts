@@ -1,16 +1,18 @@
 /**
- * DI21-B-FU4 — agent ask-bubble presentation SSOT.
+ * DI21-B-FU4 — agent ask-bubble presentation SSOT (updated DI21-G).
  *
- * `handleUserMessage` uses `resolveAuthorizedAskBubble` as the sole source of
- * the collecting ask assistant bubble text. These cases assert that resolved
- * bubble content (what the user would see), not merely internal flags.
+ * `resolveAuthorizedAskBubble` validates only the formal ask.
+ * Natural Primary reply composition is covered by DI21-G compose tests.
  *
  *   pnpm exec tsx scripts/test-di21-b-fu4-authorized-ask-bubble.ts
  *
  * Mocked / static only — not live Luna E2E.
  */
 import assert from "node:assert/strict";
-import { resolveAuthorizedAskBubble } from "../lib/poju/decision-intake/resolve-authorized-ask-bubble";
+import {
+  composeCollectingAssistantContent,
+  resolveAuthorizedAskBubble,
+} from "../lib/poju/decision-intake/resolve-authorized-ask-bubble";
 import type { AdaptiveQuestionPlan } from "../lib/poju/decision-intake/types";
 
 const NOW = "2026-12-07T14:00:00.000Z";
@@ -101,7 +103,7 @@ async function main() {
     }
   });
 
-  await check("Primary model_response_text mismatches plan → never show it", () => {
+  await check("Primary model_response_text mismatches plan → ask helper still returns plan ask only", () => {
     const bubble = resolveAuthorizedAskBubble({
       plan: live,
       authorized_question: liveAsk,
@@ -114,19 +116,28 @@ async function main() {
     }
   });
 
-  await check("Primary model_response_text matches plan → may keep Primary wording", () => {
-    const primary =
-      `${liveAsk}\n\n（补充：请尽量列出现有 offer / 内部调岗 / 观望）`;
+  await check("DI21-G: Primary natural reply not required to embed plan ask", () => {
+    const natural =
+      "你提到收入稳定和工作适配都重要，这里真正需要先厘清的是可选路径本身。";
     const bubble = resolveAuthorizedAskBubble({
       plan: live,
       authorized_question: liveAsk,
-      model_response_text: primary,
+      model_response_text: natural,
     });
     assert.equal(bubble.kind, "ask");
     if (bubble.kind === "ask") {
-      assert.equal(bubble.text, primary);
-      assert.ok(bubble.text.includes(liveAsk.slice(0, 16)));
+      assert.equal(bubble.text, liveAsk);
+      assert.equal(bubble.text.includes(natural), false);
     }
+    const composed = composeCollectingAssistantContent({
+      model_response_text: natural,
+      ask_bubble: bubble,
+    });
+    assert.equal(composed.natural_reply_displayed, true);
+    assert.equal(composed.authorized_ask_displayed, true);
+    assert.ok(composed.content.includes(natural));
+    assert.ok(composed.content.includes(liveAsk));
+    assert.equal(composed.content.includes(natural + liveAsk), false);
   });
 
   await check("empty plan question_text → fail-closed, no ask bubble", () => {
@@ -142,9 +153,6 @@ async function main() {
   });
 
   await check("readiness-stop path must not be fed Primary leftovers via this helper when plan empty", () => {
-    // Agent readiness path only runs when resolveEffectiveAskPlan returns null
-    // or bubble is fail_closed / readiness. Empty plan fail-closed must not
-    // emit Primary text.
     const bubble = resolveAuthorizedAskBubble({
       plan: plan("   "),
       model_response_text: "【理解确认】不该走到这里的 Primary 问句残留",
