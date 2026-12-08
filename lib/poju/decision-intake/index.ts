@@ -166,6 +166,20 @@ export {
 } from "./primary-qa-model";
 export { PRIMARY_QA_DEVELOPER_PROMPT } from "./primary-qa-developer-prompt";
 export {
+  generateQaPersonalFeatureAnalysis,
+  parseQaPersonalFeatureModelOutput,
+  validateQaPersonalFeatureModelOutput,
+  markQaPersonalFeatureBasisText,
+  buildQaPersonalFeatureUserPayload,
+  QA_PERSONAL_FEATURE_ANALYSIS_CALL_TYPE,
+  QA_PERSONAL_FEATURE_ANALYSIS_SCHEMA_VERSION,
+  QA_PERSONAL_FEATURE_ANALYSIS_TIMEOUT_MS,
+} from "./qa-personal-feature-analysis";
+export {
+  QA_PERSONAL_FEATURE_ANALYSIS_DEVELOPER_PROMPT,
+  QA_PERSONAL_FEATURE_ANALYSIS_PHASE,
+} from "./qa-personal-feature-analysis-prompt";
+export {
   computeReadinessProgress,
   computeInformationCollectionProgress,
 } from "./understanding-state";
