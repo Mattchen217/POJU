@@ -8,9 +8,9 @@
 | Start HEAD | `8ead945121e93621ba7ff2d9c31381f957cc6941` |
 | Implementation | `a0652fc98de9a9773eaa9e30364f56049e33c8c2` |
 | Test | `b2c5be52db1bf5720d7d192f917963e8c57b5f56` |
-| Docs | _(this commit; Tip fills Final)_ |
-| Final Tip | _(fill after tip commit)_ |
-| Parent chain | `8ead9451` → `a0652fc9` → `b2c5be52` → Docs → Tip |
+| Docs | `bee449251bbb33a89cc6efee9105c0192453dabd` |
+| Final Tip | _(tip-lock commit; tip-fill sets exact SHA)_ |
+| Parent chain | `8ead9451` → `a0652fc9` → `b2c5be52` → `bee44925` → Tip |
 
 ## 1. G1 — Professional service boundaries
 
