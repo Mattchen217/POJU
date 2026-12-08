@@ -405,11 +405,12 @@ async function main() {
     assert.ok(turn.model_response_text?.includes("R3_DEAD:"));
     const pp = turn.primary_partial;
     assert.ok(pp);
+    // DI21-G-R4: parser-valid prefs that die post-DC stay question_preferences=valid
+    // with post_dc_candidate_validation=rejected. Code Gate may still authorize.
     if (turn.authorized_question) {
-      // Code Gate authorized — prefs invalid must remain visible.
       assertPartial(pp, {
-        question_preferences: "invalid",
-        post_dc_candidate_validation: "not_required",
+        question_preferences: "valid",
+        post_dc_candidate_validation: "rejected",
         formal_ask: "authorized",
       });
     } else {
