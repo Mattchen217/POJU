@@ -7,6 +7,10 @@ import {
   isSupabaseAdminConfigured,
 } from "@/lib/auth/supabase";
 import { isPassEnforceEnabled } from "@/lib/passes/consume-pass";
+import {
+  isAdminUnconfiguredPassResult,
+  isAuthoritativePassDebit,
+} from "@/lib/passes/authoritative-pass-debit";
 import { consumePassSmart } from "@/lib/passes/consume-pass-smart";
 import { recordPivotUnlockDebitReceipt } from "@/lib/passes/pivot-unlock-debit-receipt";
 import { recoverPivotUnlockStamp } from "@/lib/passes/recover-pivot-unlock-stamp";
@@ -169,7 +173,18 @@ export async function POST(req: Request) {
       description: parsed.data.description,
     });
 
-    if (!consumed.ok) {
+    // FU5: ok:true alone is not a debit — admin_unconfigured must fail closed.
+    if (!consumed.ok || !isAuthoritativePassDebit(consumed)) {
+      if (isAdminUnconfiguredPassResult(consumed)) {
+        return NextResponse.json(
+          {
+            ok: false,
+            error: "debit_service_unavailable",
+            reason: "admin_unconfigured",
+          },
+          { status: 503 },
+        );
+      }
       const status = consumed.reason === "insufficient_balance" ? 402 : 500;
       return NextResponse.json(
         {
@@ -184,11 +199,13 @@ export async function POST(req: Request) {
     }
 
     if (product === "pivot") {
-      // Durable recovery receipt — stamp recovery must prove this, not a client flag.
+      // Only after authoritative debit. Shared-pool → via household (+ household_id).
+      const shared = consumed.debitPool === "household_shared";
       await recordPivotUnlockDebitReceipt({
         userId: user.id,
         refId: parsed.data.ref_id,
-        via: consumed.via === "household" ? "household" : "user",
+        via: shared ? "household" : "user",
+        householdId: shared ? consumed.householdId ?? null : null,
       });
     }
 

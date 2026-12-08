@@ -1,5 +1,5 @@
 /**
- * DI21-E-FU4 — recover Pivot durable-shell unlock after a proven PASS debit.
+ * DI21-E-FU4/FU5 — recover Pivot durable-shell unlock after a proven PASS debit.
  */
 import { ensurePivotUnlockStamp } from "@/lib/poju/session-authority/lifecycle";
 import {
@@ -11,13 +11,15 @@ export type RecoverPivotUnlockResult =
   | {
       ok: true;
       reason: "stamp_recovered";
-      debit_source: "receipt" | "pass_usage" | "household_receipt";
+      debit_source:
+        | "receipt"
+        | "pass_usage"
+        | "household_receipt"
+        | "household_shared_usage";
     }
   | {
       ok: false;
-      error:
-        | "recover_requires_pass_debit"
-        | "unlock_stamp_failed";
+      error: "recover_requires_pass_debit" | "unlock_stamp_failed";
       reason: string;
       status: 403 | 503;
       pass_already_consumed: boolean;
@@ -32,6 +34,10 @@ export async function recoverPivotUnlockStamp(input: {
   refId: string;
   store?: PivotDebitReceiptStore;
   passUsageExistsFn?: (userId: string, refId: string) => Promise<boolean>;
+  householdSharedUsageExistsFn?: (
+    householdId: string,
+    refId: string,
+  ) => Promise<boolean>;
   findHouseholdFn?: Parameters<
     typeof verifyPivotPassDebitForRecovery
   >[0]["findHouseholdFn"];
@@ -42,6 +48,7 @@ export async function recoverPivotUnlockStamp(input: {
     refId: input.refId,
     store: input.store,
     passUsageExistsFn: input.passUsageExistsFn,
+    householdSharedUsageExistsFn: input.householdSharedUsageExistsFn,
     findHouseholdFn: input.findHouseholdFn,
   });
   if (!debit.ok) {

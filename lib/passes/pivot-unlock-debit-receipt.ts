@@ -1,17 +1,18 @@
 /**
- * DI21-E-FU4 — durable proof that a Pivot PASS debit occurred for a ref_id.
- * Unlock stamp recovery must verify this (or pass_usage) — never trust a client
- * `recover_unlock_stamp: true` boolean alone.
+ * DI21-E-FU4/FU5 — durable proof that a Pivot PASS debit occurred for a ref_id.
+ * Unlock stamp recovery must verify this — never trust a client boolean alone.
+ *
+ * FU5:
+ * - Receipts are only written after authoritative debits (not admin_unconfigured).
+ * - Household peers recover only with via:"household" receipt OR pass_usage rows
+ *   marked debit_pool=household_shared for their household — never generic peer usage.
  */
 import { durableKv } from "@/lib/kv/client";
 import {
   createSupabaseAdminClient,
   isSupabaseAdminConfigured,
 } from "@/lib/auth/supabase";
-import {
-  findHouseholdForUser,
-  householdPeerUserId,
-} from "@/lib/passes/household";
+import { findHouseholdForUser } from "@/lib/passes/household";
 
 export const PIVOT_UNLOCK_DEBIT_RECEIPT_TTL_SEC = 60 * 60 * 24 * 40;
 
@@ -21,6 +22,8 @@ export type PivotUnlockDebitReceipt = {
   product: "pivot";
   ref_id: string;
   via: "user" | "household";
+  /** Present when via=household — binds recovery to that household id. */
+  household_id?: string | null;
   created_at: string;
 };
 
@@ -55,15 +58,21 @@ export async function recordPivotUnlockDebitReceipt(input: {
   userId: string;
   refId: string;
   via?: "user" | "household";
+  householdId?: string | null;
   store?: PivotDebitReceiptStore;
 }): Promise<PivotUnlockDebitReceipt> {
   const refId = input.refId.trim();
+  const via = input.via ?? "user";
   const receipt: PivotUnlockDebitReceipt = {
     v: 1,
     user_id: input.userId,
     product: "pivot",
     ref_id: refId,
-    via: input.via ?? "user",
+    via,
+    household_id:
+      via === "household" && input.householdId
+        ? input.householdId
+        : null,
     created_at: new Date().toISOString(),
   };
   const store = input.store ?? resolveStore();
@@ -73,7 +82,7 @@ export async function recordPivotUnlockDebitReceipt(input: {
   return receipt;
 }
 
-async function passUsageExists(input: {
+async function passUsageExistsForUser(input: {
   userId: string;
   refId: string;
 }): Promise<boolean> {
@@ -101,21 +110,65 @@ async function passUsageExists(input: {
 }
 
 /**
+ * True when any seat recorded a household_shared debit for this household+ref.
+ * Personal PASS rows (debit_pool=personal / null) must never match.
+ */
+async function householdSharedPassUsageExists(input: {
+  householdId: string;
+  refId: string;
+}): Promise<boolean> {
+  if (!isSupabaseAdminConfigured()) return false;
+  try {
+    const admin = createSupabaseAdminClient();
+    const { data, error } = await admin
+      .from("pass_usage")
+      .select("id")
+      .eq("product", "pivot")
+      .eq("ref_id", input.refId.trim())
+      .eq("debit_pool", "household_shared")
+      .eq("household_id", input.householdId)
+      .limit(1)
+      .maybeSingle();
+    if (error) {
+      console.error(
+        "[pivot-debit-receipt] household_shared usage",
+        error.code ?? error.message,
+      );
+      return false;
+    }
+    return Boolean(data?.id);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Prove a prior Pivot PASS debit for this ref before allowing stamp recovery.
- * Bound to authenticated user_id + product pivot + ref_id.
- * Household debits still land in pass_usage / receipt under the paying seat —
- * only that seat (or a test-authorized household member mapped onto the same
- * payer id) may recover. Wrong users are rejected.
+ *
+ * - Payer: own receipt or own pass_usage.
+ * - Household peer: via=household receipt for same household, OR durable
+ *   pass_usage with debit_pool=household_shared for that household.
+ * - Never authorize a peer from a partner's personal pass_usage alone.
  */
 export async function verifyPivotPassDebitForRecovery(input: {
   userId: string;
   refId: string;
   store?: PivotDebitReceiptStore;
-  /** Test hook — skip live Supabase. */
   passUsageExistsFn?: (userId: string, refId: string) => Promise<boolean>;
+  householdSharedUsageExistsFn?: (
+    householdId: string,
+    refId: string,
+  ) => Promise<boolean>;
   findHouseholdFn?: typeof findHouseholdForUser;
 }): Promise<
-  | { ok: true; source: "receipt" | "pass_usage" | "household_receipt" }
+  | {
+      ok: true;
+      source:
+        | "receipt"
+        | "pass_usage"
+        | "household_receipt"
+        | "household_shared_usage";
+    }
   | { ok: false; reason: "debit_not_found" | "debit_user_mismatch" }
 > {
   const refId = input.refId.trim();
@@ -123,7 +176,11 @@ export async function verifyPivotPassDebitForRecovery(input: {
   const usageFn =
     input.passUsageExistsFn ??
     ((userId: string, rid: string) =>
-      passUsageExists({ userId, refId: rid }));
+      passUsageExistsForUser({ userId, refId: rid }));
+  const sharedUsageFn =
+    input.householdSharedUsageExistsFn ??
+    ((householdId: string, rid: string) =>
+      householdSharedPassUsageExists({ householdId, refId: rid }));
   const findHh = input.findHouseholdFn ?? findHouseholdForUser;
 
   const raw = await store.get<PivotUnlockDebitReceipt>(
@@ -144,8 +201,12 @@ export async function verifyPivotPassDebitForRecovery(input: {
       const hh = await findHh(input.userId);
       if (
         hh &&
-        (hh.seat_a_user_id === raw.user_id || hh.seat_b_user_id === raw.user_id) &&
-        (hh.seat_a_user_id === input.userId || hh.seat_b_user_id === input.userId)
+        (hh.seat_a_user_id === input.userId ||
+          hh.seat_b_user_id === input.userId) &&
+        (hh.seat_a_user_id === raw.user_id ||
+          hh.seat_b_user_id === raw.user_id) &&
+        // If receipt carries household_id, it must match caller's household.
+        (!raw.household_id || raw.household_id === hh.id)
       ) {
         return { ok: true, source: "household_receipt" };
       }
@@ -153,15 +214,19 @@ export async function verifyPivotPassDebitForRecovery(input: {
     return { ok: false, reason: "debit_user_mismatch" };
   }
 
+  // Payer's own personal (or any) usage row — never grants peer access.
   if (await usageFn(input.userId, refId)) {
     return { ok: true, source: "pass_usage" };
   }
 
-  // Household: peer seat paid; caller is authorized household member.
+  // Household peer: only explicit shared-pool ledger proof.
   const hh = await findHh(input.userId);
-  const peer = hh ? householdPeerUserId(hh, input.userId) : null;
-  if (peer && (await usageFn(peer, refId))) {
-    return { ok: true, source: "pass_usage" };
+  if (
+    hh &&
+    (hh.seat_a_user_id === input.userId || hh.seat_b_user_id === input.userId) &&
+    (await sharedUsageFn(hh.id, refId))
+  ) {
+    return { ok: true, source: "household_shared_usage" };
   }
 
   return { ok: false, reason: "debit_not_found" };
