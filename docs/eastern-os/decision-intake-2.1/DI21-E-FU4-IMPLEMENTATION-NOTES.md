@@ -5,7 +5,7 @@
 | **Unit** | DI21-E-FU4 server-mint Session capability + PASS debit-proven unlock recovery |
 | **Start HEAD** | `5d6e9057c93fec82920d198b6fa383ca6b15683b` |
 | **Implementation HEAD** | `774114a37888b78272d4ea63d476f28a3351a27b` |
-| **Docs receipt** | _(docs receipt commit)_ |
+| **Docs receipt** | `aae3a0c500d2e4cb9b40037063be4b7ce770c812` |
 | **Receipt / Final Tip** | _(this docs tip-lock commit on main; ≠ Implementation HEAD)_ |
 | **Parent** | `5d6e9057c93fec82920d198b6fa383ca6b15683b` |
 | **Normative** | Independent review FU3 NEEDS FU4 · P1-A/B |
