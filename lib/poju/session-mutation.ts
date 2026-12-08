@@ -901,14 +901,81 @@ export async function casWritePOJUSessionFromCandidate(
 }
 
 /**
+ * DI21-D-FU2 — same-session_id local mirror writes must not let an older
+ * session_revision overwrite a newer one (Primary unlock races Task B / N+1).
+ */
+export function shouldAcceptLocalAuthorityMirrorRevision(input: {
+  incomingRevision: number;
+  existingRevision: number;
+}): boolean {
+  const incoming =
+    typeof input.incomingRevision === "number" && Number.isFinite(input.incomingRevision)
+      ? input.incomingRevision
+      : 0;
+  const existing =
+    typeof input.existingRevision === "number" && Number.isFinite(input.existingRevision)
+      ? input.existingRevision
+      : 0;
+  return incoming >= existing;
+}
+
+/** Per-session serial queue so mirror tasks cannot interleave commit checks. */
+const localAuthorityMirrorQueues = new Map<string, Promise<unknown>>();
+
+export function enqueueLocalAuthorityMirrorWrite<T>(
+  sessionId: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  const key = sessionId.trim();
+  const prev = localAuthorityMirrorQueues.get(key) ?? Promise.resolve();
+  const next = prev.then(task, task);
+  localAuthorityMirrorQueues.set(
+    key,
+    next.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return next;
+}
+
+/** @internal Test hook — runs inside the per-session queue before the revision CAS write. */
+let localAuthorityMirrorTestHook: {
+  beforePersist?: (input: {
+    session_id: string;
+    session_revision: number;
+  }) => Promise<void>;
+} | null = null;
+
+export function __testOnlySetLocalAuthorityMirrorHook(
+  hook: {
+    beforePersist?: (input: {
+      session_id: string;
+      session_revision: number;
+    }) => Promise<void>;
+  } | null,
+): void {
+  localAuthorityMirrorTestHook = hook;
+}
+
+export type WriteLocalAuthorityMirrorResult = {
+  state: POJUSessionState;
+  /** False when a newer revision was already mirrored for this session_id. */
+  written: boolean;
+};
+
+/**
  * Replace the local IndexedDB mirror with an already-committed server Session
  * snapshot. Does not bump revisions and does not re-append the DC ledger —
  * the server CAS + ledger commit already happened. The blob and row mirrors
  * are set to the exact server `session_revision` / `dc_write_revision`.
+ *
+ * DI21-D-FU2: per-session queue + revision monotonicity — older revisions never
+ * overwrite newer local mirrors after Primary unlock allows N+1.
  */
 export async function writeLocalAuthorityMirror(
   authoritative: POJUSessionState,
-): Promise<POJUSessionState> {
+): Promise<WriteLocalAuthorityMirrorResult> {
   const sessionId = authoritative.session_id;
   if (!sessionId || sessionId.trim().length < 8) {
     throw new SessionCasError("INVALID_SESSION_ID", "session_id missing or too short");
@@ -934,8 +1001,28 @@ export async function writeLocalAuthorityMirror(
   };
 
   if (isMemorySessionPersistActive()) {
-    writeMemoryPersistedSession(committedState);
-    return committedState;
+    return enqueueLocalAuthorityMirrorWrite(sessionId, async () => {
+      await localAuthorityMirrorTestHook?.beforePersist?.({
+        session_id: sessionId,
+        session_revision,
+      });
+      const existing = memoryPersistedSession(sessionId);
+      const existingRev =
+        typeof existing?.session_revision === "number" &&
+        Number.isFinite(existing.session_revision)
+          ? existing.session_revision
+          : 0;
+      if (
+        !shouldAcceptLocalAuthorityMirrorRevision({
+          incomingRevision: session_revision,
+          existingRevision: existingRev,
+        })
+      ) {
+        return { state: committedState, written: false };
+      }
+      writeMemoryPersistedSession(committedState);
+      return { state: committedState, written: true };
+    });
   }
 
   const payload = await encryptJson(SESSION_SECRET, committedState);
@@ -944,41 +1031,63 @@ export async function writeLocalAuthorityMirror(
   const lastInteraction = new Date(committedState.last_interaction_at);
   const expiresAt = new Date(committedState.expires_at);
 
-  const run = async () => {
-    const row = await db.pojuSessionRecords.get(sessionId);
-    if (!row) {
-      throw new SessionCasError(SESSION_CAS_CONFLICT, `session row missing: ${sessionId}`);
-    }
-    if (!isRowOwnedBy(row, ownerKey)) {
-      throw new SessionCasError(SESSION_CAS_CONFLICT, "owner partition mismatch");
-    }
-    const updated = await db.pojuSessionRecords.update(sessionId, {
-      encrypted_data: payload.cipher,
-      iv: payload.iv,
+  return enqueueLocalAuthorityMirrorWrite(sessionId, async () => {
+    await localAuthorityMirrorTestHook?.beforePersist?.({
+      session_id: sessionId,
       session_revision,
-      dc_write_revision,
-      original_question: committedState.original_question.trim(),
-      last_interaction_at: lastInteraction,
-      expires_at: expiresAt,
-      tokens_used: committedState.tokens_used,
-      turn_count: countUserTurns(committedState),
-      current_state_hint: getCurrentStateHint(committedState),
-      main_delivery_done: committedState.main_delivery_done,
-      main_delivery_at: committedState.main_delivery_done ? new Date() : undefined,
-      active_cycle_id: committedState.active_cycle_id,
     });
-    if (updated !== 1) {
-      throw new SessionCasError(
-        SESSION_CAS_CONFLICT,
-        `pojuSessionRecords authority mirror update expected 1 row, got ${updated}`,
-      );
-    }
-  };
 
-  if (typeof window !== "undefined" && typeof db.transaction === "function") {
-    await db.transaction("rw", db.pojuSessionRecords, run);
-  } else {
-    await run();
-  }
-  return committedState;
+    let written = false;
+    const run = async () => {
+      const row = await db.pojuSessionRecords.get(sessionId);
+      if (!row) {
+        throw new SessionCasError(SESSION_CAS_CONFLICT, `session row missing: ${sessionId}`);
+      }
+      if (!isRowOwnedBy(row, ownerKey)) {
+        throw new SessionCasError(SESSION_CAS_CONFLICT, "owner partition mismatch");
+      }
+      const existingRev =
+        typeof row.session_revision === "number" && Number.isFinite(row.session_revision)
+          ? row.session_revision
+          : 0;
+      if (
+        !shouldAcceptLocalAuthorityMirrorRevision({
+          incomingRevision: session_revision,
+          existingRevision: existingRev,
+        })
+      ) {
+        written = false;
+        return;
+      }
+      const updated = await db.pojuSessionRecords.update(sessionId, {
+        encrypted_data: payload.cipher,
+        iv: payload.iv,
+        session_revision,
+        dc_write_revision,
+        original_question: committedState.original_question.trim(),
+        last_interaction_at: lastInteraction,
+        expires_at: expiresAt,
+        tokens_used: committedState.tokens_used,
+        turn_count: countUserTurns(committedState),
+        current_state_hint: getCurrentStateHint(committedState),
+        main_delivery_done: committedState.main_delivery_done,
+        main_delivery_at: committedState.main_delivery_done ? new Date() : undefined,
+        active_cycle_id: committedState.active_cycle_id,
+      });
+      if (updated !== 1) {
+        throw new SessionCasError(
+          SESSION_CAS_CONFLICT,
+          `pojuSessionRecords authority mirror update expected 1 row, got ${updated}`,
+        );
+      }
+      written = true;
+    };
+
+    if (typeof window !== "undefined" && typeof db.transaction === "function") {
+      await db.transaction("rw", db.pojuSessionRecords, run);
+    } else {
+      await run();
+    }
+    return { state: committedState, written };
+  });
 }

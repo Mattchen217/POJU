@@ -381,8 +381,12 @@ export async function mirrorAuthoritativeSessionLocally(
   state: POJUSessionState,
 ): Promise<POJUSessionState> {
   const mirrored = await writeLocalAuthorityMirror(state);
-  await runPOJUSessionPostCommitSideEffects(mirrored);
-  return mirrored;
+  // DI21-D-FU2: stale-revision skips must not run post-commit side effects
+  // (would re-apply older turn effects after a newer mirror won).
+  if (mirrored.written) {
+    await runPOJUSessionPostCommitSideEffects(mirrored.state);
+  }
+  return mirrored.state;
 }
 
 /**
@@ -406,6 +410,12 @@ export async function savePOJUSessionLocalMirror(state: POJUSessionState): Promi
     dc_write_revision,
   });
 }
+
+export {
+  shouldAcceptLocalAuthorityMirrorRevision,
+  enqueueLocalAuthorityMirrorWrite,
+  __testOnlySetLocalAuthorityMirrorHook,
+} from "@/lib/poju/session-mutation";
 
 export interface CommitDecisionContextChangeInput {
   session: POJUSessionState;
