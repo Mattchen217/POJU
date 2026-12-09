@@ -41,14 +41,14 @@
 - INPUT 8 / OUTPUT 8 / intake-layer hard filters / topic classifier / Blueprint rebuild logic unchanged
 - R1 persistence, Coverage, evidence-anchor, and parser repairs preserved
 
-## SHAs (pre tip-lock)
+## SHAs
 
 | Item | SHA |
 | --- | --- |
 | Start HEAD | `df6d58df2284f196b86a70d892a564cbdc5ee879` |
 | Implementation | `d22af1e490434df9f5d708739835e7af6666597e` |
 | Test | `558c24971dd1c1f3c785a0d24dec25c6644e0f46` |
+| Docs | `22a72372aace64e28a7dd39aace8d95fbc3c59f7` |
+| Final Tip | `c4494daecafffbf1342e9bb47277cc65c32cd352` |
 
-## Final Tip
-
-Recorded in `DI21-H-H2-R2-DELIVERY-RECEIPT.md` after tip-lock (must match `origin/main` HEAD). Same Final Tip in Notes and Receipt — no stale SHAs.
+Final Tip must match `origin/main` HEAD and the Receipt table — no stale SHAs.

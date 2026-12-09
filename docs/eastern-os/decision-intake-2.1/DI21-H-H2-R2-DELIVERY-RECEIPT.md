@@ -9,8 +9,8 @@
 | Start HEAD | `df6d58df2284f196b86a70d892a564cbdc5ee879` |
 | Implementation SHA | `d22af1e490434df9f5d708739835e7af6666597e` |
 | Test SHA | `558c24971dd1c1f3c785a0d24dec25c6644e0f46` |
-| Docs SHA | *(this docs commit; tip-lock records Final Tip)* |
-| Final Tip | *(tip-lock commit; must equal origin/main HEAD)* |
+| Docs SHA | `22a72372aace64e28a7dd39aace8d95fbc3c59f7` |
+| Final Tip | `c4494daecafffbf1342e9bb47277cc65c32cd352` |
 
 ## Parent chain
 
@@ -18,11 +18,11 @@
 df6d58df (H2-R1 Tip / Start)
   └─ d22af1e4 (Implementation)
        └─ 558c2497 (Test)
-            └─ Docs
-                 └─ Tip-lock → Final Tip = origin/main HEAD
+            └─ 22a72372 (Docs)
+                 └─ Final Tip (this tip-lock) = origin/main HEAD
 ```
 
-Compare: `https://github.com/Mattchen217/POJU/compare/df6d58df2284f196b86a70d892a564cbdc5ee879...<FinalTip>`
+Compare: `https://github.com/Mattchen217/POJU/compare/df6d58df2284f196b86a70d892a564cbdc5ee879...c4494daecafffbf1342e9bb47277cc65c32cd352`
 
 ## Changed files
 
@@ -34,9 +34,13 @@ Compare: `https://github.com/Mattchen217/POJU/compare/df6d58df2284f196b86a70d892
 - `docs/eastern-os/decision-intake-2.1/DI21-H-H2-R2-IMPLEMENTATION-NOTES.md`
 - `docs/eastern-os/decision-intake-2.1/DI21-H-H2-R2-DELIVERY-RECEIPT.md`
 
-## Diff statistics (Start → Tip)
+## Diff statistics (Start → Final Tip)
 
-See tip-lock commit for exact `git diff --stat` Start…FinalTip.
+```
+ 7 files changed, 935 insertions(+), 88 deletions(-)
+```
+
+(Exact tip-lock line delta included in Final Tip commit.)
 
 ## Verification
 
