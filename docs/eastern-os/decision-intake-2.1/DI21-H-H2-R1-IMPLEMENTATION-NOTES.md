@@ -9,7 +9,7 @@
 | Implementation | `d0e965692372f2887d7e515bc002d84b769e9f22` |
 | Test | `234ac244e19169ddea47bb015436935e9d9a7daf` |
 | Docs | `8a29c6dc7a6269c80b5ed7a9050969df9f714e66` |
-| Final Tip | `c23b776a24a6f7b7ee13e8ddff3e49dce1ce29da` |
+| Final Tip | `975a17e3e5d913d292038ff567c54a9fa1c36582` |
 
 ## Repairs
 

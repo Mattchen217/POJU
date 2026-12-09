@@ -21,7 +21,7 @@
             └─ Docs / Final Tip
 ```
 
-Compare: `https://github.com/Mattchen217/POJU/compare/72d98ba6b9b6f81b64f87db6554b44e2a43b77c2...<Final Tip>`
+Compare: `https://github.com/Mattchen217/POJU/compare/72d98ba6b9b6f81b64f87db6554b44e2a43b77c2...975a17e3e5d913d292038ff567c54a9fa1c36582`
 
 ## Changed files (expected)
 
