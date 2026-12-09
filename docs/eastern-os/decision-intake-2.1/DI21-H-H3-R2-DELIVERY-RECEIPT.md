@@ -11,7 +11,7 @@
 | Test SHA | `d9d74c0c8869356249488b326b16e5b684250280` |
 | Docs SHA | `0830d7c8f0388ea92c377682c9faf47684947bfd` |
 | Final Tip (Docs SHA) | `0830d7c8f0388ea92c377682c9faf47684947bfd` |
-| tip-lock / current main HEAD | _(tip-lock after docs)_ |
+| tip-lock / current main HEAD | `7e6dd100098e985772a3c111fb2a89cebb296680` |
 
 Compare: https://github.com/Mattchen217/POJU/compare/f0c67f96a4493a92da78900255837e9a51a7d65c...0830d7c8f0388ea92c377682c9faf47684947bfd
 
