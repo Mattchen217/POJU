@@ -2207,10 +2207,25 @@ function main() {
     "R3-B: Need-authorized then candidate_not_in_ranked_set clears Path",
     "ask_authorization_rejected:candidate_not_in_ranked_set",
   );
-  assertRejectClearsPath(
-    "R3-C1: intake_layer_mismatch clears Path (Ordinary/Init shared exit)",
-    "ask_authorization_rejected:intake_layer_mismatch",
-  );
+  check("R3-C1→H3-R1: cross-layer soft-open (no intake_layer_mismatch reject)", () => {
+    const source = require("fs").readFileSync(
+      require("path").join(
+        process.cwd(),
+        "lib/poju/decision-intake/adaptive-turn.ts",
+      ),
+      "utf8",
+    ) as string;
+    assert.equal(
+      source.includes("intake_layer_mismatch"),
+      false,
+      "intake_layer_mismatch hard reject must be removed in H3-R1",
+    );
+    assert.equal(
+      source.includes("candidateAllowedForIntakeLayer"),
+      false,
+      "adaptive-turn must not hard-filter by candidateAllowedForIntakeLayer",
+    );
+  });
   assertRejectClearsPath(
     "R3-C2: missing_dc_or_blueprint clears Path (Ordinary/Init shared exit)",
     "ask_authorization_rejected:missing_dc_or_blueprint",
