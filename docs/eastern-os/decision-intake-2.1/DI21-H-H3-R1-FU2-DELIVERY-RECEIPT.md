@@ -11,7 +11,7 @@
 | Test SHA | `3c3f7f822f9e5eeefccd1db3c8198a66685c9ff7` |
 | Docs SHA | `52c50b1dd57dfa5852830fdf38889bcedc3aecc0` |
 | Final Tip (Docs SHA) | `52c50b1dd57dfa5852830fdf38889bcedc3aecc0` |
-| tip-lock / current main HEAD | _(filled after tip-lock)_ |
+| tip-lock / current main HEAD | `a75d43f35afd470b61d810e640bb76f30113a6fa` |
 
 Compare: https://github.com/Mattchen217/POJU/compare/ffd515d466a9031069649b9d56bc43fc0140d916...52c50b1dd57dfa5852830fdf38889bcedc3aecc0
 
