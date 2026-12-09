@@ -9,19 +9,20 @@
 | Start HEAD | `15d6b16e1dec7d51e0bcc671f673f2c1e048e77f` |
 | Implementation SHA | `b8d8728858aa1997b16277611efbb9e31dc595fd` |
 | Test SHA | `2931e2774bc47733b5ccda54309fe52a771c0f72` |
-| Docs SHA | _(locked in tip commit)_ |
-| Final Tip | _(locked in tip commit after docs)_ |
+| Docs SHA | `f99de3f887615b09b5265c1fefc217a3ee43b84f` |
+| Final Tip | _(this tip-lock commit SHA after push)_ |
 
 ## Parent chain / Compare
 
 ```
 15d6b16e (Start / DI21-G-R5 Tip)
-  └─ b8d87288 (Implementation)
-       └─ 2931e277 (Test)
-            └─ <docs> = Final Tip
+  └─ b8d8728858aa1997b16277611efbb9e31dc595fd (Implementation)
+       └─ 2931e2774bc47733b5ccda54309fe52a771c0f72 (Test)
+            └─ f99de3f8… (Docs)
+                 └─ Final Tip (tip lock / push HEAD)
 ```
 
-Compare: `https://github.com/Mattchen217/POJU/compare/15d6b16e...FINAL_TIP`
+Compare: `https://github.com/Mattchen217/POJU/compare/15d6b16e1dec7d51e0bcc671f673f2c1e048e77f...<Final Tip>`
 
 ## Modified files
 

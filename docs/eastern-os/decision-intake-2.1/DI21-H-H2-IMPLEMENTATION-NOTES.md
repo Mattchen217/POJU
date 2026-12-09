@@ -8,7 +8,7 @@
 | Start HEAD | `15d6b16e1dec7d51e0bcc671f673f2c1e048e77f` |
 | Implementation | `b8d8728858aa1997b16277611efbb9e31dc595fd` |
 | Test | `2931e2774bc47733b5ccda54309fe52a771c0f72` |
-| Docs | **see delivery receipt** |
+| Docs | `f99de3f887615b09b5265c1fefc217a3ee43b84f` |
 | Final Tip | **see delivery receipt Git HEAD** (not self-embedded) |
 
 ## What H2 shipped
