@@ -28,8 +28,13 @@ import {
   REPORT_INFORMATION_NEEDS_VERSION,
 } from "../lib/poju/decision-intake/report-information-needs.v1";
 import {
+  buildAskAuthorizationRejectedResult,
+  makePrimaryPartialSubstatus,
+} from "../lib/poju/decision-intake/invalidate-unauthorized-ask-plan";
+import {
   buildEvidenceAnchorContext,
   carryForwardDerivedJudgments,
+  clearInvestigationPathSelectedPair,
   computeMustAsk,
   decideOrdinaryFormalAskAuthorization,
   parseInvestigationPath,
@@ -42,6 +47,7 @@ import {
   syncInvestigationPathToCandidate,
 } from "../lib/poju/decision-intake/report-need-primary-contract";
 import { isDirBlockingNeedActive } from "../lib/poju/decision-intake/report-section-coverage";
+import type { AdaptiveTurnResult } from "../lib/poju/decision-intake/types";
 import {
   computeReportSectionCoverage,
   resolveReportNeed,
@@ -2070,6 +2076,221 @@ function main() {
     );
     assert.ok(matches);
     assert.ok(matches!.length >= 2);
+  });
+
+  // --- H2-R3: rejection must clear Path selected pair ---
+  function rejectedPlanFixture(): AdaptiveQuestionPlan {
+    return {
+      plan_id: "plan_r3_reject",
+      candidate_id: "cand_prio",
+      direction_id: "DIRN-A",
+      ddr_ids: ["DDR-TEST"],
+      dir_ids: ["DIR-DEF-PRIORITIES"],
+      fact_role_codes: [],
+      missing_info: "x",
+      decision_value: "decision_critical",
+      ask_now_reason: "test",
+      expected_info: "x",
+      depth: 1,
+      budget_cost: 1,
+      remaining_hard_budget: 10,
+      gate_class: "P0",
+      scope_boundary: "t",
+      rationale: "t",
+      question_text: "正式提问？",
+      built_at: NOW,
+      scoring_path: "test",
+    };
+  }
+
+  function assertRejectClearsPath(
+    label: string,
+    ask_error: string,
+  ) {
+    check(label, () => {
+      const plan = rejectedPlanFixture();
+      const path = storeInvestigationPath({
+        path: {
+          current_focus: "keep-focus",
+          selected_need_id: NEED_PRIORITIES,
+          selected_candidate_id: "cand_prio",
+          selection_reason: "premature_sync",
+          deferred_need_ids: [NEED_UNACCEPTABLE],
+          not_relevant_need_ids: [],
+          already_sufficient_need_ids: [],
+          insufficient_evidence_need_ids: [],
+          topic_reassessment_required: false,
+          next_focus_hints: ["hint"],
+        },
+        understanding: emptyUnderstanding(),
+        now: NOW,
+      });
+      const understanding = emptyUnderstanding({
+        investigation_path: path,
+        next_question_plan: plan,
+        current_understanding: {
+          ...emptyUnderstanding().current_understanding,
+          summary: NATURAL,
+        },
+      });
+      const session = {
+        ...minimalSession(),
+        decision_understanding: understanding,
+        adaptive_ask_plan: plan,
+      } as POJUSessionState;
+      const base: AdaptiveTurnResult = {
+        session,
+        outcome: "planned",
+        answer_event: null,
+        understanding,
+        plan,
+        authorized_question: plan.question_text,
+      };
+      const out = buildAskAuthorizationRejectedResult({
+        base,
+        session,
+        understanding,
+        rejected_plan: plan,
+        model_response_text: NATURAL,
+        ask_error,
+        primary_partial: makePrimaryPartialSubstatus({
+          model: "model_success",
+          natural_response: "validated",
+          understanding: "validated",
+          question_preferences: "valid",
+          post_dc_candidate_validation: "rejected",
+          formal_ask: "rejected",
+        }),
+      });
+      assert.equal(out.outcome, "ask_authorization_rejected");
+      assert.equal(out.plan, null);
+      assert.equal(out.authorized_question, null);
+      assert.equal(out.model_response_text, NATURAL);
+      const outPath = out.understanding?.investigation_path;
+      assert.ok(outPath);
+      assert.equal(outPath!.selected_candidate_id, null);
+      assert.equal(outPath!.selected_need_id, null);
+      assert.equal(outPath!.current_focus, "keep-focus");
+      assert.deepEqual(outPath!.deferred_need_ids, [NEED_UNACCEPTABLE]);
+      assert.deepEqual(outPath!.next_focus_hints, ["hint"]);
+      assert.equal(
+        outPath!.report_information_needs_version,
+        path.report_information_needs_version,
+      );
+      assert.equal(outPath!.context_id, path.context_id);
+      assert.equal(outPath!.context_version, path.context_version);
+      assert.equal(outPath!.blueprint_version, path.blueprint_version);
+      assert.equal(outPath!.assessed_at, path.assessed_at);
+      assert.equal(
+        out.session.decision_understanding?.investigation_path
+          ?.selected_candidate_id,
+        null,
+      );
+      assert.equal(
+        out.session.decision_understanding?.investigation_path
+          ?.selected_need_id,
+        null,
+      );
+      assert.equal(out.session.adaptive_ask_plan, null);
+      assert.equal(
+        out.session.decision_understanding?.investigation_path,
+        out.understanding?.investigation_path,
+      );
+    });
+  }
+
+  assertRejectClearsPath(
+    "R3-A: Need-authorized then scope_budget_reject clears Path pair",
+    "ask_authorization_rejected:scope_budget_reject:budget_exhausted",
+  );
+  assertRejectClearsPath(
+    "R3-B: Need-authorized then candidate_not_in_ranked_set clears Path",
+    "ask_authorization_rejected:candidate_not_in_ranked_set",
+  );
+  assertRejectClearsPath(
+    "R3-C1: intake_layer_mismatch clears Path (Ordinary/Init shared exit)",
+    "ask_authorization_rejected:intake_layer_mismatch",
+  );
+  assertRejectClearsPath(
+    "R3-C2: missing_dc_or_blueprint clears Path (Ordinary/Init shared exit)",
+    "ask_authorization_rejected:missing_dc_or_blueprint",
+  );
+
+  check("R3-C3: Ordinary+Init both defer Path commit until enrich finalizes", () => {
+    const source = require("fs").readFileSync(
+      require("path").join(
+        process.cwd(),
+        "lib/poju/decision-intake/adaptive-turn.ts",
+      ),
+      "utf8",
+    ) as string;
+    const pending = source.match(/pending_final_ask_validation/g);
+    assert.ok(pending);
+    assert.ok(
+      pending!.length >= 2,
+      "Ordinary and Init must both use pending_final_ask_validation",
+    );
+    assert.match(source, /askAuthFailed/);
+    assert.match(
+      require("fs").readFileSync(
+        require("path").join(
+          process.cwd(),
+          "lib/poju/decision-intake/invalidate-unauthorized-ask-plan.ts",
+        ),
+        "utf8",
+      ) as string,
+      /clearInvestigationPathSelectedPair/,
+    );
+  });
+
+  check("R3-E: clearInvestigationPathSelectedPair preserves version identity", () => {
+    const stored = storeInvestigationPath({
+      path: {
+        ...emptyPath,
+        current_focus: "focus",
+        selected_candidate_id: "cand_prio",
+        selected_need_id: NEED_PRIORITIES,
+        selection_reason: "x",
+      },
+      understanding: emptyUnderstanding(),
+      now: NOW,
+    });
+    const cleared = clearInvestigationPathSelectedPair({
+      path: stored,
+      reason: "ask_authorization_rejected",
+    });
+    assert.ok(cleared);
+    assert.equal(cleared!.selected_candidate_id, null);
+    assert.equal(cleared!.selected_need_id, null);
+    assert.equal(
+      (cleared as typeof stored).report_information_needs_version,
+      stored.report_information_needs_version,
+    );
+    assert.equal((cleared as typeof stored).context_version, stored.context_version);
+  });
+
+  check("R3-F: must_ask=false leaves no pseudo-selected Path pair", () => {
+    const decision = decideOrdinaryFormalAskAuthorization({
+      selected_candidate_id: null,
+      code_gate_candidate_id: "cand_prio",
+      must_ask: false,
+      legal_candidates: legalAskCandidates,
+      assessment: [],
+      blueprint: minimalSession().decision_blueprint,
+    });
+    assert.equal(decision.authorize, false);
+    const path = syncInvestigationPathToCandidate({
+      path: {
+        ...emptyPath,
+        selected_candidate_id: "cand_prio",
+        selected_need_id: NEED_PRIORITIES,
+      },
+      candidate_id: null,
+      need_id: null,
+      reason: decision.reason,
+    });
+    assert.equal(path.selected_candidate_id, null);
+    assert.equal(path.selected_need_id, null);
   });
 
   console.log(
