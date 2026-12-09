@@ -1,9 +1,9 @@
 /**
- * DI21-H H3-R1 / FU1 / FU2 / FU3 — End-to-end Intake Layer soft-open (strict proofs).
+ * DI21-H H3-R1 / FU1–FU4 — End-to-end Intake Layer soft-open (strict proofs).
  *
  *   pnpm exec tsx scripts/test-di21-h-h3-r1-layer-soft-open.ts
  *
- * FU3: D3 blocking Need identity equality + strict Path/Session Path existence.
+ * FU4: blocking Need identity keys require non-empty need_id (no empty-string pass).
  */
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
@@ -47,7 +47,7 @@ import type { POJUSessionState } from "../lib/poju/types";
 import { testSessionState } from "./fixtures/intake-r6-session";
 import { installIntakeR6TestGlobals } from "./fixtures/test-browser-globals";
 
-installIntakeR6TestGlobals("dev_di21_h_h3_r1_fu3");
+installIntakeR6TestGlobals("dev_di21_h_h3_r1_fu4");
 bindClarificationCasApi({
   reserveClarificationClaimCas,
   releaseClarificationClaimCas,
@@ -365,7 +365,14 @@ function blockingNeedIdentityKeys(
       (n): n is Extract<NeedItem, { kind: "dir_based" }> =>
         n.kind === "dir_based" && n.must_continue === true,
     )
-    .map((n) => `${n.need_id ?? ""}|${n.dir_id}`);
+    .map((n) => {
+      const needId = n.need_id?.trim();
+      assert.ok(
+        needId,
+        `blocking DIR Need ${n.dir_id} must have a non-empty need_id`,
+      );
+      return `${needId}|${n.dir_id}`;
+    });
   return [...new Set(keys)].sort();
 }
 
@@ -545,7 +552,7 @@ function sessionManyUnknownDirs(): POJUSessionState {
 }
 
 async function main() {
-  console.log("DI21-H H3-R1-FU3 strict soft-open proofs");
+  console.log("DI21-H H3-R1-FU4 strict soft-open proofs");
   console.log(`  askable SSOT DIRs available: ${ASKABLE_DIRS.length}`);
   assert.ok(
     ASKABLE_DIRS.length >= 9,
@@ -1219,6 +1226,11 @@ async function main() {
       preBlockingKeys,
       "blocking Need identity set must be unchanged (need_id|dir_id)",
     );
+    assert.deepEqual(
+      postBlockingKeys,
+      ["need:dc:DIR-DEF-QUESTION|DIR-DEF-QUESTION"],
+      "D3 blocking identity must keep non-empty SSOT need_id",
+    );
     assert.ok(
       turn.outcome === "planner_blocked" ||
         (turn.understanding?.readiness.reasons ?? []).includes(
@@ -1453,7 +1465,7 @@ async function main() {
   });
 
   console.log(
-    `\nDI21-H H3-R1-FU3 done: ${passed} passed, ${failed} failed`,
+    `\nDI21-H H3-R1-FU4 done: ${passed} passed, ${failed} failed`,
   );
   if (failed > 0) process.exit(1);
 }
