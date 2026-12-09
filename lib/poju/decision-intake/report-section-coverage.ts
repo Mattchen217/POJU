@@ -12,6 +12,11 @@ import {
   reportInformationNeedById,
   type ReportInformationNeed,
 } from "./report-information-needs.v1";
+import {
+  applyModelJudgedAssessmentToResolution,
+  buildEvidenceAnchorContext,
+  type StoredReportNeedAssessment,
+} from "./report-need-primary-contract";
 
 export type ReportCoverageStatus =
   | "satisfied_by_user_information"
@@ -106,7 +111,10 @@ export function resolveReportNeed(
   dc: DecisionContext,
   blueprint: DecisionBlueprint | null | undefined,
   page07Active: boolean,
+  modelAssessment?: StoredReportNeedAssessment | null,
 ): NeedResolution {
+  // Code authority: always / inactive page_07 / system_derived / source+ask_policy
+  // are evaluated before any model_judged overlay.
   if (need.ask_policy === "never" || need.necessity === "none") {
     return need.source_kind === "local_profile"
       ? "satisfied"
@@ -115,29 +123,44 @@ export function resolveReportNeed(
   if (need.applicability === "page_07_topic_active" && !page07Active) {
     return "not_applicable";
   }
+  if (need.applicability === "system_derived") {
+    return "satisfied_derived";
+  }
+  let base: NeedResolution;
   if (need.source_kind !== "decision_context" || !need.dir_ids.length) {
     if (need.need_id === "need:dc:04a-open-conflicts") {
       const open = (dc.conflicts ?? []).some((c) => c.state === "open");
-      return open ? "missing_collectable" : "satisfied";
+      base = open ? "missing_collectable" : "satisfied";
+    } else if (need.decision_materiality !== "decision_critical") {
+      base = "satisfied_derived";
+    } else {
+      base = "not_applicable";
     }
-    if (need.decision_materiality !== "decision_critical") {
-      return "satisfied_derived";
+  } else {
+    let anyMissing = false;
+    let anyBoundary = false;
+    let anySatisfied = false;
+    for (const dirId of need.dir_ids) {
+      const st = dirCollectable(dc, dirId, blueprint);
+      if (st.resolution === "missing_collectable") anyMissing = true;
+      else if (st.resolution === "boundary_unknown_declined") anyBoundary = true;
+      else if (st.resolution === "satisfied") anySatisfied = true;
     }
-    return "not_applicable";
+    if (anyMissing) base = "missing_collectable";
+    else if (anyBoundary) base = "boundary_unknown_declined";
+    else if (anySatisfied) base = "satisfied";
+    else base = "not_applicable";
   }
-  let anyMissing = false;
-  let anyBoundary = false;
-  let anySatisfied = false;
-  for (const dirId of need.dir_ids) {
-    const st = dirCollectable(dc, dirId, blueprint);
-    if (st.resolution === "missing_collectable") anyMissing = true;
-    else if (st.resolution === "boundary_unknown_declined") anyBoundary = true;
-    else if (st.resolution === "satisfied") anySatisfied = true;
-  }
-  if (anyMissing) return "missing_collectable";
-  if (anyBoundary) return "boundary_unknown_declined";
-  if (anySatisfied) return "satisfied";
-  return "not_applicable";
+
+  return applyModelJudgedAssessmentToResolution({
+    need,
+    base,
+    assessment: modelAssessment,
+    context_id: dc.context_id,
+    context_version: dc.version,
+    blueprint_version: blueprint?.blueprint_version ?? -1,
+    evidence: buildEvidenceAnchorContext(dc),
+  });
 }
 
 export function needActivelyBlocking(
@@ -241,6 +264,7 @@ function evaluateUnitCoverage(
   blueprint: DecisionBlueprint | null | undefined,
   page07Active: boolean,
   contract: ReturnType<typeof allReportSegmentContracts>[number],
+  modelAssessment?: StoredReportNeedAssessment | null,
 ): ReportSectionCoverageItem {
   const [page_id, section_id] = contract.unit_id.split(":") as [string, string];
   const needResolutions = contract.need_ids.map((needId) => {
@@ -255,7 +279,13 @@ function evaluateUnitCoverage(
     }
   return {
       need,
-      resolution: resolveReportNeed(need, dc, blueprint, page07Active),
+      resolution: resolveReportNeed(
+        need,
+        dc,
+        blueprint,
+        page07Active,
+        modelAssessment,
+      ),
     };
   });
 
@@ -306,11 +336,20 @@ export function computeReportSectionCoverage(input: {
   dc: DecisionContext;
   blueprint?: DecisionBlueprint | null;
   now?: string;
+  /** Version-valid Primary derived assessment only (DI21-H H2-R1). */
+  model_report_need_assessment?: StoredReportNeedAssessment | null;
 }): ReportCoverageSnapshot {
   const now = input.now ?? new Date().toISOString();
   const page07Active = page07TopicActive(input.dc, input.blueprint);
+  const assessment = input.model_report_need_assessment ?? null;
   const items = allReportSegmentContracts().map((contract) =>
-    evaluateUnitCoverage(input.dc, input.blueprint, page07Active, contract),
+    evaluateUnitCoverage(
+      input.dc,
+      input.blueprint,
+      page07Active,
+      contract,
+      assessment,
+    ),
   );
 
   const blockingNeedIds = new Set<string>();
@@ -323,6 +362,7 @@ export function computeReportSectionCoverage(input: {
         input.dc,
         input.blueprint,
         page07Active,
+        assessment,
       );
       if (needActivelyBlocking(need, resolution, page07Active)) {
         blockingNeedIds.add(need.need_id);
@@ -396,11 +436,19 @@ export function isDirBlockingNeedActive(
   dirId: string,
   dc: DecisionContext,
   blueprint: DecisionBlueprint | null | undefined,
+  modelAssessment?: StoredReportNeedAssessment | null,
 ): boolean {
   const needId = `need:dc:${dirId}`;
   const need = reportInformationNeedById(needId);
   if (!need) return false;
+  // Model assessment must never create blocking for never_block / non-critical.
   const page07Active = page07TopicActive(dc, blueprint);
-  const resolution = resolveReportNeed(need, dc, blueprint, page07Active);
+  const resolution = resolveReportNeed(
+    need,
+    dc,
+    blueprint,
+    page07Active,
+    modelAssessment,
+  );
   return needActivelyBlocking(need, resolution, page07Active);
 }

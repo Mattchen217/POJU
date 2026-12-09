@@ -39,11 +39,13 @@ import {
   type SuggestedReply,
 } from "./understanding-response-model";
 import {
+  buildEvidenceAnchorContext,
   computeMustAsk,
   parseInvestigationPath,
   parseReportNeedAssessment,
   storeInvestigationPath,
   storeReportNeedAssessment,
+  syncInvestigationPathToCandidate,
 } from "./report-need-primary-contract";
 import {
   REPORT_INFORMATION_NEEDS,
@@ -588,9 +590,11 @@ export function parsePrimaryQaModelOutput(
   // Drop illegal ids. Preference failure must not discard a valid natural reply.
   preferences = preferences.filter((p) => opts.legalCandidateIds.has(p.candidate_id));
 
+  const evidence = buildEvidenceAnchorContext(opts.session.decision_context);
   const assessmentParsed = parseReportNeedAssessment(
     root.report_need_assessment,
     opts.ssotNeedIds,
+    evidence,
   );
   if (!assessmentParsed.ok) {
     return {
@@ -613,6 +617,8 @@ export function parsePrimaryQaModelOutput(
     ssotNeedIds: opts.ssotNeedIds,
     legalCandidateIds: opts.legalCandidateIds,
     candidateNeedIds: opts.candidateNeedIds,
+    assessment: assessmentParsed.items,
+    blueprint: opts.session.decision_blueprint,
   });
   if (!pathParsed.ok) {
     return {
@@ -631,33 +637,63 @@ export function parsePrimaryQaModelOutput(
       }),
     };
   }
-  // If path selected a candidate but prefs omitted it, seed one preference row.
-  if (
-    pathParsed.path.selected_candidate_id &&
-    !preferences.some(
-      (p) => p.candidate_id === pathParsed.path.selected_candidate_id,
-    )
-  ) {
-    preferences = [
-      {
-        candidate_id: pathParsed.path.selected_candidate_id,
-        question_text:
-          asString(
-            (root.investigation_path as { question_text?: unknown } | null)
-              ?.question_text,
-            500,
-          ) || `请补充与「${pathParsed.path.selected_need_id ?? pathParsed.path.selected_candidate_id}」相关的关键信息`,
-        rationale: pathParsed.path.selection_reason || "investigation_path",
-      },
-      ...preferences,
-    ].slice(0, 8);
+
+  let investigation_path = pathParsed.path;
+  let preference_error: string | undefined;
+  const pathExplicitlyProvided =
+    root.investigation_path != null && typeof root.investigation_path === "object";
+
+  // H2-R1: path ↔ preferences consistency (never silently issue a different ask).
+  const pathCand = investigation_path.selected_candidate_id;
+  const pathNeed = investigation_path.selected_need_id;
+  if (pathExplicitlyProvided && !pathCand && !pathNeed) {
+    if (preferences.length > 0) {
+      preferences = [];
+      preference_error = "path_null_with_preferences";
+    }
+  } else if (pathCand && pathNeed) {
+    const first = preferences[0]?.candidate_id?.trim() || null;
+    if (!first) {
+      preferences = [];
+      preference_error = "path_selected_without_preference";
+    } else if (first !== pathCand) {
+      preferences = [];
+      preference_error = "path_preference_mismatch";
+    } else {
+      // Keep selected preference first; drop divergent trailing rows only.
+      preferences = [
+        preferences[0],
+        ...preferences.slice(1).filter((p) => p.candidate_id === pathCand),
+      ];
+    }
+  } else if (!pathExplicitlyProvided && preferences.length > 0) {
+    // Legacy / transitional payloads without investigation_path: derive a path
+    // from the first legal preference when a need mapping exists.
+    const firstId = preferences[0]?.candidate_id?.trim() || null;
+    const mappedNeeds = firstId
+      ? opts.candidateNeedIds.get(firstId) ?? []
+      : [];
+    const needId = mappedNeeds[0] ?? null;
+    if (firstId && needId) {
+      investigation_path = syncInvestigationPathToCandidate({
+        path: investigation_path,
+        candidate_id: firstId,
+        need_id: needId,
+        reason: "derived_from_preference_legacy",
+      });
+    }
   }
 
-  let preference_error: string | undefined;
   if (!opts.readinessCanAsk) {
     preferences = [];
+    investigation_path = syncInvestigationPathToCandidate({
+      path: investigation_path,
+      candidate_id: null,
+      need_id: null,
+      reason: "readiness_cannot_ask",
+    });
   } else if (opts.mustAsk && preferences.length === 0) {
-    preference_error = "empty_question_preferences";
+    preference_error = preference_error ?? "empty_question_preferences";
   }
 
   // --- response (never rewritten from question_preferences) ---
@@ -707,7 +743,7 @@ export function parsePrimaryQaModelOutput(
       },
       question_preferences: preferences,
       report_need_assessment: assessmentParsed.items,
-      investigation_path: pathParsed.path,
+      investigation_path,
       response: {
         response_text,
         suggested_replies: normalizedReplies.replies,

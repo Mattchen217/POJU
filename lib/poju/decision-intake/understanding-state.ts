@@ -23,6 +23,7 @@ import {
   computeReportSectionCoverage,
   isDirBlockingNeedActive,
 } from "./report-section-coverage";
+import { carryForwardDerivedJudgments } from "./report-need-primary-contract";
 import {
   canAskOrdinary,
   ensureComplexityBand,
@@ -322,6 +323,13 @@ export function buildUnderstandingState(input: {
   const now = input.now ?? new Date().toISOString();
   const budget = defaultBudget(input.session, input.blueprint);
   const prev = input.session.decision_understanding;
+  // H2-R1: keep derived Primary judgments only when identity/version still matches.
+  const carriedDerived = carryForwardDerivedJudgments({
+    previous: prev,
+    context_id: dc.context_id,
+    context_version: dc.version,
+    blueprint_version: input.blueprint.blueprint_version,
+  });
 
   const understood: UnderstoodItem[] = [];
   const answered: NonNullable<UnderstandingState["answered_pending_confirmation"]>["items"] = [];
@@ -409,6 +417,7 @@ export function buildUnderstandingState(input: {
       dir.dir_id,
       dc,
       input.blueprint,
+      carriedDerived.report_need_assessment,
     );
     needs.push({
       kind: "dir_based",
@@ -517,6 +526,7 @@ export function buildUnderstandingState(input: {
     dc,
     blueprint: input.blueprint,
     now,
+    model_report_need_assessment: carriedDerived.report_need_assessment,
   });
   const layerGates = buildIntakeLayerGateSnapshot({
     dc,
@@ -717,6 +727,12 @@ export function buildUnderstandingState(input: {
     last_answer_event_id: input.last_answer_event_id ?? null,
     last_sent_question:
       input.session.decision_understanding?.last_sent_question ?? null,
+    ...(carriedDerived.report_need_assessment
+      ? { report_need_assessment: carriedDerived.report_need_assessment }
+      : {}),
+    ...(carriedDerived.investigation_path
+      ? { investigation_path: carriedDerived.investigation_path }
+      : {}),
   };
 }
 

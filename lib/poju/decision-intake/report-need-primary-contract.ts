@@ -38,6 +38,7 @@ export type ProjectedReportNeed = {
   report_information_needs_version: typeof REPORT_INFORMATION_NEEDS_VERSION;
   served_by_units: string[];
   page_segment_units: string[];
+  collection_cluster: ReportInformationNeed["collection_cluster"];
   description_zh: string;
   why_it_matters_zh: string;
   source_kind: ReportInformationNeed["source_kind"];
@@ -57,6 +58,26 @@ export type ProjectedReportNeed = {
   user_ask_eligible: boolean;
   fact_summary: ProjectedReportNeedFactSummary;
 };
+
+/** SSOT fields Primary must receive for every need (H2-R1 complete projection). */
+export const PROJECTED_REPORT_NEED_SSOT_FIELDS = [
+  "need_id",
+  "served_by_units",
+  "collection_cluster",
+  "decision_materiality",
+  "source_kind",
+  "fact_role_refs",
+  "necessity",
+  "ask_policy",
+  "missing_behavior",
+  "sufficient_when_zh",
+  "applicability",
+  "readiness_effect",
+  "description_zh",
+  "why_it_matters_zh",
+  "dir_ids",
+  "related_ddr_ids",
+] as const;
 
 export type ReportNeedAssessmentItem = {
   need_id: string;
@@ -164,6 +185,7 @@ export function projectReportInformationNeedsForPrimary(input: {
       report_information_needs_version: REPORT_INFORMATION_NEEDS_VERSION,
       served_by_units: [...need.served_by_units],
       page_segment_units: [...need.served_by_units],
+      collection_cluster: need.collection_cluster,
       description_zh: need.description_zh,
       why_it_matters_zh: need.why_it_matters_zh,
       source_kind: need.source_kind,
@@ -232,9 +254,57 @@ function asStringArray(v: unknown, maxItems: number, maxLen: number): string[] {
   return out;
 }
 
+export type EvidenceAnchorContext = {
+  /** fact_id → related DIR ids from current DC RealityFacts. */
+  fact_dir_ids: ReadonlyMap<string, readonly string[]>;
+};
+
+export function buildEvidenceAnchorContext(
+  dc: DecisionContext | null | undefined,
+): EvidenceAnchorContext {
+  const fact_dir_ids = new Map<string, readonly string[]>();
+  for (const f of dc?.reality_facts ?? []) {
+    if (!f?.fact_id) continue;
+    fact_dir_ids.set(f.fact_id, [...(f.related_dir_ids ?? [])]);
+  }
+  return { fact_dir_ids };
+}
+
+/**
+ * Validate already_sufficient anchors against current DC facts + need DIRs.
+ * Does not mutate RealityFacts.
+ */
+export function validateAlreadySufficientAnchors(input: {
+  need: ReportInformationNeed;
+  anchors: readonly string[];
+  evidence: EvidenceAnchorContext;
+}): { ok: true; anchors: string[] } | { ok: false; reason: string } {
+  if (input.need.source_kind !== "decision_context" || !input.need.dir_ids.length) {
+    // Non-DC / no-DIR needs: do not accept fabricated already_sufficient via anchors.
+    return { ok: false, reason: "already_sufficient_not_dc_dir_need" };
+  }
+  if (!input.anchors.length) {
+    return { ok: false, reason: "already_sufficient_missing_evidence" };
+  }
+  const needDirs = new Set(input.need.dir_ids);
+  const accepted: string[] = [];
+  for (const id of input.anchors) {
+    const dirs = input.evidence.fact_dir_ids.get(id);
+    if (!dirs) {
+      return { ok: false, reason: `unknown_evidence_anchor:${id}` };
+    }
+    if (!dirs.some((d) => needDirs.has(d))) {
+      return { ok: false, reason: `unrelated_evidence_anchor:${id}` };
+    }
+    accepted.push(id);
+  }
+  return { ok: true, anchors: accepted };
+}
+
 export function parseReportNeedAssessment(
   raw: unknown,
   ssotNeedIds: ReadonlySet<string>,
+  evidence?: EvidenceAnchorContext,
 ): { ok: true; items: ReportNeedAssessmentItem[] } | { ok: false; reason: string } {
   if (raw == null) {
     return { ok: true, items: [] };
@@ -280,13 +350,66 @@ export function parseReportNeedAssessment(
       12,
       80,
     );
-    if (anchors.length) item.evidence_anchors = anchors;
     if (status === "conditional" && !item.condition) {
       return { ok: false, reason: `conditional_missing_condition:${need_id}` };
+    }
+    if (status === "already_sufficient") {
+      if (!need) {
+        return { ok: false, reason: `already_sufficient_unknown_need:${need_id}` };
+      }
+      const ev = evidence ?? { fact_dir_ids: new Map() };
+      const validated = validateAlreadySufficientAnchors({
+        need,
+        anchors,
+        evidence: ev,
+      });
+      if (!validated.ok) {
+        return {
+          ok: false,
+          reason: `${validated.reason}:${need_id}`,
+        };
+      }
+      item.evidence_anchors = validated.anchors;
+    } else if (anchors.length) {
+      // Non-sufficient statuses may carry optional anchors without hard validation.
+      item.evidence_anchors = anchors;
     }
     items.push(item);
   }
   return { ok: true, items };
+}
+
+const ASK_BLOCKING_ASSESSMENT = new Set<ReportNeedAssessmentStatus>([
+  "not_relevant",
+  "already_sufficient",
+  "relevant_later",
+]);
+
+export function assessmentStatusForNeed(
+  items: readonly ReportNeedAssessmentItem[],
+  needId: string,
+): ReportNeedAssessmentStatus | null {
+  return items.find((i) => i.need_id === needId)?.status ?? null;
+}
+
+export function needEligibleForImmediateAsk(input: {
+  need_id: string;
+  assessment: readonly ReportNeedAssessmentItem[];
+  blueprint?: DecisionBlueprint | null;
+}): boolean {
+  const need = reportInformationNeedById(input.need_id);
+  if (!need) return false;
+  if (need.source_kind !== "decision_context") return false;
+  if (need.ask_policy !== "ask_if_material") return false;
+  if (need.applicability === "system_derived") return false;
+  if (codeApplicabilityActive(need, input.blueprint) === false) return false;
+  const status = assessmentStatusForNeed(input.assessment, input.need_id);
+  if (status && ASK_BLOCKING_ASSESSMENT.has(status)) return false;
+  if (status === "conditional") {
+    const row = input.assessment.find((i) => i.need_id === input.need_id);
+    if (!row?.condition?.trim()) return false;
+  }
+  return true;
 }
 
 export function parseInvestigationPath(
@@ -295,6 +418,8 @@ export function parseInvestigationPath(
     ssotNeedIds: ReadonlySet<string>;
     legalCandidateIds: ReadonlySet<string>;
     candidateNeedIds: ReadonlyMap<string, readonly string[]>;
+    assessment?: readonly ReportNeedAssessmentItem[];
+    blueprint?: DecisionBlueprint | null;
   },
 ):
   | { ok: true; path: InvestigationPathModelOutput }
@@ -347,22 +472,191 @@ export function parseInvestigationPath(
   }
   const filterNeedIds = (v: unknown) =>
     asStringArray(v, 64, 120).filter((id) => input.ssotNeedIds.has(id));
+  const path: InvestigationPathModelOutput = {
+    current_focus: asString(o.current_focus, 200),
+    selected_need_id,
+    selected_candidate_id,
+    selection_reason: asString(o.selection_reason, 400),
+    deferred_need_ids: filterNeedIds(o.deferred_need_ids),
+    not_relevant_need_ids: filterNeedIds(o.not_relevant_need_ids),
+    already_sufficient_need_ids: filterNeedIds(o.already_sufficient_need_ids),
+    insufficient_evidence_need_ids: filterNeedIds(
+      o.insufficient_evidence_need_ids,
+    ),
+    topic_reassessment_required: o.topic_reassessment_required === true,
+    next_focus_hints: asStringArray(o.next_focus_hints, 8, 120),
+  };
+  if (selected_need_id) {
+    const assessment = input.assessment ?? [];
+    const status = assessmentStatusForNeed(assessment, selected_need_id);
+    if (status && ASK_BLOCKING_ASSESSMENT.has(status)) {
+      return {
+        ok: false,
+        reason: `selected_need_status_blocks_ask:${status}`,
+      };
+    }
+    if (
+      path.deferred_need_ids.includes(selected_need_id) ||
+      path.not_relevant_need_ids.includes(selected_need_id) ||
+      path.already_sufficient_need_ids.includes(selected_need_id)
+    ) {
+      return { ok: false, reason: "selected_need_in_contradictory_path_list" };
+    }
+    if (
+      !needEligibleForImmediateAsk({
+        need_id: selected_need_id,
+        assessment,
+        blueprint: input.blueprint,
+      })
+    ) {
+      return { ok: false, reason: "selected_need_not_ask_eligible" };
+    }
+  }
+  return { ok: true, path };
+}
+
+/**
+ * Prefer previous derived judgments only when identity/version still matches.
+ */
+export function isDerivedJudgmentCurrent(input: {
+  stored:
+    | Pick<
+        StoredReportNeedAssessment,
+        | "context_id"
+        | "context_version"
+        | "blueprint_version"
+        | "report_information_needs_version"
+      >
+    | null
+    | undefined;
+  context_id: string;
+  context_version: number;
+  blueprint_version: number;
+}): boolean {
+  const s = input.stored;
+  if (!s) return false;
+  return (
+    s.context_id === input.context_id &&
+    s.context_version === input.context_version &&
+    s.blueprint_version === input.blueprint_version &&
+    s.report_information_needs_version === REPORT_INFORMATION_NEEDS_VERSION
+  );
+}
+
+export function carryForwardDerivedJudgments(input: {
+  previous: UnderstandingState | null | undefined;
+  context_id: string;
+  context_version: number;
+  blueprint_version: number;
+}): {
+  report_need_assessment?: StoredReportNeedAssessment;
+  investigation_path?: StoredInvestigationPath;
+} {
+  const prev = input.previous;
+  if (!prev) return {};
+  const out: {
+    report_need_assessment?: StoredReportNeedAssessment;
+    investigation_path?: StoredInvestigationPath;
+  } = {};
+  if (
+    isDerivedJudgmentCurrent({
+      stored: prev.report_need_assessment,
+      context_id: input.context_id,
+      context_version: input.context_version,
+      blueprint_version: input.blueprint_version,
+    })
+  ) {
+    out.report_need_assessment = prev.report_need_assessment;
+  }
+  if (
+    isDerivedJudgmentCurrent({
+      stored: prev.investigation_path,
+      context_id: input.context_id,
+      context_version: input.context_version,
+      blueprint_version: input.blueprint_version,
+    })
+  ) {
+    out.investigation_path = prev.investigation_path;
+  }
+  return out;
+}
+
+export type CoverageNeedResolution =
+  | "satisfied"
+  | "boundary_unknown_declined"
+  | "not_applicable"
+  | "missing_collectable"
+  | "satisfied_derived";
+
+/**
+ * Apply version-valid model_judged assessment onto a deterministic NeedResolution.
+ * Never mutates RealityFacts; never creates blocking from never_block needs.
+ */
+export function applyModelJudgedAssessmentToResolution(input: {
+  need: ReportInformationNeed;
+  base: CoverageNeedResolution;
+  assessment: StoredReportNeedAssessment | null | undefined;
+  context_id: string;
+  context_version: number;
+  blueprint_version: number;
+  evidence?: EvidenceAnchorContext;
+}): CoverageNeedResolution {
+  if (input.need.applicability !== "model_judged") return input.base;
+  if (
+    !isDerivedJudgmentCurrent({
+      stored: input.assessment,
+      context_id: input.context_id,
+      context_version: input.context_version,
+      blueprint_version: input.blueprint_version,
+    })
+  ) {
+    return input.base;
+  }
+  const row = input.assessment!.items.find((i) => i.need_id === input.need.need_id);
+  if (!row) return input.base;
+  if (row.status === "not_relevant") return "not_applicable";
+  if (row.status === "already_sufficient") {
+    const validated = validateAlreadySufficientAnchors({
+      need: input.need,
+      anchors: row.evidence_anchors ?? [],
+      evidence: input.evidence ?? { fact_dir_ids: new Map() },
+    });
+    if (validated.ok) return "satisfied";
+    return input.base;
+  }
+  // relevant_now / later / conditional / insufficient_evidence → keep DC result
+  return input.base;
+}
+
+/** Sync investigation_path selected pair to the actually authorized candidate. */
+export function syncInvestigationPathToCandidate(input: {
+  path: InvestigationPathModelOutput;
+  candidate_id: string | null;
+  need_id: string | null;
+  reason: string;
+}): InvestigationPathModelOutput {
+  if (!input.candidate_id || !input.need_id) {
+    return {
+      ...input.path,
+      selected_need_id: null,
+      selected_candidate_id: null,
+      selection_reason: input.reason,
+    };
+  }
   return {
-    ok: true,
-    path: {
-      current_focus: asString(o.current_focus, 200),
-      selected_need_id,
-      selected_candidate_id,
-      selection_reason: asString(o.selection_reason, 400),
-      deferred_need_ids: filterNeedIds(o.deferred_need_ids),
-      not_relevant_need_ids: filterNeedIds(o.not_relevant_need_ids),
-      already_sufficient_need_ids: filterNeedIds(o.already_sufficient_need_ids),
-      insufficient_evidence_need_ids: filterNeedIds(
-        o.insufficient_evidence_need_ids,
-      ),
-      topic_reassessment_required: o.topic_reassessment_required === true,
-      next_focus_hints: asStringArray(o.next_focus_hints, 8, 120),
-    },
+    ...input.path,
+    selected_need_id: input.need_id,
+    selected_candidate_id: input.candidate_id,
+    selection_reason: input.reason,
+    deferred_need_ids: input.path.deferred_need_ids.filter(
+      (id) => id !== input.need_id,
+    ),
+    not_relevant_need_ids: input.path.not_relevant_need_ids.filter(
+      (id) => id !== input.need_id,
+    ),
+    already_sufficient_need_ids: input.path.already_sufficient_need_ids.filter(
+      (id) => id !== input.need_id,
+    ),
   };
 }
 

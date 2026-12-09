@@ -36,7 +36,11 @@ import {
   type PrimaryQaModelOutput,
   type PrimaryQaTestHook,
 } from "./primary-qa-model";
-import { computeMustAsk } from "./report-need-primary-contract";
+import {
+  computeMustAsk,
+  needEligibleForImmediateAsk,
+  syncInvestigationPathToCandidate,
+} from "./report-need-primary-contract";
 import { kickPersonalFeatureAnalysisParallel } from "./personal-feature-analysis-bridge";
 import {
   findClarifiedConflictForTurn,
@@ -1125,6 +1129,31 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       picked = null;
       prefClearCause = "gate_overrode_placeholder";
     }
+    // H2-R1: fallback preference must map to an ask-eligible need under assessment.
+    const assessmentItems = stashed.report_need_assessment ?? [];
+    const resolveNeedForCandidate = (candidateId: string): string | null => {
+      const hit = legal_candidates.find((c) => c.candidate_id === candidateId);
+      const needIds = hit?.need_ids ?? [];
+      for (const needId of needIds) {
+        if (
+          needEligibleForImmediateAsk({
+            need_id: needId,
+            assessment: assessmentItems,
+            blueprint: result.session.decision_blueprint,
+          })
+        ) {
+          return needId;
+        }
+      }
+      return null;
+    };
+    if (picked) {
+      const fallbackNeed = resolveNeedForCandidate(picked.candidate_id);
+      if (!fallbackNeed) {
+        picked = null;
+        prefClearCause = "candidate_rejected_after_dc";
+      }
+    }
     // Keep only post-write legal prefs (picked first). Never retain illegal
     // pre-write survivors further down the list. Empty → code-owned plan / stop.
     const legalPrefsOnly = stashed.question_preferences.filter((p) =>
@@ -1151,21 +1180,40 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       readinessCanAsk && !picked && mustAskPost
         ? "empty_question_preferences_post_dc"
         : undefined;
+    const basePath = stashed.investigation_path ?? {
+      current_focus: "",
+      selected_need_id: null,
+      selected_candidate_id: null,
+      selection_reason: "",
+      deferred_need_ids: [],
+      not_relevant_need_ids: [],
+      already_sufficient_need_ids: [],
+      insufficient_evidence_need_ids: [],
+      topic_reassessment_required: false,
+      next_focus_hints: [],
+    };
+    const syncedPath = picked
+      ? syncInvestigationPathToCandidate({
+          path: basePath,
+          candidate_id: picked.candidate_id,
+          need_id:
+            resolveNeedForCandidate(picked.candidate_id) ??
+            basePath.selected_need_id,
+          reason:
+            basePath.selected_candidate_id === picked.candidate_id
+              ? basePath.selection_reason || "post_dc_retained"
+              : "post_dc_fallback_synced",
+        })
+      : syncInvestigationPathToCandidate({
+          path: basePath,
+          candidate_id: null,
+          need_id: null,
+          reason: prefClearCause ?? "post_dc_no_ask",
+        });
     const adjusted: PrimaryQaModelOutput = {
       ...stashed,
-      report_need_assessment: stashed.report_need_assessment ?? [],
-      investigation_path: stashed.investigation_path ?? {
-        current_focus: "",
-        selected_need_id: null,
-        selected_candidate_id: null,
-        selection_reason: "",
-        deferred_need_ids: [],
-        not_relevant_need_ids: [],
-        already_sufficient_need_ids: [],
-        insufficient_evidence_need_ids: [],
-        topic_reassessment_required: false,
-        next_focus_hints: [],
-      },
+      report_need_assessment: assessmentItems,
+      investigation_path: syncedPath,
       question_preferences: picked
         ? [
             picked,

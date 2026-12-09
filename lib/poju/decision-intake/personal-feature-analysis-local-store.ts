@@ -365,16 +365,53 @@ export function attachPersonalFeatureMetaToMessage(
   message: POJUMessage,
   record: PersonalFeatureLocalRecord,
 ): POJUMessage {
+  const prior = message.meta?.conversation_provenance;
+  const priorKind =
+    prior && typeof prior === "object" && typeof prior.kind === "string"
+      ? prior.kind
+      : null;
+  const hasConversationContent = Boolean(String(message.content ?? "").trim());
+  const isFormal =
+    priorKind === "assistant_formal_question" ||
+    Boolean(message.meta?.m1_authorized_question) ||
+    Boolean(message.meta?.di2_authorized_ask_displayed);
+  const isNatural =
+    priorKind === "assistant_natural_response" ||
+    Boolean(message.meta?.di2_natural_reply_displayed) ||
+    Boolean(message.meta?.di2_understanding_model_reply) ||
+    Boolean(message.meta?.m1_skipped_generic_chat_llm);
+  // PFA is a local display sidecar — never overwrite conversational provenance
+  // or blank non-empty assistant content via pfa_display_only.
+  let conversation_provenance:
+    | {
+        kind:
+          | "assistant_formal_question"
+          | "assistant_natural_response"
+          | "pfa_display_only";
+        fact_authority: "non_user";
+      }
+    | undefined;
+  if (isFormal) {
+    conversation_provenance = {
+      kind: "assistant_formal_question",
+      fact_authority: "non_user",
+    };
+  } else if (isNatural || (hasConversationContent && priorKind !== "pfa_display_only")) {
+    conversation_provenance = {
+      kind: "assistant_natural_response",
+      fact_authority: "non_user",
+    };
+  } else if (!hasConversationContent) {
+    conversation_provenance = {
+      kind: "pfa_display_only",
+      fact_authority: "non_user",
+    };
+  }
   return {
     ...message,
     meta: {
       ...message.meta,
-      // UI display mirror only — Primary history projection omits body via
-      // pfa_display_only provenance (DI21-H H2).
-      conversation_provenance: {
-        kind: "pfa_display_only",
-        fact_authority: "non_user",
-      },
+      ...(conversation_provenance ? { conversation_provenance } : {}),
       personal_feature_analysis_id: record.analysis_id,
       personal_feature_status: record.status,
       personal_feature: {
