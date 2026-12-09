@@ -628,6 +628,152 @@ export function applyModelJudgedAssessmentToResolution(input: {
   return input.base;
 }
 
+export type FormalAskLegalCandidate = {
+  candidate_id: string;
+  need_ids?: readonly string[] | string[];
+};
+
+/**
+ * H2-R2 — resolve a formal-ask candidate to one eligible SSOT need.
+ * Used by Primary-selected, Code Gate fallback, and Init authorization paths.
+ * `must_ask` alone never waives this mapping.
+ */
+export function resolveFormalAskCandidateNeed(input: {
+  candidate_id: string | null | undefined;
+  legal_candidates: ReadonlyArray<FormalAskLegalCandidate>;
+  assessment: readonly ReportNeedAssessmentItem[];
+  blueprint?: DecisionBlueprint | null;
+}):
+  | {
+      ok: true;
+      candidate_id: string;
+      need_id: string;
+    }
+  | { ok: false; reason: string } {
+  const candidateId = input.candidate_id?.trim() || "";
+  if (!candidateId) {
+    return { ok: false, reason: "missing_candidate_id" };
+  }
+  const hit = input.legal_candidates.find(
+    (c) => c.candidate_id.trim() === candidateId,
+  );
+  if (!hit) {
+    return { ok: false, reason: `candidate_not_in_legal_set:${candidateId}` };
+  }
+  const needIds = Array.isArray(hit.need_ids)
+    ? hit.need_ids.map((id) => String(id).trim()).filter(Boolean)
+    : [];
+  if (needIds.length === 0) {
+    return { ok: false, reason: `candidate_missing_need_ids:${candidateId}` };
+  }
+  for (const needId of needIds) {
+    if (
+      needEligibleForImmediateAsk({
+        need_id: needId,
+        assessment: input.assessment,
+        blueprint: input.blueprint,
+      })
+    ) {
+      return { ok: true, candidate_id: candidateId, need_id: needId };
+    }
+  }
+  return {
+    ok: false,
+    reason: `no_eligible_need_for_candidate:${candidateId}`,
+  };
+}
+
+/**
+ * H2-R2 — final ordinary formal-ask authorization (Primary pick or Code Gate).
+ * Dedicated conflict / pending / intake-control plans bypass this helper.
+ *
+ * Invariant: authorize ⇒ selected candidate/need pair; else no formal ask.
+ */
+export function decideOrdinaryFormalAskAuthorization(input: {
+  selected_candidate_id: string | null | undefined;
+  code_gate_candidate_id: string | null | undefined;
+  must_ask: boolean;
+  legal_candidates: ReadonlyArray<FormalAskLegalCandidate>;
+  assessment: readonly ReportNeedAssessmentItem[];
+  blueprint?: DecisionBlueprint | null;
+}):
+  | {
+      authorize: true;
+      source: "primary_selected" | "mandatory_code_gate_fallback";
+      candidate_id: string;
+      need_id: string;
+      selection_reason: string;
+    }
+  | {
+      authorize: false;
+      reason: string;
+      candidate_id: null;
+      need_id: null;
+    } {
+  const selectedId = input.selected_candidate_id?.trim() || null;
+  if (selectedId) {
+    const resolved = resolveFormalAskCandidateNeed({
+      candidate_id: selectedId,
+      legal_candidates: input.legal_candidates,
+      assessment: input.assessment,
+      blueprint: input.blueprint,
+    });
+    if (!resolved.ok) {
+      return {
+        authorize: false,
+        reason: resolved.reason,
+        candidate_id: null,
+        need_id: null,
+      };
+    }
+    return {
+      authorize: true,
+      source: "primary_selected",
+      candidate_id: resolved.candidate_id,
+      need_id: resolved.need_id,
+      selection_reason: "post_dc_fallback_synced",
+    };
+  }
+  if (!input.must_ask) {
+    return {
+      authorize: false,
+      reason: "no_preference_and_must_ask_false",
+      candidate_id: null,
+      need_id: null,
+    };
+  }
+  const gateId = input.code_gate_candidate_id?.trim() || null;
+  if (!gateId) {
+    return {
+      authorize: false,
+      reason: "must_ask_without_code_gate_candidate",
+      candidate_id: null,
+      need_id: null,
+    };
+  }
+  const gateResolved = resolveFormalAskCandidateNeed({
+    candidate_id: gateId,
+    legal_candidates: input.legal_candidates,
+    assessment: input.assessment,
+    blueprint: input.blueprint,
+  });
+  if (!gateResolved.ok) {
+    return {
+      authorize: false,
+      reason: gateResolved.reason,
+      candidate_id: null,
+      need_id: null,
+    };
+  }
+  return {
+    authorize: true,
+    source: "mandatory_code_gate_fallback",
+    candidate_id: gateResolved.candidate_id,
+    need_id: gateResolved.need_id,
+    selection_reason: "mandatory_code_gate_fallback",
+  };
+}
+
 /** Sync investigation_path selected pair to the actually authorized candidate. */
 export function syncInvestigationPathToCandidate(input: {
   path: InvestigationPathModelOutput;

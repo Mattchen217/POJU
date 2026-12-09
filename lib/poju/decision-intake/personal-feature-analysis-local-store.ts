@@ -6,6 +6,10 @@
  * UI selects the current attempt by attempt_seq / attempt_started_at (not arrival time).
  */
 import { ensurePojuDbReady, getPojuDb } from "@/lib/db/poju-db";
+import {
+  provenanceForKind,
+  resolveMessageProvenance,
+} from "@/lib/poju/decision-intake/conversation-provenance";
 import type { QaPersonalFeatureArtifact } from "@/lib/poju/decision-intake/qa-personal-feature-analysis";
 import type { POJUMessage, POJUSessionState } from "@/lib/poju/types";
 import { resolveLocalOwnerKey } from "@/lib/storage/local-owner";
@@ -365,53 +369,21 @@ export function attachPersonalFeatureMetaToMessage(
   message: POJUMessage,
   record: PersonalFeatureLocalRecord,
 ): POJUMessage {
-  const prior = message.meta?.conversation_provenance;
-  const priorKind =
-    prior && typeof prior === "object" && typeof prior.kind === "string"
-      ? prior.kind
-      : null;
+  // H2-R2: PFA is a local display sidecar — never rewrite a recognized
+  // conversation_provenance kind. Only classify when the message has none.
+  const resolved = resolveMessageProvenance(message);
   const hasConversationContent = Boolean(String(message.content ?? "").trim());
-  const isFormal =
-    priorKind === "assistant_formal_question" ||
-    Boolean(message.meta?.m1_authorized_question) ||
-    Boolean(message.meta?.di2_authorized_ask_displayed);
-  const isNatural =
-    priorKind === "assistant_natural_response" ||
-    Boolean(message.meta?.di2_natural_reply_displayed) ||
-    Boolean(message.meta?.di2_understanding_model_reply) ||
-    Boolean(message.meta?.m1_skipped_generic_chat_llm);
-  // PFA is a local display sidecar — never overwrite conversational provenance
-  // or blank non-empty assistant content via pfa_display_only.
-  let conversation_provenance:
-    | {
-        kind:
-          | "assistant_formal_question"
-          | "assistant_natural_response"
-          | "pfa_display_only";
-        fact_authority: "non_user";
-      }
-    | undefined;
-  if (isFormal) {
-    conversation_provenance = {
-      kind: "assistant_formal_question",
-      fact_authority: "non_user",
-    };
-  } else if (isNatural || (hasConversationContent && priorKind !== "pfa_display_only")) {
-    conversation_provenance = {
-      kind: "assistant_natural_response",
-      fact_authority: "non_user",
-    };
-  } else if (!hasConversationContent) {
-    conversation_provenance = {
-      kind: "pfa_display_only",
-      fact_authority: "non_user",
-    };
+  // Preserve every recognized existing kind (including system/report/intro).
+  // Untagged empty → pfa_display_only; untagged non-empty → legacy_unknown.
+  let conversation_provenance = provenanceForKind(resolved.kind);
+  if (resolved.kind === "legacy_unknown" && !hasConversationContent) {
+    conversation_provenance = provenanceForKind("pfa_display_only");
   }
   return {
     ...message,
     meta: {
       ...message.meta,
-      ...(conversation_provenance ? { conversation_provenance } : {}),
+      conversation_provenance,
       personal_feature_analysis_id: record.analysis_id,
       personal_feature_status: record.status,
       personal_feature: {

@@ -462,7 +462,13 @@ export function buildUnderstandingState(input: {
     const priority =
       gate?.gate_class ?? direction?.priority ?? "P2";
     const ssotNeed = reportInformationNeedById(`need:dc:${dirId}`);
-    const must_continue = isDirBlockingNeedActive(dirId, dc, input.blueprint);
+    // H2-R2: same assessment-aware blocking resolver as the on-DC DIR loop.
+    const must_continue = isDirBlockingNeedActive(
+      dirId,
+      dc,
+      input.blueprint,
+      carriedDerived.report_need_assessment,
+    );
     needs.push({
       kind: "dir_based",
       dir_id: dirId,
