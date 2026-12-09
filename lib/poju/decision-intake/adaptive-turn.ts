@@ -76,7 +76,6 @@ import { buildUnderstandingState, refreshDecisionUnderstanding } from "./underst
 import { bindPersonalAnalysisProfile } from "./personal-analysis-profile";
 import type { UnderstandingModelTestHook } from "./understanding-response-model";
 import {
-  candidateAllowedForIntakeLayer,
   candidateHasReportPurpose,
   formatReportPurposeForPrompt,
 } from "./investigation-report-map";
@@ -945,7 +944,8 @@ async function idempotentOrdinaryReplayResult(input: {
   };
 }
 
-function buildLegalCandidatesForUnderstanding(input: {
+/** @internal Exported for H3-R1 INPUT-8 / soft-open boundary tests. */
+export function buildLegalCandidatesForUnderstanding(input: {
   session: POJUSessionState;
   plan: AdaptiveQuestionPlan | null;
   intake_layer?: IntakeLayerFocus | null;
@@ -971,10 +971,8 @@ function buildLegalCandidatesForUnderstanding(input: {
   const dc = input.session.decision_context;
   const blueprint = input.session.decision_blueprint;
   const locale = input.locale ?? input.session.locked_output_locale ?? "zh";
-  const layer =
-    input.intake_layer ??
-    input.session.decision_understanding?.current_intake_layer ??
-    null;
+  // H3-R1: intake_layer arg / session current_intake_layer are Gate progress
+  // context only — not a hard candidate allowlist (purpose/Blueprint/Need stay).
   if (!dc || !blueprint) {
     if (!input.plan) return [];
     const purpose = formatReportPurposeForPrompt(input.plan.dir_ids, locale);
@@ -1002,28 +1000,23 @@ function buildLegalCandidatesForUnderstanding(input: {
     ];
   }
   const rankedIds = input.session.intake_ask_plan?.ranked_candidate_ids ?? [];
-  const candidates = buildIntakeCandidatesFromDc(dc, blueprint).filter((c) => {
-    if (!candidateHasReportPurpose(c.dir_ids)) return false;
-    const conflictDir = c.dir_ids.some((dirId) => {
-      const d = dc.dirs.find((x) => x.dir_id === dirId);
-      return d?.current_state === "conflict";
-    });
-    if (
-      layer &&
-      !conflictDir &&
-      !candidateAllowedForIntakeLayer(c.dir_ids, layer)
-    ) {
-      return false;
-    }
-    return true;
-  });
+  const candidates = buildIntakeCandidatesFromDc(dc, blueprint).filter((c) =>
+    candidateHasReportPurpose(c.dir_ids),
+  );
   const byId = new Map(candidates.map((c) => [c.candidate_id, c]));
-  const orderedIds =
+  let orderedIds =
     rankedIds.length > 0
-      ? rankedIds
+      ? [...rankedIds]
       : input.plan
         ? [input.plan.candidate_id, ...candidates.map((c) => c.candidate_id)]
         : candidates.map((c) => c.candidate_id);
+  // Current plan must remain visible even when ranked snapshot omitted its id.
+  if (
+    input.plan?.candidate_id &&
+    !orderedIds.includes(input.plan.candidate_id)
+  ) {
+    orderedIds = [input.plan.candidate_id, ...orderedIds];
+  }
   const seen = new Set<string>();
   const out: Array<{
     candidate_id: string;
@@ -1048,9 +1041,6 @@ function buildLegalCandidatesForUnderstanding(input: {
     seen.add(id);
     if (input.plan && id === input.plan.candidate_id) {
       if (!candidateHasReportPurpose(input.plan.dir_ids)) continue;
-      if (layer && !candidateAllowedForIntakeLayer(input.plan.dir_ids, layer)) {
-        continue;
-      }
       const purpose = formatReportPurposeForPrompt(input.plan.dir_ids, locale);
       out.push({
         candidate_id: input.plan.candidate_id,
@@ -1072,6 +1062,8 @@ function buildLegalCandidatesForUnderstanding(input: {
         why_it_matters: purpose.report_purpose || input.plan.ask_now_reason,
         template_question: input.plan.question_text,
       });
+      // INPUT 8: plan inject shares the same hard cap as ordinary rows.
+      if (out.length >= 8) break;
       continue;
     }
     const c = byId.get(id);
@@ -1828,16 +1820,7 @@ async function continueEnrichAfterPrimary(args: {
         result: askAuthFailed("ask_authorization_rejected:illegal_candidate"),
       };
     }
-    if (
-      intake_layer &&
-      hit.intake_layer &&
-      !candidateAllowedForIntakeLayer(hit.dir_ids, intake_layer)
-    ) {
-      return {
-        ok: false,
-        result: askAuthFailed("ask_authorization_rejected:intake_layer_mismatch"),
-      };
-    }
+    // H3-R1: layer is metadata only (no layer allowlist reject here).
     const dc = result.session.decision_context;
     if (!dc || !blueprint) {
       return {
@@ -1851,20 +1834,11 @@ async function continueEnrichAfterPrimary(args: {
       result.session,
       { nowIso: new Date().toISOString() },
     );
-    const layerFiltered = buildIntakeCandidatesFromDc(dc, blueprint).filter(
-      (c) => {
-        if (!candidateHasReportPurpose(c.dir_ids)) return false;
-        if (
-          intake_layer &&
-          !candidateAllowedForIntakeLayer(c.dir_ids, intake_layer)
-        ) {
-          return false;
-        }
-        return true;
-      },
+    const purposeFiltered = buildIntakeCandidatesFromDc(dc, blueprint).filter(
+      (c) => candidateHasReportPurpose(c.dir_ids),
     );
     const ranked = planNextAskFromCandidates({
-      candidates: layerFiltered,
+      candidates: purposeFiltered,
       snap: snapshotFromDc(dc),
       naValidation,
       remaining_hard_budget: understanding.budget.remaining_hard_budget,
@@ -3081,19 +3055,8 @@ async function planFromState(
       return false;
     }
     if (!candidateHasReportPurpose(c.dir_ids)) return false;
-    const conflictDir = c.dir_ids.some((dirId) => {
-      const d = dc.dirs.find((x) => x.dir_id === dirId);
-      return d?.current_state === "conflict";
-    });
-    // Open conflict DIRs stay askable at any intake layer — clarification
-    // must not wait for report_details gating.
-    if (
-      intakeLayer &&
-      !conflictDir &&
-      !candidateAllowedForIntakeLayer(c.dir_ids, intakeLayer)
-    ) {
-      return false;
-    }
+    // H3-R1: cross-layer candidates stay in the planner pool; conflict
+    // clarification remains on its dedicated path (not via this filter).
     for (const dirId of c.dir_ids) {
       if (!blueprint.dir_ids.includes(dirId)) return false;
       // Answered (awaiting confirmation or an information boundary): never re-ask.

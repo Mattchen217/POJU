@@ -64,6 +64,7 @@ export {
   finalizeClarificationClaimsForDurableCommit,
   releaseAuthorizedQuestionClaim,
   tryCatalogFallbackForOpenBlocking,
+  buildLegalCandidatesForUnderstanding,
   type AttachAuthorizedQuestionResult,
 } from "./adaptive-turn";
 export {
