@@ -31,13 +31,17 @@ import {
   buildEvidenceAnchorContext,
   carryForwardDerivedJudgments,
   computeMustAsk,
+  decideOrdinaryFormalAskAuthorization,
   parseInvestigationPath,
   parseReportNeedAssessment,
   PROJECTED_REPORT_NEED_SSOT_FIELDS,
   projectReportInformationNeedsForPrimary,
+  resolveFormalAskCandidateNeed,
   storeInvestigationPath,
   storeReportNeedAssessment,
+  syncInvestigationPathToCandidate,
 } from "../lib/poju/decision-intake/report-need-primary-contract";
+import { isDirBlockingNeedActive } from "../lib/poju/decision-intake/report-section-coverage";
 import {
   computeReportSectionCoverage,
   resolveReportNeed,
@@ -1621,6 +1625,451 @@ function main() {
       buildEvidenceAnchorContext(minimalSession().decision_context),
     );
     assert.equal(unknownAnchor.ok, false);
+  });
+
+  // --- H2-R2: final ask / Investigation Path consistency ---
+  const legalAskCandidates = [
+    {
+      candidate_id: "cand_prio",
+      need_ids: [NEED_PRIORITIES],
+    },
+    {
+      candidate_id: "cand_unacc",
+      need_ids: [NEED_UNACCEPTABLE],
+    },
+  ];
+  const emptyPath = {
+    current_focus: "",
+    selected_need_id: null as string | null,
+    selected_candidate_id: null as string | null,
+    selection_reason: "",
+    deferred_need_ids: [] as string[],
+    not_relevant_need_ids: [] as string[],
+    already_sufficient_need_ids: [] as string[],
+    insufficient_evidence_need_ids: [] as string[],
+    topic_reassessment_required: false,
+    next_focus_hints: [] as string[],
+  };
+
+  check("R2-1: no preference + must_ask=false → no formal ask", () => {
+    const decision = decideOrdinaryFormalAskAuthorization({
+      selected_candidate_id: null,
+      code_gate_candidate_id: "cand_prio",
+      must_ask: false,
+      legal_candidates: legalAskCandidates,
+      assessment: [],
+      blueprint: minimalSession().decision_blueprint,
+    });
+    assert.equal(decision.authorize, false);
+    assert.equal(decision.candidate_id, null);
+    assert.equal(decision.need_id, null);
+    const path = syncInvestigationPathToCandidate({
+      path: emptyPath,
+      candidate_id: decision.candidate_id,
+      need_id: decision.need_id,
+      reason: decision.authorize ? decision.selection_reason : decision.reason,
+    });
+    assert.equal(path.selected_candidate_id, null);
+    assert.equal(path.selected_need_id, null);
+  });
+
+  check("R2-2: no preference + must_ask + eligible Code Gate → Path sync", () => {
+    const decision = decideOrdinaryFormalAskAuthorization({
+      selected_candidate_id: null,
+      code_gate_candidate_id: "cand_prio",
+      must_ask: true,
+      legal_candidates: legalAskCandidates,
+      assessment: [],
+      blueprint: minimalSession().decision_blueprint,
+    });
+    assert.equal(decision.authorize, true);
+    if (!decision.authorize) return;
+    assert.equal(decision.source, "mandatory_code_gate_fallback");
+    assert.equal(decision.candidate_id, "cand_prio");
+    assert.equal(decision.need_id, NEED_PRIORITIES);
+    assert.equal(decision.selection_reason, "mandatory_code_gate_fallback");
+    const path = syncInvestigationPathToCandidate({
+      path: {
+        ...emptyPath,
+        not_relevant_need_ids: [NEED_PRIORITIES],
+        deferred_need_ids: [NEED_PRIORITIES],
+      },
+      candidate_id: decision.candidate_id,
+      need_id: decision.need_id,
+      reason: decision.selection_reason,
+    });
+    assert.equal(path.selected_candidate_id, "cand_prio");
+    assert.equal(path.selected_need_id, NEED_PRIORITIES);
+    assert.equal(path.selection_reason, "mandatory_code_gate_fallback");
+    assert.equal(path.not_relevant_need_ids.includes(NEED_PRIORITIES), false);
+    assert.equal(path.deferred_need_ids.includes(NEED_PRIORITIES), false);
+  });
+
+  check("R2-3: must_ask + Code Gate maps only to blocked assessment → refuse", () => {
+    for (const status of [
+      "not_relevant",
+      "already_sufficient",
+      "relevant_later",
+    ] as const) {
+      const decision = decideOrdinaryFormalAskAuthorization({
+        selected_candidate_id: null,
+        code_gate_candidate_id: "cand_prio",
+        must_ask: true,
+        legal_candidates: legalAskCandidates,
+        assessment: [
+          {
+            need_id: NEED_PRIORITIES,
+            status,
+            rationale: "blocked",
+            ...(status === "already_sufficient"
+              ? { evidence_anchors: ["fact_prio"] }
+              : {}),
+          },
+        ],
+        blueprint: minimalSession().decision_blueprint,
+      });
+      assert.equal(decision.authorize, false, `status=${status}`);
+      assert.equal(decision.candidate_id, null);
+      assert.equal(decision.need_id, null);
+    }
+  });
+
+  check("R2-4: post-DC rejected Primary + eligible Code Gate → same Path", () => {
+    // Primary pick fails eligibility; Code Gate remains askable.
+    const rejectedPrimary = resolveFormalAskCandidateNeed({
+      candidate_id: "cand_prio",
+      legal_candidates: legalAskCandidates,
+      assessment: [
+        {
+          need_id: NEED_PRIORITIES,
+          status: "not_relevant",
+          rationale: "x",
+        },
+      ],
+      blueprint: minimalSession().decision_blueprint,
+    });
+    assert.equal(rejectedPrimary.ok, false);
+    const decision = decideOrdinaryFormalAskAuthorization({
+      selected_candidate_id: null, // cleared after post-DC reject
+      code_gate_candidate_id: "cand_unacc",
+      must_ask: true,
+      legal_candidates: legalAskCandidates,
+      assessment: [
+        {
+          need_id: NEED_PRIORITIES,
+          status: "not_relevant",
+          rationale: "x",
+        },
+      ],
+      blueprint: minimalSession().decision_blueprint,
+    });
+    assert.equal(decision.authorize, true);
+    if (!decision.authorize) return;
+    assert.equal(decision.candidate_id, "cand_unacc");
+    assert.equal(decision.need_id, NEED_UNACCEPTABLE);
+    const path = syncInvestigationPathToCandidate({
+      path: emptyPath,
+      candidate_id: decision.candidate_id,
+      need_id: decision.need_id,
+      reason: decision.selection_reason,
+    });
+    assert.equal(path.selected_candidate_id, decision.candidate_id);
+    assert.equal(path.selected_need_id, decision.need_id);
+  });
+
+  check("R2-5: post-DC rejected Primary + ineligible Code Gate → no ask", () => {
+    const decision = decideOrdinaryFormalAskAuthorization({
+      selected_candidate_id: null,
+      code_gate_candidate_id: "cand_prio",
+      must_ask: true,
+      legal_candidates: legalAskCandidates,
+      assessment: [
+        {
+          need_id: NEED_PRIORITIES,
+          status: "relevant_later",
+          rationale: "later",
+        },
+      ],
+      blueprint: minimalSession().decision_blueprint,
+    });
+    assert.equal(decision.authorize, false);
+  });
+
+  check("R2-6: Init placeholder override uses same Gate Path sync", () => {
+    // After placeholder clear, selected is null; Gate must sync or refuse.
+    const valid = decideOrdinaryFormalAskAuthorization({
+      selected_candidate_id: null,
+      code_gate_candidate_id: "cand_prio",
+      must_ask: true,
+      legal_candidates: legalAskCandidates,
+      assessment: [],
+      blueprint: minimalSession().decision_blueprint,
+    });
+    assert.equal(valid.authorize, true);
+    if (!valid.authorize) return;
+    assert.equal(valid.source, "mandatory_code_gate_fallback");
+    const invalid = decideOrdinaryFormalAskAuthorization({
+      selected_candidate_id: null,
+      code_gate_candidate_id: "cand_prio",
+      must_ask: true,
+      legal_candidates: legalAskCandidates,
+      assessment: [
+        {
+          need_id: NEED_PRIORITIES,
+          status: "not_relevant",
+          rationale: "x",
+        },
+      ],
+      blueprint: minimalSession().decision_blueprint,
+    });
+    assert.equal(invalid.authorize, false);
+  });
+
+  check("R2-7: Primary selected candidate Path ≡ preference", () => {
+    const decision = decideOrdinaryFormalAskAuthorization({
+      selected_candidate_id: "cand_unacc",
+      code_gate_candidate_id: "cand_prio",
+      must_ask: true,
+      legal_candidates: legalAskCandidates,
+      assessment: [],
+      blueprint: minimalSession().decision_blueprint,
+    });
+    assert.equal(decision.authorize, true);
+    if (!decision.authorize) return;
+    assert.equal(decision.source, "primary_selected");
+    assert.equal(decision.candidate_id, "cand_unacc");
+    assert.equal(decision.need_id, NEED_UNACCEPTABLE);
+    // Code Gate must not win when Primary pick is valid.
+    assert.notEqual(decision.candidate_id, "cand_prio");
+  });
+
+  check("R2-8: authorized ask fields mutually consistent", () => {
+    const decision = decideOrdinaryFormalAskAuthorization({
+      selected_candidate_id: null,
+      code_gate_candidate_id: "cand_prio",
+      must_ask: true,
+      legal_candidates: legalAskCandidates,
+      assessment: [],
+      blueprint: minimalSession().decision_blueprint,
+    });
+    assert.equal(decision.authorize, true);
+    if (!decision.authorize) return;
+    const mapped = legalAskCandidates.find(
+      (c) => c.candidate_id === decision.candidate_id,
+    );
+    assert.ok(mapped);
+    assert.equal(mapped!.need_ids.includes(decision.need_id), true);
+    const path = syncInvestigationPathToCandidate({
+      path: emptyPath,
+      candidate_id: decision.candidate_id,
+      need_id: decision.need_id,
+      reason: decision.selection_reason,
+    });
+    assert.equal(path.selected_candidate_id, decision.candidate_id);
+    assert.equal(path.selected_need_id, decision.need_id);
+    assert.equal(
+      path.selected_candidate_id === "cand_prio" &&
+        path.selected_need_id === NEED_PRIORITIES,
+      true,
+    );
+  });
+
+  check("R2-9: conflict clarification stays dedicated (not ordinary Gate)", () => {
+    // Ordinary helper is not used for conflict plans — dedicated authority.
+    // Prove ordinary decision would map cand_prio, while conflict path is
+    // separately preserved by adaptive-turn (isPending/conflict checks).
+    const ordinary = decideOrdinaryFormalAskAuthorization({
+      selected_candidate_id: null,
+      code_gate_candidate_id: "cand_prio",
+      must_ask: true,
+      legal_candidates: legalAskCandidates,
+      assessment: [],
+      blueprint: minimalSession().decision_blueprint,
+    });
+    assert.equal(ordinary.authorize, true);
+    // Source-level marker for Gate; conflict plans never go through this
+    // helper in adaptive-turn when conflict_clarification is set.
+    assert.equal(
+      ordinary.authorize && ordinary.source === "mandatory_code_gate_fallback",
+      true,
+    );
+    assert.match(
+      String(
+        require("fs").readFileSync(
+          require("path").join(
+            process.cwd(),
+            "lib/poju/decision-intake/adaptive-turn.ts",
+          ),
+          "utf8",
+        ),
+      ),
+      /conflict_clarification[\s\S]{0,200}dedicated|dedicatedAuthorityPlan|codeGateDedicated/,
+    );
+  });
+
+  check("R2-10: provenance preserved for all recognized kinds + PFA sidecar", () => {
+    const pfaRecord: PersonalFeatureLocalRecord = {
+      id: "s|a|r2",
+      owner_key: "local",
+      session_id: "s_h2",
+      assistant_message_id: "a_r2",
+      analysis_id: "pfa_r2",
+      attempt_id: "att_r2",
+      attempt_started_at: NOW,
+      attempt_seq: 1,
+      source_turn_id: null,
+      status: "available",
+      plain_analysis: "PFA_SECRET_BODY",
+      basis_text: "PFA_BASIS",
+      basis_text_marked: "PFA_MARKED",
+      source_fields: [],
+      profile_hash: null,
+      schema_version: null,
+      locale: "zh",
+      reason: null,
+      updated_at: NOW,
+    };
+    const kinds = [
+      "local_profile_introduction",
+      "system_welcome",
+      "system_status",
+      "report_delivery",
+      "assistant_natural_response",
+      "assistant_formal_question",
+    ] as const;
+    for (const kind of kinds) {
+      const msg: POJUMessage = {
+        role: "assistant",
+        content: `body for ${kind}`,
+        timestamp: NOW,
+        client_id: `cid_${kind}`,
+        meta: {
+          conversation_provenance: provenanceForKind(kind),
+          ...(kind === "assistant_formal_question"
+            ? { m1_authorized_question: true }
+            : {}),
+          ...(kind === "assistant_natural_response"
+            ? { di2_natural_reply_displayed: true }
+            : {}),
+        },
+      };
+      const attached = attachPersonalFeatureMetaToMessage(msg, pfaRecord);
+      assert.equal(
+        resolveMessageProvenance(attached).kind,
+        kind,
+        `kind=${kind}`,
+      );
+      assert.equal(attached.content, `body for ${kind}`);
+    }
+
+    const pfaOnly = attachPersonalFeatureMetaToMessage(
+      {
+        role: "assistant",
+        content: "",
+        timestamp: NOW,
+        client_id: "pfa_only",
+      },
+      pfaRecord,
+    );
+    assert.equal(resolveMessageProvenance(pfaOnly).kind, "pfa_display_only");
+
+    const untagged = attachPersonalFeatureMetaToMessage(
+      {
+        role: "assistant",
+        content: "untagged body",
+        timestamp: NOW,
+        client_id: "legacy_r2",
+      },
+      pfaRecord,
+    );
+    assert.equal(resolveMessageProvenance(untagged).kind, "legacy_unknown");
+    assert.equal(untagged.content, "untagged body");
+
+    const hist = projectUnderstandingUserContext({
+      locale: "zh",
+      init_only: false,
+      user_statement: "x",
+      understanding: emptyUnderstanding(),
+      legal_candidates: [],
+      profile: emptyProfile(),
+      session: minimalSession([
+        attachPersonalFeatureMetaToMessage(
+          {
+            role: "assistant",
+            content: NATURAL,
+            timestamp: NOW,
+            client_id: "nat_r2",
+            meta: {
+              conversation_provenance: provenanceForKind(
+                "assistant_natural_response",
+              ),
+              di2_natural_reply_displayed: true,
+            },
+          },
+          pfaRecord,
+        ),
+      ]),
+      readiness_can_ask: true,
+    });
+    const row = hist.conversation_history.find((h) => h.turn_id === "nat_r2");
+    assert.ok(row);
+    assert.equal(row!.content.includes("PFA_SECRET_BODY"), false);
+    assert.equal(row!.content.includes("PFA_BASIS"), false);
+  });
+
+  check("R2-11: Blueprint off-DC DIR loop uses same assessment blocking", () => {
+    const session = minimalSession();
+    const dc = session.decision_context!;
+    const offDcDir = "DIR-DEF-UNACCEPTABLE";
+    const bp = {
+      ...session.decision_blueprint!,
+      dir_ids: [...session.decision_blueprint!.dir_ids, offDcDir],
+      directions: session.decision_blueprint!.directions.map((d) =>
+        d.direction_id === "DIRN-A"
+          ? { ...d, dir_ids: [...d.dir_ids, offDcDir] }
+          : d,
+      ),
+    };
+    // DIR present on Blueprint but not on DC.
+    assert.equal(dc.dirs.some((d) => d.dir_id === offDcDir), false);
+    assert.equal(bp.dir_ids.includes(offDcDir), true);
+    const need = reportInformationNeedById(`need:dc:${offDcDir}`);
+    assert.ok(need);
+    // Current SSOT: never_block — assessment must not create block on either path.
+    assert.equal(need!.readiness_effect, "never_block");
+    const assessment = storeReportNeedAssessment({
+      items: [
+        {
+          need_id: need!.need_id,
+          status: "relevant_now",
+          rationale: "must not flip never_block",
+        },
+      ],
+      understanding: emptyUnderstanding(),
+      now: NOW,
+    });
+    const onLoop = isDirBlockingNeedActive(
+      "DIR-DEF-PRIORITIES",
+      dc,
+      bp,
+      assessment,
+    );
+    const offLoop = isDirBlockingNeedActive(offDcDir, dc, bp, assessment);
+    assert.equal(onLoop, false);
+    assert.equal(offLoop, false);
+    // Both loops call the same resolver with assessment (source parity).
+    const source = require("fs").readFileSync(
+      require("path").join(
+        process.cwd(),
+        "lib/poju/decision-intake/understanding-state.ts",
+      ),
+      "utf8",
+    ) as string;
+    const matches = source.match(
+      /isDirBlockingNeedActive\([\s\S]*?carriedDerived\.report_need_assessment/g,
+    );
+    assert.ok(matches);
+    assert.ok(matches!.length >= 2);
   });
 
   console.log(
