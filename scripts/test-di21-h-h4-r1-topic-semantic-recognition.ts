@@ -9,6 +9,7 @@ import {
   ACTIVE_TOPIC_APPLICABILITY_VERSION,
   loadTopicApplicability,
   type TopicApplicabilityLoadResult,
+  type TopicApplicabilityRuleDefinition,
 } from "../lib/poju/decision-context/catalog";
 import { TOPIC_APPLICABILITY_V1_RULES } from "../lib/poju/decision-context/catalog/topic-applicability.v1";
 import { PRIMARY_QA_DEVELOPER_PROMPT } from "../lib/poju/decision-intake/primary-qa-developer-prompt";
@@ -19,10 +20,12 @@ import {
   storeInvestigationPath,
 } from "../lib/poju/decision-intake/report-need-primary-contract";
 import { classifyDecisionTopic } from "../lib/poju/decision-intake/topic-classify";
+import { parsePrimaryQaModelOutput } from "../lib/poju/decision-intake/primary-qa-model";
 import {
   attachTopicHypothesisToPathFields,
   blueprintPackTopicCodes,
   evaluateTopicReassessmentProposal,
+  formalBlueprintTopicPackCodes,
   topicPackDirUnion,
   validateTopicHypothesis,
   type CatalogTopicPackCode,
@@ -32,6 +35,7 @@ import type {
   UnderstandingState,
 } from "../lib/poju/decision-intake/types";
 import { REPORT_INFORMATION_NEEDS } from "../lib/poju/decision-intake/report-information-needs.v1";
+import type { POJUSessionState } from "../lib/poju/types";
 
 let passed = 0;
 let failed = 0;
@@ -359,10 +363,7 @@ check("B5: illegal codes produce no DIR", () => {
   const load = loadTopicApplicability(ACTIVE_TOPIC_APPLICABILITY_VERSION);
   assert.equal(load.ok, true);
   if (!load.ok) return;
-  assert.deepEqual(
-    topicPackDirUnion(["finance" as CatalogTopicPackCode], load.rules),
-    [],
-  );
+  assert.deepEqual(topicPackDirUnion(["finance"], load.rules), []);
 });
 
 check("B6: catalog unavailable → no authorized DIR", () => {
@@ -536,6 +537,11 @@ check("C: different topics without reassessment flag → hypothesis only", () =>
 check("C: constraint/option wording must not auto-mark code change", () => {
   // Code does not NLP-detect "constraint" — only model flag + set diff.
   // Recording hypothesis with reassessment=false must stay non-effective.
+  const bp = baseBlueprint({
+    topic_tags: ["career"],
+    dir_ids: ["DIR-JOB-OFFER"],
+    page_07_emit: true,
+  });
   const attached = attachTopicHypothesisToPathFields({
     rawHypothesis: {
       primary_topic_code: "career",
@@ -544,12 +550,12 @@ check("C: constraint/option wording must not auto-mark code change", () => {
       evidence_summary: "用户补充预算与备选方案，决策对象未变",
     },
     topic_reassessment_required: false,
-    blueprint: baseBlueprint({ topic_tags: ["career"] }),
+    blueprint: bp,
   });
   assert.equal(attached.topic_reassessment_proposal?.is_effective_proposal, false);
   assert.deepEqual(
     attached.topic_hypothesis?.validated_topic_codes,
-    blueprintPackTopicCodes(baseBlueprint({ topic_tags: ["career"] })),
+    blueprintPackTopicCodes(bp),
   );
 });
 
@@ -751,7 +757,297 @@ check("E: Catalog rules still multi_tag_ok + no_silent_scope_expansion", () => {
 });
 
 console.log(
+  "\n=== H4-R1-FU1 A–D · Formal packs from dir_ids (not topic_tags) ===\n",
+);
+
+/** Production-like: Regex kept both tags; PRIMARY_ORDER seeded only relocation DIR. */
+function tagsBothFormalRelocationOnly(): DecisionBlueprint {
+  return baseBlueprint({
+    topic_tags: ["career", "relocation"],
+    page_07_emit: true,
+    scope_source: "catalog",
+    dir_ids: ["DIR-LOCALE-MOVE"],
+    initial_seed_dir_ids: ["DIR-LOCALE-MOVE"],
+  });
+}
+
+check("FU1-A: topic_tags ≠ formal packs; only DIR-mapped relocation", () => {
+  const bp = tagsBothFormalRelocationOnly();
+  const formal = formalBlueprintTopicPackCodes(bp);
+  assert.equal(formal.ok, true);
+  if (!formal.ok) return;
+  assert.deepEqual(formal.codes, ["relocation"]);
+  assert.notDeepEqual(formal.codes, bp.topic_tags);
+  // Deprecated helper must match formal (not tags).
+  assert.deepEqual(blueprintPackTopicCodes(bp), ["relocation"]);
+});
+
+check("FU1-B: career+relocation hypothesis not swallowed vs relocation-only formal", () => {
+  const bp = tagsBothFormalRelocationOnly();
+  const before = JSON.stringify(bp);
+  const h = validateTopicHypothesis({
+    primary_topic_code: "career",
+    secondary_topic_codes: ["relocation"],
+    confidence: "high",
+    evidence_summary: "正式只有搬迁 Pack，提议需纳入 career",
+  });
+  assert.deepEqual(h.validated_topic_codes, ["career", "relocation"]);
+  assert.deepEqual(h.topic_proposal_dir_ids, [
+    "DIR-JOB-OFFER",
+    "DIR-LOCALE-MOVE",
+  ]);
+  const p = evaluateTopicReassessmentProposal({
+    topic_reassessment_required: true,
+    hypothesis: h,
+    blueprint: bp,
+  });
+  assert.deepEqual(p.blueprint_pack_topic_codes, ["relocation"]);
+  assert.equal(p.is_effective_proposal, true);
+  assert.equal(JSON.stringify(bp), before);
+});
+
+check("FU1-C: relocation-only hypothesis matches formal → no effective proposal", () => {
+  const bp = tagsBothFormalRelocationOnly();
+  const h = validateTopicHypothesis({
+    primary_topic_code: "relocation",
+    secondary_topic_codes: [],
+    confidence: "high",
+    evidence_summary: "与正式 Pack 一致",
+  });
+  const p = evaluateTopicReassessmentProposal({
+    topic_reassessment_required: true,
+    hypothesis: h,
+    blueprint: bp,
+  });
+  assert.equal(p.is_effective_proposal, false);
+  assert.equal(p.reason, "topic_set_unchanged");
+  assert.deepEqual(p.blueprint_pack_topic_codes, ["relocation"]);
+});
+
+check("FU1-D1: page_07_emit=false → no formal packs despite topic_tags", () => {
+  const formal = formalBlueprintTopicPackCodes(
+    baseBlueprint({
+      topic_tags: ["career"],
+      page_07_emit: false,
+      scope_source: "catalog",
+      dir_ids: ["DIR-JOB-OFFER"],
+    }),
+  );
+  assert.equal(formal.ok, true);
+  if (!formal.ok) return;
+  assert.deepEqual(formal.codes, []);
+});
+
+check("FU1-D2: starter_fallback → no formal Topic Packs from tags/DIRs", () => {
+  const formal = formalBlueprintTopicPackCodes(
+    baseBlueprint({
+      topic_tags: ["career", "relocation"],
+      page_07_emit: true,
+      scope_source: "starter_fallback",
+      dir_ids: ["DIR-JOB-OFFER", "DIR-LOCALE-MOVE"],
+    }),
+  );
+  assert.equal(formal.ok, true);
+  if (!formal.ok) return;
+  assert.deepEqual(formal.codes, []);
+});
+
+check("FU1-D3: dir_ids without Catalog Topic DIR → empty formal packs", () => {
+  const formal = formalBlueprintTopicPackCodes(
+    baseBlueprint({
+      topic_tags: ["career"],
+      page_07_emit: true,
+      scope_source: "catalog",
+      dir_ids: ["DIR-DEF-QUESTION", "DIR-CORE-ONLY"],
+    }),
+  );
+  assert.equal(formal.ok, true);
+  if (!formal.ok) return;
+  assert.deepEqual(formal.codes, []);
+});
+
+check("FU1-D4: catalog fail → formal fail-closed; no effective proposal", () => {
+  const formal = formalBlueprintTopicPackCodes(tagsBothFormalRelocationOnly(), {
+    catalogLoad: catalogFail,
+  });
+  assert.equal(formal.ok, false);
+  const h = validateTopicHypothesis(
+    {
+      primary_topic_code: "career",
+      secondary_topic_codes: [],
+      confidence: "high",
+      evidence_summary: "x",
+    },
+    { catalogLoad: catalogFail },
+  );
+  const p = evaluateTopicReassessmentProposal({
+    topic_reassessment_required: true,
+    hypothesis: h,
+    blueprint: tagsBothFormalRelocationOnly(),
+    catalogLoad: catalogFail,
+  });
+  assert.equal(p.is_effective_proposal, false);
+  assert.equal(p.reason, "topic_catalog_unavailable");
+});
+
+console.log("\n=== H4-R1-FU1 E · Catalog sole runtime authority ===\n");
+
+check("FU1-E: injected Catalog code outside static list is accepted", () => {
+  const customRule: TopicApplicabilityRuleDefinition = {
+    rule_id: "topic_rule.custom_pack_fu1.v1",
+    topic_code: "custom_pack_fu1",
+    target_dir_id: "DIR-CUSTOM-FU1",
+    catalog_version: "1",
+    constraints: {
+      multi_tag_ok: true,
+      no_silent_scope_expansion: true,
+      chart_hypothesis_only: true,
+    },
+  };
+  const injectLoad: TopicApplicabilityLoadResult = {
+    ok: true,
+    topic_catalog_version: "1",
+    rules: [customRule],
+  };
+  // Static helper must NOT contain this code (documents second-list risk).
+  assert.equal(
+    (["career", "entrepreneurship", "relationship", "relocation", "education"] as string[]).includes(
+      "custom_pack_fu1",
+    ),
+    false,
+  );
+  const h = validateTopicHypothesis(
+    {
+      primary_topic_code: "custom_pack_fu1",
+      secondary_topic_codes: [],
+      confidence: "high",
+      evidence_summary: "test-only catalog inject",
+    },
+    { catalogLoad: injectLoad },
+  );
+  assert.equal(h.status, "valid");
+  assert.equal(h.primary_topic_code, "custom_pack_fu1");
+  assert.deepEqual(h.topic_proposal_dir_ids, ["DIR-CUSTOM-FU1"]);
+  assert.equal(h.rejected_topic_codes.length, 0);
+
+  const formal = formalBlueprintTopicPackCodes(
+    baseBlueprint({
+      topic_tags: ["career"],
+      page_07_emit: true,
+      scope_source: "catalog",
+      dir_ids: ["DIR-CUSTOM-FU1"],
+    }),
+    { catalogLoad: injectLoad },
+  );
+  assert.equal(formal.ok, true);
+  if (!formal.ok) return;
+  assert.deepEqual(formal.codes, ["custom_pack_fu1"]);
+});
+
+console.log("\n=== H4-R1-FU1 F · Primary parser integration (fail-soft topic) ===\n");
+
+function primaryParseOpts(sessionBp?: DecisionBlueprint) {
+  const legal = new Set(["cand_a"]);
+  const session = {
+    session_id: "s_h4r1_fu1",
+    messages: [],
+    decision_blueprint: sessionBp ?? baseBlueprint(),
+  } as unknown as POJUSessionState;
+  return {
+    legalCandidateIds: legal,
+    readinessCanAsk: true,
+    mustAsk: false,
+    ssotNeedIds: ssotIds(),
+    candidateNeedIds: new Map([["cand_a", [] as readonly string[]]]),
+    session,
+    codeLayer: "report_details" as const,
+    init_only: false,
+  };
+}
+
+function primaryJoint(topicHypothesis: unknown) {
+  return {
+    answer_interpretation: {
+      classification: "clear_answer",
+      extracted_items: [],
+      unresolved_aspects: [],
+      explanation: "ok",
+    },
+    understanding: {
+      current_understanding_narrative:
+        "用户在比较工作机会与搬迁成本，仍需核实现实约束后再做判断。",
+      understood_labels: [],
+      need_to_understand: [],
+      problem_understanding_assessment: {
+        statement: "s",
+        supporting_fact_ids: [],
+        unresolved_ambiguities: [],
+        sufficient_proposal: false,
+      },
+      desired_outcome_assessment: {
+        statement: "s",
+        supporting_fact_ids: [],
+        unresolved_ambiguities: [],
+        sufficient_proposal: false,
+      },
+      report_coverage_assessment: { missing_required_sections: [], notes: "" },
+      current_intake_layer: "report_details",
+    },
+    report_need_assessment: [],
+    investigation_path: {
+      current_focus: "career_offer",
+      selected_need_id: null,
+      selected_candidate_id: null,
+      selection_reason: "no formal ask this turn",
+      deferred_need_ids: [],
+      not_relevant_need_ids: [],
+      already_sufficient_need_ids: [],
+      insufficient_evidence_need_ids: [],
+      topic_reassessment_required: false,
+      topic_hypothesis: topicHypothesis,
+      next_focus_hints: [],
+    },
+    question_preferences: [],
+    response: {
+      response_text:
+        "高压加班确实会把判断压得很窄。我们先把财务缓冲说清楚，再谈去留会更稳。",
+      suggested_replies: [],
+    },
+  };
+}
+
+check("FU1-F: Primary parse keeps natural/path when topic missing/malformed/illegal", () => {
+  const cases: unknown[] = [
+    undefined,
+    "broken",
+    {
+      primary_topic_code: "finance",
+      secondary_topic_codes: ["health"],
+      confidence: "high",
+      evidence_summary: "illegal",
+    },
+  ];
+  for (const th of cases) {
+    const joint = primaryJoint(th);
+    if (th === undefined) {
+      delete (joint.investigation_path as { topic_hypothesis?: unknown })
+        .topic_hypothesis;
+    }
+    const parsed = parsePrimaryQaModelOutput(joint, primaryParseOpts());
+    assert.equal(parsed.ok, true, `topic case=${JSON.stringify(th)}`);
+    if (!parsed.ok) return;
+    assert.equal(
+      parsed.output.response.response_text.includes("财务缓冲"),
+      true,
+    );
+    assert.equal(parsed.output.investigation_path.selected_need_id, null);
+    assert.equal(parsed.output.investigation_path.selected_candidate_id, null);
+    assert.equal(parsed.output.question_preferences.length, 0);
+  }
+});
+
+console.log(
   `\nH4-R1 topic semantic recognition: ${passed} passed, ${failed} failed\n`,
 );
 if (failed > 0) process.exit(1);
-console.log("ok: DI21-H H4-R1 Topic Semantic Recognition");
+console.log("ok: DI21-H H4-R1 Topic Semantic Recognition (+ FU1)");
