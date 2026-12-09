@@ -1,9 +1,12 @@
 # DI21-H H4-A0 — Topic Semantic Recognition & Blueprint Rebuild Audit
 
-**Stage:** H4-A0 audit only. **Do not start H4-R1.**  
-**Required Start HEAD:** `30544be93576912f8be8eedd411c2e77ce9eb7cb`  
+**Stage:** H4-A0 audit (+ **H4-A0-FU1** B1/B2 accuracy correction). **Do not start H4-R1.**  
+**Required Start HEAD (original A0):** `30544be93576912f8be8eedd411c2e77ce9eb7cb`  
+**FU1 correction Start HEAD:** `a1f250865e8c12e517a069010b544b1e334c8d02`  
 **Nature:** Independent problem audit, lifecycle map, spec framing, and test design.  
 **Code changes in this round:** audit document only (no production / test / prompt / catalog / SSOT edits).
+
+**FU1 note:** Independent review corrected an over-absolute B1 claim about DIR `current_state` after goal change, and required B2 to state the conditional stale-answer authorization risk via `activeTargets()`. Topic / multi-tag / Primary / sticky Blueprint / inert `topic_reassessment_required` conclusions are unchanged.
 
 ---
 
@@ -98,10 +101,31 @@ H3-R2-FU1 / H2-R6 / Layer soft-open / Candidate Completeness are **out of scope 
 | Confirm | `parseGoalChangeConfirmation` — **no Primary** on confirm/decline (`pending-intake-control.ts`) |
 | Apply | `applyConfirmedGoalChange` only (`goal-change-blueprint-update.ts:73+`) |
 | Rebuild | `ensureDecisionBlueprint({ goal_target })` — **target text only**, no opening leak (`blueprint.ts:512-513`, `goal-change:102-112`); `blueprint_version = old+1` |
-| Correct | User confirmation required; draft-only; C1 idempotency; history + change log; out-of-scope DIRs deprecated (not deleted); old-target facts → `not_applicable` with prior state; constraints/conflicts retained; `adaptive_ask_plan` / `next_question_plan` cleared; review_cycle bump |
-| Defects (evidence) | See §3 |
+| Correct | User confirmation required; draft-only; C1 idempotency; history + change log; out-of-scope DIRs deprecated (not deleted); old-target facts → `not_applicable` with prior state; constraints/conflicts retained; `adaptive_ask_plan` / `next_question_plan` cleared; review_cycle bump; **DIR states reaggregated** after fact updates (see B1) |
+| Open / conditional risks | B1 policy gap (when reaggregated target-dependent DIRs must stay `unknown`); B2 conditional stale `last_sent_question` authorization — see §3 |
 
 Ordinary `definition_patch` is **not persistable** and does **not** rebuild Blueprint (`answer-interpretation.ts` ~1128+) — correct separation from goal_change.
+
+#### Goal-change DIR state pipeline (B1 — confirmed call chain)
+
+After lifecycle edits and fact supersession, `applyConfirmedGoalChange` calls:
+
+1. `reaggregateDirsOnSession(rebuilt.session, dirs, { realityFacts, constraints, conflicts, nowIso })`  
+   (`goal-change-blueprint-update.ts:202-207`)
+2. → `reaggregateDirsIntake(...)` (`na-validation-from-session.ts:404-411`)
+3. → per non-deprecated DIR: `aggregateDirStateIntake(...)` (`dir-aggregator-intake.ts:166-190`)
+
+`aggregateDirStateIntake` **recomputes** `current_state` from current RealityFacts / Constraints / Conflicts / N/A validation (`dir-aggregator-intake.ts:73-163`). It does **not** copy the pre-goal-change `current_state` verbatim. Outcomes may be `conflict`, `n_a`, `known`, or `unknown` depending on remaining evidence.
+
+Separately, `reopened_dir_ids` (target-dependent DIRs still in new scope) drive **depth reset** in Understanding budget (`goal-change:140-142`, `255-258`). There is **no** unconditional `current_state = "unknown"` write for those DIRs.
+
+#### Post-rebuild answer authorization (B2 — confirmed + conditional)
+
+- Apply clears `adaptive_ask_plan` and `next_question_plan`, but **does not** assign `last_sent_question = null` (`goal-change:259-289`).
+- `buildUnderstandingState` copies prior `session.decision_understanding.last_sent_question` (`understanding-state.ts:734-735`).
+- `activeTargets()` authorizes ordinary answers **only** from `last_sent_question` (DIR/DDR/role codes); Blueprint version is **not** checked (`answer-interpretation.ts:397-448`).
+- Happy path: `continueOrdinaryAfterIntakeControl` → `planFromState` → attach new question replaces `last_sent` (FU8-C4 asserts new ordinary plan after confirm — `test-m1-production-adaptive-question-loop.ts` ~6754-6818).
+- Conditional risk: if no new question is successfully generated **and sent**, the old `last_sent_question` can remain the sole answer-authorization target for a post-rebuild user turn.
 
 ### 2.D After rebuild: Need / Path / planning sync
 
@@ -109,9 +133,9 @@ Ordinary `definition_patch` is **not persistable** and does **not** rebuild Blue
 | --- | --- |
 | Entry | `continueOrdinaryAfterIntakeControl` → `buildUnderstandingState` → `planFromState` (`adaptive-turn.ts` ~4891+) |
 | Derived Path/Need | Dropped when `blueprint_version` / `context_version` mismatch (`carryForwardDerivedJudgments`, `report-need-primary-contract.ts:521-581`) |
-| Correct | New Understanding + new plan after confirm; H2 Path equality still applies on subsequent asks |
-| Gap | `last_sent_question` not explicitly cleared in `applyConfirmedGoalChange`; Understanding builder may copy prior send (`understanding-state.ts:734-735`) until attach — **stale-send risk** (confirmed omission in apply path) |
-| Gap | `reopened_dir_ids` logged for target-dependent DIRs but **DIR `current_state` not reset to `unknown`** (`goal-change:140-142` vs comment at file header lines 13-14) |
+| DIR state | Recalculated via production reaggregation (B1 chain above); depth cleared for reopened/added/reactivated DIRs |
+| Correct | New Understanding + new plan after confirm (happy path); H2 Path equality still applies on subsequent asks |
+| Conditional risk (B2) | `last_sent_question` not explicitly cleared; stale authorization possible if new ask is not sent — clearing `next_question_plan` alone does **not** invalidate answer targets |
 
 ---
 
@@ -125,11 +149,39 @@ Ordinary `definition_patch` is **not persistable** and does **not** rebuild Blue
 | T4 | Mid-session Blueprint sticky: no reclassify without `recompute_scope` / `goal_target` | `blueprint.ts:521-558` | Yes |
 | T5 | `topic_reassessment_required` dead letter | Parsed `report-need-primary-contract.ts:486`; no apply consumer; stubs `adaptive-turn.ts:1285+` | Yes |
 | T6 | `proposed_dir_ids` / `proposed_ddr_ids` on `ensureDecisionBlueprint` unused by production callers | Options `blueprint.ts:486-487`; callers only bootstrap / ordinary / goal_target | Yes |
-| B1 | Target-dependent DIR “reopen” does not reset live DIR state | `goal-change-blueprint-update.ts:140-142` vs header claim | Yes |
-| B2 | Goal rebuild does not clear `last_sent_question` | No assignment in apply; Understanding copies prior (`understanding-state.ts:734-735`) | Yes |
+| B1 | See refined B1 below — **not** “current_state never reset” | Reaggregation chain + reopen bookkeeping | Confirmed **behavior**; open **policy/test** gap |
+| B2 | Confirmed invalidation omission with **conditional** stale-authorization risk | Apply omits clear; `activeTargets` keyed only to `last_sent` | Yes (omission + conditional risk) |
 | B3 | Dual Page07 gates (intake `page_07_emit` vs delivery helpers) | `decision-report-pages.ts:73-87` parallel path | Yes (architecture drift); H4 may defer delivery alignment |
 
-**Not claimed as defects without evidence:** “Primary must replace all regex”; “every multi-topic session must seed all packs”; delivery Page07 must equal intake in H4-R1.
+#### B1 (refined) — DIR reopen / reaggregation
+
+**Confirmed behavior (code):**
+
+- Target-dependent DIRs in new scope are listed in `reopened_dir_ids` (`goal-change-blueprint-update.ts:34-40`, `140-142`).
+- Those IDs (plus added/reactivated) have `depth_by_dir` entries deleted (`255-258`).
+- Target-only / out-of-scope-related facts may be marked `not_applicable` with prior state logged (`144-166`).
+- Constraints and conflicts are passed into reaggregation unchanged (`202-206`).
+- DIR `current_state` is then **recomputed** by `reaggregateDirsOnSession` → `reaggregateDirsIntake` → `aggregateDirStateIntake` from the updated evidence set (`goal-change:202-207`; `na-validation-from-session.ts:385-411`; `dir-aggregator-intake.ts:73-190`).
+- Therefore `current_state` is **not** simply left as the pre-change value, and the code also does **not** guarantee every target-dependent DIR becomes `unknown`.
+
+**Open policy / test gap (not a proven “missing write” bug):**
+
+- No explicit invariant states whether target-dependent DIRs **must** remain `unknown` after goal change when retained shared facts or constraints still satisfy roles.
+- Product + H4-R2 tests must define: which old evidence may still support target-dependent DIRs, and whether forced re-confirmation is required.
+
+#### B2 (refined) — `last_sent_question` authorization
+
+**Confirmed invalidation omission with conditional stale-authorization risk:**
+
+1. Apply clears `next_question_plan` and `adaptive_ask_plan`, but does not clear `last_sent_question`.
+2. Understanding builder copies existing `last_sent_question`.
+3. `activeTargets()` uses that object as the sole ordinary answer-authorization source (no Blueprint-version gate).
+4. Success path usually generates and sends a new question (FU8-C4 covers new plan after confirm).
+5. If the new plan cannot be generated or attached/sent, the old `last_sent` may still authorize answers under the new goal.
+
+H4-R2 implements any fix; A0/FU1 only documents the risk and required tests.
+
+**Not claimed as defects without evidence:** “Primary must replace all regex”; “every multi-topic session must seed all packs”; delivery Page07 must equal intake in H4-R1; “DIR current_state is never recalculated after goal change.”
 
 ---
 
@@ -144,10 +196,10 @@ Ordinary `definition_patch` is **not persistable** and does **not** rebuild Blue
 | Keyword-only mention | “跟老板吃饭时聊到周末安排” | Should **not** open career topic pack | `老板` alone can match career (`37`) | False trigger risk (T3) |
 | Reality constraint supplement | “预算最多还能撑六个月” | DC fact/constraint only; **no** Blueprint rebuild | Ordinary path; sticky blueprint | Correct |
 | Correct a reality fact | “之前说错了，其实没有签竞业” | `correction` → DC; not goal_change | Correction classification path; not Blueprint rebuild | Correct |
-| True goal change | “其实我要决定的不是要不要离职，而是要不要出国读研” | `goal_change` → confirm → rebuild | Implemented M2.4 path | Correct skeleton; B1/B2 cleanup in H4-R2 |
-| Confirm new goal | User confirms proposed target | Rebuild from target-only; deprecate out-of-scope; clear plans | `applyConfirmedGoalChange` | Correct + B1/B2 |
-| Overlapping old/new topics | Career → career+relocation goal | Retain in-scope facts; deprecate out-of-scope DIRs; supersede target-only facts | Partially: facts/constraints rules exist; DIR state reopen incomplete (B1) | Partial |
-| Non-overlapping topics | Relationship → pure education goal | Old topic DIR deprecated; new pack seeded; Path/Need re-sync | Deprecate + version gate drops derived Path | Mostly OK; stale last_sent (B2) |
+| True goal change | “其实我要决定的不是要不要离职，而是要不要出国读研” | `goal_change` → confirm → rebuild | Implemented M2.4 path | Correct skeleton; H4-R2: B1 policy tests + B2 send/fail paths |
+| Confirm new goal | User confirms proposed target | Rebuild from target-only; deprecate out-of-scope; clear plans; reaggregate DIRs; send new ask | `applyConfirmedGoalChange` + continue/plan | Happy path OK (FU8-C4); B1 policy + B2 failure path under-specified |
+| Overlapping old/new topics | Career → career+relocation goal | Retain in-scope facts; deprecate out-of-scope DIRs; supersede target-only facts; **reaggregate** DIR state from remaining evidence | Facts/constraints retained; DIR state recalculated (not forced unknown) | Policy gap: which shared evidence may keep target-dependent DIRs non-unknown (B1) |
+| Non-overlapping topics | Relationship → pure education goal | Old topic DIR deprecated; new pack seeded; Path/Need re-sync; new ask replaces last_sent | Deprecate + version gate drops derived Path; last_sent cleared only if new ask attaches | Conditional stale last_sent if no new send (B2) |
 | Unclear topic | “我该怎么办比较好？” | Core Catalog only; `page_07_emit=false` | `strategic_choice` fallback | Correct fail-closed |
 
 ---
@@ -158,7 +210,7 @@ Ordinary `definition_patch` is **not persistable** and does **not** rebuild Blue
 
 1. Raise topic recognition beyond bare keyword matching **without** a second LLM call — prefer Primary joint-schema extension + deterministic Catalog apply.
 2. Define when topic reassessment may **propose** scope change vs when only Understanding notes update.
-3. Keep decision-goal change on the existing confirm → `applyConfirmedGoalChange` path; harden post-rebuild invalidation (last_sent, DIR reopen semantics).
+3. Keep decision-goal change on the existing confirm → `applyConfirmedGoalChange` path; in H4-R2 clarify target-dependent DIR evidence policy after reaggregation and close conditional stale `last_sent` authorization.
 4. Preserve H2 Path/Need authorization, H3 Layer soft-open, H3-R2 L1/L2/L3 + FU1 fallback auth.
 
 ### Non-goals
@@ -186,10 +238,12 @@ Ordinary `definition_patch` is **not persistable** and does **not** rebuild Blue
 
 ### H4-R2 (Blueprint Rebuild hardening)
 
-- `lib/poju/decision-intake/goal-change-blueprint-update.ts` (DIR reopen state; clear last_sent / derived Path explicitly)
+- `lib/poju/decision-intake/goal-change-blueprint-update.ts` (explicit last_sent / Path invalidation if product requires; any forced target-dependent DIR policy **after** reaggregation — do not remove reaggregation)
+- `lib/poju/decision-context/dir-aggregator-intake.ts` / `na-validation-from-session.ts` only if policy needs shared helper changes
 - `lib/poju/decision-intake/understanding-state.ts`
+- `lib/poju/decision-intake/answer-interpretation.ts` (`activeTargets` version/scope guard if chosen)
 - `lib/poju/decision-intake/invalidate-unauthorized-ask-plan.ts` (if needed for stale plan)
-- `lib/poju/decision-intake/adaptive-turn.ts` (post-rebuild continue path only as required)
+- `lib/poju/decision-intake/adaptive-turn.ts` (post-rebuild continue / fail-closed when no new ask)
 - Possibly `fresh-session-bootstrap.ts` if init policy changes
 
 **Do not touch for H4:** `REPORT_INFORMATION_NEEDS` content, scoring/sort keys, Readiness/computeMustAsk semantics, H3 candidate completeness helpers, `public/sw.js`, DB.
@@ -228,8 +282,12 @@ Ordinary `definition_patch` is **not persistable** and does **not** rebuild Blue
 2. Keyword false-trigger cases that Primary/context should not elevate to `page_07_emit`.
 3. Multi-topic primary/secondary policy (once product chooses union vs primary).
 4. `topic_reassessment_required` → proposal only vs confirm/rebuild matrix.
-5. Goal change: DIR reopen state, last_sent cleared, Path/Need version drop, constraints retained.
-6. Overlap vs non-overlap topic transition fixtures.
+5. Goal change / reaggregation (B1): after confirm, assert DIR `current_state` matches `aggregateDirStateIntake` on post-supersession facts/constraints; cover cases where shared retained evidence leaves a target-dependent DIR non-`unknown`; cover depth reset for `reopened_dir_ids`. Do **not** assert “always unknown” unless product locks that invariant.
+6. Goal change / last_sent (B2):
+   - Success: new question generated **and sent** → old `last_sent` replaced.
+   - Failure: new plan not sendable → old `last_sent` must **not** authorize answers under the new goal (`activeTargets` / answer path).
+   - Do **not** treat `next_question_plan === null` alone as proof that answer authorization is invalidated.
+7. Overlap vs non-overlap topic transition fixtures.
 
 ### Regression must stay green
 
@@ -257,7 +315,8 @@ Browser / Luna E2E: **NOT RUN** in A0; reserve for H4-FU.
    - Decide multi-tag seed policy explicitly (align classifier with Catalog `multi_tag_ok` or document single-primary as intentional).
 2. **H4-R2 — Blueprint Rebuild**
    - Only after R1 policy is clear.
-   - Harden `applyConfirmedGoalChange` (B1/B2).
+   - Lock B1 product invariant (forced unknown vs evidence-driven reaggregation) and add tests.
+   - Close B2 conditional stale-authorization path (explicit clear and/or `activeTargets` fail-closed when Blueprint/DC versions advance without a new send).
    - If product allows topic-pack expansion without full goal rewrite, define a **separate** confirmable control kind — do not overload `goal_change`.
 3. **H4-FU** — cross-suite regression + optional Browser/Luna.
 
@@ -271,8 +330,8 @@ Browser / Luna E2E: **NOT RUN** in A0; reserve for H4-FU.
 | Threshold for mid-session topic reassessment | Avoid thrashing on every detail; prefer high-bar + confirm for scope expansion (`no_silent_scope_expansion` already documented on Catalog rules). |
 | Whether Primary hypothesis may demote `page_07_emit` | Fail-closed demotion vs sticky pack — decide in R1 spec. |
 | Delivery Page07 vs intake `page_07_emit` | Drift exists; likely **out of H4-R1** unless it blocks Need gates. |
-| DIR reopen semantics | Confirm whether target-dependent DIRs must reset to `unknown` even when facts remain (B1). |
-| Stale last_sent after goal change | Prefer explicit clear in R2 (B2). |
+| Target-dependent DIR evidence after goal change (B1) | Reaggregation already runs. Decide whether shared retained Facts/Constraints may leave these DIRs non-`unknown`, or whether forced re-ask/`unknown` is required. |
+| Stale last_sent after goal change (B2) | Confirmed omission + conditional risk via `activeTargets`. R2 must test success send vs no-send; prefer explicit clear and/or version-gated fail-closed. |
 
 ---
 
@@ -299,11 +358,12 @@ Browser / Luna E2E: **NOT RUN** in A0; reserve for H4-FU.
 
 | Item | Value |
 | --- | --- |
-| Start HEAD | `30544be93576912f8be8eedd411c2e77ce9eb7cb` |
+| Original A0 Start HEAD | `30544be93576912f8be8eedd411c2e77ce9eb7cb` |
+| FU1 correction Start HEAD | `a1f250865e8c12e517a069010b544b1e334c8d02` |
 | Production code changed | **No** |
 | Test code changed | **No** |
 | Prompt / Catalog / Need SSOT changed | **No** |
 | This document | `docs/eastern-os/decision-intake-2.1/DI21-H-H4-A0-AUDIT.md` |
-| Next | Independent review → then H4-R1 only if authorized |
+| Next | Independent review of FU1 B1/B2 corrections → then close A0 / authorize H4-R1 only if approved |
 
 **Stop. Do not start H4-R1 in this round.**
