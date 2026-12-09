@@ -1,9 +1,11 @@
 /**
- * DI21-H H2-R3/R4 — deterministic final AdaptiveTurnResult Path consistency.
+ * DI21-H H2-R5 — actual ranked-set / scope-budget validators on production path.
  *
  *   pnpm exec tsx scripts/test-di21-h-h2-r3-final-ask-path.ts
  *
- * H2-R4: each scenario has one expected outcome — no permissive if/else PASS.
+ * Injects mutate validator inputs/outputs after real calls — never short-circuit
+ * to askAuthFailed before ranked lookup / buildAdaptiveQuestionPlan.
+ * A–F each have one expected outcome — no permissive if/else PASS.
  */
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
@@ -31,7 +33,7 @@ import type { POJUSessionState } from "../lib/poju/types";
 import { testSessionState } from "./fixtures/intake-r6-session";
 import { installIntakeR6TestGlobals } from "./fixtures/test-browser-globals";
 
-installIntakeR6TestGlobals("dev_di21_h_h2_r4");
+installIntakeR6TestGlobals("dev_di21_h_h2_r5");
 bindClarificationCasApi({
   reserveClarificationClaimCas,
   releaseClarificationClaimCas,
@@ -40,7 +42,7 @@ bindClarificationCasApi({
 const NOW = "2026-12-09T15:00:00.000Z";
 const OPTION_ROLE = "v1/dir/DIR-OPT-ON-TABLE/role/option";
 const STATEMENT = "可选方案是留任、离职，或者内部转岗。";
-const NATURAL_MARKER = "R4_NATURAL:";
+const NATURAL_MARKER = "R5_NATURAL:";
 
 let passed = 0;
 let failed = 0;
@@ -421,20 +423,24 @@ function pickEligibleLegal(payload: Record<string, unknown>): LegalCand {
 }
 
 async function main() {
-  console.log("DI21-H H2-R4 deterministic final ask / Path production");
+  console.log("DI21-H H2-R5 actual-validator final ask / Path production");
 
-  await check("A: Ordinary Need-authorized then scope/budget reject", async () => {
+  await check("A: Ordinary Need-authorized then real scope/budget reject", async () => {
     let sawLegalPick = false;
+    const observe: NonNullable<
+      import("../lib/poju/decision-intake/adaptive-turn").AdaptiveTurnTestHooks["formalAskFinalValidationInject"]
+    >["__observe"] = {};
     const turn = await runAdaptiveQuestionTurn({
       session: collectingSession(),
       statement: STATEMENT,
-      source_turn_id: "turn_r4_a_scope",
+      source_turn_id: "turn_r5_a_scope",
       now: NOW,
       locale: "zh",
       test_hooks: {
         dcCollectPersist: commitPersist(),
         formalAskFinalValidationInject: {
           force_scope_budget_reject: "budget_exhausted",
+          __observe: observe,
         },
         primaryQaLunaCaller: async (input) => {
           const payload = parseUser(
@@ -446,7 +452,7 @@ async function main() {
           return lunaOk(
             JSON.stringify(
               jointJson({
-                responseMarker: "R4_A:",
+                responseMarker: "R5_A:",
                 prefs: [
                   {
                     candidate_id: pick.candidate_id,
@@ -466,20 +472,31 @@ async function main() {
       },
     });
     assert.equal(sawLegalPick, true);
+    assert.equal(observe.need_authorized, true);
+    assert.equal(observe.ranked_ran, true);
+    assert.equal(observe.ranked_hit_before_filter, true);
+    assert.equal(observe.ranked_hit, true);
+    assert.equal(observe.plan_builder_ran, true);
+    assert.equal(observe.plan_validation_ok, false);
+    assert.equal(observe.plan_validation_reason, "budget_exhausted");
     assertRejectClearedPath(turn, "scope_budget_reject:budget_exhausted");
   });
 
-  await check("B: Ordinary Need-authorized then ranked-set reject", async () => {
+  await check("B: Ordinary Need-authorized then real ranked-set miss", async () => {
+    const observe: NonNullable<
+      import("../lib/poju/decision-intake/adaptive-turn").AdaptiveTurnTestHooks["formalAskFinalValidationInject"]
+    >["__observe"] = {};
     const turn = await runAdaptiveQuestionTurn({
       session: collectingSession(),
       statement: STATEMENT,
-      source_turn_id: "turn_r4_b_rank",
+      source_turn_id: "turn_r5_b_rank",
       now: NOW,
       locale: "zh",
       test_hooks: {
         dcCollectPersist: commitPersist(),
         formalAskFinalValidationInject: {
           force_not_in_ranked_set: true,
+          __observe: observe,
         },
         primaryQaLunaCaller: async (input) => {
           const payload = parseUser(
@@ -489,7 +506,7 @@ async function main() {
           return lunaOk(
             JSON.stringify(
               jointJson({
-                responseMarker: "R4_B:",
+                responseMarker: "R5_B:",
                 prefs: [
                   {
                     candidate_id: pick.candidate_id,
@@ -508,14 +525,22 @@ async function main() {
         },
       },
     });
+    assert.equal(observe.need_authorized, true);
+    assert.equal(observe.ranked_ran, true);
+    assert.equal(observe.ranked_hit_before_filter, true);
+    assert.equal(observe.ranked_hit, false);
+    assert.notEqual(observe.plan_builder_ran, true);
     assertRejectClearedPath(turn, "candidate_not_in_ranked_set");
   });
 
-  await check("C: Init Need-authorized then scope/budget reject", async () => {
+  await check("C: Init Need-authorized then real scope/budget reject", async () => {
+    const observe: NonNullable<
+      import("../lib/poju/decision-intake/adaptive-turn").AdaptiveTurnTestHooks["formalAskFinalValidationInject"]
+    >["__observe"] = {};
     const turn = await runAdaptiveQuestionTurn({
       session: collectingSession(),
       statement: "",
-      source_turn_id: "turn_r4_c_init",
+      source_turn_id: "turn_r5_c_init",
       now: NOW,
       locale: "zh",
       init_only: true,
@@ -523,6 +548,7 @@ async function main() {
         dcCollectPersist: commitPersist(),
         formalAskFinalValidationInject: {
           force_scope_budget_reject: "depth_exhausted",
+          __observe: observe,
         },
         primaryQaLunaCaller: async (input) => {
           const payload = parseUser(
@@ -532,7 +558,7 @@ async function main() {
           return lunaOk(
             JSON.stringify(
               jointJson({
-                responseMarker: "R4_C:",
+                responseMarker: "R5_C:",
                 prefs: [
                   {
                     candidate_id: pick.candidate_id,
@@ -551,23 +577,34 @@ async function main() {
         },
       },
     });
+    assert.equal(observe.need_authorized, true);
+    assert.equal(observe.ranked_ran, true);
+    assert.equal(observe.ranked_hit, true);
+    assert.equal(observe.plan_builder_ran, true);
+    assert.equal(observe.plan_validation_ok, false);
+    assert.equal(observe.plan_validation_reason, "depth_exhausted");
     assertRejectClearedPath(turn, "scope_budget_reject:depth_exhausted");
   });
 
-  await check("D: Code Gate fallback success — must authorize", async () => {
+  await check("D: Code Gate fallback success — must authorize + need map", async () => {
+    let legalFromPrimary: LegalCand[] = [];
     const turn = await runAdaptiveQuestionTurn({
       session: collectingSession(),
       statement: STATEMENT,
-      source_turn_id: "turn_r4_d_gate_ok",
+      source_turn_id: "turn_r5_d_gate_ok",
       now: NOW,
       locale: "zh",
       test_hooks: {
         dcCollectPersist: commitPersist(),
-        primaryQaLunaCaller: async () =>
-          lunaOk(
+        primaryQaLunaCaller: async (input) => {
+          const payload = parseUser(
+            input.messages as Array<{ role: string; content: string }>,
+          );
+          legalFromPrimary = legalCands(payload);
+          return lunaOk(
             JSON.stringify(
               jointJson({
-                responseMarker: "R4_D:",
+                responseMarker: "R5_D:",
                 prefs: [],
                 path: {
                   selected_candidate_id: null,
@@ -576,7 +613,8 @@ async function main() {
                 },
               }),
             ),
-          ),
+          );
+        },
       },
     });
     assert.ok(
@@ -592,6 +630,27 @@ async function main() {
     assert.ok(path);
     assert.equal(path!.selected_candidate_id, turn.plan!.candidate_id);
     assert.ok(path!.selected_need_id);
+    assert.equal(
+      turn.plan!.candidate_id,
+      path!.selected_candidate_id,
+      "plan.candidate_id must equal Path.selected_candidate_id",
+    );
+    const mapped = legalFromPrimary.find(
+      (c) => c.candidate_id === turn.plan!.candidate_id,
+    );
+    assert.ok(
+      mapped,
+      `plan.candidate_id ${turn.plan!.candidate_id} must appear in Primary USER legal_candidates`,
+    );
+    assert.ok(
+      mapped!.need_ids.length > 0,
+      "matched legal candidate must expose need_ids",
+    );
+    assert.equal(
+      mapped!.need_ids.includes(path!.selected_need_id!),
+      true,
+      `selected_need_id ${path!.selected_need_id} must be in legal candidate need_ids [${mapped!.need_ids.join(",")}]`,
+    );
     const legalNeedOk = needEligibleForImmediateAsk({
       need_id: path!.selected_need_id!,
       assessment: turn.understanding?.report_need_assessment?.items ?? [],
@@ -603,24 +662,27 @@ async function main() {
     assert.equal(sessionPath?.selected_need_id, path!.selected_need_id);
   });
 
-  await check("E: Code Gate fallback final reject after Need auth", async () => {
+  await check("E: Code Gate via real plan validator reject", async () => {
+    const observe: NonNullable<
+      import("../lib/poju/decision-intake/adaptive-turn").AdaptiveTurnTestHooks["formalAskFinalValidationInject"]
+    >["__observe"] = {};
     const turn = await runAdaptiveQuestionTurn({
       session: collectingSession(),
       statement: STATEMENT,
-      source_turn_id: "turn_r4_e_gate_reject",
+      source_turn_id: "turn_r5_e_gate_reject",
       now: NOW,
       locale: "zh",
       test_hooks: {
         dcCollectPersist: commitPersist(),
         formalAskFinalValidationInject: {
-          force_code_gate_final_reject:
-            "scope_budget_reject:gate_post_auth_inject",
+          force_code_gate_final_reject: "gate_post_auth_inject",
+          __observe: observe,
         },
         primaryQaLunaCaller: async () =>
           lunaOk(
             JSON.stringify(
               jointJson({
-                responseMarker: "R4_E:",
+                responseMarker: "R5_E:",
                 prefs: [],
                 path: {
                   selected_candidate_id: null,
@@ -637,6 +699,12 @@ async function main() {
       null,
       "Gate must not remain authorized",
     );
+    assert.equal(observe.need_authorized, true);
+    assert.equal(observe.ranked_ran, true);
+    assert.equal(observe.ranked_hit, true);
+    assert.equal(observe.plan_builder_ran, true);
+    assert.equal(observe.plan_validation_ok, false);
+    assert.equal(observe.plan_validation_reason, "gate_post_auth_inject");
     assertRejectClearedPath(turn, "scope_budget_reject:gate_post_auth_inject");
   });
 
@@ -644,7 +712,7 @@ async function main() {
     const turn = await runAdaptiveQuestionTurn({
       session: collectingSession(),
       statement: STATEMENT,
-      source_turn_id: "turn_r4_f_no_ask",
+      source_turn_id: "turn_r5_f_no_ask",
       now: NOW,
       locale: "zh",
       test_hooks: {
@@ -656,7 +724,7 @@ async function main() {
           lunaOk(
             JSON.stringify(
               jointJson({
-                responseMarker: "R4_F:",
+                responseMarker: "R5_F:",
                 prefs: [],
                 path: {
                   selected_candidate_id: null,
@@ -691,7 +759,7 @@ async function main() {
   });
 
   console.log(
-    `\nDI21-H H2-R4 deterministic final ask path done: ${passed} passed, ${failed} failed`,
+    `\nDI21-H H2-R5 actual-validator final ask path done: ${passed} passed, ${failed} failed`,
   );
   if (failed > 0) process.exit(1);
 }
