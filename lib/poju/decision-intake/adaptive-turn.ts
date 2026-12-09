@@ -1004,19 +1004,16 @@ export function buildLegalCandidatesForUnderstanding(input: {
     candidateHasReportPurpose(c.dir_ids),
   );
   const byId = new Map(candidates.map((c) => [c.candidate_id, c]));
-  let orderedIds =
-    rankedIds.length > 0
-      ? [...rankedIds]
-      : input.plan
-        ? [input.plan.candidate_id, ...candidates.map((c) => c.candidate_id)]
-        : candidates.map((c) => c.candidate_id);
-  // Current plan must remain visible even when ranked snapshot omitted its id.
-  if (
-    input.plan?.candidate_id &&
-    !orderedIds.includes(input.plan.candidate_id)
-  ) {
-    orderedIds = [input.plan.candidate_id, ...orderedIds];
-  }
+  const planId = input.plan?.candidate_id?.trim() || "";
+  // H3-R1-FU2: current plan always occupies first INPUT-8 slot (deduped),
+  // including when it already sits late in ranked_candidate_ids.
+  const rankedWithoutPlan = (rankedIds.length > 0
+    ? [...rankedIds]
+    : candidates.map((c) => c.candidate_id)
+  ).filter((id) => Boolean(id) && id !== planId);
+  let orderedIds = planId
+    ? [planId, ...rankedWithoutPlan]
+    : rankedWithoutPlan;
   const seen = new Set<string>();
   const out: Array<{
     candidate_id: string;
