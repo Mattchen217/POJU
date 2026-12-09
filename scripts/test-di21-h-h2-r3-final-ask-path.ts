@@ -1,9 +1,9 @@
 /**
- * DI21-H H2-R3 — final AdaptiveTurnResult Path consistency on production path.
+ * DI21-H H2-R3/R4 — deterministic final AdaptiveTurnResult Path consistency.
  *
  *   pnpm exec tsx scripts/test-di21-h-h2-r3-final-ask-path.ts
  *
- * Asserts Gate success / Gate fail / no-ask finals on real runAdaptiveQuestionTurn.
+ * H2-R4: each scenario has one expected outcome — no permissive if/else PASS.
  */
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
@@ -12,13 +12,12 @@ import { runAdaptiveQuestionTurn } from "../lib/poju/decision-intake/adaptive-tu
 import { ensureDecisionBlueprint } from "../lib/poju/decision-intake/blueprint";
 import { createDefaultControlPlane } from "../lib/poju/decision-context/control-plane";
 import type { DecisionContext } from "../lib/poju/decision-context/types";
-import {
-  bindClarificationCasApi,
-} from "../lib/poju/decision-intake/clarification-cas-bridge";
+import { bindClarificationCasApi } from "../lib/poju/decision-intake/clarification-cas-bridge";
 import {
   releaseClarificationClaimCas,
   reserveClarificationClaimCas,
 } from "../lib/poju/decision-intake/clarification-claim-cas";
+import { needEligibleForImmediateAsk } from "../lib/poju/decision-intake/report-need-primary-contract";
 import type {
   AdaptiveQuestionPlan,
   DecisionBlueprint,
@@ -32,15 +31,16 @@ import type { POJUSessionState } from "../lib/poju/types";
 import { testSessionState } from "./fixtures/intake-r6-session";
 import { installIntakeR6TestGlobals } from "./fixtures/test-browser-globals";
 
-installIntakeR6TestGlobals("dev_di21_h_h2_r3");
+installIntakeR6TestGlobals("dev_di21_h_h2_r4");
 bindClarificationCasApi({
   reserveClarificationClaimCas,
   releaseClarificationClaimCas,
 });
 
-const NOW = "2026-12-09T14:00:00.000Z";
+const NOW = "2026-12-09T15:00:00.000Z";
 const OPTION_ROLE = "v1/dir/DIR-OPT-ON-TABLE/role/option";
 const STATEMENT = "可选方案是留任、离职，或者内部转岗。";
+const NATURAL_MARKER = "R4_NATURAL:";
 
 let passed = 0;
 let failed = 0;
@@ -78,10 +78,10 @@ function dir(input: {
 
 function draftDc(dirs: ReturnType<typeof dir>[]): DecisionContext {
   return {
-    context_id: "ctx_di21_h_r3",
+    context_id: "ctx_di21_h_r4",
     version: 1,
     status: "draft",
-    content_hash: "h_r3",
+    content_hash: "h_r4",
     created_at: NOW,
     updated_at: NOW,
     reality_facts: [],
@@ -104,7 +104,7 @@ function planShell(blueprint: DecisionBlueprint): AdaptiveQuestionPlan {
   const direction = blueprint.directions[0]!;
   const dirId = direction.dir_ids[0] ?? blueprint.dir_ids[0]!;
   return {
-    plan_id: "qp_di21_h_r3",
+    plan_id: "qp_di21_h_r4",
     candidate_id: "cand_seed",
     direction_id: direction.direction_id,
     ddr_ids: blueprint.ddr_ids?.length ? [blueprint.ddr_ids[0]!] : ["DDR-TEST"],
@@ -123,6 +123,7 @@ function planShell(blueprint: DecisionBlueprint): AdaptiveQuestionPlan {
     question_text: "关于「Should I leave my job?」——有哪些真实可选方案？",
     built_at: NOW,
     scoring_path: "test",
+    need_ids: ["need:dc:DIR-OPT-ON-TABLE"],
   };
 }
 
@@ -132,7 +133,7 @@ function collectingSession(): POJUSessionState {
   });
   agent.current_phase = "collecting_context";
   const withBp = ensureDecisionBlueprint(
-    testSessionState("sess_di21_h_r3", NOW, {
+    testSessionState("sess_di21_h_r4", NOW, {
       original_question: "Should I leave my job?",
       has_profile: true,
       agent_v2: agent,
@@ -250,15 +251,15 @@ function parseUser(messages: Array<{ role: string; content: string }>) {
   }
 }
 
-function legalCands(payload: Record<string, unknown>) {
+type LegalCand = {
+  candidate_id: string;
+  dir_ids: string[];
+  need_ids: string[];
+};
+
+function legalCands(payload: Record<string, unknown>): LegalCand[] {
   const block = payload.legal_candidates;
-  if (!Array.isArray(block)) {
-    return [] as Array<{
-      candidate_id: string;
-      dir_ids?: string[];
-      need_ids?: string[];
-    }>;
-  }
+  if (!Array.isArray(block)) return [];
   return block
     .map((c) => {
       if (!c || typeof c !== "object") return null;
@@ -269,19 +270,11 @@ function legalCands(payload: Record<string, unknown>) {
         ? o.dir_ids.map((d) => String(d))
         : [];
       const need_ids = Array.isArray(o.need_ids)
-        ? o.need_ids.map((d) => String(d))
+        ? o.need_ids.map((d) => String(d)).filter(Boolean)
         : [];
       return { candidate_id, dir_ids, need_ids };
     })
-    .filter(
-      (
-        x,
-      ): x is {
-        candidate_id: string;
-        dir_ids: string[];
-        need_ids: string[];
-      } => Boolean(x),
-    );
+    .filter((x): x is LegalCand => Boolean(x));
 }
 
 function jointJson(args: {
@@ -297,6 +290,7 @@ function jointJson(args: {
     selection_reason: string;
   };
 }) {
+  const top = args.prefs[0];
   return {
     answer_interpretation: {
       classification: "clear_answer",
@@ -335,20 +329,20 @@ function jointJson(args: {
     },
     report_need_assessment: [],
     investigation_path: {
-      current_focus: "",
+      current_focus: "keep-focus",
       selected_need_id: args.path?.selected_need_id ?? null,
       selected_candidate_id: args.path?.selected_candidate_id ?? null,
       selection_reason: args.path?.selection_reason ?? "",
-      deferred_need_ids: [],
+      deferred_need_ids: ["need:dc:DIR-DEF-UNACCEPTABLE"],
       not_relevant_need_ids: [],
       already_sufficient_need_ids: [],
       insufficient_evidence_need_ids: [],
       topic_reassessment_required: false,
-      next_focus_hints: [],
+      next_focus_hints: ["hint-r4"],
     },
     question_preferences: args.prefs,
     response: {
-      response_text: `${args.responseMarker}先把硬约束说清楚。`,
+      response_text: `${args.responseMarker}${NATURAL_MARKER}先把硬约束说清楚。`,
       suggested_replies: [
         { label: "财务", value: "财务缓冲" },
         { label: "成长", value: "成长空间" },
@@ -368,91 +362,102 @@ function lunaOk(content: string) {
   };
 }
 
-function pathPair(u: UnderstandingState | null | undefined) {
-  return {
-    cand: u?.investigation_path?.selected_candidate_id ?? null,
-    need: u?.investigation_path?.selected_need_id ?? null,
-  };
+function assertRejectClearedPath(turn: {
+  outcome: string;
+  plan: AdaptiveQuestionPlan | null;
+  authorized_question: string | null;
+  ask_error?: string;
+  model_response_text?: string;
+  understanding: UnderstandingState | null;
+  session: POJUSessionState;
+}, askErrorNeedle: string) {
+  assert.equal(turn.outcome, "ask_authorization_rejected");
+  assert.equal(turn.plan, null);
+  assert.equal(turn.authorized_question, null);
+  assert.ok(
+    String(turn.ask_error ?? "").includes(askErrorNeedle),
+    `ask_error missing ${askErrorNeedle}: ${turn.ask_error}`,
+  );
+  assert.ok(
+    turn.model_response_text?.includes(NATURAL_MARKER),
+    "natural response must be preserved",
+  );
+  const path = turn.understanding?.investigation_path;
+  assert.ok(path, "investigation_path must remain (version identity)");
+  assert.equal(path!.selected_candidate_id, null);
+  assert.equal(path!.selected_need_id, null);
+  assert.equal(path!.current_focus, "keep-focus");
+  assert.ok(path!.report_information_needs_version);
+  assert.ok(path!.context_id);
+  assert.equal(typeof path!.context_version, "number");
+  assert.equal(typeof path!.blueprint_version, "number");
+  assert.ok(path!.assessed_at);
+  const sessionPath = turn.session.decision_understanding?.investigation_path;
+  assert.equal(sessionPath?.selected_candidate_id, null);
+  assert.equal(sessionPath?.selected_need_id, null);
+  assert.equal(sessionPath?.report_information_needs_version, path!.report_information_needs_version);
+  assert.equal(sessionPath?.context_id, path!.context_id);
+  assert.equal(turn.session.adaptive_ask_plan, null);
+}
+
+function pickEligibleLegal(payload: Record<string, unknown>): LegalCand {
+  const cands = legalCands(payload);
+  // Prefer CONSTRAINTS: STATEMENT fills OPT-ON-TABLE facts, so those
+  // candidates often die post-DC and never reach continueEnrich selectedId.
+  const pick =
+    cands.find(
+      (c) =>
+        c.need_ids.length > 0 &&
+        c.dir_ids.includes("DIR-OPT-CONSTRAINTS"),
+    ) ??
+    cands.find(
+      (c) =>
+        c.need_ids.length > 0 &&
+        !c.dir_ids.includes("DIR-OPT-ON-TABLE"),
+    ) ??
+    cands.find((c) => c.need_ids.length > 0);
+  assert.ok(pick, "precondition: legal candidate with need_ids in Primary USER");
+  return pick!;
 }
 
 async function main() {
-  console.log("DI21-H H2-R3 final ask / Path production");
+  console.log("DI21-H H2-R4 deterministic final ask / Path production");
 
-  await check("D: Code Gate fallback success → Path ≡ authorized plan", async () => {
+  await check("A: Ordinary Need-authorized then scope/budget reject", async () => {
+    let sawLegalPick = false;
     const turn = await runAdaptiveQuestionTurn({
       session: collectingSession(),
       statement: STATEMENT,
-      source_turn_id: "turn_r3_gate_ok",
+      source_turn_id: "turn_r4_a_scope",
       now: NOW,
       locale: "zh",
       test_hooks: {
         dcCollectPersist: commitPersist(),
-        primaryQaLunaCaller: async () =>
-          lunaOk(
-            JSON.stringify(
-              jointJson({
-                responseMarker: "R3_GATE_OK:",
-                prefs: [],
-              }),
-            ),
-          ),
-      },
-    });
-    assert.ok(turn.model_response_text?.includes("R3_GATE_OK:"));
-    if (!turn.authorized_question || !turn.plan) {
-      // Environment may not produce Gate ask; still require no pseudo Path pair.
-      const pair = pathPair(turn.understanding);
-      assert.equal(pair.cand, null);
-      assert.equal(pair.need, null);
-      assert.equal(
-        pathPair(turn.session.decision_understanding).cand,
-        null,
-      );
-      return;
-    }
-    const path = turn.understanding?.investigation_path;
-    assert.ok(path);
-    assert.equal(path!.selected_candidate_id, turn.plan.candidate_id);
-    assert.ok(path!.selected_need_id);
-    const sessionPath = turn.session.decision_understanding?.investigation_path;
-    assert.equal(sessionPath?.selected_candidate_id, path!.selected_candidate_id);
-    assert.equal(sessionPath?.selected_need_id, path!.selected_need_id);
-  });
-
-  await check("E: empty prefs + ineligible Gate path leaves no selected pair", async () => {
-    // Prefer a Primary pick that will be rejected post-DC, with assessment
-    // blocking the Gate need if Gate maps to same family — assert finals.
-    const turn = await runAdaptiveQuestionTurn({
-      session: collectingSession(),
-      statement: STATEMENT,
-      source_turn_id: "turn_r3_gate_failish",
-      now: NOW,
-      locale: "zh",
-      test_hooks: {
-        dcCollectPersist: commitPersist(),
+        formalAskFinalValidationInject: {
+          force_scope_budget_reject: "budget_exhausted",
+        },
         primaryQaLunaCaller: async (input) => {
           const payload = parseUser(
             input.messages as Array<{ role: string; content: string }>,
           );
-          const cands = legalCands(payload);
-          const bogus = cands.find((c) => c.candidate_id.startsWith("cq_dir_"));
+          const pick = pickEligibleLegal(payload);
+          sawLegalPick = true;
+          const needId = pick.need_ids[0]!;
           return lunaOk(
             JSON.stringify(
               jointJson({
-                responseMarker: "R3_GATE_FAILISH:",
-                prefs: bogus
-                  ? [
-                      {
-                        candidate_id: "not_in_legal_set_xyz",
-                        question_text: "非法候选？",
-                        rationale: "will_die",
-                      },
-                    ]
-                  : [],
+                responseMarker: "R4_A:",
+                prefs: [
+                  {
+                    candidate_id: pick.candidate_id,
+                    question_text: `继续追问 ${pick.candidate_id}`,
+                    rationale: "need_authorized_then_scope_fail",
+                  },
+                ],
                 path: {
-                  selected_candidate_id: null,
-                  selected_need_id: null,
-                  selection_reason: "",
+                  selected_candidate_id: pick.candidate_id,
+                  selected_need_id: needId,
+                  selection_reason: "primary_selected",
                 },
               }),
             ),
@@ -460,48 +465,100 @@ async function main() {
         },
       },
     });
-    assert.ok(turn.model_response_text?.includes("R3_GATE_FAILISH:"));
-    if (!turn.authorized_question) {
-      const pair = pathPair(turn.understanding);
-      assert.equal(pair.cand, null);
-      assert.equal(pair.need, null);
-      assert.equal(turn.plan, null);
-      assert.equal(
-        pathPair(turn.session.decision_understanding).cand,
-        null,
-      );
-      assert.equal(
-        pathPair(turn.session.decision_understanding).need,
-        null,
-      );
-    } else {
-      // Gate authorized — Path must match plan exactly (success invariant).
-      assert.equal(
-        turn.understanding?.investigation_path?.selected_candidate_id,
-        turn.plan?.candidate_id,
-      );
-      assert.ok(turn.understanding?.investigation_path?.selected_need_id);
-    }
+    assert.equal(sawLegalPick, true);
+    assertRejectClearedPath(turn, "scope_budget_reject:budget_exhausted");
   });
 
-  await check("F: when no formal ask, Path selected pair stays null", async () => {
-    // Clear leftover Gate plan so empty prefs + no must_ask obligation can
-    // finish without a formal ask (natural reply only).
-    const base = collectingSession();
-    const noPlan: POJUSessionState = {
-      ...base,
-      adaptive_ask_plan: null,
-      decision_understanding: base.decision_understanding
-        ? {
-            ...base.decision_understanding,
-            next_question_plan: null,
-          }
-        : base.decision_understanding,
-    };
+  await check("B: Ordinary Need-authorized then ranked-set reject", async () => {
     const turn = await runAdaptiveQuestionTurn({
-      session: noPlan,
+      session: collectingSession(),
       statement: STATEMENT,
-      source_turn_id: "turn_r3_no_ask",
+      source_turn_id: "turn_r4_b_rank",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        dcCollectPersist: commitPersist(),
+        formalAskFinalValidationInject: {
+          force_not_in_ranked_set: true,
+        },
+        primaryQaLunaCaller: async (input) => {
+          const payload = parseUser(
+            input.messages as Array<{ role: string; content: string }>,
+          );
+          const pick = pickEligibleLegal(payload);
+          return lunaOk(
+            JSON.stringify(
+              jointJson({
+                responseMarker: "R4_B:",
+                prefs: [
+                  {
+                    candidate_id: pick.candidate_id,
+                    question_text: `继续追问 ${pick.candidate_id}`,
+                    rationale: "need_authorized_then_rank_fail",
+                  },
+                ],
+                path: {
+                  selected_candidate_id: pick.candidate_id,
+                  selected_need_id: pick.need_ids[0]!,
+                  selection_reason: "primary_selected",
+                },
+              }),
+            ),
+          );
+        },
+      },
+    });
+    assertRejectClearedPath(turn, "candidate_not_in_ranked_set");
+  });
+
+  await check("C: Init Need-authorized then scope/budget reject", async () => {
+    const turn = await runAdaptiveQuestionTurn({
+      session: collectingSession(),
+      statement: "",
+      source_turn_id: "turn_r4_c_init",
+      now: NOW,
+      locale: "zh",
+      init_only: true,
+      test_hooks: {
+        dcCollectPersist: commitPersist(),
+        formalAskFinalValidationInject: {
+          force_scope_budget_reject: "depth_exhausted",
+        },
+        primaryQaLunaCaller: async (input) => {
+          const payload = parseUser(
+            input.messages as Array<{ role: string; content: string }>,
+          );
+          const pick = pickEligibleLegal(payload);
+          return lunaOk(
+            JSON.stringify(
+              jointJson({
+                responseMarker: "R4_C:",
+                prefs: [
+                  {
+                    candidate_id: pick.candidate_id,
+                    question_text: `Init 追问 ${pick.candidate_id}`,
+                    rationale: "init_need_then_scope_fail",
+                  },
+                ],
+                path: {
+                  selected_candidate_id: pick.candidate_id,
+                  selected_need_id: pick.need_ids[0]!,
+                  selection_reason: "primary_selected",
+                },
+              }),
+            ),
+          );
+        },
+      },
+    });
+    assertRejectClearedPath(turn, "scope_budget_reject:depth_exhausted");
+  });
+
+  await check("D: Code Gate fallback success — must authorize", async () => {
+    const turn = await runAdaptiveQuestionTurn({
+      session: collectingSession(),
+      statement: STATEMENT,
+      source_turn_id: "turn_r4_d_gate_ok",
       now: NOW,
       locale: "zh",
       test_hooks: {
@@ -510,33 +567,131 @@ async function main() {
           lunaOk(
             JSON.stringify(
               jointJson({
-                responseMarker: "R3_NO_ASK:",
+                responseMarker: "R4_D:",
                 prefs: [],
+                path: {
+                  selected_candidate_id: null,
+                  selected_need_id: null,
+                  selection_reason: "",
+                },
               }),
             ),
           ),
       },
     });
-    assert.ok(turn.model_response_text?.includes("R3_NO_ASK:"));
-    if (!turn.authorized_question) {
-      assert.equal(turn.plan, null);
-      const pair = pathPair(turn.understanding);
-      assert.equal(pair.cand, null);
-      assert.equal(pair.need, null);
-      assert.equal(pathPair(turn.session.decision_understanding).cand, null);
-      assert.equal(pathPair(turn.session.decision_understanding).need, null);
-    } else {
-      // Code Gate or planner still authorized — Path must match exactly.
-      assert.equal(
-        turn.understanding?.investigation_path?.selected_candidate_id,
-        turn.plan?.candidate_id,
-      );
-      assert.ok(turn.understanding?.investigation_path?.selected_need_id);
-    }
+    assert.ok(
+      turn.model_response_text?.includes(NATURAL_MARKER),
+      "natural preserved",
+    );
+    assert.ok(
+      turn.authorized_question,
+      "precondition failed: Code Gate must authorize a formal ask",
+    );
+    assert.ok(turn.plan, "plan must exist on Gate success");
+    const path = turn.understanding?.investigation_path;
+    assert.ok(path);
+    assert.equal(path!.selected_candidate_id, turn.plan!.candidate_id);
+    assert.ok(path!.selected_need_id);
+    const legalNeedOk = needEligibleForImmediateAsk({
+      need_id: path!.selected_need_id!,
+      assessment: turn.understanding?.report_need_assessment?.items ?? [],
+      blueprint: turn.session.decision_blueprint,
+    });
+    assert.equal(legalNeedOk, true);
+    const sessionPath = turn.session.decision_understanding?.investigation_path;
+    assert.equal(sessionPath?.selected_candidate_id, path!.selected_candidate_id);
+    assert.equal(sessionPath?.selected_need_id, path!.selected_need_id);
+  });
+
+  await check("E: Code Gate fallback final reject after Need auth", async () => {
+    const turn = await runAdaptiveQuestionTurn({
+      session: collectingSession(),
+      statement: STATEMENT,
+      source_turn_id: "turn_r4_e_gate_reject",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        dcCollectPersist: commitPersist(),
+        formalAskFinalValidationInject: {
+          force_code_gate_final_reject:
+            "scope_budget_reject:gate_post_auth_inject",
+        },
+        primaryQaLunaCaller: async () =>
+          lunaOk(
+            JSON.stringify(
+              jointJson({
+                responseMarker: "R4_E:",
+                prefs: [],
+                path: {
+                  selected_candidate_id: null,
+                  selected_need_id: null,
+                  selection_reason: "",
+                },
+              }),
+            ),
+          ),
+      },
+    });
+    assert.equal(
+      turn.authorized_question,
+      null,
+      "Gate must not remain authorized",
+    );
+    assertRejectClearedPath(turn, "scope_budget_reject:gate_post_auth_inject");
+  });
+
+  await check("F: no formal ask — empty prefs + force_no_formal_ask", async () => {
+    const turn = await runAdaptiveQuestionTurn({
+      session: collectingSession(),
+      statement: STATEMENT,
+      source_turn_id: "turn_r4_f_no_ask",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        dcCollectPersist: commitPersist(),
+        formalAskFinalValidationInject: {
+          force_no_formal_ask: true,
+        },
+        primaryQaLunaCaller: async () =>
+          lunaOk(
+            JSON.stringify(
+              jointJson({
+                responseMarker: "R4_F:",
+                prefs: [],
+                path: {
+                  selected_candidate_id: null,
+                  selected_need_id: null,
+                  selection_reason: "",
+                },
+              }),
+            ),
+          ),
+      },
+    });
+    assert.equal(
+      turn.authorized_question,
+      null,
+      "must not authorize a formal ask",
+    );
+    assert.equal(turn.plan, null);
+    assert.ok(turn.model_response_text?.includes(NATURAL_MARKER));
+    assert.equal(
+      turn.understanding?.investigation_path?.selected_candidate_id ?? null,
+      null,
+    );
+    assert.equal(
+      turn.understanding?.investigation_path?.selected_need_id ?? null,
+      null,
+    );
+    assert.equal(
+      turn.session.decision_understanding?.investigation_path
+        ?.selected_candidate_id ?? null,
+      null,
+    );
   });
 
   console.log(
-    `\nDI21-H H2-R3 final ask path done: ${passed} passed, ${failed} failed`,
+    `\nDI21-H H2-R4 deterministic final ask path done: ${passed} passed, ${failed} failed`,
   );
   if (failed > 0) process.exit(1);
 }
