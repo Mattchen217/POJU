@@ -175,6 +175,20 @@ export {
 } from "./primary-qa-model";
 export { PRIMARY_QA_DEVELOPER_PROMPT } from "./primary-qa-developer-prompt";
 export {
+  CATALOG_TOPIC_PACK_CODES,
+  validateTopicHypothesis,
+  topicPackDirUnion,
+  evaluateTopicReassessmentProposal,
+  attachTopicHypothesisToPathFields,
+  blueprintPackTopicCodes,
+  isCatalogTopicPackCode,
+  type CatalogTopicPackCode,
+  type ValidatedTopicHypothesis,
+  type TopicReassessmentProposal,
+  type TopicHypothesisConfidence,
+  type TopicHypothesisStatus,
+} from "./topic-hypothesis";
+export {
   generateQaPersonalFeatureAnalysis,
   parseQaPersonalFeatureModelOutput,
   validateQaPersonalFeatureModelOutput,

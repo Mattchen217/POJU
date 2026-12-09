@@ -102,6 +102,29 @@ type PrimaryQaModelOutput = {
 
 ---
 
+## 3b. Investigation Path · Topic Hypothesis (H4-R1)
+
+Source: `investigation_path` in Primary joint JSON · parsers `parseInvestigationPath` + `validateTopicHypothesis`.
+
+| Field | Required | Notes |
+|---|---|---|
+| `topic_hypothesis.primary_topic_code` | soft | Catalog pack only: career \| entrepreneurship \| relationship \| relocation \| education; or `null` |
+| `topic_hypothesis.secondary_topic_codes[]` | soft | Same closed set; dedupe; drop primary dup; ignore illegal |
+| `topic_hypothesis.confidence` | soft | `high` \| `medium` \| `low` (default `low` if missing) |
+| `topic_hypothesis.evidence_summary` | soft | Natural-language rationale only — never RealityFact |
+| `topic_reassessment_required` | yes (bool) | Model flag only; **not** program authorization |
+
+**Code-derived (never model-authored authority):**
+
+- `validated_topic_codes` / `topic_proposal_dir_ids` (Catalog union)
+- `topic_reassessment_proposal` (effective only when required + high + legal primary + set ≠ Blueprint packs)
+
+**Hard boundaries:** Topic hypothesis must not mutate Blueprint `topic_tags` / `topic_dir_ids` / `page_07_emit` / legal_candidates / Need SSOT. Fail-soft: malformed topic fields never fail Primary natural reply or formal-ask parse. No second LLM / JSON repair for topic.
+
+Regex `classifyDecisionTopic()` remains the deterministic init / fallback path and stays separate from model hypothesis provenance.
+
+---
+
 ## 4. Validators that must not be dropped
 
 | Validator | Owner |

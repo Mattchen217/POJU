@@ -14,6 +14,11 @@ import type {
   DecisionBlueprint,
   UnderstandingState,
 } from "@/lib/poju/decision-intake/types";
+import type {
+  TopicReassessmentProposal,
+  ValidatedTopicHypothesis,
+} from "./topic-hypothesis";
+import { attachTopicHypothesisToPathFields } from "./topic-hypothesis";
 
 export const REPORT_NEED_ASSESSMENT_STATUSES = [
   "relevant_now",
@@ -98,6 +103,16 @@ export type InvestigationPathModelOutput = {
   insufficient_evidence_need_ids: string[];
   topic_reassessment_required: boolean;
   next_focus_hints: string[];
+  /**
+   * H4-R1: code-validated Primary topic hypothesis (non-authoritative).
+   * Null when absent/empty. Never mutates Blueprint / page_07 / legal set.
+   */
+  topic_hypothesis?: ValidatedTopicHypothesis | null;
+  /**
+   * H4-R1: whether hypothesis + flags form an effective reassessment proposal.
+   * Non-authoritative; H4-R2 consumes acceptance / Blueprint rebuild.
+   */
+  topic_reassessment_proposal?: TopicReassessmentProposal | null;
 };
 
 export type StoredReportNeedAssessment = {
@@ -438,6 +453,8 @@ export function parseInvestigationPath(
         insufficient_evidence_need_ids: [],
         topic_reassessment_required: false,
         next_focus_hints: [],
+        topic_hypothesis: null,
+        topic_reassessment_proposal: null,
       },
     };
   }
@@ -472,6 +489,13 @@ export function parseInvestigationPath(
   }
   const filterNeedIds = (v: unknown) =>
     asStringArray(v, 64, 120).filter((id) => input.ssotNeedIds.has(id));
+  const topic_reassessment_required = o.topic_reassessment_required === true;
+  // H4-R1: topic_hypothesis is fail-soft — never fails Path parse / Primary turn.
+  const topicFields = attachTopicHypothesisToPathFields({
+    rawHypothesis: o.topic_hypothesis,
+    topic_reassessment_required,
+    blueprint: input.blueprint,
+  });
   const path: InvestigationPathModelOutput = {
     current_focus: asString(o.current_focus, 200),
     selected_need_id,
@@ -483,8 +507,10 @@ export function parseInvestigationPath(
     insufficient_evidence_need_ids: filterNeedIds(
       o.insufficient_evidence_need_ids,
     ),
-    topic_reassessment_required: o.topic_reassessment_required === true,
+    topic_reassessment_required,
     next_focus_hints: asStringArray(o.next_focus_hints, 8, 120),
+    topic_hypothesis: topicFields.topic_hypothesis,
+    topic_reassessment_proposal: topicFields.topic_reassessment_proposal,
   };
   if (selected_need_id) {
     const assessment = input.assessment ?? [];
@@ -828,6 +854,8 @@ export function clearInvestigationPathSelectedPair(input: {
       insufficient_evidence_need_ids: [...path.insufficient_evidence_need_ids],
       topic_reassessment_required: path.topic_reassessment_required,
       next_focus_hints: [...path.next_focus_hints],
+      topic_hypothesis: path.topic_hypothesis ?? null,
+      topic_reassessment_proposal: path.topic_reassessment_proposal ?? null,
     },
     candidate_id: null,
     need_id: null,

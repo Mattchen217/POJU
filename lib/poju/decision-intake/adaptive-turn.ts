@@ -1284,6 +1284,8 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       insufficient_evidence_need_ids: [],
       topic_reassessment_required: false,
       next_focus_hints: [],
+      topic_hypothesis: null,
+      topic_reassessment_proposal: null,
     };
     const codeGateDedicated =
       Boolean(result.plan?.conflict_clarification) ||
@@ -1581,6 +1583,8 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
         insufficient_evidence_need_ids: [],
         topic_reassessment_required: false,
         next_focus_hints: [],
+        topic_hypothesis: null,
+        topic_reassessment_proposal: null,
       };
     const codeGateDedicatedInit =
       Boolean(result.plan?.conflict_clarification) ||
@@ -2104,6 +2108,8 @@ async function continueEnrichAfterPrimary(args: {
       insufficient_evidence_need_ids: [],
       topic_reassessment_required: false,
       next_focus_hints: [],
+      topic_hypothesis: null,
+      topic_reassessment_proposal: null,
     };
   if (!dedicatedAuthorityPlan && nextPlan?.candidate_id) {
     const finalResolved = resolveFormalAskCandidateNeed({
