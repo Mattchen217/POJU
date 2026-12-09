@@ -762,6 +762,13 @@ export type UnderstandingState = {
     /** Exact Conflict addressed by this actually-sent question. */
     conflict_clarification?: ConflictClarificationTarget | null;
   } | null;
+  /**
+   * DI21-H H2 — model-derived Report Need Assessment (not RealityFacts).
+   * Stale when context_id / versions diverge from current understanding.
+   */
+  report_need_assessment?: import("./report-need-primary-contract").StoredReportNeedAssessment;
+  /** DI21-H H2 — model-derived investigation path (not RealityFacts). */
+  investigation_path?: import("./report-need-primary-contract").StoredInvestigationPath;
 };
 
 export type AdaptiveTurnSuggestedReply = {

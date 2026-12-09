@@ -16,6 +16,16 @@ import type {
   UnderstandingState,
 } from "@/lib/poju/decision-intake/types";
 import type { POJUSessionState } from "@/lib/poju/types";
+import {
+  resolveMessageProvenance,
+  shouldOmitHistoryContentForPrimary,
+  type ConversationProvenance,
+} from "./conversation-provenance";
+import {
+  computeMustAsk,
+  projectReportInformationNeedsForPrimary,
+  type ProjectedReportNeed,
+} from "./report-need-primary-contract";
 import type { UnderstandingPayloadCandidate } from "./understanding-context-payload";
 
 /** Forbidden machine-map substrings in candidate prose. */
@@ -35,6 +45,7 @@ export type ProjectedHistoryTurn = {
   content: string;
   timestamp: string | null;
   turn_id: string | null;
+  provenance: ConversationProvenance;
 };
 
 export type ProjectedLegalCandidate = {
@@ -42,13 +53,17 @@ export type ProjectedLegalCandidate = {
   direction_id?: string;
   dir_ids: string[];
   ddr_ids?: string[];
+  need_ids?: string[];
+  fact_role_codes?: string[];
   intake_layer?: string | null;
+  report_page_ids?: string[];
   report_section_ids?: string[];
   missing_info: string;
   expected_info: string;
   decision_value: string;
   evidence_requirements?: string;
   why_it_matters: string;
+  sufficient_when_zh?: string;
 };
 
 export type ProjectedPersonalProfile = {
@@ -65,7 +80,12 @@ export type ProjectedPersonalProfile = {
 };
 
 export type ProjectedTurnControl = {
+  /** Code allows asking this turn (budget / readiness / legal set). */
   can_ask: boolean;
+  /**
+   * Code-confirmed forced investigation obligation intersecting legal candidates.
+   * Must NOT equal can_ask merely because legal candidates exist (DI21-H H2).
+   */
   must_ask: boolean;
   readiness_status: string | null;
   unresolved_conflict: boolean;
@@ -84,6 +104,15 @@ export type ProjectedUnderstandingUserContext = {
   turn_control: ProjectedTurnControl;
   legal_candidates: ProjectedLegalCandidate[];
   legal_candidate_ids_presort: string[];
+  report_information_needs: {
+    report_information_needs_version: string;
+    needs: ProjectedReportNeed[];
+  };
+  /**
+   * H2 note for model: full Report Needs are visible, but formal asks may only
+   * select candidates present in legal_candidates this turn (H3 expands completeness).
+   */
+  investigation_selection_bound_to_legal_candidates: true;
   decision_blueprint: DecisionBlueprint | null;
   decision_context: DecisionContext | null;
   understanding_state: UnderstandingState | null;
@@ -146,12 +175,26 @@ export function projectConversationHistory(
     ) {
       continue;
     }
+    const provenance = resolveMessageProvenance(m);
+    // PFA display mirrors: keep provenance row, never send PFA body to Primary.
+    // Do this before empty-placeholder skip so empty PFA shells are not dropped.
+    if (shouldOmitHistoryContentForPrimary(provenance)) {
+      out.push({
+        role: m.role as "user" | "assistant",
+        content: "",
+        timestamp: typeof m.timestamp === "string" ? m.timestamp : null,
+        turn_id: client_id,
+        provenance,
+      });
+      continue;
+    }
     if (isEmptyUiPlaceholder(content, client_id)) continue;
     out.push({
       role: m.role as "user" | "assistant",
       content,
       timestamp: typeof m.timestamp === "string" ? m.timestamp : null,
       turn_id: client_id,
+      provenance,
     });
   }
   return out;
@@ -210,11 +253,23 @@ export function projectLegalCandidatesNeutral(
     if (Array.isArray(c.ddr_ids) && c.ddr_ids.length) {
       row.ddr_ids = [...c.ddr_ids];
     }
+    const needIds = Array.isArray(c.need_ids)
+      ? c.need_ids.map((id) => String(id)).filter(Boolean)
+      : [];
+    if (needIds.length) row.need_ids = needIds;
+    const roleCodes = Array.isArray(c.fact_role_codes)
+      ? c.fact_role_codes.map((id) => String(id)).filter(Boolean)
+      : [];
+    if (roleCodes.length) row.fact_role_codes = roleCodes;
     const intake =
       typeof c.intake_layer === "string"
         ? c.intake_layer
         : purpose.intake_layer;
     if (intake) row.intake_layer = intake;
+    const pages = Array.isArray(c.report_page_ids)
+      ? c.report_page_ids.map((id) => String(id))
+      : purpose.report_pages;
+    if (pages?.length) row.report_page_ids = [...pages];
     const sections = Array.isArray(c.report_section_ids)
       ? c.report_section_ids
       : purpose.report_section_ids;
@@ -223,6 +278,15 @@ export function projectLegalCandidatesNeutral(
       row.evidence_requirements = c.evidence_requirements;
     } else if (purpose.required_precondition) {
       row.evidence_requirements = "user_evidence_required";
+    }
+    const sufficientLines = (purpose.need_ssot_lines ?? [])
+      .map((line) => {
+        const m = /sufficient_when=([^·]+)/.exec(line);
+        return m?.[1]?.trim() || "";
+      })
+      .filter(Boolean);
+    if (sufficientLines.length) {
+      row.sufficient_when_zh = sufficientLines.join(" · ");
     }
     return row;
   });
@@ -309,9 +373,19 @@ export function projectUnderstandingUserContext(input: {
   );
 
   const can_ask = input.readiness_can_ask === true;
+  const legalDirIds = new Set<string>();
+  for (const c of projected) {
+    for (const id of c.dir_ids) legalDirIds.add(id);
+  }
+  const must_ask = computeMustAsk({
+    can_ask,
+    understanding: input.understanding,
+    legal_candidate_dir_ids: legalDirIds,
+    unresolved_conflict,
+  });
   const turn_control: ProjectedTurnControl = {
     can_ask,
-    must_ask: can_ask,
+    must_ask,
     readiness_status: input.understanding.readiness?.verdict ?? null,
     unresolved_conflict,
     current_user_message_id,
@@ -321,6 +395,11 @@ export function projectUnderstandingUserContext(input: {
         ? input.session.decision_blueprint.scope_locked
         : null,
   };
+
+  const report_information_needs = projectReportInformationNeedsForPrimary({
+    dc: input.session.decision_context,
+    blueprint: input.session.decision_blueprint,
+  });
 
   return {
     language: languageCode(input.locale),
@@ -338,6 +417,8 @@ export function projectUnderstandingUserContext(input: {
     turn_control,
     legal_candidates: projected,
     legal_candidate_ids_presort: presort_ids,
+    report_information_needs,
+    investigation_selection_bound_to_legal_candidates: true,
     decision_blueprint: input.session.decision_blueprint
       ? losslessClone(input.session.decision_blueprint)
       : null,

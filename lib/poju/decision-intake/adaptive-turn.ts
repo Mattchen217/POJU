@@ -36,6 +36,7 @@ import {
   type PrimaryQaModelOutput,
   type PrimaryQaTestHook,
 } from "./primary-qa-model";
+import { computeMustAsk } from "./report-need-primary-contract";
 import { kickPersonalFeatureAnalysisParallel } from "./personal-feature-analysis-bridge";
 import {
   findClarifiedConflictForTurn,
@@ -905,6 +906,8 @@ function buildLegalCandidatesForUnderstanding(input: {
   direction_id: string;
   dir_ids: string[];
   ddr_ids: string[];
+  need_ids: string[];
+  fact_role_codes: string[];
   intake_layer: string | null;
   report_page_ids: string[];
   report_section_ids: string[];
@@ -932,6 +935,8 @@ function buildLegalCandidatesForUnderstanding(input: {
         direction_id: input.plan.direction_id,
         dir_ids: [...input.plan.dir_ids],
         ddr_ids: [...input.plan.ddr_ids],
+        need_ids: [...(input.plan.need_ids ?? [])],
+        fact_role_codes: [...(input.plan.fact_role_codes ?? [])],
         intake_layer: purpose.intake_layer,
         report_page_ids: purpose.report_pages,
         report_section_ids: purpose.report_section_ids,
@@ -976,6 +981,8 @@ function buildLegalCandidatesForUnderstanding(input: {
     direction_id: string;
     dir_ids: string[];
     ddr_ids: string[];
+    need_ids: string[];
+    fact_role_codes: string[];
     intake_layer: string | null;
     report_page_ids: string[];
     report_section_ids: string[];
@@ -1001,6 +1008,8 @@ function buildLegalCandidatesForUnderstanding(input: {
         direction_id: input.plan.direction_id,
         dir_ids: [...input.plan.dir_ids],
         ddr_ids: [...input.plan.ddr_ids],
+        need_ids: [...(input.plan.need_ids ?? [])],
+        fact_role_codes: [...(input.plan.fact_role_codes ?? [])],
         intake_layer: purpose.intake_layer,
         report_page_ids: purpose.report_pages,
         report_section_ids: purpose.report_section_ids,
@@ -1027,6 +1036,8 @@ function buildLegalCandidatesForUnderstanding(input: {
       direction_id: dirId ? directionIdForDir(blueprint, dirId) : "DIRN-DEFINITION",
       dir_ids: [...c.dir_ids],
       ddr_ids: [...c.ddr_ids],
+      need_ids: [...(c.need_ids ?? [])],
+      fact_role_codes: [...(c.fact_role_codes ?? [])],
       intake_layer: purpose.intake_layer,
       report_page_ids: purpose.report_pages,
       report_section_ids: purpose.report_section_ids,
@@ -1119,12 +1130,42 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     const legalPrefsOnly = stashed.question_preferences.filter((p) =>
       legalSet.has(p.candidate_id.trim()),
     );
+    const legalDirIdsPost = new Set<string>();
+    for (const c of legal_candidates) {
+      for (const id of c.dir_ids) legalDirIdsPost.add(id);
+    }
+    const unresolvedConflictPost = Boolean(
+      result.session.decision_context?.conflicts?.some(
+        (c) => c.state === "open" || c.state === "unresolved_in_final",
+      ),
+    );
+    const mustAskPost = computeMustAsk({
+      can_ask: readinessCanAsk,
+      understanding,
+      legal_candidate_dir_ids: legalDirIdsPost,
+      unresolved_conflict: unresolvedConflictPost,
+    });
+    // H2: empty prefs after DC is only an ask-auth failure when must_ask.
+    // Otherwise natural reply stands and Code Gate must not force a question.
     const preferenceErrorPostDc =
-      readinessCanAsk && !picked
+      readinessCanAsk && !picked && mustAskPost
         ? "empty_question_preferences_post_dc"
         : undefined;
     const adjusted: PrimaryQaModelOutput = {
       ...stashed,
+      report_need_assessment: stashed.report_need_assessment ?? [],
+      investigation_path: stashed.investigation_path ?? {
+        current_focus: "",
+        selected_need_id: null,
+        selected_candidate_id: null,
+        selection_reason: "",
+        deferred_need_ids: [],
+        not_relevant_need_ids: [],
+        already_sufficient_need_ids: [],
+        insufficient_evidence_need_ids: [],
+        topic_reassessment_required: false,
+        next_focus_hints: [],
+      },
       question_preferences: picked
         ? [
             picked,
@@ -1146,7 +1187,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       decision_question_current,
     );
     // Empty Primary prefs after DC: keep natural reply; continueEnrich may still
-    // authorize the code Gate plan (not a model preference).
+    // authorize the code Gate plan only when must_ask (H2).
     const enrichStashed = await continueEnrichAfterPrimary({
       result,
       input,
@@ -1154,6 +1195,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       primaryOutput: adjusted,
       legal_candidates,
       intake_layer,
+      must_ask: mustAskPost,
     });
     // Stashed Primary output only exists after validatePrimaryNaturalResponse passed.
     const stashedNaturalValidated = true;
@@ -1331,13 +1373,41 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     const legalPrefsOnlyInit = primary.output.question_preferences.filter((p) =>
       legalSet.has(p.candidate_id.trim()),
     );
+    const legalDirIdsInit = new Set<string>();
+    for (const c of legal_candidates) {
+      for (const id of c.dir_ids) legalDirIdsInit.add(id);
+    }
+    const unresolvedConflictInit = Boolean(
+      result.session.decision_context?.conflicts?.some(
+        (c) => c.state === "open" || c.state === "unresolved_in_final",
+      ),
+    );
+    const mustAskInit = computeMustAsk({
+      can_ask: readinessCanAskInit,
+      understanding,
+      legal_candidate_dir_ids: legalDirIdsInit,
+      unresolved_conflict: unresolvedConflictInit,
+    });
     const preferenceError =
       primary.preference_error ||
-      (readinessCanAskInit && !pickedInit
+      (readinessCanAskInit && !pickedInit && mustAskInit
         ? "empty_question_preferences_post_dc"
         : undefined);
     const adjustedInit: PrimaryQaModelOutput = {
       ...primary.output,
+      report_need_assessment: primary.output.report_need_assessment ?? [],
+      investigation_path: primary.output.investigation_path ?? {
+        current_focus: "",
+        selected_need_id: null,
+        selected_candidate_id: null,
+        selection_reason: "",
+        deferred_need_ids: [],
+        not_relevant_need_ids: [],
+        already_sufficient_need_ids: [],
+        insufficient_evidence_need_ids: [],
+        topic_reassessment_required: false,
+        next_focus_hints: [],
+      },
       question_preferences: pickedInit
         ? [
             pickedInit,
@@ -1359,7 +1429,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       decision_question_current,
     );
     // Preference parse failure: still keep natural reply. Code Gate plan (if any)
-    // may authorize via continueEnrich; model prefs must not invent an ask.
+    // may authorize via continueEnrich only when must_ask (H2).
     const enrichResult = await continueEnrichAfterPrimary({
       result,
       input,
@@ -1367,6 +1437,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       primaryOutput: adjustedInit,
       legal_candidates,
       intake_layer,
+      must_ask: mustAskInit,
     });
     // primary.ok ⇒ response_text already passed validatePrimaryNaturalResponse.
     const initNaturalValidated = true;
@@ -1477,9 +1548,17 @@ async function continueEnrichAfterPrimary(args: {
   primaryOutput: PrimaryQaModelOutput;
   legal_candidates: ReturnType<typeof buildLegalCandidatesForUnderstanding>;
   intake_layer: IntakeLayerFocus | null;
+  /** DI21-H H2: when false, empty model prefs must not fall through to Code Gate ask. */
+  must_ask: boolean;
 }): Promise<AdaptiveTurnResult> {
-  const { result, understanding, primaryOutput, legal_candidates, intake_layer } =
-    args;
+  const {
+    result,
+    understanding,
+    primaryOutput,
+    legal_candidates,
+    intake_layer,
+    must_ask,
+  } = args;
   const modelResult = {
     output: primaryOutputToCompat(primaryOutput),
     profile: { profile_hash: null as string | null },
@@ -1490,6 +1569,11 @@ async function continueEnrichAfterPrimary(args: {
   let nextPlan = result.plan;
   const selectedId =
     modelResult.output.next_question.selected_candidate_id?.trim() || null;
+  // H2: without must_ask, do not authorize a leftover Code Gate plan when the
+  // model intentionally selected no investigation question.
+  if (!selectedId && !must_ask) {
+    nextPlan = null;
+  }
 
   const {
     buildAskAuthorizationRejectedResult,

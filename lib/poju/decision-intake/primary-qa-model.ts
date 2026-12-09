@@ -38,6 +38,33 @@ import {
   type LegalUnderstandingCandidate,
   type SuggestedReply,
 } from "./understanding-response-model";
+import {
+  computeMustAsk,
+  parseInvestigationPath,
+  parseReportNeedAssessment,
+  storeInvestigationPath,
+  storeReportNeedAssessment,
+} from "./report-need-primary-contract";
+import {
+  REPORT_INFORMATION_NEEDS,
+} from "./report-information-needs.v1";
+
+function ssotNeedIdSet(): Set<string> {
+  return new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id));
+}
+
+function candidateNeedIdMap(
+  legal_candidates: Array<{ candidate_id: string; need_ids?: string[] | readonly string[] }>,
+): Map<string, readonly string[]> {
+  const m = new Map<string, readonly string[]>();
+  for (const c of legal_candidates) {
+    const ids = Array.isArray(c.need_ids)
+      ? c.need_ids.map((id) => String(id).trim()).filter(Boolean)
+      : [];
+    m.set(c.candidate_id, ids);
+  }
+  return m;
+}
 
 export const PRIMARY_QA_CALL_TYPE = "decision_intake_primary_qa" as const;
 export const PRIMARY_QA_TIMEOUT_MS = OPENROUTER_DEFAULT_TIMEOUT_MS;
@@ -60,6 +87,8 @@ export type PrimaryQaModelOutput = {
     current_intake_layer: IntakeLayerFocus | null;
   };
   question_preferences: PrimaryQaQuestionPreference[];
+  report_need_assessment: import("./report-need-primary-contract").ReportNeedAssessmentItem[];
+  investigation_path: import("./report-need-primary-contract").InvestigationPathModelOutput;
   response: {
     response_text: string;
     suggested_replies: SuggestedReply[];
@@ -315,6 +344,10 @@ export function parsePrimaryQaModelOutput(
   opts: {
     legalCandidateIds: Set<string>;
     readinessCanAsk: boolean;
+    /** Code-confirmed force-ask; empty prefs only fail when true (DI21-H H2). */
+    mustAsk: boolean;
+    ssotNeedIds: Set<string>;
+    candidateNeedIds: Map<string, readonly string[]>;
     session: POJUSessionState;
     codeLayer: IntakeLayerFocus | null;
     init_only: boolean;
@@ -554,13 +587,77 @@ export function parsePrimaryQaModelOutput(
 
   // Drop illegal ids. Preference failure must not discard a valid natural reply.
   preferences = preferences.filter((p) => opts.legalCandidateIds.has(p.candidate_id));
+
+  const assessmentParsed = parseReportNeedAssessment(
+    root.report_need_assessment,
+    opts.ssotNeedIds,
+  );
+  if (!assessmentParsed.ok) {
+    return {
+      ok: false,
+      reason: assessmentParsed.reason,
+      salvage_response_text: earlyResponseOk ? earlyResponseText : undefined,
+      primary_partial: parseFailurePartial({
+        natural_response: earlyNaturalAudit,
+        understanding: "validated",
+        question_preferences:
+          preferences.length > 0
+            ? "valid"
+            : opts.mustAsk
+              ? "invalid"
+              : "not_required",
+      }),
+    };
+  }
+  const pathParsed = parseInvestigationPath(root.investigation_path, {
+    ssotNeedIds: opts.ssotNeedIds,
+    legalCandidateIds: opts.legalCandidateIds,
+    candidateNeedIds: opts.candidateNeedIds,
+  });
+  if (!pathParsed.ok) {
+    return {
+      ok: false,
+      reason: pathParsed.reason,
+      salvage_response_text: earlyResponseOk ? earlyResponseText : undefined,
+      primary_partial: parseFailurePartial({
+        natural_response: earlyNaturalAudit,
+        understanding: "validated",
+        question_preferences:
+          preferences.length > 0
+            ? "valid"
+            : opts.mustAsk
+              ? "invalid"
+              : "not_required",
+      }),
+    };
+  }
+  // If path selected a candidate but prefs omitted it, seed one preference row.
+  if (
+    pathParsed.path.selected_candidate_id &&
+    !preferences.some(
+      (p) => p.candidate_id === pathParsed.path.selected_candidate_id,
+    )
+  ) {
+    preferences = [
+      {
+        candidate_id: pathParsed.path.selected_candidate_id,
+        question_text:
+          asString(
+            (root.investigation_path as { question_text?: unknown } | null)
+              ?.question_text,
+            500,
+          ) || `请补充与「${pathParsed.path.selected_need_id ?? pathParsed.path.selected_candidate_id}」相关的关键信息`,
+        rationale: pathParsed.path.selection_reason || "investigation_path",
+      },
+      ...preferences,
+    ].slice(0, 8);
+  }
+
   let preference_error: string | undefined;
-  if (opts.readinessCanAsk) {
-    if (preferences.length === 0) {
-      preference_error = "empty_question_preferences";
-    }
-  } else {
+  if (!opts.readinessCanAsk) {
     preferences = [];
+  } else if (opts.mustAsk && preferences.length === 0) {
+    preference_error = "empty_question_preferences";
   }
 
   // --- response (never rewritten from question_preferences) ---
@@ -585,7 +682,7 @@ export function parsePrimaryQaModelOutput(
           ? "invalid"
           : preferences.length > 0
             ? "valid"
-            : opts.readinessCanAsk
+            : opts.mustAsk
               ? "invalid"
               : "not_required",
       }),
@@ -609,6 +706,8 @@ export function parsePrimaryQaModelOutput(
         current_intake_layer,
       },
       question_preferences: preferences,
+      report_need_assessment: assessmentParsed.items,
+      investigation_path: pathParsed.path,
       response: {
         response_text,
         suggested_replies: normalizedReplies.replies,
@@ -669,8 +768,9 @@ export function applyPrimaryQaToUnderstandingState(
   plan: AdaptiveQuestionPlan | null,
   output: PrimaryQaModelOutput,
   decision_question_current: string,
+  nowIso?: string,
 ): { understanding: UnderstandingState; plan: AdaptiveQuestionPlan | null } {
-  return applyUnderstandingModelToState(
+  const applied = applyUnderstandingModelToState(
     understanding,
     plan,
     primaryOutputToUnderstandingModelOutput(output),
@@ -680,6 +780,23 @@ export function applyPrimaryQaToUnderstandingState(
       profile: null,
     },
   );
+  const now = nowIso ?? new Date().toISOString();
+  return {
+    ...applied,
+    understanding: {
+      ...applied.understanding,
+      report_need_assessment: storeReportNeedAssessment({
+        items: output.report_need_assessment,
+        understanding: applied.understanding,
+        now,
+      }),
+      investigation_path: storeInvestigationPath({
+        path: output.investigation_path,
+        understanding: applied.understanding,
+        now,
+      }),
+    },
+  };
 }
 
 function buildPrimaryUserPayload(input: {
@@ -762,6 +879,28 @@ export async function generatePrimaryQaTurn(input: {
   const legalSet = new Set(input.legal_candidate_ids);
   const readinessCanAsk =
     input.understanding.readiness.can_ask !== false && legalSet.size > 0;
+  const legalDirIds = new Set<string>();
+  for (const c of input.legal_candidates) {
+    for (const id of c.dir_ids ?? []) legalDirIds.add(id);
+  }
+  const unresolved_conflict = Boolean(
+    input.session.decision_context?.conflicts?.some(
+      (c) => c.state === "open" || c.state === "unresolved_in_final",
+    ),
+  );
+  const mustAsk = computeMustAsk({
+    can_ask: readinessCanAsk,
+    understanding: input.understanding,
+    legal_candidate_dir_ids: legalDirIds,
+    unresolved_conflict,
+  });
+  const parseAuthority = {
+    legalCandidateIds: legalSet,
+    readinessCanAsk,
+    mustAsk,
+    ssotNeedIds: ssotNeedIdSet(),
+    candidateNeedIds: candidateNeedIdMap(input.legal_candidates),
+  };
   const codeLayer = input.understanding.current_intake_layer ?? null;
   const startedAt = Date.now();
   const answer_interpretation_context = buildModelInterpretationContext({
@@ -817,8 +956,7 @@ export async function generatePrimaryQaTurn(input: {
         answer_interpretation_context,
       });
       const validated = parsePrimaryQaModelOutput(hooked, {
-        legalCandidateIds: legalSet,
-        readinessCanAsk,
+        ...parseAuthority,
         session: input.session,
         codeLayer,
         init_only,
@@ -917,8 +1055,7 @@ export async function generatePrimaryQaTurn(input: {
       model_status: "model_failed",
     };
     const validated = parsePrimaryQaModelOutput(luna.content ?? "", {
-      legalCandidateIds: legalSet,
-      readinessCanAsk,
+      ...parseAuthority,
       session: input.session,
       codeLayer,
       init_only,

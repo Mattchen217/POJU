@@ -45,7 +45,13 @@ export function createWelcomeAssistantMessage(locale: string): POJUMessage {
     role: "assistant",
     content: getWelcomeMessage(locale),
     timestamp: new Date().toISOString(),
-    meta: { kind: "welcome" },
+    meta: {
+      kind: "welcome",
+      conversation_provenance: {
+        kind: "system_welcome",
+        fact_authority: "non_user",
+      },
+    },
   };
 }
 
@@ -63,6 +69,10 @@ export function createMatrixWelcomeMessage(
       kind: "welcome",
       matrix_welcome: true,
       matrix_payload: payload,
+      conversation_provenance: {
+        kind: "local_profile_introduction",
+        fact_authority: "non_user",
+      },
     },
   };
 }

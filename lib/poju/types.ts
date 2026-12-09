@@ -206,6 +206,8 @@ export interface POJUMessage {
     m21_readiness_stop?: boolean;
     /** DI21-G: independently validated Primary natural reply was shown. */
     di2_natural_reply_displayed?: boolean;
+    /** Collecting turn used Understanding/Primary model reply (not generic chat). */
+    di2_understanding_model_reply?: boolean;
     /** DI21-G: code-authorized formal ask was shown. */
     di2_authorized_ask_displayed?: boolean;
     /** DI21-G-R1: Primary subtask audit (enums only; no chart/PFA bodies). */
@@ -237,6 +239,14 @@ export interface POJUMessage {
       basis_text: string;
       basis_text_marked: string;
       reason: string | null;
+    };
+    /**
+     * DI21-H H2 — reliable history source tag for Primary projection.
+     * Written at message creation; missing → legacy_unknown (no content guessing).
+     */
+    conversation_provenance?: {
+      kind: import("./decision-intake/conversation-provenance").ConversationProvenanceKind;
+      fact_authority?: "user" | "non_user" | "unknown";
     };
   };
   is_rejected?: boolean;

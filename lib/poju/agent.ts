@@ -20,6 +20,7 @@ import {
 import { stampDecisionUnderstandingBoxOnLastUser } from "@/lib/poju/decision-intake/ui-projection";
 import { yieldToBrowserPaint } from "@/lib/utils/yield-to-paint";
 import type { AssistantHistoryAttestation, POJUAction, POJUSessionState, POJUMessage, ToolSuggestionPayload } from "@/lib/poju/types";
+import { provenanceForKind } from "@/lib/poju/decision-intake/conversation-provenance";
 import { pivotChatCopy } from "@/lib/poju/pivot-chat-copy";
 import { checkRuleViolation, getRuleRejectionMessage } from "@/lib/poju/rules";
 import {
@@ -866,7 +867,10 @@ function appendIntakeRejection(
       role: "assistant",
       content: "This operation is not valid for the current session.",
       timestamp: new Date().toISOString(),
-      meta: { di2_input_rejection: reason },
+      meta: {
+        di2_input_rejection: reason,
+        conversation_provenance: provenanceForKind("system_status"),
+      },
     }],
   };
 }
@@ -890,7 +894,10 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           ? "This session has an invalid expiration time. Start a new session to continue."
           : "This session has expired. Start a new session to continue.",
       timestamp: new Date().toISOString(),
-      meta: { di2_input_rejection: terminalReason },
+      meta: {
+        di2_input_rejection: terminalReason,
+        conversation_provenance: provenanceForKind("system_status"),
+      },
     }];
     return { ...sessionIn, messages };
   }
@@ -973,14 +980,19 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     content: userMessage,
     timestamp: new Date().toISOString(),
     client_id: safeRandomUUID(),
-    ...(internalTurn.kind === "action_update" ? { meta: {
-      action_status_update: {
-        action_id: internalTurn.action_id,
-        from_status: actionUpdateFromStatus,
-        to_status: internalTurn.status,
-        feedback: internalTurn.feedback ?? null,
-      },
-    } } : {}),
+    meta: {
+      conversation_provenance: provenanceForKind("user_authored"),
+      ...(internalTurn.kind === "action_update"
+        ? {
+            action_status_update: {
+              action_id: internalTurn.action_id,
+              from_status: actionUpdateFromStatus,
+              to_status: internalTurn.status,
+              feedback: internalTurn.feedback ?? null,
+            },
+          }
+        : {}),
+    },
   };
 
   let messagesWithUser: POJUMessage[];
@@ -1642,6 +1654,9 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       }
     }
     const modelReplyUsed = composed.natural_reply_displayed;
+    const collectingProvenance = composed.authorized_ask_displayed
+      ? provenanceForKind("assistant_formal_question")
+      : provenanceForKind("assistant_natural_response");
     const assistantMessage: POJUMessage = {
       role: "assistant",
       content: finalContent,
@@ -1650,6 +1665,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       ...(replyOptions ? { options: replyOptions } : {}),
       meta: {
         m1_skipped_generic_chat_llm: true,
+        conversation_provenance: collectingProvenance,
         ...(modelReplyUsed ? { di2_understanding_model_reply: true as const } : {}),
         ...(m1CollectingTurn.understanding_model_status
           ? {

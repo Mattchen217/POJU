@@ -369,6 +369,12 @@ export function attachPersonalFeatureMetaToMessage(
     ...message,
     meta: {
       ...message.meta,
+      // UI display mirror only — Primary history projection omits body via
+      // pfa_display_only provenance (DI21-H H2).
+      conversation_provenance: {
+        kind: "pfa_display_only",
+        fact_authority: "non_user",
+      },
       personal_feature_analysis_id: record.analysis_id,
       personal_feature_status: record.status,
       personal_feature: {

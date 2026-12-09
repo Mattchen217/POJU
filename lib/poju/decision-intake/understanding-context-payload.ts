@@ -201,6 +201,9 @@ export function buildUnderstandingUserPayload(input: {
     conversation_history: projected.conversation_history,
     turn_control: projected.turn_control,
     legal_candidates: projected.legal_candidates,
+    report_information_needs: projected.report_information_needs,
+    investigation_selection_bound_to_legal_candidates:
+      projected.investigation_selection_bound_to_legal_candidates,
     decision_blueprint: projected.decision_blueprint,
     decision_context: projected.decision_context,
     understanding_state: projected.understanding_state,
@@ -236,6 +239,11 @@ export function buildUnderstandingUserPayload(input: {
       key: "legal_candidates",
       body: JSON.stringify(projected.legal_candidates),
       records: projected.legal_candidates.length,
+    },
+    {
+      key: "report_information_needs",
+      body: JSON.stringify(projected.report_information_needs),
+      records: projected.report_information_needs.needs.length,
     },
     {
       key: "decision_blueprint",
