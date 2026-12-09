@@ -69,6 +69,27 @@ function minimalSession(): POJUSessionState {
   } as POJUSessionState;
 }
 
+function parseOpts(overrides: {
+  legalCandidateIds?: Set<string>;
+  readinessCanAsk?: boolean;
+  mustAsk?: boolean;
+  init_only?: boolean;
+} = {}) {
+  const legal = overrides.legalCandidateIds ?? new Set(["cand_a", "cand_b"]);
+  return {
+    legalCandidateIds: legal,
+    readinessCanAsk: overrides.readinessCanAsk ?? true,
+    mustAsk: overrides.mustAsk ?? true,
+    ssotNeedIds: new Set<string>(),
+    candidateNeedIds: new Map(
+      [...legal].map((id) => [id, [] as readonly string[]]),
+    ),
+    session: minimalSession(),
+    codeLayer: "problem_understanding" as const,
+    init_only: overrides.init_only ?? false,
+  };
+}
+
 function jointJson(opts: {
   response_text: string;
   preferences: Array<{ candidate_id: string; question_text: string }>;
@@ -123,13 +144,7 @@ function main() {
         response_text: NATURAL,
         preferences: [{ candidate_id: "cand_a", question_text: ask }],
       }),
-      {
-        legalCandidateIds: legal,
-        readinessCanAsk: true,
-        session: minimalSession(),
-        codeLayer: "problem_understanding",
-        init_only: false,
-      },
+      parseOpts({ legalCandidateIds: legal }),
     );
     assert.equal(parsed.ok, true);
     if (!parsed.ok) return;
@@ -155,13 +170,7 @@ function main() {
         response_text: NATURAL,
         preferences: [{ candidate_id: "illegal_x", question_text: ask }],
       }),
-      {
-        legalCandidateIds: legal,
-        readinessCanAsk: true,
-        session: minimalSession(),
-        codeLayer: "problem_understanding",
-        init_only: false,
-      },
+      parseOpts({ legalCandidateIds: legal, mustAsk: true }),
     );
     assert.equal(parsed.ok, true);
     if (!parsed.ok) return;
@@ -209,13 +218,10 @@ function main() {
   });
 
   check("G: true model failure → no forged natural reply", () => {
-    const parsed = parsePrimaryQaModelOutput("not-json{{{", {
-      legalCandidateIds: legal,
-      readinessCanAsk: true,
-      session: minimalSession(),
-      codeLayer: "problem_understanding",
-      init_only: false,
-    });
+    const parsed = parsePrimaryQaModelOutput(
+      "not-json{{{",
+      parseOpts({ legalCandidateIds: legal }),
+    );
     assert.equal(parsed.ok, false);
     const composed = composeCollectingAssistantContent({
       model_response_text: null,
@@ -243,23 +249,32 @@ function main() {
     assert.equal(askCount, 1);
   });
 
-  check("I: empty preferences with can_ask does not drop response_text", () => {
+  check("I: empty preferences with must_ask does not drop response_text", () => {
     const parsed = parsePrimaryQaModelOutput(
       jointJson({
         response_text: NATURAL,
         preferences: [],
       }),
-      {
-        legalCandidateIds: legal,
-        readinessCanAsk: true,
-        session: minimalSession(),
-        codeLayer: "problem_understanding",
-        init_only: false,
-      },
+      parseOpts({ legalCandidateIds: legal, mustAsk: true }),
     );
     assert.equal(parsed.ok, true);
     if (!parsed.ok) return;
     assert.equal(parsed.preference_error, "empty_question_preferences");
+    assert.equal(parsed.output.response.response_text, NATURAL);
+  });
+
+  check("I2: empty preferences with can_ask but !must_ask is allowed", () => {
+    const parsed = parsePrimaryQaModelOutput(
+      jointJson({
+        response_text: NATURAL,
+        preferences: [],
+      }),
+      parseOpts({ legalCandidateIds: legal, mustAsk: false }),
+    );
+    assert.equal(parsed.ok, true);
+    if (!parsed.ok) return;
+    assert.equal(parsed.preference_error, undefined);
+    assert.equal(parsed.output.question_preferences.length, 0);
     assert.equal(parsed.output.response.response_text, NATURAL);
   });
 
@@ -273,13 +288,10 @@ function main() {
       question_preferences: [],
       response: { response_text: NATURAL, suggested_replies: [] },
     };
-    const parsed = parsePrimaryQaModelOutput(raw, {
-      legalCandidateIds: legal,
-      readinessCanAsk: true,
-      session: minimalSession(),
-      codeLayer: "problem_understanding",
-      init_only: false,
-    });
+    const parsed = parsePrimaryQaModelOutput(
+      raw,
+      parseOpts({ legalCandidateIds: legal }),
+    );
     assert.equal(parsed.ok, false);
     if (parsed.ok) return;
     assert.equal(parsed.salvage_response_text, NATURAL);
@@ -292,13 +304,7 @@ function main() {
         response_text: '{"candidate_id":"x"}',
         preferences: [{ candidate_id: "cand_a", question_text: ask }],
       }),
-      {
-        legalCandidateIds: legal,
-        readinessCanAsk: true,
-        session: minimalSession(),
-        codeLayer: "problem_understanding",
-        init_only: false,
-      },
+      parseOpts({ legalCandidateIds: legal }),
     );
     assert.equal(parsed.ok, false);
     if (parsed.ok) return;
@@ -312,13 +318,7 @@ function main() {
         response_text: withAsk,
         preferences: [{ candidate_id: "cand_a", question_text: ask }],
       }),
-      {
-        legalCandidateIds: legal,
-        readinessCanAsk: true,
-        session: minimalSession(),
-        codeLayer: "problem_understanding",
-        init_only: false,
-      },
+      parseOpts({ legalCandidateIds: legal }),
     );
     assert.equal(parsed.ok, true);
     if (!parsed.ok) return;

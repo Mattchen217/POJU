@@ -273,6 +273,9 @@ function main() {
     const parseOpts = {
       legalCandidateIds: new Set(["cand_a"]),
       readinessCanAsk: true,
+      mustAsk: true,
+      ssotNeedIds: new Set<string>(),
+      candidateNeedIds: new Map([["cand_a", [] as readonly string[]]]),
       session: {
         session_id: "s_parse",
         messages: [],

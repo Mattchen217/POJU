@@ -392,6 +392,9 @@ function parseOpts(session: POJUSessionState) {
   return {
     legalCandidateIds: new Set(["cand_a"]),
     readinessCanAsk: true,
+    mustAsk: true,
+    ssotNeedIds: new Set<string>(),
+    candidateNeedIds: new Map([["cand_a", [] as readonly string[]]]),
     session,
     codeLayer: "problem_understanding" as const,
     init_only: false,
@@ -821,6 +824,8 @@ async function main() {
     const baseSession: POJUSessionState = {
       ...live,
       session_id: "s_r4_meta",
+      // Wall-clock expiry guard uses Date.now(); keep fixture alive past fixed NOW.
+      expires_at: "2099-01-01T00:00:00.000Z",
       decision_understanding: {
         ...understanding,
         next_question_plan: null,

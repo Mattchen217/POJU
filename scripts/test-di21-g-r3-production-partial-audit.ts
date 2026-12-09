@@ -604,6 +604,9 @@ async function main() {
       {
         legalCandidateIds: new Set(["cand_a"]),
         readinessCanAsk: true,
+        mustAsk: true,
+        ssotNeedIds: new Set<string>(),
+        candidateNeedIds: new Map([["cand_a", [] as readonly string[]]]),
         session: collectingSession(),
         codeLayer: "problem_understanding",
         init_only: false,
@@ -780,6 +783,8 @@ async function main() {
       agent_v2: createInitialAgentState({ original_question: "换工作吗？" }),
       decision_understanding: understanding,
       adaptive_ask_plan: null,
+      // Wall-clock expiry guard uses Date.now(); keep fixture alive past fixed NOW.
+      expires_at: "2099-01-01T00:00:00.000Z",
     });
     baseSession.agent_v2!.current_phase = "collecting_context";
 

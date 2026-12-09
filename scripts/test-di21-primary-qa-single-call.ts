@@ -214,6 +214,8 @@ async function main() {
   assert.doesNotMatch(UNDERSTANDING_DEVELOPER_PROMPT, /不少于\s*\d+\s*个中文/);
   assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /question_preferences/);
   assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /answer_interpretation/);
+  assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /must_ask/);
+  assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /report_need_assessment/);
   assert.doesNotMatch(PRIMARY_QA_DEVELOPER_PROMPT, /personal_profile\.structured/);
   assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /不得输出 personal_pattern_insight/);
   assert.doesNotMatch(
@@ -276,17 +278,21 @@ async function main() {
   );
   assert.equal(noneLeft, null);
 
-  // All preferences illegal → fail closed (no second attempt / repair)
+  // All preferences illegal → preference_error when must_ask (no second attempt / repair)
   const bad = parsePrimaryQaModelOutput(jointHookPayload("not_legal"), {
     legalCandidateIds: new Set([cand]),
     readinessCanAsk: true,
+    mustAsk: true,
+    ssotNeedIds: new Set<string>(),
+    candidateNeedIds: new Map([[cand, [] as readonly string[]]]),
     session,
     codeLayer: "report_details",
     init_only: false,
   });
-  assert.equal(bad.ok, false);
-  if (bad.ok) throw new Error("expected fail");
-  assert.equal(bad.reason, "empty_question_preferences");
+  assert.equal(bad.ok, true);
+  if (!bad.ok) throw new Error("expected parse ok with preference_error");
+  assert.equal(bad.preference_error, "empty_question_preferences");
+  assert.equal(bad.output.question_preferences.length, 0);
 
   console.log("ok: DI21-A Primary Q&A single-call + joint schema + no ZH floors");
 }
