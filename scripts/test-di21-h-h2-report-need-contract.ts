@@ -28,11 +28,22 @@ import {
   REPORT_INFORMATION_NEEDS_VERSION,
 } from "../lib/poju/decision-intake/report-information-needs.v1";
 import {
+  buildEvidenceAnchorContext,
+  carryForwardDerivedJudgments,
   computeMustAsk,
   parseInvestigationPath,
   parseReportNeedAssessment,
+  PROJECTED_REPORT_NEED_SSOT_FIELDS,
   projectReportInformationNeedsForPrimary,
+  storeInvestigationPath,
+  storeReportNeedAssessment,
 } from "../lib/poju/decision-intake/report-need-primary-contract";
+import {
+  computeReportSectionCoverage,
+  resolveReportNeed,
+} from "../lib/poju/decision-intake/report-section-coverage";
+import { reportInformationNeedById } from "../lib/poju/decision-intake/report-information-needs.v1";
+import { refreshDecisionUnderstanding } from "../lib/poju/decision-intake/understanding-state";
 import {
   composeCollectingAssistantContent,
   resolveAuthorizedAskBubble,
@@ -220,6 +231,7 @@ function parseOpts(input: {
   mustAsk: boolean;
   candidateNeedIds?: Map<string, readonly string[]>;
   readinessCanAsk?: boolean;
+  session?: POJUSessionState;
 }) {
   return {
     legalCandidateIds: input.legal,
@@ -229,18 +241,42 @@ function parseOpts(input: {
     candidateNeedIds:
       input.candidateNeedIds ??
       new Map([...input.legal].map((id) => [id, [] as readonly string[]])),
-    session: minimalSession(),
+    session: input.session ?? minimalSession(),
     codeLayer: "problem_understanding" as const,
     init_only: false,
   };
+}
+
+function sessionWithFacts(
+  facts: Array<{ fact_id: string; related_dir_ids: string[] }>,
+): POJUSessionState {
+  const session = minimalSession();
+  const dc = session.decision_context!;
+  return {
+    ...session,
+    decision_context: {
+      ...dc,
+      reality_facts: facts.map((f) => ({
+        fact_id: f.fact_id,
+        text: f.fact_id,
+        status: "unverified",
+        related_dir_ids: f.related_dir_ids,
+        source_turn_id: "t0",
+        created_at: NOW,
+      })),
+    },
+  } as POJUSessionState;
 }
 
 function jointPayload(opts: {
   response_text: string;
   preferences: Array<{ candidate_id: string; question_text: string }>;
   assessment?: unknown;
+  /** Omit to skip explicit path consistency; pass null-selection object to test no-ask. */
   path?: unknown;
+  include_path?: boolean;
 }) {
+  const includePath = opts.include_path === true || opts.path !== undefined;
   return {
     answer_interpretation: {
       classification: "clear_answer",
@@ -269,18 +305,24 @@ function jointPayload(opts: {
       current_intake_layer: "problem_understanding",
     },
     report_need_assessment: opts.assessment ?? [],
-    investigation_path: opts.path ?? {
-      current_focus: "",
-      selected_need_id: null,
-      selected_candidate_id: null,
-      selection_reason: "deferred",
-      deferred_need_ids: [],
-      not_relevant_need_ids: [],
-      already_sufficient_need_ids: [],
-      insufficient_evidence_need_ids: [],
-      topic_reassessment_required: false,
-      next_focus_hints: [],
-    },
+    ...(includePath
+      ? {
+          investigation_path:
+            opts.path ??
+            ({
+              current_focus: "",
+              selected_need_id: null,
+              selected_candidate_id: null,
+              selection_reason: "deferred",
+              deferred_need_ids: [],
+              not_relevant_need_ids: [],
+              already_sufficient_need_ids: [],
+              insufficient_evidence_need_ids: [],
+              topic_reassessment_required: false,
+              next_focus_hints: [],
+            } as const),
+        }
+      : {}),
     question_preferences: opts.preferences.map((p) => ({
       ...p,
       rationale: "r",
@@ -528,7 +570,10 @@ function main() {
     const used = new Set<string>();
     const uniqueRows = rows.map((row, i) => {
       const modelNeeds = REPORT_INFORMATION_NEEDS.filter(
-        (n) => n.applicability === "model_judged",
+        (n) =>
+          n.applicability === "model_judged" &&
+          n.source_kind === "decision_context" &&
+          n.dir_ids.length > 0,
       );
       let pick = modelNeeds[i]?.need_id ?? modelNeeds[0].need_id;
       if (used.has(pick)) {
@@ -539,7 +584,21 @@ function main() {
       used.add(pick);
       return { ...row, need_id: pick };
     });
-    const parsed = parseReportNeedAssessment(uniqueRows, ssotIds());
+    const sufficientRow = uniqueRows.find((r) => r.status === "already_sufficient");
+    const sufficientNeed = sufficientRow
+      ? reportInformationNeedById(sufficientRow.need_id)
+      : null;
+    const evidence = {
+      fact_dir_ids: new Map<string, readonly string[]>([
+        [
+          "fact_1",
+          sufficientNeed?.dir_ids?.length
+            ? [...sufficientNeed.dir_ids]
+            : ["DIR-DEF-PRIORITIES"],
+        ],
+      ]),
+    };
+    const parsed = parseReportNeedAssessment(uniqueRows, ssotIds(), evidence);
     assert.equal(parsed.ok, true);
     if (!parsed.ok) return;
     assert.equal(parsed.items.length, statuses.length);
@@ -729,7 +788,14 @@ function main() {
           next_focus_hints: [],
         },
       }),
-      parseOpts({ legal, mustAsk: false, candidateNeedIds: map }),
+      parseOpts({
+        legal,
+        mustAsk: false,
+        candidateNeedIds: map,
+        session: sessionWithFacts([
+          { fact_id: "fact_x", related_dir_ids: ["DIR-DEF-UNACCEPTABLE"] },
+        ]),
+      }),
     );
     assert.equal(noAsk.ok, true);
     if (!noAsk.ok) return;
@@ -810,6 +876,14 @@ function main() {
       NEED_PRIORITIES;
     map.set("cand_work", [workNeed]);
 
+    const workDir =
+      reportInformationNeedById(workNeed)?.dir_ids[0] ?? "DIR-OPT-ON-TABLE";
+    const factSession = sessionWithFacts([
+      { fact_id: "fact_work", related_dir_ids: [workDir] },
+      { fact_id: "f1", related_dir_ids: [workDir] },
+      { fact_id: "f2", related_dir_ids: ["DIR-DEF-PRIORITIES"] },
+    ]);
+
     const userA = parsePrimaryQaModelOutput(
       jointPayload({
         response_text: NATURAL,
@@ -839,7 +913,12 @@ function main() {
           next_focus_hints: ["goals"],
         },
       }),
-      parseOpts({ legal, mustAsk: true, candidateNeedIds: map }),
+      parseOpts({
+        legal,
+        mustAsk: true,
+        candidateNeedIds: map,
+        session: factSession,
+      }),
     );
     assert.equal(userA.ok, true);
 
@@ -878,7 +957,12 @@ function main() {
           next_focus_hints: [],
         },
       }),
-      parseOpts({ legal, mustAsk: false, candidateNeedIds: map }),
+      parseOpts({
+        legal,
+        mustAsk: false,
+        candidateNeedIds: map,
+        session: factSession,
+      }),
     );
     assert.equal(userB.ok, true);
 
@@ -913,7 +997,12 @@ function main() {
           next_focus_hints: [],
         },
       }),
-      parseOpts({ legal, mustAsk: false, candidateNeedIds: map }),
+      parseOpts({
+        legal,
+        mustAsk: false,
+        candidateNeedIds: map,
+        session: factSession,
+      }),
     );
     assert.equal(userC.ok, true);
     if (!userA.ok || !userB.ok || !userC.ok) return;
@@ -1134,7 +1223,7 @@ function main() {
       PRIMARY_QA_DEVELOPER_PROMPT,
       /investigation_selection_bound_to_legal_candidates/,
     );
-    // static: parse still slices preferences to 8
+    // static: parse still slices preferences to 8 (omit explicit null path)
     const many = Array.from({ length: 12 }, (_, i) => ({
       candidate_id: `cand_${i}`,
       question_text: `问${i}：还需要补充哪些现实约束？`,
@@ -1145,12 +1234,393 @@ function main() {
       jointPayload({
         response_text: NATURAL,
         preferences: many,
+        // no path key → legacy preference slice path
       }),
       parseOpts({ legal, mustAsk: true }),
     );
     assert.equal(parsed.ok, true);
     if (!parsed.ok) return;
     assert.equal(parsed.output.question_preferences.length, 8);
+  });
+
+  // --- H2-R1 focused repairs ---
+  check("R1-1: assessment/path survive refresh; invalidate on DC/BP version change", () => {
+    const session = minimalSession();
+    const understanding = emptyUnderstanding();
+    const assessed = storeReportNeedAssessment({
+      items: [
+        {
+          need_id: NEED_PRIORITIES,
+          status: "not_relevant",
+          rationale: "本案不涉及",
+        },
+      ],
+      understanding,
+      now: NOW,
+    });
+    const path = storeInvestigationPath({
+      path: {
+        current_focus: "x",
+        selected_need_id: null,
+        selected_candidate_id: null,
+        selection_reason: "n/a",
+        deferred_need_ids: [],
+        not_relevant_need_ids: [NEED_PRIORITIES],
+        already_sufficient_need_ids: [],
+        insufficient_evidence_need_ids: [],
+        topic_reassessment_required: false,
+        next_focus_hints: [],
+      },
+      understanding,
+      now: NOW,
+    });
+    const withDerived = {
+      ...understanding,
+      report_need_assessment: assessed,
+      investigation_path: path,
+    };
+    const same = carryForwardDerivedJudgments({
+      previous: withDerived,
+      context_id: withDerived.context_id,
+      context_version: withDerived.context_version,
+      blueprint_version: withDerived.blueprint_version,
+    });
+    assert.ok(same.report_need_assessment);
+    assert.ok(same.investigation_path);
+
+    const dcBump = carryForwardDerivedJudgments({
+      previous: withDerived,
+      context_id: withDerived.context_id,
+      context_version: withDerived.context_version + 1,
+      blueprint_version: withDerived.blueprint_version,
+    });
+    assert.equal(dcBump.report_need_assessment, undefined);
+    assert.equal(dcBump.investigation_path, undefined);
+
+    const bpBump = carryForwardDerivedJudgments({
+      previous: withDerived,
+      context_id: withDerived.context_id,
+      context_version: withDerived.context_version,
+      blueprint_version: withDerived.blueprint_version + 1,
+    });
+    assert.equal(bpBump.report_need_assessment, undefined);
+
+    const refreshed = refreshDecisionUnderstanding({
+      ...session,
+      decision_understanding: withDerived,
+    });
+    assert.ok(refreshed.decision_understanding?.report_need_assessment);
+    assert.ok(refreshed.decision_understanding?.investigation_path);
+    assert.deepEqual(session.decision_context?.reality_facts, []);
+  });
+
+  check("R1-2: model_judged not_relevant / already_sufficient affect coverage", () => {
+    const session = sessionWithFacts([
+      {
+        fact_id: "fact_prio",
+        related_dir_ids: ["DIR-DEF-PRIORITIES"],
+      },
+    ]);
+    const need = reportInformationNeedById(NEED_PRIORITIES)!;
+    assert.equal(need.applicability, "model_judged");
+    const base = resolveReportNeed(
+      need,
+      session.decision_context!,
+      session.decision_blueprint,
+      false,
+      null,
+    );
+    assert.equal(base, "missing_collectable");
+
+    const understanding = emptyUnderstanding();
+    const notRelevant = storeReportNeedAssessment({
+      items: [
+        {
+          need_id: NEED_PRIORITIES,
+          status: "not_relevant",
+          rationale: "不适用",
+        },
+      ],
+      understanding,
+      now: NOW,
+    });
+    assert.equal(
+      resolveReportNeed(
+        need,
+        session.decision_context!,
+        session.decision_blueprint,
+        false,
+        notRelevant,
+      ),
+      "not_applicable",
+    );
+
+    const sufficient = storeReportNeedAssessment({
+      items: [
+        {
+          need_id: NEED_PRIORITIES,
+          status: "already_sufficient",
+          rationale: "已充分",
+          evidence_anchors: ["fact_prio"],
+        },
+      ],
+      understanding,
+      now: NOW,
+    });
+    assert.equal(
+      resolveReportNeed(
+        need,
+        session.decision_context!,
+        session.decision_blueprint,
+        false,
+        sufficient,
+      ),
+      "satisfied",
+    );
+
+    const badEvidence = storeReportNeedAssessment({
+      items: [
+        {
+          need_id: NEED_PRIORITIES,
+          status: "already_sufficient",
+          rationale: "假锚",
+          evidence_anchors: ["no_such_fact"],
+        },
+      ],
+      understanding,
+      now: NOW,
+    });
+    // Stored with fake anchor must not satisfy via coverage overlay
+    // (validate on apply rejects → keep base).
+    assert.equal(
+      resolveReportNeed(
+        need,
+        session.decision_context!,
+        session.decision_blueprint,
+        false,
+        badEvidence,
+      ),
+      "missing_collectable",
+    );
+
+    const stale = {
+      ...notRelevant,
+      context_version: understanding.context_version + 9,
+    };
+    assert.equal(
+      resolveReportNeed(
+        need,
+        session.decision_context!,
+        session.decision_blueprint,
+        false,
+        stale,
+      ),
+      "missing_collectable",
+    );
+
+    const always = REPORT_INFORMATION_NEEDS.find(
+      (n) => n.applicability === "always" && n.dir_ids.length,
+    )!;
+    const alwaysBase = resolveReportNeed(
+      always,
+      session.decision_context!,
+      session.decision_blueprint,
+      false,
+      null,
+    );
+    const alwaysAssess = storeReportNeedAssessment({
+      items: [
+        {
+          need_id: always.need_id,
+          status: "relevant_later",
+          rationale: "must not override always",
+        },
+      ],
+      understanding,
+      now: NOW,
+    });
+    // Overlay only applies model_judged — always stays code-authoritative.
+    const alwaysRes = resolveReportNeed(
+      always,
+      session.decision_context!,
+      session.decision_blueprint,
+      false,
+      alwaysAssess,
+    );
+    assert.equal(alwaysRes, alwaysBase);
+  });
+
+  check("R1-3: path/prefs contradictions rejected or cleared", () => {
+    const legal = new Set(["cand_a", "cand_b"]);
+    const map = new Map<string, readonly string[]>([
+      ["cand_a", [NEED_PRIORITIES]],
+      ["cand_b", [NEED_UNACCEPTABLE]],
+    ]);
+    const nullPathPrefs = parsePrimaryQaModelOutput(
+      jointPayload({
+        response_text: NATURAL,
+        preferences: [{ candidate_id: "cand_a", question_text: "问A？" }],
+        path: {
+          current_focus: "",
+          selected_need_id: null,
+          selected_candidate_id: null,
+          selection_reason: "none",
+          deferred_need_ids: [],
+          not_relevant_need_ids: [],
+          already_sufficient_need_ids: [],
+          insufficient_evidence_need_ids: [],
+          topic_reassessment_required: false,
+          next_focus_hints: [],
+        },
+      }),
+      parseOpts({ legal, mustAsk: false, candidateNeedIds: map }),
+    );
+    assert.equal(nullPathPrefs.ok, true);
+    if (!nullPathPrefs.ok) return;
+    assert.equal(nullPathPrefs.preference_error, "path_null_with_preferences");
+    assert.equal(nullPathPrefs.output.question_preferences.length, 0);
+    assert.equal(nullPathPrefs.output.response.response_text, NATURAL);
+
+    const mismatch = parsePrimaryQaModelOutput(
+      jointPayload({
+        response_text: NATURAL,
+        preferences: [
+          { candidate_id: "cand_b", question_text: "问B？" },
+          { candidate_id: "cand_a", question_text: "问A？" },
+        ],
+        path: {
+          current_focus: "a",
+          selected_need_id: NEED_PRIORITIES,
+          selected_candidate_id: "cand_a",
+          selection_reason: "A",
+          deferred_need_ids: [],
+          not_relevant_need_ids: [],
+          already_sufficient_need_ids: [],
+          insufficient_evidence_need_ids: [],
+          topic_reassessment_required: false,
+          next_focus_hints: [],
+        },
+      }),
+      parseOpts({ legal, mustAsk: true, candidateNeedIds: map }),
+    );
+    assert.equal(mismatch.ok, true);
+    if (!mismatch.ok) return;
+    assert.equal(mismatch.preference_error, "path_preference_mismatch");
+    assert.equal(mismatch.output.question_preferences.length, 0);
+
+    const notRelevantAsk = parseInvestigationPath(
+      {
+        selected_need_id: NEED_PRIORITIES,
+        selected_candidate_id: "cand_a",
+        selection_reason: "x",
+      },
+      {
+        ssotNeedIds: ssotIds(),
+        legalCandidateIds: legal,
+        candidateNeedIds: map,
+        assessment: [
+          {
+            need_id: NEED_PRIORITIES,
+            status: "not_relevant",
+            rationale: "x",
+          },
+        ],
+      },
+    );
+    assert.equal(notRelevantAsk.ok, false);
+  });
+
+  check("R1-4: legacy untagged + PFA sidecar keeps natural content", () => {
+    const legacyUser: POJUMessage = {
+      role: "user",
+      content: "旧用户句",
+      timestamp: NOW,
+    };
+    assert.equal(resolveMessageProvenance(legacyUser).kind, "legacy_unknown");
+    const legacyAsst: POJUMessage = {
+      role: "assistant",
+      content: "旧助手句",
+      timestamp: NOW,
+    };
+    assert.equal(resolveMessageProvenance(legacyAsst).kind, "legacy_unknown");
+
+    const naturalWithPfa = attachPersonalFeatureMetaToMessage(
+      {
+        role: "assistant",
+        content: NATURAL,
+        timestamp: NOW,
+        client_id: "a_sidecar",
+        meta: {
+          conversation_provenance: provenanceForKind("assistant_natural_response"),
+          di2_natural_reply_displayed: true,
+        },
+      },
+      {
+        id: "s|a|1",
+        owner_key: "local",
+        session_id: "s_h2",
+        assistant_message_id: "a_sidecar",
+        analysis_id: "pfa",
+        attempt_id: "att",
+        attempt_started_at: NOW,
+        attempt_seq: 1,
+        source_turn_id: null,
+        status: "available",
+        plain_analysis: "SECRET_PFA",
+        basis_text: "SECRET_BASIS",
+        basis_text_marked: "SECRET_MARKED",
+        source_fields: [],
+        profile_hash: null,
+        schema_version: null,
+        locale: "zh",
+        reason: null,
+        updated_at: NOW,
+      },
+    );
+    assert.equal(
+      resolveMessageProvenance(naturalWithPfa).kind,
+      "assistant_natural_response",
+    );
+    const ctx = projectUnderstandingUserContext({
+      locale: "zh",
+      init_only: false,
+      user_statement: "下一句",
+      understanding: emptyUnderstanding(),
+      legal_candidates: [],
+      profile: emptyProfile(),
+      session: minimalSession([naturalWithPfa]),
+      readiness_can_ask: true,
+    });
+    const hist = ctx.conversation_history.find((h) => h.turn_id === "a_sidecar");
+    assert.ok(hist);
+    assert.equal(hist!.content, NATURAL);
+    assert.equal(hist!.content.includes("SECRET_PFA"), false);
+
+    const projected = projectReportInformationNeedsForPrimary({
+      dc: minimalSession().decision_context,
+      blueprint: minimalSession().decision_blueprint,
+    });
+    for (const field of PROJECTED_REPORT_NEED_SSOT_FIELDS) {
+      assert.ok(
+        field in projected.needs[0],
+        `missing projected field ${field}`,
+      );
+    }
+    assert.ok(projected.needs[0].collection_cluster);
+
+    const unknownAnchor = parseReportNeedAssessment(
+      [
+        {
+          need_id: NEED_PRIORITIES,
+          status: "already_sufficient",
+          rationale: "假",
+          evidence_anchors: ["ghost"],
+        },
+      ],
+      ssotIds(),
+      buildEvidenceAnchorContext(minimalSession().decision_context),
+    );
+    assert.equal(unknownAnchor.ok, false);
   });
 
   console.log(
