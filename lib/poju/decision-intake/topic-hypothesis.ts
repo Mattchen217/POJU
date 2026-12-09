@@ -1,9 +1,14 @@
 /**
- * H4-R1 — Primary Topic Hypothesis validation + non-authoritative reassessment proposal.
+ * H4-R1 / H4-R1-FU1 — Primary Topic Hypothesis validation + non-authoritative
+ * reassessment proposal.
  *
- * Model topic suggestions are never Blueprint authority. DIR/DDR come only from
- * Topic Applicability Catalog. Fail-soft: invalid / missing hypothesis must not
- * fail Primary natural reply or formal-ask parse.
+ * Model topic suggestions are never Blueprint authority. DIR/DDR and legal
+ * Topic Codes come only from the Active Topic Applicability Catalog (runtime).
+ * Fail-soft: invalid / missing hypothesis must not fail Primary natural reply
+ * or formal-ask parse.
+ *
+ * FU1: formal Blueprint topic packs are reverse-mapped from Blueprint.dir_ids
+ * via Catalog — never from topic_tags alone (tags ≠ formal scope).
  */
 
 import {
@@ -19,7 +24,10 @@ export type ValidateTopicHypothesisOptions = {
   catalogLoad?: TopicApplicabilityLoadResult;
 };
 
-/** Catalog topic-pack codes only (not timing / strategic_choice / other). */
+/**
+ * Known production pack codes (documentation / static typing aid only).
+ * MUST NOT participate in runtime legality checks — Active Catalog rules are SSOT.
+ */
 export const CATALOG_TOPIC_PACK_CODES = [
   "career",
   "entrepreneurship",
@@ -28,7 +36,8 @@ export const CATALOG_TOPIC_PACK_CODES = [
   "education",
 ] as const;
 
-export type CatalogTopicPackCode = (typeof CATALOG_TOPIC_PACK_CODES)[number];
+/** Runtime topic pack code = Catalog rule.topic_code (string; Catalog is SSOT). */
+export type CatalogTopicPackCode = string;
 
 export type TopicHypothesisConfidence = "high" | "medium" | "low";
 
@@ -62,12 +71,21 @@ export type TopicReassessmentProposal = {
   reason: string;
   validated_topic_codes: CatalogTopicPackCode[];
   topic_proposal_dir_ids: string[];
+  /** Formal packs reverse-mapped from Blueprint.dir_ids ∩ Catalog (not topic_tags). */
   blueprint_pack_topic_codes: CatalogTopicPackCode[];
 };
 
+export type FormalBlueprintTopicPacksResult =
+  | { ok: true; codes: CatalogTopicPackCode[] }
+  | { ok: false; reason: string };
+
+/**
+ * @deprecated Do not use for runtime legality. Catalog rules are the only SSOT.
+ * Kept as a static-type helper for known production pack names in docs/tests.
+ */
 export function isCatalogTopicPackCode(
   value: string | null | undefined,
-): value is CatalogTopicPackCode {
+): value is (typeof CATALOG_TOPIC_PACK_CODES)[number] {
   return (
     typeof value === "string" &&
     (CATALOG_TOPIC_PACK_CODES as readonly string[]).includes(value)
@@ -84,29 +102,39 @@ function normalizeConfidence(raw: unknown): TopicHypothesisConfidence {
   return "low";
 }
 
+/** Legal Topic Codes = distinct topic_code values from loaded Catalog rules. */
 function legalCodesFromRules(
   rules: readonly TopicApplicabilityRuleDefinition[],
-): Set<CatalogTopicPackCode> {
-  const out = new Set<CatalogTopicPackCode>();
+): Set<string> {
+  const out = new Set<string>();
   for (const rule of rules) {
-    if (isCatalogTopicPackCode(rule.topic_code)) out.add(rule.topic_code);
+    const code = typeof rule.topic_code === "string" ? rule.topic_code.trim() : "";
+    if (code) out.add(code);
   }
   return out;
 }
 
+function resolveCatalogLoad(
+  override?: TopicApplicabilityLoadResult,
+): TopicApplicabilityLoadResult {
+  return (
+    override ?? loadTopicApplicability(ACTIVE_TOPIC_APPLICABILITY_VERSION)
+  );
+}
+
 /**
  * Map pack codes → Catalog target DIR ids (union, deduped, stable by rule order).
+ * Matching uses Catalog rule.topic_code only — no hardcoded allowlist.
  */
 export function topicPackDirUnion(
-  codes: readonly CatalogTopicPackCode[],
+  codes: readonly string[],
   rules: readonly TopicApplicabilityRuleDefinition[],
 ): string[] {
-  const want = new Set(codes);
+  const want = new Set(codes.filter((c) => typeof c === "string" && c.trim()));
   const dirs: string[] = [];
   const seen = new Set<string>();
   for (const rule of rules) {
-    if (!want.has(rule.topic_code as CatalogTopicPackCode)) continue;
-    if (!isCatalogTopicPackCode(rule.topic_code)) continue;
+    if (!want.has(rule.topic_code)) continue;
     if (seen.has(rule.target_dir_id)) continue;
     seen.add(rule.target_dir_id);
     dirs.push(rule.target_dir_id);
@@ -134,6 +162,7 @@ function emptyHypothesis(
 
 /**
  * Validate raw model topic_hypothesis. Never throws; never invents pack codes.
+ * Runtime legality comes solely from Active Catalog rules.
  */
 export function validateTopicHypothesis(
   raw: unknown,
@@ -153,9 +182,7 @@ export function validateTopicHypothesis(
     rejected.push("__model_proposed_dir_ddr_ignored__");
   }
 
-  const load =
-    opts?.catalogLoad ??
-    loadTopicApplicability(ACTIVE_TOPIC_APPLICABILITY_VERSION);
+  const load = resolveCatalogLoad(opts?.catalogLoad);
   if (!load.ok) {
     return emptyHypothesis("catalog_unavailable", {
       catalog_ok: false,
@@ -166,7 +193,7 @@ export function validateTopicHypothesis(
   }
 
   const legal = legalCodesFromRules(load.rules);
-  const maxSecondary = legal.size;
+  const maxSecondary = Math.max(legal.size, 1);
 
   let primary: CatalogTopicPackCode | null = null;
   const primaryRaw = o.primary_topic_code;
@@ -174,7 +201,7 @@ export function validateTopicHypothesis(
     primary = null;
   } else if (typeof primaryRaw === "string") {
     const p = primaryRaw.trim();
-    if (isCatalogTopicPackCode(p) && legal.has(p)) primary = p;
+    if (p && legal.has(p)) primary = p;
     else if (p) rejected.push(p);
   } else {
     rejected.push("__invalid_primary_type__");
@@ -196,7 +223,7 @@ export function validateTopicHypothesis(
     if (seenSecondary.has(code)) continue;
     seenSecondary.add(code);
     if (primary && code === primary) continue; // drop primary/secondary dup
-    if (isCatalogTopicPackCode(code) && legal.has(code)) {
+    if (legal.has(code)) {
       secondary.push(code);
     } else {
       rejected.push(code);
@@ -243,16 +270,68 @@ export function validateTopicHypothesis(
   };
 }
 
-/** Pack codes currently on formal Blueprint (filters non-pack tags). */
+/**
+ * Formal Topic Packs currently in Blueprint scope.
+ *
+ * Authority: Blueprint.dir_ids ∩ Active Catalog target_dir_id → topic_code.
+ * NOT Blueprint.topic_tags (tags are classifier notes; PRIMARY_ORDER may have
+ * seeded only one pack into formal DIR scope).
+ *
+ * Fail-closed when Catalog cannot load. Empty codes when page_07 off,
+ * starter_fallback scope, or no Catalog Topic DIRs present in dir_ids.
+ */
+export function formalBlueprintTopicPackCodes(
+  blueprint: DecisionBlueprint | null | undefined,
+  opts?: { catalogLoad?: TopicApplicabilityLoadResult },
+): FormalBlueprintTopicPacksResult {
+  if (!blueprint) {
+    return { ok: true, codes: [] };
+  }
+
+  const load = resolveCatalogLoad(opts?.catalogLoad);
+  if (!load.ok) {
+    return { ok: false, reason: "topic_catalog_unavailable" };
+  }
+
+  // No page-07 topic activation → no formal Topic Packs (tags alone insufficient).
+  if (blueprint.page_07_emit !== true) {
+    return { ok: true, codes: [] };
+  }
+
+  // Starter fallback is not Catalog-authorized formal topic scope.
+  if (blueprint.scope_source === "starter_fallback") {
+    return { ok: true, codes: [] };
+  }
+
+  const formalDirs = new Set(
+    (blueprint.dir_ids ?? []).filter(
+      (id): id is string => typeof id === "string" && id.trim().length > 0,
+    ),
+  );
+
+  const codes: CatalogTopicPackCode[] = [];
+  const seen = new Set<string>();
+  for (const rule of load.rules) {
+    if (!formalDirs.has(rule.target_dir_id)) continue;
+    const code =
+      typeof rule.topic_code === "string" ? rule.topic_code.trim() : "";
+    if (!code || seen.has(code)) continue;
+    seen.add(code);
+    codes.push(code);
+  }
+  return { ok: true, codes };
+}
+
+/**
+ * @deprecated Use formalBlueprintTopicPackCodes. Returns [] on catalog failure
+ * (callers that need fail-closed must use formalBlueprintTopicPackCodes).
+ */
 export function blueprintPackTopicCodes(
   blueprint: DecisionBlueprint | null | undefined,
+  opts?: { catalogLoad?: TopicApplicabilityLoadResult },
 ): CatalogTopicPackCode[] {
-  const tags = blueprint?.topic_tags ?? [];
-  const out: CatalogTopicPackCode[] = [];
-  for (const t of tags) {
-    if (isCatalogTopicPackCode(t) && !out.includes(t)) out.push(t);
-  }
-  return out;
+  const r = formalBlueprintTopicPackCodes(blueprint, opts);
+  return r.ok ? r.codes : [];
 }
 
 function sameCodeSet(
@@ -267,13 +346,18 @@ function sameCodeSet(
 /**
  * Effective Topic Reassessment Proposal (non-authoritative).
  * Does not mutate Blueprint. Model flag alone is insufficient.
+ * Compares hypothesis packs vs formal DIR-derived packs (not topic_tags).
  */
 export function evaluateTopicReassessmentProposal(input: {
   topic_reassessment_required: boolean;
   hypothesis: ValidatedTopicHypothesis;
   blueprint: DecisionBlueprint | null | undefined;
+  catalogLoad?: TopicApplicabilityLoadResult;
 }): TopicReassessmentProposal {
-  const blueprint_pack_topic_codes = blueprintPackTopicCodes(input.blueprint);
+  const formal = formalBlueprintTopicPackCodes(input.blueprint, {
+    catalogLoad: input.catalogLoad,
+  });
+  const blueprint_pack_topic_codes = formal.ok ? formal.codes : [];
   const base = {
     validated_topic_codes: [...input.hypothesis.validated_topic_codes],
     topic_proposal_dir_ids: [...input.hypothesis.topic_proposal_dir_ids],
@@ -308,6 +392,13 @@ export function evaluateTopicReassessmentProposal(input: {
       reason: "topic_catalog_unavailable",
     };
   }
+  if (!formal.ok) {
+    return {
+      ...base,
+      is_effective_proposal: false,
+      reason: formal.reason,
+    };
+  }
   if (!input.hypothesis.primary_topic_code) {
     return {
       ...base,
@@ -323,10 +414,7 @@ export function evaluateTopicReassessmentProposal(input: {
     };
   }
   if (
-    sameCodeSet(
-      input.hypothesis.validated_topic_codes,
-      blueprint_pack_topic_codes,
-    )
+    sameCodeSet(input.hypothesis.validated_topic_codes, blueprint_pack_topic_codes)
   ) {
     return {
       ...base,
@@ -365,6 +453,7 @@ export function attachTopicHypothesisToPathFields(input: {
             topic_reassessment_required: true,
             hypothesis,
             blueprint: input.blueprint,
+            catalogLoad: input.catalogLoad,
           })
         : null,
     };
@@ -373,6 +462,7 @@ export function attachTopicHypothesisToPathFields(input: {
     topic_reassessment_required: input.topic_reassessment_required,
     hypothesis,
     blueprint: input.blueprint,
+    catalogLoad: input.catalogLoad,
   });
   return {
     topic_hypothesis: hypothesis,

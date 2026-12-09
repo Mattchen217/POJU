@@ -180,6 +180,7 @@ export {
   topicPackDirUnion,
   evaluateTopicReassessmentProposal,
   attachTopicHypothesisToPathFields,
+  formalBlueprintTopicPackCodes,
   blueprintPackTopicCodes,
   isCatalogTopicPackCode,
   type CatalogTopicPackCode,
@@ -187,6 +188,7 @@ export {
   type TopicReassessmentProposal,
   type TopicHypothesisConfidence,
   type TopicHypothesisStatus,
+  type FormalBlueprintTopicPacksResult,
 } from "./topic-hypothesis";
 export {
   generateQaPersonalFeatureAnalysis,
