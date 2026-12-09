@@ -54,7 +54,6 @@ import {
   ensureDecisionBlueprint,
   activateNextBlueprintPriorityBand,
   directionIdForDir,
-  resolveDdrIdsForDir,
 } from "./blueprint";
 import { buildAdaptiveQuestionPlan } from "./question-generation";
 import {
@@ -67,12 +66,13 @@ import {
   reconcileClarificationClaims,
   releaseClarification,
 } from "./budget-ledger";
-import {
-  reportInformationNeedById,
-  reportInformationNeedsForDirIds,
-} from "./report-information-needs.v1";
+import { reportInformationNeedById } from "./report-information-needs.v1";
 import { bumpBudgetAfterAsk, refundIneffectiveQuestion } from "./scope-budget";
-import { buildUnderstandingState, refreshDecisionUnderstanding } from "./understanding-state";
+import {
+  buildUnderstandingState,
+  defaultBudget,
+  refreshDecisionUnderstanding,
+} from "./understanding-state";
 import { bindPersonalAnalysisProfile } from "./personal-analysis-profile";
 import type { UnderstandingModelTestHook } from "./understanding-response-model";
 import {
@@ -94,7 +94,6 @@ import {
   recordAnswerSource,
 } from "./answer-source-record";
 import { applyConfirmedGoalChange } from "./goal-change-blueprint-update";
-import { isDirAnsweredForIntake } from "./intake-answer-coverage";
 import type {
   ModelInterpretationResult,
 } from "./answer-interpretation-model";
@@ -110,6 +109,12 @@ import type {
   PendingIntakeControl,
   UnderstandingState,
 } from "./types";
+import {
+  buildCatalogFallbackCanonicalForDir,
+  isCatalogFallbackCandidateId,
+  preparePlannableIntakeCandidates,
+  validateCatalogFallbackPlanForInput,
+} from "./plannable-intake-candidates";
 import {
   answerEventFromPendingBind,
   asTerminalRejectedPending,
@@ -550,43 +555,9 @@ export function tryCatalogFallbackForOpenBlocking(input: {
     if (d !== 0) return d;
     return a.dir_id.localeCompare(b.dir_id);
   });
+  const mustContinue = new Set(needs.map((n) => n.dir_id));
   let last_reject: string | null = null;
   for (const need of needs) {
-    const dir = input.dc.dirs.find((d) => d.dir_id === need.dir_id);
-    if (!dir || dir.id_lifecycle === "deprecated") {
-      last_reject = `fallback_dir_missing:${need.dir_id}`;
-      continue;
-    }
-    if (dir.current_state === "known" || dir.current_state === "n_a") continue;
-    if (!input.blueprint.dir_ids.includes(need.dir_id)) {
-      last_reject = `fallback_dir_out_of_scope:${need.dir_id}`;
-      continue;
-    }
-    const ddr_ids =
-      need.ddr_ids.length > 0
-        ? [...need.ddr_ids]
-        : resolveDdrIdsForDir(need.dir_id, input.blueprint);
-    if (!ddr_ids.length || ddr_ids.some((id) => id.startsWith("DDR_FOR_"))) {
-      last_reject = `fallback_missing_ddr:${need.dir_id}`;
-      continue;
-    }
-    const need_ids = reportInformationNeedsForDirIds([need.dir_id])
-      .filter(
-        (n) =>
-          n.source_kind === "decision_context" && n.ask_policy === "ask_if_material",
-      )
-      .map((n) => n.need_id);
-    if (!need_ids.length) {
-      last_reject = `fallback_missing_need_ids:${need.dir_id}`;
-      continue;
-    }
-    const roles = dir.required_fact_roles ?? [];
-    if (!roles.length) {
-      last_reject = `fallback_missing_fact_roles:${need.dir_id}`;
-      continue;
-    }
-    const fact_role_codes = roles.map((r) => `v1/dir/${dir.dir_id}/role/${r}`);
-    const depth = (input.budget.depth_by_dir[need.dir_id] ?? 0) + 1;
     const gap =
       need.gap_type === "unknown" ||
       need.gap_type === "partial" ||
@@ -594,32 +565,47 @@ export function tryCatalogFallbackForOpenBlocking(input: {
       need.gap_type === "declined"
         ? need.gap_type
         : "unknown";
+    const canonical = buildCatalogFallbackCanonicalForDir({
+      dir_id: need.dir_id,
+      dc: input.dc,
+      blueprint: input.blueprint,
+      budget: input.budget,
+      must_continue_dir_ids: mustContinue,
+      gap_type: gap,
+      priority: need.priority,
+      may_affect_p5_ranking: need.may_affect_p5_ranking,
+    });
+    if (!canonical.ok) {
+      last_reject = canonical.reason;
+      continue;
+    }
+    const c = canonical.canonical;
     const ranked: RankedPlanningCandidate = {
       candidate: {
-        candidate_id: `cq_fallback_${need.dir_id}`,
+        candidate_id: c.candidate_id,
         kind: "dir_based",
-        dir_ids: [need.dir_id],
-        ddr_ids,
-        fact_role_codes,
-        need_ids,
+        dir_ids: [c.dir_id],
+        ddr_ids: c.ddr_ids,
+        fact_role_codes: c.fact_role_codes,
+        need_ids: c.need_ids,
         impact: {
-          decision_critical: need.priority === "P0" || need.may_affect_p5_ranking,
-          may_affect_p5_ranking: need.may_affect_p5_ranking,
-          gate_class: need.priority,
+          decision_critical: c.decision_critical,
+          may_affect_p5_ranking: c.may_affect_p5_ranking,
+          gate_class: c.gate_class,
         },
-        depth,
-        repetition_count: Math.max(0, depth - 1),
-        budget_cost: 1,
+        depth: c.depth,
+        repetition_count: c.repetition_count,
+        budget_cost: c.budget_cost,
       },
       score: {
-        candidate_id: `cq_fallback_${need.dir_id}`,
-        gap_type: gap,
-        unresolved_count: Math.max(1, fact_role_codes.length),
+        candidate_id: c.candidate_id,
+        gap_type: c.gap_type,
+        unresolved_count: Math.max(1, c.fact_role_codes.length),
         role_states: [],
         information_gain_est: 1,
         attributable_fail: false,
       },
-      sort_key: `fallback|${need.priority}|${need.dir_id}`,
+      sort_key: `fallback|${c.gate_class}|${c.dir_id}`,
     };
     const built = buildAdaptiveQuestionPlan({
       dc: input.dc,
@@ -999,23 +985,7 @@ export function buildLegalCandidatesForUnderstanding(input: {
       },
     ];
   }
-  const rankedIds = input.session.intake_ask_plan?.ranked_candidate_ids ?? [];
-  const candidates = buildIntakeCandidatesFromDc(dc, blueprint).filter((c) =>
-    candidateHasReportPurpose(c.dir_ids),
-  );
-  const byId = new Map(candidates.map((c) => [c.candidate_id, c]));
-  const planId = input.plan?.candidate_id?.trim() || "";
-  // H3-R1-FU2: current plan always occupies first INPUT-8 slot (deduped),
-  // including when it already sits late in ranked_candidate_ids.
-  const rankedWithoutPlan = (rankedIds.length > 0
-    ? [...rankedIds]
-    : candidates.map((c) => c.candidate_id)
-  ).filter((id) => Boolean(id) && id !== planId);
-  let orderedIds = planId
-    ? [planId, ...rankedWithoutPlan]
-    : rankedWithoutPlan;
-  const seen = new Set<string>();
-  const out: Array<{
+  type LegalRow = {
     candidate_id: string;
     direction_id: string;
     dir_ids: string[];
@@ -1032,46 +1002,32 @@ export function buildLegalCandidatesForUnderstanding(input: {
     evidence_requirements: string;
     why_it_matters: string;
     template_question: string;
-  }> = [];
-  for (const id of orderedIds) {
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    if (input.plan && id === input.plan.candidate_id) {
-      if (!candidateHasReportPurpose(input.plan.dir_ids)) continue;
-      const purpose = formatReportPurposeForPrompt(input.plan.dir_ids, locale);
-      out.push({
-        candidate_id: input.plan.candidate_id,
-        direction_id: input.plan.direction_id,
-        dir_ids: [...input.plan.dir_ids],
-        ddr_ids: [...input.plan.ddr_ids],
-        need_ids: [...(input.plan.need_ids ?? [])],
-        fact_role_codes: [...(input.plan.fact_role_codes ?? [])],
-        intake_layer: purpose.intake_layer,
-        report_page_ids: purpose.report_pages,
-        report_section_ids: purpose.report_section_ids,
-        missing_info: input.plan.missing_info,
-        decision_value: input.plan.decision_value,
-        expected_info: input.plan.expected_info,
-        decision_value_detail: input.plan.decision_value,
-        evidence_requirements: purpose.required_precondition
-          ? "user_evidence_required"
-          : "optional_or_bounded",
-        why_it_matters: purpose.report_purpose || input.plan.ask_now_reason,
-        template_question: input.plan.question_text,
-      });
-      // INPUT 8: plan inject shares the same hard cap as ordinary rows.
-      if (out.length >= 8) break;
-      continue;
-    }
-    const c = byId.get(id);
-    if (!c) continue;
-    // Drop candidates that cannot map to 8-page report requirements.
-    if (!candidateHasReportPurpose(c.dir_ids)) continue;
+  };
+
+  const budget =
+    input.session.decision_understanding?.budget ??
+    defaultBudget(input.session, blueprint);
+  // H3-R2: L2 is the only ordinary backfill / lookup source (not raw L1).
+  const plannable = preparePlannableIntakeCandidates({
+    dc,
+    blueprint,
+    budget,
+  });
+  const byId = new Map(plannable.map((c) => [c.candidate_id, c]));
+  const rankedIds = input.session.intake_ask_plan?.ranked_candidate_ids ?? [];
+
+  const pushOrdinary = (
+    c: (typeof plannable)[number],
+    template_question: string,
+    whyFallback?: string,
+  ): LegalRow => {
     const dirId = c.dir_ids[0] ?? "";
     const purpose = formatReportPurposeForPrompt(c.dir_ids, locale);
-    out.push({
+    return {
       candidate_id: c.candidate_id,
-      direction_id: dirId ? directionIdForDir(blueprint, dirId) : "DIRN-DEFINITION",
+      direction_id: dirId
+        ? directionIdForDir(blueprint, dirId)
+        : "DIRN-DEFINITION",
       dir_ids: [...c.dir_ids],
       ddr_ids: [...c.ddr_ids],
       need_ids: [...(c.need_ids ?? [])],
@@ -1096,11 +1052,114 @@ export function buildLegalCandidatesForUnderstanding(input: {
       evidence_requirements: purpose.required_precondition
         ? "user_evidence_required"
         : "optional_or_bounded",
-      why_it_matters: purpose.report_purpose || c.kind,
-      template_question: "",
-    });
-    if (out.length >= 8) break;
+      why_it_matters: whyFallback || purpose.report_purpose || c.kind,
+      template_question,
+    };
+  };
+
+  const mustContinueDirs = new Set(
+    (input.session.decision_understanding?.need_to_understand.items ?? [])
+      .filter(
+        (n): n is Extract<NeedItem, { kind: "dir_based" }> =>
+          n.kind === "dir_based" && n.must_continue === true,
+      )
+      .map((n) => n.dir_id),
+  );
+
+  const out: LegalRow[] = [];
+  const seen = new Set<string>();
+  const planId = input.plan?.candidate_id?.trim() || "";
+  let validatedFallback:
+    | ReturnType<typeof validateCatalogFallbackPlanForInput>
+    | null = null;
+
+  // Slot 0: current plan when currently eligible (ordinary L2 or validated fallback).
+  if (input.plan && planId) {
+    if (isCatalogFallbackCandidateId(planId)) {
+      validatedFallback = validateCatalogFallbackPlanForInput({
+        plan: input.plan,
+        dc,
+        blueprint,
+        budget,
+        must_continue_dir_ids: mustContinueDirs,
+      });
+      if (validatedFallback.ok) {
+        const c = validatedFallback.canonical;
+        const purpose = formatReportPurposeForPrompt([c.dir_id], locale);
+        seen.add(planId);
+        // Avoid duplicating an ordinary cq_dir_* for the same DIR later.
+        const ordinaryTwin = `cq_dir_${c.dir_id}`;
+        seen.add(ordinaryTwin);
+        out.push({
+          candidate_id: c.candidate_id,
+          direction_id: directionIdForDir(blueprint, c.dir_id),
+          dir_ids: [c.dir_id],
+          ddr_ids: [...c.ddr_ids],
+          need_ids: [...c.need_ids],
+          fact_role_codes: [...c.fact_role_codes],
+          intake_layer: purpose.intake_layer,
+          report_page_ids: purpose.report_pages,
+          report_section_ids: purpose.report_section_ids,
+          missing_info: input.plan.missing_info,
+          decision_value: c.decision_critical
+            ? "decision_critical"
+            : c.may_affect_p5_ranking
+              ? "may_affect_p5"
+              : "supporting",
+          expected_info:
+            dc.dirs.find((d) => d.dir_id === c.dir_id)?.need ?? c.dir_id,
+          decision_value_detail: c.decision_critical
+            ? "decision_critical"
+            : c.may_affect_p5_ranking
+              ? "may_affect_p5"
+              : "supporting",
+          evidence_requirements: purpose.required_precondition
+            ? "user_evidence_required"
+            : "optional_or_bounded",
+          why_it_matters: purpose.report_purpose || input.plan.ask_now_reason,
+          template_question: input.plan.question_text,
+        });
+      }
+    } else {
+      const live = byId.get(planId);
+      if (live) {
+        seen.add(planId);
+        out.push(
+          pushOrdinary(
+            live,
+            input.plan.question_text,
+            input.plan.ask_now_reason,
+          ),
+        );
+      }
+    }
   }
+
+  // Walk ranked in existing order; filter against current L2 only.
+  const rankedWalk =
+    rankedIds.length > 0
+      ? rankedIds
+      : plannable.map((c) => c.candidate_id);
+  for (const id of rankedWalk) {
+    if (out.length >= 8) break;
+    if (!id || seen.has(id)) continue;
+    if (isCatalogFallbackCandidateId(id)) continue;
+    const c = byId.get(id);
+    if (!c) continue;
+    seen.add(id);
+    out.push(pushOrdinary(c, ""));
+  }
+
+  // Backfill remaining slots from L2 source order (no re-score).
+  if (out.length < 8) {
+    for (const c of plannable) {
+      if (out.length >= 8) break;
+      if (seen.has(c.candidate_id)) continue;
+      seen.add(c.candidate_id);
+      out.push(pushOrdinary(c, ""));
+    }
+  }
+
   return out;
 }
 
@@ -3042,49 +3101,12 @@ async function planFromState(
   }
 
   const intakeLayer = understanding.current_intake_layer ?? null;
-  const candidates = buildIntakeCandidatesFromDc(dc, blueprint).map((c) => {
-    const dirId = c.dir_ids[0];
-    const depth = dirId ? (budget.depth_by_dir[dirId] ?? 0) + 1 : c.depth;
-    // Filter completed dirs already handled in builder; enforce depth cap here.
-    return { ...c, depth, repetition_count: Math.max(0, depth - 1) };
-  }).filter((c) => {
-    if (!c.ddr_ids.length || c.ddr_ids.some((id) => id.startsWith("DDR_FOR_"))) {
-      return false;
-    }
-    if (!candidateHasReportPurpose(c.dir_ids)) return false;
-    // H3-R1: cross-layer candidates stay in the planner pool; conflict
-    // clarification remains on its dedicated path (not via this filter).
-    for (const dirId of c.dir_ids) {
-      if (!blueprint.dir_ids.includes(dirId)) return false;
-      // Answered (awaiting confirmation or an information boundary): never re-ask.
-      // Conflict state is never "answered" for intake (coverage returns false).
-      const dir = dc.dirs.find((d) => d.dir_id === dirId);
-      if (dir && isDirAnsweredForIntake(dc, dir)) return false;
-    }
-    const dirId = c.dir_ids[0];
-    if (!dirId) return true;
-    const used = budget.depth_by_dir[dirId] ?? 0;
-    return used < blueprint.question_budget.depth_per_direction;
+  // H3-R2: single L2 eligibility source shared with Primary INPUT projection.
+  const plannable = preparePlannableIntakeCandidates({
+    dc,
+    blueprint,
+    budget,
   });
-
-  // When the hard budget cannot cover every open DIR that blocks Freeze
-  // sufficiency, spend it only on those DIRs; a non-blocking question then
-  // could leave the session unable to freeze.
-  const sufficiencyBlocking = new Set(
-    dc.dirs
-      .filter((d) => d.id_lifecycle === "active" && d.may_affect_p5_ranking !== false)
-      .map((d) => d.dir_id),
-  );
-  const blockingCandidates = candidates.filter((c) =>
-    c.dir_ids.some((dirId) => sufficiencyBlocking.has(dirId)),
-  );
-  const openBlockingDirs = new Set(
-    blockingCandidates.flatMap((c) => c.dir_ids.filter((dirId) => sufficiencyBlocking.has(dirId))),
-  );
-  const plannable =
-    blockingCandidates.length > 0 && budget.remaining_hard_budget <= openBlockingDirs.size
-      ? blockingCandidates
-      : candidates;
 
   const naValidation = await buildProductionNaValidationContextFromSession(
     session,

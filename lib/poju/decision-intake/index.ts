@@ -68,6 +68,12 @@ export {
   type AttachAuthorizedQuestionResult,
 } from "./adaptive-turn";
 export {
+  preparePlannableIntakeCandidates,
+  buildCatalogFallbackCanonicalForDir,
+  validateCatalogFallbackPlanForInput,
+  isCatalogFallbackCandidateId,
+} from "./plannable-intake-candidates";
+export {
   reserveClarificationClaimCas,
   releaseClarificationClaimCas,
   runWithClarificationClaimRequestScope,
