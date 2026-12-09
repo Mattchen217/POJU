@@ -49,6 +49,6 @@
 | Implementation | `d22af1e490434df9f5d708739835e7af6666597e` |
 | Test | `558c24971dd1c1f3c785a0d24dec25c6644e0f46` |
 | Docs | `22a72372aace64e28a7dd39aace8d95fbc3c59f7` |
-| Final Tip | `05e257c4af3f746e035bf2817cbeaa3a619c32d0` |
+| Final Tip | `dd6bee8173d16320112af2950ce2b81da94d514b` |
 
-Final Tip is identical in Notes and Receipt (`05e257c4…`). Compare is Start → Final Tip. No stale / placeholder SHAs.
+Final Tip is identical in Notes and Receipt. Compare is Start → Final Tip. No stale / placeholder SHAs.
