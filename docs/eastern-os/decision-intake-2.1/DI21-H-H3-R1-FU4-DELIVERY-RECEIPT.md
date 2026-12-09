@@ -10,11 +10,11 @@ After FU4 PASS, H3-R1 may close; then enter H3-R2.
 | Start HEAD | `39c15b73563d9c74cc9337c0e4958eb973964403` |
 | Production implementation SHA | _none — test-only_ |
 | Test SHA | `6c43e3b726b593c0bc3f8d506f792afab63575ab` |
-| Docs SHA | _(this docs commit)_ |
-| Final Tip (Docs SHA) | _(same as Docs SHA)_ |
+| Docs SHA | `122e4699bef5f133bb883e2aba3133f9f3ef5abc` |
+| Final Tip (Docs SHA) | `122e4699bef5f133bb883e2aba3133f9f3ef5abc` |
 | tip-lock / current main HEAD | _(tip-lock after docs)_ |
 
-Compare: https://github.com/Mattchen217/POJU/compare/39c15b73563d9c74cc9337c0e4958eb973964403...HEAD
+Compare: https://github.com/Mattchen217/POJU/compare/39c15b73563d9c74cc9337c0e4958eb973964403...122e4699bef5f133bb883e2aba3133f9f3ef5abc
 
 ## Changed files
 
