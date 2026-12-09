@@ -1,11 +1,12 @@
 /**
- * DI21-H H2-R5 — actual ranked-set / scope-budget validators on production path.
+ * DI21-H H2-R5/R6 — actual ranked-set / scope-budget validators on production path.
  *
  *   pnpm exec tsx scripts/test-di21-h-h2-r3-final-ask-path.ts
  *
  * Injects mutate validator inputs/outputs after real calls — never short-circuit
  * to askAuthFailed before ranked lookup / buildAdaptiveQuestionPlan.
  * A–F each have one expected outcome — no permissive if/else PASS.
+ * R6: Session Path must fully equal returned Path (selected pair + identity).
  */
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
@@ -33,7 +34,7 @@ import type { POJUSessionState } from "../lib/poju/types";
 import { testSessionState } from "./fixtures/intake-r6-session";
 import { installIntakeR6TestGlobals } from "./fixtures/test-browser-globals";
 
-installIntakeR6TestGlobals("dev_di21_h_h2_r5");
+installIntakeR6TestGlobals("dev_di21_h_h2_r6");
 bindClarificationCasApi({
   reserveClarificationClaimCas,
   releaseClarificationClaimCas,
@@ -386,19 +387,29 @@ function assertRejectClearedPath(turn: {
   );
   const path = turn.understanding?.investigation_path;
   assert.ok(path, "investigation_path must remain (version identity)");
-  assert.equal(path!.selected_candidate_id, null);
-  assert.equal(path!.selected_need_id, null);
-  assert.equal(path!.current_focus, "keep-focus");
-  assert.ok(path!.report_information_needs_version);
-  assert.ok(path!.context_id);
-  assert.equal(typeof path!.context_version, "number");
-  assert.equal(typeof path!.blueprint_version, "number");
-  assert.ok(path!.assessed_at);
+  assert.equal(path.selected_candidate_id, null);
+  assert.equal(path.selected_need_id, null);
+  assert.equal(path.current_focus, "keep-focus");
+  assert.ok(path.report_information_needs_version);
+  assert.ok(path.context_id);
+  assert.equal(typeof path.context_version, "number");
+  assert.equal(typeof path.blueprint_version, "number");
+  assert.ok(path.assessed_at);
   const sessionPath = turn.session.decision_understanding?.investigation_path;
-  assert.equal(sessionPath?.selected_candidate_id, null);
-  assert.equal(sessionPath?.selected_need_id, null);
-  assert.equal(sessionPath?.report_information_needs_version, path!.report_information_needs_version);
-  assert.equal(sessionPath?.context_id, path!.context_id);
+  assert.ok(
+    sessionPath,
+    "Session investigation_path must exist (not optional silent pass)",
+  );
+  assert.equal(sessionPath.selected_candidate_id, null);
+  assert.equal(sessionPath.selected_need_id, null);
+  assert.equal(sessionPath.current_focus, path.current_focus);
+  assert.equal(sessionPath.context_id, path.context_id);
+  assert.equal(sessionPath.context_version, path.context_version);
+  assert.equal(sessionPath.blueprint_version, path.blueprint_version);
+  assert.equal(
+    sessionPath.report_information_needs_version,
+    path.report_information_needs_version,
+  );
   assert.equal(turn.session.adaptive_ask_plan, null);
 }
 
@@ -423,7 +434,7 @@ function pickEligibleLegal(payload: Record<string, unknown>): LegalCand {
 }
 
 async function main() {
-  console.log("DI21-H H2-R5 actual-validator final ask / Path production");
+  console.log("DI21-H H2-R6 Session Path equality / final ask production");
 
   await check("A: Ordinary Need-authorized then real scope/budget reject", async () => {
     let sawLegalPick = false;
@@ -658,8 +669,19 @@ async function main() {
     });
     assert.equal(legalNeedOk, true);
     const sessionPath = turn.session.decision_understanding?.investigation_path;
-    assert.equal(sessionPath?.selected_candidate_id, path!.selected_candidate_id);
-    assert.equal(sessionPath?.selected_need_id, path!.selected_need_id);
+    assert.ok(
+      sessionPath,
+      "Session investigation_path must exist on Gate success",
+    );
+    assert.equal(sessionPath.selected_candidate_id, path.selected_candidate_id);
+    assert.equal(sessionPath.selected_need_id, path.selected_need_id);
+    assert.equal(sessionPath.context_id, path.context_id);
+    assert.equal(sessionPath.context_version, path.context_version);
+    assert.equal(sessionPath.blueprint_version, path.blueprint_version);
+    assert.equal(
+      sessionPath.report_information_needs_version,
+      path.report_information_needs_version,
+    );
   });
 
   await check("E: Code Gate via real plan validator reject", async () => {
@@ -712,7 +734,7 @@ async function main() {
     const turn = await runAdaptiveQuestionTurn({
       session: collectingSession(),
       statement: STATEMENT,
-      source_turn_id: "turn_r5_f_no_ask",
+      source_turn_id: "turn_r6_f_no_ask",
       now: NOW,
       locale: "zh",
       test_hooks: {
@@ -724,7 +746,7 @@ async function main() {
           lunaOk(
             JSON.stringify(
               jointJson({
-                responseMarker: "R5_F:",
+                responseMarker: "R6_F:",
                 prefs: [],
                 path: {
                   selected_candidate_id: null,
@@ -743,23 +765,29 @@ async function main() {
     );
     assert.equal(turn.plan, null);
     assert.ok(turn.model_response_text?.includes(NATURAL_MARKER));
-    assert.equal(
-      turn.understanding?.investigation_path?.selected_candidate_id ?? null,
-      null,
+    const path = turn.understanding?.investigation_path;
+    assert.ok(path, "returned investigation_path must exist");
+    assert.equal(path.selected_candidate_id, null);
+    assert.equal(path.selected_need_id, null);
+    const sessionPath = turn.session.decision_understanding?.investigation_path;
+    assert.ok(
+      sessionPath,
+      "Session investigation_path must exist (not optional silent pass)",
     );
+    assert.equal(sessionPath.selected_candidate_id, null);
+    assert.equal(sessionPath.selected_need_id, null);
+    assert.equal(sessionPath.current_focus, path.current_focus);
+    assert.equal(sessionPath.context_id, path.context_id);
+    assert.equal(sessionPath.context_version, path.context_version);
+    assert.equal(sessionPath.blueprint_version, path.blueprint_version);
     assert.equal(
-      turn.understanding?.investigation_path?.selected_need_id ?? null,
-      null,
-    );
-    assert.equal(
-      turn.session.decision_understanding?.investigation_path
-        ?.selected_candidate_id ?? null,
-      null,
+      sessionPath.report_information_needs_version,
+      path.report_information_needs_version,
     );
   });
 
   console.log(
-    `\nDI21-H H2-R5 actual-validator final ask path done: ${passed} passed, ${failed} failed`,
+    `\nDI21-H H2-R6 Session Path equality final ask path done: ${passed} passed, ${failed} failed`,
   );
   if (failed > 0) process.exit(1);
 }
