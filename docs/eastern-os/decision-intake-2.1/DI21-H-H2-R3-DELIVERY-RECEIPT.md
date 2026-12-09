@@ -9,8 +9,8 @@
 | Start HEAD | `bcf232f1778be8ab2ccf81dd3b5aca128d0e9e44` |
 | Implementation SHA | `7b0e92ab076fe13bacda5e7097cbef5be1b0549c` |
 | Test SHA | `db8acf79881c4d5cb116f4ff090156e34ddae3bd` |
-| Docs SHA | `DOCS_PLACEHOLDER` |
-| Final Tip | `DOCS_PLACEHOLDER` |
+| Docs SHA | `f69c34caa7c582975d0a8e433a048e3bfd02a4d6` |
+| Final Tip | `f69c34caa7c582975d0a8e433a048e3bfd02a4d6` |
 
 ## Parent chain
 
@@ -21,7 +21,7 @@ bcf232f1 (H2-R2 push HEAD / Start)
             └─ Docs / Final Tip
 ``
 
-Compare: `https://github.com/Mattchen217/POJU/compare/bcf232f1778be8ab2ccf81dd3b5aca128d0e9e44...DOCS_PLACEHOLDER`
+Compare: `https://github.com/Mattchen217/POJU/compare/bcf232f1778be8ab2ccf81dd3b5aca128d0e9e44...f69c34caa7c582975d0a8e433a048e3bfd02a4d6`
 
 ## Changed files
 

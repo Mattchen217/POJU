@@ -30,6 +30,6 @@
 | Start HEAD | `bcf232f1778be8ab2ccf81dd3b5aca128d0e9e44` |
 | Implementation | `7b0e92ab076fe13bacda5e7097cbef5be1b0549c` |
 | Test | `db8acf79881c4d5cb116f4ff090156e34ddae3bd` |
-| Docs / Final Tip | `DOCS_PLACEHOLDER` |
+| Docs / Final Tip | `f69c34caa7c582975d0a8e433a048e3bfd02a4d6` |
 
 Notes and Receipt use the same Final Tip. No stale / placeholder SHAs after tip-lock.
