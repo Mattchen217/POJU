@@ -49,6 +49,6 @@
 | Implementation | `d22af1e490434df9f5d708739835e7af6666597e` |
 | Test | `558c24971dd1c1f3c785a0d24dec25c6644e0f46` |
 | Docs | `22a72372aace64e28a7dd39aace8d95fbc3c59f7` |
-| Final Tip | `c4494daecafffbf1342e9bb47277cc65c32cd352` |
+| Final Tip | `a92dc42e7af4a7021fb3fd4d9d0686c1f186d461` |
 
 Final Tip must match `origin/main` HEAD and the Receipt table — no stale SHAs.
