@@ -12,7 +12,7 @@ After FU4 PASS, H3-R1 may close; then enter H3-R2.
 | Test SHA | `6c43e3b726b593c0bc3f8d506f792afab63575ab` |
 | Docs SHA | `122e4699bef5f133bb883e2aba3133f9f3ef5abc` |
 | Final Tip (Docs SHA) | `122e4699bef5f133bb883e2aba3133f9f3ef5abc` |
-| tip-lock / current main HEAD | _(tip-lock after docs)_ |
+| tip-lock / current main HEAD | `b407a264a8cd21fb66924077d5fd73d31a267293` |
 
 Compare: https://github.com/Mattchen217/POJU/compare/39c15b73563d9c74cc9337c0e4958eb973964403...122e4699bef5f133bb883e2aba3133f9f3ef5abc
 
