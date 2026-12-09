@@ -9,8 +9,8 @@
 | Start HEAD | `72d98ba6b9b6f81b64f87db6554b44e2a43b77c2` |
 | Implementation SHA | `d0e965692372f2887d7e515bc002d84b769e9f22` |
 | Test SHA | `234ac244e19169ddea47bb015436935e9d9a7daf` |
-| Docs SHA | _(tip lock)_ |
-| Final Tip | _(push HEAD after tip lock)_ |
+| Docs SHA | _8a29c6dc7a6269c80b5ed7a9050969df9f714e66_ |
+| Final Tip | _8a29c6dc7a6269c80b5ed7a9050969df9f714e66_ |
 
 ## Parent chain
 
