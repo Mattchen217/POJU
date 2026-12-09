@@ -32,4 +32,4 @@ When current plan is **present but late** in `ranked_candidate_ids` (beyond firs
 | Start HEAD | `3d5e6b4d3694da94e44f1828869a3cfc5e3522d5` |
 | Implementation | _none — test-only_ |
 | Test | `f81033d25ba0f2c0e53ae4c586a1a8a44bfe66a0` |
-| Docs / Final Tip | _(filled at tip-lock)_ |
+| Docs / Final Tip | `9458ea6b4b9a22e5105ba71160496c96a68c7d17` |

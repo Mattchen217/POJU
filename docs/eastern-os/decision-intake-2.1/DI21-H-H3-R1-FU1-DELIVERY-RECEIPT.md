@@ -9,8 +9,13 @@
 | Start HEAD | `3d5e6b4d3694da94e44f1828869a3cfc5e3522d5` |
 | Implementation SHA | _none — test-only_ |
 | Test SHA | `f81033d25ba0f2c0e53ae4c586a1a8a44bfe66a0` |
-| Docs / Final Tip | _(filled at Docs Tip)_ |
-| tip-lock successor | _(filled)_ |
+| Docs SHA | `9458ea6b4b9a22e5105ba71160496c96a68c7d17` |
+| Final Tip | `9458ea6b4b9a22e5105ba71160496c96a68c7d17` |
+| tip-lock successor | _(this tip-lock)_ |
+
+Compare: https://github.com/Mattchen217/POJU/compare/3d5e6b4d3694da94e44f1828869a3cfc5e3522d5...9458ea6b4b9a22e5105ba71160496c96a68c7d17
+
+Diff (Start → Docs Final Tip): `3 files changed, 934 insertions(+), 419 deletions(-)`
 
 ## Changed files
 
