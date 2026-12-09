@@ -10,7 +10,7 @@
 | Implementation SHA | `d22af1e490434df9f5d708739835e7af6666597e` |
 | Test SHA | `558c24971dd1c1f3c785a0d24dec25c6644e0f46` |
 | Docs SHA | `22a72372aace64e28a7dd39aace8d95fbc3c59f7` |
-| Final Tip | `b1e0a90d958e4be0e62d5eb81c6aa1695771a0f7` |
+| Final Tip | `05e257c4af3f746e035bf2817cbeaa3a619c32d0` |
 
 ## Parent chain
 
@@ -24,10 +24,10 @@ df6d58df (H2-R1 Tip / Start)
                            └─ 72189446 (retarget Final Tip field → b1e0a90d; push HEAD)
 ```
 
-**Final Tip** = `b1e0a90d958e4be0e62d5eb81c6aa1695771a0f7` (same in Notes + Receipt).  
+**Final Tip** = `05e257c4af3f746e035bf2817cbeaa3a619c32d0` (same in Notes + Receipt).  
 **Push / origin/main HEAD** after this delivery = tip of this parent chain (may be `72189446…` or its successor if only docs retarget).
 
-Compare (Start → Final Tip): `https://github.com/Mattchen217/POJU/compare/df6d58df2284f196b86a70d892a564cbdc5ee879...b1e0a90d958e4be0e62d5eb81c6aa1695771a0f7`
+Compare (Start → Final Tip): `https://github.com/Mattchen217/POJU/compare/df6d58df2284f196b86a70d892a564cbdc5ee879...05e257c4af3f746e035bf2817cbeaa3a619c32d0`
 
 ## Changed files
 
