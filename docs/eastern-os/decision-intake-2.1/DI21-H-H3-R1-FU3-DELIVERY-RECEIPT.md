@@ -12,7 +12,7 @@ After FU3 PASS, H3-R1 may close; then enter H3-R2 (INPUT 8 candidate completenes
 | Test SHA | `c365d7b35ee7d136778ef610cf904a48674a42d6` |
 | Docs SHA | `c929369d4ec6e79ed1d06e91539236fea7a6541e` |
 | Final Tip (Docs SHA) | `c929369d4ec6e79ed1d06e91539236fea7a6541e` |
-| tip-lock / current main HEAD | _(tip-lock after docs)_ |
+| tip-lock / current main HEAD | `c48d730bd0c444227a24607e7838725d9c59500b` |
 
 Compare: https://github.com/Mattchen217/POJU/compare/30e089040cbfe83c20d1274dda7f3eafa0d975a3...c929369d4ec6e79ed1d06e91539236fea7a6541e
 
