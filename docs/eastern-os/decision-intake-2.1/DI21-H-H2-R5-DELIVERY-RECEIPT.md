@@ -9,9 +9,9 @@
 | Start HEAD | `439919fedb7a84605919ccf006bcef3150089c09` |
 | Implementation SHA | `e746869284a718ffe8f0b9c2ff76fd53bfedc100` |
 | Test SHA | `06495c1a66fbb597c3b46d8252097d690395449e` |
-| Docs SHA | _(this commit)_ |
-| Final Tip | _(Docs Tip / tip-lock)_ |
-| origin/main HEAD after tip-lock | recorded after push |
+| Docs SHA | `a2bb7e4ef3a6645e7ceae53c537f59c5123eeb5c` |
+| Final Tip | `a2bb7e4ef3a6645e7ceae53c537f59c5123eeb5c` |
+| origin/main HEAD after tip-lock | _(this tip-lock commit)_ |
 
 ## Parent chain
 
@@ -19,10 +19,11 @@
 439919fe (H2-R4 tip-lock / Start)
   └─ e7468692 (Implementation — real validator inject boundaries)
        └─ 06495c1a (Test — A–F observe ranked/plan + D need map)
-            └─ Docs / Final Tip
+            └─ a2bb7e4e (Docs / Final Tip)
+                 └─ tip-lock (this commit)
 ```
 
-Compare (Start → Final Tip): filled after Docs Tip commit.
+Compare: https://github.com/Mattchen217/POJU/compare/439919fedb7a84605919ccf006bcef3150089c09...a2bb7e4ef3a6645e7ceae53c537f59c5123eeb5c
 
 ## Changed files
 
@@ -32,9 +33,9 @@ Compare (Start → Final Tip): filled after Docs Tip commit.
 - `docs/eastern-os/decision-intake-2.1/DI21-H-H2-R5-IMPLEMENTATION-NOTES.md`
 - `docs/eastern-os/decision-intake-2.1/DI21-H-H2-R5-DELIVERY-RECEIPT.md`
 
-## Diff statistics
+## Diff statistics (Start → Docs Final Tip)
 
-Authoritative after Docs Tip: GitHub Compare Start → Final Tip (file count + additions/deletions).
+`5 files changed, 383 insertions(+), 85 deletions(-)` before tip-lock. GitHub Compare Start → Final Tip is authoritative after push; tip-lock successor HEAD is recorded separately.
 
 ## Actual validator proof (A–F)
 
