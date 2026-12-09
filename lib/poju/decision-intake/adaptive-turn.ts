@@ -709,6 +709,28 @@ export type AdaptiveTurnTestHooks = {
     nextDcSession: POJUSessionState,
     idempotency_key: string,
   ) => Promise<{ session: POJUSessionState; committed: boolean; error?: string }>;
+  /**
+   * @internal Test-only DI21-H H2-R4 — force final formal-ask validation
+   * outcomes after Need authorization. Omitted in production; never changes
+   * default authorization rules when unset.
+   */
+  formalAskFinalValidationInject?: {
+    /** After Need auth succeeds, force ranked-set miss → askAuthFailed. */
+    force_not_in_ranked_set?: boolean;
+    /** After ranked hit, force scope/budget reject reason_code → askAuthFailed. */
+    force_scope_budget_reject?: string;
+    /**
+     * When Code Gate would authorize (!selectedId + nextPlan kept), force
+     * askAuthFailed with this error (prefix ask_authorization_rejected: added
+     * when missing).
+     */
+    force_code_gate_final_reject?: string;
+    /**
+     * Force no formal ask: clear leftover Code Gate plan before Gate decide
+     * (empty Primary prefs + no Gate → ready_no_question).
+     */
+    force_no_formal_ask?: boolean;
+  };
 };
 
 /**
@@ -1668,12 +1690,14 @@ async function continueEnrichAfterPrimary(args: {
 }): Promise<AdaptiveTurnResult> {
   const {
     result,
+    input,
     understanding,
     primaryOutput,
     legal_candidates,
     intake_layer,
     must_ask,
   } = args;
+  const inject = input.test_hooks?.formalAskFinalValidationInject;
   const modelResult = {
     output: primaryOutputToCompat(primaryOutput),
     profile: { profile_hash: null as string | null },
@@ -1682,6 +1706,10 @@ async function continueEnrichAfterPrimary(args: {
   // Model chooses among legal candidates; code only validates membership +
   // intake-layer / scope / budget. Code rank is a hint — not a hard preselection.
   let nextPlan = result.plan;
+  // H2-R4 test-only: strip Gate plan so empty prefs finish with no formal ask.
+  if (inject?.force_no_formal_ask) {
+    nextPlan = null;
+  }
   const selectedId =
     modelResult.output.next_question.selected_candidate_id?.trim() || null;
   const assessmentItems = primaryOutput.report_need_assessment ?? [];
@@ -1769,6 +1797,13 @@ async function continueEnrichAfterPrimary(args: {
       return askAuthFailed("ask_authorization_rejected:intake_layer_mismatch");
     }
 
+    // H2-R4 test-only: Need already authorized — force post-auth ranked miss.
+    if (inject?.force_not_in_ranked_set) {
+      return askAuthFailed(
+        "ask_authorization_rejected:candidate_not_in_ranked_set",
+      );
+    }
+
     // Rebuild formal plan from model-selected candidate (full scope/budget validation).
     const dc = result.session.decision_context;
     if (!dc || !blueprint) {
@@ -1796,6 +1831,12 @@ async function continueEnrichAfterPrimary(args: {
     if (!selectedRanked) {
       return askAuthFailed(
         "ask_authorization_rejected:candidate_not_in_ranked_set",
+      );
+    }
+    // H2-R4 test-only: Need authorized + ranked — force scope/budget reject.
+    if (inject?.force_scope_budget_reject) {
+      return askAuthFailed(
+        `ask_authorization_rejected:scope_budget_reject:${inject.force_scope_budget_reject}`,
       );
     }
     const built = buildAdaptiveQuestionPlan({
@@ -1830,6 +1871,19 @@ async function continueEnrichAfterPrimary(args: {
         scoring_path: `${nextPlan.scoring_path}→model_wording`,
       };
     }
+  } else if (
+    !selectedId &&
+    nextPlan &&
+    ordinaryAsk?.authorize &&
+    ordinaryAsk.source === "mandatory_code_gate_fallback" &&
+    inject?.force_code_gate_final_reject
+  ) {
+    // H2-R4 test-only: Gate Need-authorized, then force final reject exit.
+    const raw = inject.force_code_gate_final_reject.trim();
+    const err = raw.startsWith("ask_authorization_rejected:")
+      ? raw
+      : `ask_authorization_rejected:${raw}`;
+    return askAuthFailed(err);
   } else if (
     nextPlan &&
     modelResult.output.next_question.question_text &&
