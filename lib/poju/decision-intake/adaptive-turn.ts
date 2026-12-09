@@ -710,19 +710,27 @@ export type AdaptiveTurnTestHooks = {
     idempotency_key: string,
   ) => Promise<{ session: POJUSessionState; committed: boolean; error?: string }>;
   /**
-   * @internal Test-only DI21-H H2-R4 — force final formal-ask validation
-   * outcomes after Need authorization. Omitted in production; never changes
+   * @internal Test-only DI21-H H2-R4/R5 — exercise real ranked-set / plan
+   * validators after Need authorization. Omitted in production; never changes
    * default authorization rules when unset.
+   *
+   * R5: injects mutate validator *inputs/outputs* after real calls — they must
+   * not short-circuit to askAuthFailed before ranked lookup / plan build.
    */
   formalAskFinalValidationInject?: {
-    /** After Need auth succeeds, force ranked-set miss → askAuthFailed. */
+    /**
+     * After real planNextAskFromCandidates(), exclude selectedId from ranked
+     * so the production find() returns null → candidate_not_in_ranked_set.
+     */
     force_not_in_ranked_set?: boolean;
-    /** After ranked hit, force scope/budget reject reason_code → askAuthFailed. */
+    /**
+     * After real ranked hit, call buildAdaptiveQuestionPlan with
+     * __test_force_validation_reject so validator returns ok===false.
+     */
     force_scope_budget_reject?: string;
     /**
-     * When Code Gate would authorize (!selectedId + nextPlan kept), force
-     * askAuthFailed with this error (prefix ask_authorization_rejected: added
-     * when missing).
+     * Code Gate Need-authorized, then run Gate candidate through the same
+     * ranked + buildAdaptiveQuestionPlan path with forced validator reject.
      */
     force_code_gate_final_reject?: string;
     /**
@@ -730,6 +738,18 @@ export type AdaptiveTurnTestHooks = {
      * (empty Primary prefs + no Gate → ready_no_question).
      */
     force_no_formal_ask?: boolean;
+    /**
+     * Optional mutable observer filled by continueEnrich (tests only).
+     */
+    __observe?: {
+      need_authorized?: boolean;
+      ranked_ran?: boolean;
+      ranked_hit_before_filter?: boolean;
+      ranked_hit?: boolean;
+      plan_builder_ran?: boolean;
+      plan_validation_ok?: boolean;
+      plan_validation_reason?: string;
+    };
   };
 };
 
@@ -1773,72 +1793,111 @@ async function continueEnrichAfterPrimary(args: {
       }),
     });
 
-  if (selectedId) {
-    const primaryResolved = resolveFormalAskCandidateNeed({
-      candidate_id: selectedId,
+  /**
+   * H2-R5: rebuild formal plan via real ranked-set + buildAdaptiveQuestionPlan.
+   * Test injects only filter ranked results or force validator output — they do
+   * not short-circuit before those calls.
+   */
+  const rebuildAuthorizedCandidate = async (
+    candidateId: string,
+    scoringSuffix: string,
+  ): Promise<
+    | { ok: true; plan: NonNullable<typeof nextPlan> }
+    | { ok: false; result: AdaptiveTurnResult }
+  > => {
+    const observe = inject?.__observe;
+    const needResolved = resolveFormalAskCandidateNeed({
+      candidate_id: candidateId,
       legal_candidates,
       assessment: assessmentItems,
       blueprint,
     });
-    if (!primaryResolved.ok) {
-      return askAuthFailed(
-        `ask_authorization_rejected:need_ineligible:${primaryResolved.reason}`,
-      );
+    if (!needResolved.ok) {
+      return {
+        ok: false,
+        result: askAuthFailed(
+          `ask_authorization_rejected:need_ineligible:${needResolved.reason}`,
+        ),
+      };
     }
-    const hit = legal_candidates.find((c) => c.candidate_id === selectedId);
+    if (observe) observe.need_authorized = true;
+    const hit = legal_candidates.find((c) => c.candidate_id === candidateId);
     if (!hit) {
-      return askAuthFailed("ask_authorization_rejected:illegal_candidate");
+      return {
+        ok: false,
+        result: askAuthFailed("ask_authorization_rejected:illegal_candidate"),
+      };
     }
     if (
       intake_layer &&
       hit.intake_layer &&
       !candidateAllowedForIntakeLayer(hit.dir_ids, intake_layer)
     ) {
-      return askAuthFailed("ask_authorization_rejected:intake_layer_mismatch");
+      return {
+        ok: false,
+        result: askAuthFailed("ask_authorization_rejected:intake_layer_mismatch"),
+      };
     }
-
-    // H2-R4 test-only: Need already authorized — force post-auth ranked miss.
-    if (inject?.force_not_in_ranked_set) {
-      return askAuthFailed(
-        "ask_authorization_rejected:candidate_not_in_ranked_set",
-      );
-    }
-
-    // Rebuild formal plan from model-selected candidate (full scope/budget validation).
     const dc = result.session.decision_context;
     if (!dc || !blueprint) {
-      return askAuthFailed("ask_authorization_rejected:missing_dc_or_blueprint");
+      return {
+        ok: false,
+        result: askAuthFailed(
+          "ask_authorization_rejected:missing_dc_or_blueprint",
+        ),
+      };
     }
     const naValidation = await buildProductionNaValidationContextFromSession(
       result.session,
       { nowIso: new Date().toISOString() },
     );
-    const layerFiltered = buildIntakeCandidatesFromDc(dc, blueprint).filter((c) => {
-      if (!candidateHasReportPurpose(c.dir_ids)) return false;
-      if (intake_layer && !candidateAllowedForIntakeLayer(c.dir_ids, intake_layer)) {
-        return false;
-      }
-      return true;
-    });
+    const layerFiltered = buildIntakeCandidatesFromDc(dc, blueprint).filter(
+      (c) => {
+        if (!candidateHasReportPurpose(c.dir_ids)) return false;
+        if (
+          intake_layer &&
+          !candidateAllowedForIntakeLayer(c.dir_ids, intake_layer)
+        ) {
+          return false;
+        }
+        return true;
+      },
+    );
     const ranked = planNextAskFromCandidates({
       candidates: layerFiltered,
       snap: snapshotFromDc(dc),
       naValidation,
       remaining_hard_budget: understanding.budget.remaining_hard_budget,
     });
+    if (observe) observe.ranked_ran = true;
+    const hitBeforeFilter = ranked.ranked.some(
+      (r) => r.candidate.candidate_id === candidateId,
+    );
+    if (observe) observe.ranked_hit_before_filter = hitBeforeFilter;
+    // H2-R5 test-only: exclude after real ranking so production find() misses.
+    const rankedForLookup = inject?.force_not_in_ranked_set
+      ? ranked.ranked.filter((r) => r.candidate.candidate_id !== candidateId)
+      : ranked.ranked;
     const selectedRanked =
-      ranked.ranked.find((r) => r.candidate.candidate_id === selectedId) ?? null;
+      rankedForLookup.find((r) => r.candidate.candidate_id === candidateId) ??
+      null;
+    if (observe) observe.ranked_hit = Boolean(selectedRanked);
     if (!selectedRanked) {
-      return askAuthFailed(
-        "ask_authorization_rejected:candidate_not_in_ranked_set",
-      );
+      return {
+        ok: false,
+        result: askAuthFailed(
+          "ask_authorization_rejected:candidate_not_in_ranked_set",
+        ),
+      };
     }
-    // H2-R4 test-only: Need authorized + ranked — force scope/budget reject.
-    if (inject?.force_scope_budget_reject) {
-      return askAuthFailed(
-        `ask_authorization_rejected:scope_budget_reject:${inject.force_scope_budget_reject}`,
-      );
-    }
+    const forceReject =
+      inject?.force_scope_budget_reject?.trim() ||
+      (inject?.force_code_gate_final_reject
+        ? inject.force_code_gate_final_reject
+            .replace(/^ask_authorization_rejected:/, "")
+            .replace(/^scope_budget_reject:/, "")
+            .trim()
+        : undefined);
     const built = buildAdaptiveQuestionPlan({
       dc,
       blueprint,
@@ -1847,14 +1906,39 @@ async function continueEnrichAfterPrimary(args: {
       now: new Date().toISOString(),
       last_sent_question_text:
         understanding.last_sent_question?.question_text ?? null,
-      scoring_path: `${INTAKE_ASK_SCORING_PATH}→model_selected→buildAdaptiveQuestionPlan`,
+      scoring_path: `${INTAKE_ASK_SCORING_PATH}→${scoringSuffix}→buildAdaptiveQuestionPlan`,
+      ...(forceReject
+        ? { __test_force_validation_reject: forceReject }
+        : {}),
     });
-    if (!built.validation.ok) {
-      return askAuthFailed(
-        `ask_authorization_rejected:scope_budget_reject:${built.validation.reason_code}`,
-      );
+    if (observe) {
+      observe.plan_builder_ran = true;
+      observe.plan_validation_ok = built.validation.ok;
+      observe.plan_validation_reason = built.validation.ok
+        ? undefined
+        : built.validation.reason_code;
     }
-    nextPlan = bindConflictClarificationToPlan(result.session, built.plan);
+    if (!built.validation.ok) {
+      return {
+        ok: false,
+        result: askAuthFailed(
+          `ask_authorization_rejected:scope_budget_reject:${built.validation.reason_code}`,
+        ),
+      };
+    }
+    return {
+      ok: true,
+      plan: bindConflictClarificationToPlan(result.session, built.plan),
+    };
+  };
+
+  if (selectedId) {
+    const rebuilt = await rebuildAuthorizedCandidate(
+      selectedId,
+      "model_selected",
+    );
+    if (!rebuilt.ok) return rebuilt.result;
+    nextPlan = rebuilt.plan;
     const modelQ = modelResult.output.next_question.question_text?.trim();
     // Conflict clarification wording is code-owned. Also keep rebuilt Gate
     // wording when the model emits the offline placeholder template.
@@ -1873,17 +1957,19 @@ async function continueEnrichAfterPrimary(args: {
     }
   } else if (
     !selectedId &&
-    nextPlan &&
+    nextPlan?.candidate_id &&
     ordinaryAsk?.authorize &&
     ordinaryAsk.source === "mandatory_code_gate_fallback" &&
-    inject?.force_code_gate_final_reject
+    (inject?.force_code_gate_final_reject || inject?.force_scope_budget_reject)
   ) {
-    // H2-R4 test-only: Gate Need-authorized, then force final reject exit.
-    const raw = inject.force_code_gate_final_reject.trim();
-    const err = raw.startsWith("ask_authorization_rejected:")
-      ? raw
-      : `ask_authorization_rejected:${raw}`;
-    return askAuthFailed(err);
+    // H2-R5: Gate Need-authorized → real ranked + plan validator (with inject).
+    const gateId = nextPlan.candidate_id.trim();
+    const rebuilt = await rebuildAuthorizedCandidate(
+      gateId,
+      "mandatory_code_gate_fallback",
+    );
+    if (!rebuilt.ok) return rebuilt.result;
+    nextPlan = rebuilt.plan;
   } else if (
     nextPlan &&
     modelResult.output.next_question.question_text &&

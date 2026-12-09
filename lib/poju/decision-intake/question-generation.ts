@@ -321,6 +321,12 @@ export function buildAdaptiveQuestionPlan(input: {
   scoring_path: string;
   last_sent_question_text?: string | null;
   prior_dir_questions?: string[];
+  /**
+   * @internal Test-only DI21-H H2-R5. After the real scope/budget validator
+   * runs, force `validation.ok === false` with this reason_code. Omitted in
+   * production — never changes default validator behavior when unset.
+   */
+  __test_force_validation_reject?: string;
 }): { plan: AdaptiveQuestionPlan; validation: ScopeBudgetVerdict } {
   const c = input.selected.candidate;
   if (
@@ -455,6 +461,18 @@ export function buildAdaptiveQuestionPlan(input: {
     plan,
     budget: input.budget,
   });
+  // H2-R5 test-only: real validator already ran; optionally force a reject
+  // so production `if (!built.validation.ok)` is exercised with a known code.
+  if (input.__test_force_validation_reject?.trim()) {
+    return {
+      plan,
+      validation: {
+        ok: false,
+        reason_code: input.__test_force_validation_reject.trim(),
+        detail: "test_only_forced_after_real_validateScopeDepthBudget",
+      },
+    };
+  }
   return { plan, validation };
 }
 
