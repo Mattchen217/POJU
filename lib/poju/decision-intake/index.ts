@@ -71,6 +71,8 @@ export {
   preparePlannableIntakeCandidates,
   buildCatalogFallbackCanonicalForDir,
   validateCatalogFallbackPlanForInput,
+  rankedCandidateFromCatalogFallbackCanonical,
+  authorizeCatalogFallbackAskFromCurrentState,
   isCatalogFallbackCandidateId,
 } from "./plannable-intake-candidates";
 export {

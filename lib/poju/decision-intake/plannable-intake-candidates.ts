@@ -8,16 +8,26 @@
 
 import type { DecisionContext } from "@/lib/poju/decision-context/types";
 import { buildIntakeCandidatesFromDc } from "@/lib/poju/decision-context/production-intake-ask";
-import type { RankablePlanningCandidate } from "@/lib/poju/decision-context/question-plan-cycle";
+import type {
+  RankablePlanningCandidate,
+  RankedPlanningCandidate,
+} from "@/lib/poju/decision-context/question-plan-cycle";
 import { isDirAnsweredForIntake } from "./intake-answer-coverage";
 import { candidateHasReportPurpose } from "./investigation-report-map";
 import { resolveDdrIdsForDir } from "./blueprint";
 import { reportInformationNeedsForDirIds } from "./report-information-needs.v1";
+import { buildAdaptiveQuestionPlan } from "./question-generation";
 import type {
   AdaptiveQuestionPlan,
   DecisionBlueprint,
+  NeedItem,
   UnderstandingState,
 } from "./types";
+
+export type CatalogFallbackBlockingNeed = Extract<
+  NeedItem,
+  { kind: "dir_based" }
+>;
 
 export type PreparePlannableIntakeCandidatesInput = {
   dc: DecisionContext;
@@ -180,12 +190,16 @@ export function buildCatalogFallbackCanonicalForDir(input: {
   };
 }
 
+/**
+ * Validate a stored cq_fallback_* plan against current blocking Need + DC.
+ * Priority / may_affect / gap come from the live Need item — never from the plan.
+ */
 export function validateCatalogFallbackPlanForInput(input: {
   plan: AdaptiveQuestionPlan;
   dc: DecisionContext;
   blueprint: DecisionBlueprint;
   budget: UnderstandingState["budget"];
-  must_continue_dir_ids: ReadonlySet<string>;
+  blocking_needs: ReadonlyArray<CatalogFallbackBlockingNeed>;
 }):
   | { ok: true; canonical: CatalogFallbackCanonical }
   | { ok: false; reason: string } {
@@ -202,15 +216,33 @@ export function validateCatalogFallbackPlanForInput(input: {
       reason: `fallback_dir_mismatch:${dirFromPlan}|${dirFromId}`,
     };
   }
+  const liveNeed = input.blocking_needs.find(
+    (n) => n.must_continue === true && n.dir_id === dir_id,
+  );
+  if (!liveNeed) {
+    return { ok: false, reason: `fallback_not_blocking:${dir_id}` };
+  }
+  const mustContinue = new Set(
+    input.blocking_needs
+      .filter((n) => n.must_continue === true)
+      .map((n) => n.dir_id),
+  );
+  const gap =
+    liveNeed.gap_type === "unknown" ||
+    liveNeed.gap_type === "partial" ||
+    liveNeed.gap_type === "conflict" ||
+    liveNeed.gap_type === "declined"
+      ? liveNeed.gap_type
+      : "unknown";
   const built = buildCatalogFallbackCanonicalForDir({
     dir_id,
     dc: input.dc,
     blueprint: input.blueprint,
     budget: input.budget,
-    must_continue_dir_ids: input.must_continue_dir_ids,
-    priority: input.plan.gate_class,
-    may_affect_p5_ranking:
-      input.plan.gate_class === "P0" || input.plan.decision_value === "decision_critical",
+    must_continue_dir_ids: mustContinue,
+    gap_type: gap,
+    priority: liveNeed.priority,
+    may_affect_p5_ranking: liveNeed.may_affect_p5_ranking,
   });
   if (!built.ok) return built;
   const c = built.canonical;
@@ -229,7 +261,130 @@ export function validateCatalogFallbackPlanForInput(input: {
   if (!sameStringSet(input.plan.fact_role_codes, c.fact_role_codes)) {
     return { ok: false, reason: `fallback_plan_roles_stale:${dir_id}` };
   }
+  if (input.plan.gate_class !== c.gate_class) {
+    return {
+      ok: false,
+      reason: `fallback_plan_gate_stale:${input.plan.gate_class}|${c.gate_class}`,
+    };
+  }
+  const planCritical = input.plan.decision_value === "decision_critical";
+  if (planCritical !== c.decision_critical) {
+    return {
+      ok: false,
+      reason: `fallback_plan_critical_stale:${input.plan.decision_value}`,
+    };
+  }
+  if (input.plan.depth !== c.depth) {
+    return {
+      ok: false,
+      reason: `fallback_plan_depth_stale:${input.plan.depth}|${c.depth}`,
+    };
+  }
+  if (input.plan.budget_cost !== c.budget_cost) {
+    return {
+      ok: false,
+      reason: `fallback_plan_budget_cost_stale:${input.plan.budget_cost}|${c.budget_cost}`,
+    };
+  }
   return { ok: true, canonical: c };
+}
+
+/** Build RankedPlanningCandidate for authorization from current canonical. */
+export function rankedCandidateFromCatalogFallbackCanonical(
+  canonical: CatalogFallbackCanonical,
+): RankedPlanningCandidate {
+  return {
+    candidate: {
+      candidate_id: canonical.candidate_id,
+      kind: "dir_based",
+      dir_ids: [canonical.dir_id],
+      ddr_ids: [...canonical.ddr_ids],
+      fact_role_codes: [...canonical.fact_role_codes],
+      need_ids: [...canonical.need_ids],
+      impact: {
+        decision_critical: canonical.decision_critical,
+        may_affect_p5_ranking: canonical.may_affect_p5_ranking,
+        gate_class: canonical.gate_class,
+      },
+      depth: canonical.depth,
+      repetition_count: canonical.repetition_count,
+      budget_cost: canonical.budget_cost,
+    },
+    score: {
+      candidate_id: canonical.candidate_id,
+      gap_type: canonical.gap_type,
+      unresolved_count: Math.max(1, canonical.fact_role_codes.length),
+      role_states: [],
+      information_gain_est: 1,
+      attributable_fail: false,
+    },
+    sort_key: `fallback|${canonical.gate_class}|${canonical.dir_id}`,
+  };
+}
+
+/**
+ * Formal ask authorization for cq_fallback_*: current-state validate →
+ * canonical RankedPlanningCandidate → buildAdaptiveQuestionPlan.
+ * Does not call planNextAskFromCandidates (ordinary cq_dir_* ranked set).
+ */
+export function authorizeCatalogFallbackAskFromCurrentState(input: {
+  plan: AdaptiveQuestionPlan;
+  dc: DecisionContext;
+  blueprint: DecisionBlueprint;
+  budget: UnderstandingState["budget"];
+  blocking_needs: ReadonlyArray<CatalogFallbackBlockingNeed>;
+  now: string;
+  scoring_path: string;
+  last_sent_question_text?: string | null;
+  /** @internal Test-only force after real validator. */
+  __test_force_validation_reject?: string;
+}):
+  | { ok: true; plan: AdaptiveQuestionPlan; canonical: CatalogFallbackCanonical }
+  | { ok: false; reason: string } {
+  const validated = validateCatalogFallbackPlanForInput({
+    plan: input.plan,
+    dc: input.dc,
+    blueprint: input.blueprint,
+    budget: input.budget,
+    blocking_needs: input.blocking_needs,
+  });
+  if (!validated.ok) {
+    return { ok: false, reason: `fallback_stale:${validated.reason}` };
+  }
+  const selected = rankedCandidateFromCatalogFallbackCanonical(
+    validated.canonical,
+  );
+  const built = buildAdaptiveQuestionPlan({
+    dc: input.dc,
+    blueprint: input.blueprint,
+    selected,
+    budget: input.budget,
+    now: input.now,
+    last_sent_question_text: input.last_sent_question_text ?? null,
+    scoring_path: input.scoring_path,
+    ...(input.__test_force_validation_reject
+      ? {
+          __test_force_validation_reject: input.__test_force_validation_reject,
+        }
+      : {}),
+  });
+  if (!built.validation.ok) {
+    return {
+      ok: false,
+      reason: `scope_budget_reject:${built.validation.reason_code}`,
+    };
+  }
+  // Preserve code-owned Catalog fallback wording from the validated live plan.
+  return {
+    ok: true,
+    canonical: validated.canonical,
+    plan: {
+      ...built.plan,
+      question_text: input.plan.question_text,
+      ask_now_reason: input.plan.ask_now_reason || built.plan.ask_now_reason,
+      missing_info: input.plan.missing_info || built.plan.missing_info,
+    },
+  };
 }
 
 export function isCatalogFallbackCandidateId(candidateId: string): boolean {

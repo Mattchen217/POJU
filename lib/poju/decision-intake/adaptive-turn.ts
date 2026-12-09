@@ -110,9 +110,11 @@ import type {
   UnderstandingState,
 } from "./types";
 import {
+  authorizeCatalogFallbackAskFromCurrentState,
   buildCatalogFallbackCanonicalForDir,
   isCatalogFallbackCandidateId,
   preparePlannableIntakeCandidates,
+  rankedCandidateFromCatalogFallbackCanonical,
   validateCatalogFallbackPlanForInput,
 } from "./plannable-intake-candidates";
 import {
@@ -580,33 +582,7 @@ export function tryCatalogFallbackForOpenBlocking(input: {
       continue;
     }
     const c = canonical.canonical;
-    const ranked: RankedPlanningCandidate = {
-      candidate: {
-        candidate_id: c.candidate_id,
-        kind: "dir_based",
-        dir_ids: [c.dir_id],
-        ddr_ids: c.ddr_ids,
-        fact_role_codes: c.fact_role_codes,
-        need_ids: c.need_ids,
-        impact: {
-          decision_critical: c.decision_critical,
-          may_affect_p5_ranking: c.may_affect_p5_ranking,
-          gate_class: c.gate_class,
-        },
-        depth: c.depth,
-        repetition_count: c.repetition_count,
-        budget_cost: c.budget_cost,
-      },
-      score: {
-        candidate_id: c.candidate_id,
-        gap_type: c.gap_type,
-        unresolved_count: Math.max(1, c.fact_role_codes.length),
-        role_states: [],
-        information_gain_est: 1,
-        attributable_fail: false,
-      },
-      sort_key: `fallback|${c.gate_class}|${c.dir_id}`,
-    };
+    const ranked = rankedCandidateFromCatalogFallbackCanonical(c);
     const built = buildAdaptiveQuestionPlan({
       dc: input.dc,
       blueprint: input.blueprint,
@@ -723,6 +699,12 @@ export type AdaptiveTurnTestHooks = {
      * (empty Primary prefs + no Gate → ready_no_question).
      */
     force_no_formal_ask?: boolean;
+    /**
+     * H3-R2-FU1 test-only: replace the turn plan with a genuine current
+     * cq_fallback_* plan before Primary INPUT / formal authorization so the
+     * production rebuild path can be exercised without depending on L2 emptiness.
+     */
+    seed_catalog_fallback_plan?: AdaptiveQuestionPlan;
     /**
      * Optional mutable observer filled by continueEnrich (tests only).
      */
@@ -1057,13 +1039,11 @@ export function buildLegalCandidatesForUnderstanding(input: {
     };
   };
 
-  const mustContinueDirs = new Set(
-    (input.session.decision_understanding?.need_to_understand.items ?? [])
-      .filter(
-        (n): n is Extract<NeedItem, { kind: "dir_based" }> =>
-          n.kind === "dir_based" && n.must_continue === true,
-      )
-      .map((n) => n.dir_id),
+  const blockingNeeds = (
+    input.session.decision_understanding?.need_to_understand.items ?? []
+  ).filter(
+    (n): n is Extract<NeedItem, { kind: "dir_based" }> =>
+      n.kind === "dir_based" && n.must_continue === true,
   );
 
   const out: LegalRow[] = [];
@@ -1081,7 +1061,7 @@ export function buildLegalCandidatesForUnderstanding(input: {
         dc,
         blueprint,
         budget,
-        must_continue_dir_ids: mustContinueDirs,
+        blocking_needs: blockingNeeds,
       });
       if (validatedFallback.ok) {
         const c = validatedFallback.canonical;
@@ -1169,6 +1149,32 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
   primaryScope: Di21PrimaryRequestScope,
 ): Promise<AdaptiveTurnResult> {
   if (!shouldEnrichWithUnderstandingModel(result)) return result;
+  const seedFallback =
+    input.test_hooks?.formalAskFinalValidationInject?.seed_catalog_fallback_plan ??
+    null;
+  if (
+    seedFallback &&
+    isCatalogFallbackCandidateId(seedFallback.candidate_id ?? "")
+  ) {
+    const u = result.understanding!;
+    result = {
+      ...result,
+      plan: seedFallback,
+      authorized_question: seedFallback.question_text,
+      session: {
+        ...result.session,
+        adaptive_ask_plan: seedFallback,
+        decision_understanding: {
+          ...u,
+          next_question_plan: seedFallback,
+        },
+      },
+      understanding: {
+        ...u,
+        next_question_plan: seedFallback,
+      },
+    };
+  }
   const understanding = result.understanding!;
   const intake_layer = understanding.current_intake_layer ?? null;
   const legal_candidates = buildLegalCandidatesForUnderstanding({
@@ -1843,6 +1849,8 @@ async function continueEnrichAfterPrimary(args: {
 
   /**
    * H2-R5: rebuild formal plan via real ranked-set + buildAdaptiveQuestionPlan.
+   * H3-R2-FU1: cq_fallback_* uses dedicated current-state canonical validation —
+   * never ordinary L1 ranked lookup (those IDs are cq_dir_* only).
    * Test injects only filter ranked results or force validator output — they do
    * not short-circuit before those calls.
    */
@@ -1886,6 +1894,78 @@ async function continueEnrichAfterPrimary(args: {
         ),
       };
     }
+
+    const forceReject =
+      inject?.force_scope_budget_reject?.trim() ||
+      (inject?.force_code_gate_final_reject
+        ? inject.force_code_gate_final_reject
+            .replace(/^ask_authorization_rejected:/, "")
+            .replace(/^scope_budget_reject:/, "")
+            .trim()
+        : undefined);
+
+    // Catalog fallback: validate against current Need/DC; do not re-rank L1.
+    if (isCatalogFallbackCandidateId(candidateId)) {
+      const storedPlan =
+        nextPlan?.candidate_id === candidateId
+          ? nextPlan
+          : result.plan?.candidate_id === candidateId
+            ? result.plan
+            : null;
+      if (!storedPlan) {
+        return {
+          ok: false,
+          result: askAuthFailed(
+            "ask_authorization_rejected:fallback_plan_missing",
+          ),
+        };
+      }
+      const blockingNeedsForAuth = (
+        understanding.need_to_understand.items ?? []
+      ).filter(
+        (n): n is Extract<NeedItem, { kind: "dir_based" }> =>
+          n.kind === "dir_based" && n.must_continue === true,
+      );
+      if (observe) {
+        observe.ranked_ran = false;
+        observe.ranked_hit_before_filter = true;
+        observe.ranked_hit = true;
+      }
+      const authorized = authorizeCatalogFallbackAskFromCurrentState({
+        plan: storedPlan,
+        dc,
+        blueprint,
+        budget: understanding.budget,
+        blocking_needs: blockingNeedsForAuth,
+        now: new Date().toISOString(),
+        last_sent_question_text:
+          understanding.last_sent_question?.question_text ?? null,
+        scoring_path: `${INTAKE_ASK_SCORING_PATH}→${scoringSuffix}→catalog_fallback→buildAdaptiveQuestionPlan`,
+        ...(forceReject
+          ? { __test_force_validation_reject: forceReject }
+          : {}),
+      });
+      if (observe) {
+        observe.plan_builder_ran = true;
+        observe.plan_validation_ok = authorized.ok;
+        observe.plan_validation_reason = authorized.ok
+          ? undefined
+          : authorized.reason.replace(/^scope_budget_reject:/, "");
+      }
+      if (!authorized.ok) {
+        return {
+          ok: false,
+          result: askAuthFailed(
+            `ask_authorization_rejected:${authorized.reason}`,
+          ),
+        };
+      }
+      return {
+        ok: true,
+        plan: bindConflictClarificationToPlan(result.session, authorized.plan),
+      };
+    }
+
     const naValidation = await buildProductionNaValidationContextFromSession(
       result.session,
       { nowIso: new Date().toISOString() },
@@ -1920,14 +2000,6 @@ async function continueEnrichAfterPrimary(args: {
         ),
       };
     }
-    const forceReject =
-      inject?.force_scope_budget_reject?.trim() ||
-      (inject?.force_code_gate_final_reject
-        ? inject.force_code_gate_final_reject
-            .replace(/^ask_authorization_rejected:/, "")
-            .replace(/^scope_budget_reject:/, "")
-            .trim()
-        : undefined);
     const built = buildAdaptiveQuestionPlan({
       dc,
       blueprint,
@@ -1990,9 +2062,12 @@ async function continueEnrichAfterPrimary(args: {
     nextPlan?.candidate_id &&
     ordinaryAsk?.authorize &&
     ordinaryAsk.source === "mandatory_code_gate_fallback" &&
-    (inject?.force_code_gate_final_reject || inject?.force_scope_budget_reject)
+    (isCatalogFallbackCandidateId(nextPlan.candidate_id) ||
+      inject?.force_code_gate_final_reject ||
+      inject?.force_scope_budget_reject)
   ) {
     // H2-R5: Gate Need-authorized → real ranked + plan validator (with inject).
+    // H3-R2-FU1: Catalog fallback always re-validates via dedicated current-state path.
     const gateId = nextPlan.candidate_id.trim();
     const rebuilt = await rebuildAuthorizedCandidate(
       gateId,
