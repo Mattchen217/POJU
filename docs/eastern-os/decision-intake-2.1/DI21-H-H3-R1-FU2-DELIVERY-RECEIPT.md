@@ -9,10 +9,11 @@
 | Start HEAD | `ffd515d466a9031069649b9d56bc43fc0140d916` |
 | Production implementation SHA | `eaa581b80f359e71a5b805751ac2d67e14f51189` |
 | Test SHA | `3c3f7f822f9e5eeefccd1db3c8198a66685c9ff7` |
-| Docs SHA | _(this docs commit)_ |
-| Final Tip / current main HEAD | _(tip-lock after docs)_ |
+| Docs SHA | `52c50b1dd57dfa5852830fdf38889bcedc3aecc0` |
+| Final Tip / current main HEAD | `58c65c6a9adcb9253e4cd290b1a07f80becf90cb` |
+| tip-lock successor | _(this tip-lock)_ |
 
-Compare: https://github.com/Mattchen217/POJU/compare/ffd515d466a9031069649b9d56bc43fc0140d916...HEAD
+Compare: https://github.com/Mattchen217/POJU/compare/ffd515d466a9031069649b9d56bc43fc0140d916...52c50b1dd57dfa5852830fdf38889bcedc3aecc0
 
 ## Changed files
 
