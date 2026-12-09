@@ -19,10 +19,15 @@ df6d58df (H2-R1 Tip / Start)
   └─ d22af1e4 (Implementation)
        └─ 558c2497 (Test)
             └─ 22a72372 (Docs)
-                 └─ Final Tip (this tip-lock) = origin/main HEAD
+                 └─ a92dc42e (Tip lock)
+                      └─ b1e0a90d (Final Tip — tip SHA table locked)
+                           └─ 72189446 (retarget Final Tip field → b1e0a90d; push HEAD)
 ```
 
-Compare: `https://github.com/Mattchen217/POJU/compare/df6d58df2284f196b86a70d892a564cbdc5ee879...b1e0a90d958e4be0e62d5eb81c6aa1695771a0f7`
+**Final Tip** = `b1e0a90d958e4be0e62d5eb81c6aa1695771a0f7` (same in Notes + Receipt).  
+**Push / origin/main HEAD** after this delivery = tip of this parent chain (may be `72189446…` or its successor if only docs retarget).
+
+Compare (Start → Final Tip): `https://github.com/Mattchen217/POJU/compare/df6d58df2284f196b86a70d892a564cbdc5ee879...b1e0a90d958e4be0e62d5eb81c6aa1695771a0f7`
 
 ## Changed files
 

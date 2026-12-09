@@ -51,4 +51,4 @@
 | Docs | `22a72372aace64e28a7dd39aace8d95fbc3c59f7` |
 | Final Tip | `b1e0a90d958e4be0e62d5eb81c6aa1695771a0f7` |
 
-Final Tip must match `origin/main` HEAD and the Receipt table — no stale SHAs.
+Final Tip is identical in Notes and Receipt (`b1e0a90d…`). Compare is Start → Final Tip. No stale / placeholder SHAs.
