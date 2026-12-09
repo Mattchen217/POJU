@@ -1,9 +1,9 @@
 /**
- * DI21-H H3-R1 / FU1 — End-to-end Intake Layer soft-open (strict proofs).
+ * DI21-H H3-R1 / FU1 / FU2 — End-to-end Intake Layer soft-open (strict proofs).
  *
  *   pnpm exec tsx scripts/test-di21-h-h3-r1-layer-soft-open.ts
  *
- * FU1: no production logic changes — strengthen behavioral evidence only.
+ * FU2: promote current plan to INPUT-8 slot 0; real early-layer no-candidate D3.
  */
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
@@ -43,7 +43,7 @@ import type { POJUSessionState } from "../lib/poju/types";
 import { testSessionState } from "./fixtures/intake-r6-session";
 import { installIntakeR6TestGlobals } from "./fixtures/test-browser-globals";
 
-installIntakeR6TestGlobals("dev_di21_h_h3_r1_fu1");
+installIntakeR6TestGlobals("dev_di21_h_h3_r1_fu2");
 bindClarificationCasApi({
   reserveClarificationClaimCas,
   releaseClarificationClaimCas,
@@ -352,6 +352,72 @@ function sessionProblemLayer(): POJUSessionState {
   });
 }
 
+/**
+ * FU2 D3: early problem layer + blocking Need, but zero selectable formal candidates.
+ * All Blueprint DIRs are already on DC (so band activation cannot seed new rows);
+ * unknown dirs keep empty required_fact_roles so buildIntakeCandidatesFromDc
+ * yields []. STATUS stays known. Uses real Blueprint / SSOT — no fake Needs.
+ */
+function sessionEarlyLayerNoSelectableCandidate(): POJUSessionState {
+  const seeded = baseSession({
+    original_question: "Leave job?",
+    dc: draftDc({
+      dirs: [
+        dir("DIR-DEF-QUESTION", "unknown"),
+        dir("DIR-STATUS-QUO", "known"),
+      ],
+      definition: {
+        concrete_event: null,
+        stakes: null,
+        desired_outcome: null,
+        decision_question: "Leave job?",
+        goal_priorities: [],
+        unacceptable_outcomes: [],
+      },
+    }),
+  });
+  const bp = seeded.decision_blueprint!;
+  const onDc = new Set(seeded.decision_context!.dirs.map((d) => d.dir_id));
+  const extra = bp.dir_ids
+    .filter((id) => !onDc.has(id))
+    .map((id) => dir(id, "unknown"));
+  const dc = {
+    ...seeded.decision_context!,
+    dirs: [
+      ...seeded.decision_context!.dirs.map((d) =>
+        d.dir_id === "DIR-STATUS-QUO"
+          ? {
+              ...d,
+              current_state: "known" as const,
+              required_fact_roles: ["status_quo"],
+            }
+          : {
+              ...d,
+              current_state: "unknown" as const,
+              required_fact_roles: [] as string[],
+            },
+      ),
+      ...extra.map((d) => ({
+        ...d,
+        current_state: "unknown" as const,
+        required_fact_roles: [] as string[],
+      })),
+    ],
+  };
+  const session = { ...seeded, decision_context: dc };
+  const understanding = buildUnderstandingState({
+    session,
+    blueprint: bp,
+    now: NOW,
+  });
+  return {
+    ...session,
+    locked_output_locale: "zh",
+    decision_understanding: understanding,
+    adaptive_ask_plan: null,
+  };
+}
+
 /** A4: problem grounded; desired missing → desired_outcome layer. */
 function sessionDesiredLayer(): POJUSessionState {
   return baseSession({
@@ -439,7 +505,7 @@ function sessionManyUnknownDirs(): POJUSessionState {
 }
 
 async function main() {
-  console.log("DI21-H H3-R1-FU1 strict soft-open proofs");
+  console.log("DI21-H H3-R1-FU2 strict soft-open proofs");
   console.log(`  askable SSOT DIRs available: ${ASKABLE_DIRS.length}`);
   assert.ok(
     ASKABLE_DIRS.length >= 9,
@@ -1028,28 +1094,52 @@ async function main() {
     assertSessionPathEqualsReturned(turn);
   });
 
-  await check("D3: early problem layer does not false-complete while unknowns remain", async () => {
-    const session = sessionProblemLayer();
+  await check("D3: early layer no-selectable-candidate stays continue (not final_confirm)", async () => {
+    const session = sessionEarlyLayerNoSelectableCandidate();
     assert.equal(
       session.decision_understanding?.current_intake_layer,
       "problem_understanding",
     );
+    assert.ok(
+      (session.decision_understanding?.budget.remaining_hard_budget ?? 0) > 0,
+    );
+    const preBlocking = (
+      session.decision_understanding?.need_to_understand.items ?? []
+    ).filter((n) => n.kind === "dir_based" && n.must_continue);
+    assert.ok(
+      preBlocking.length >= 1,
+      "fixture must keep at least one blocking SSOT Need",
+    );
+    const preCands = buildIntakeCandidatesFromDc(
+      session.decision_context!,
+      session.decision_blueprint,
+    );
+    assert.equal(
+      preCands.length,
+      0,
+      `fixture must have zero selectable DC candidates, got ${preCands.length}`,
+    );
+
+    let primaryLegal = -1;
+    let primaryLayer = "";
     const turn = await runAdaptiveQuestionTurn({
       session,
-      statement: "",
-      source_turn_id: "turn_fu1_d3",
+      statement: "还不确定具体要问什么",
+      source_turn_id: "turn_fu2_d3",
       now: NOW,
       locale: "zh",
-      init_only: true,
       test_hooks: {
         dcCollectPersist: commitPersist(),
-        formalAskFinalValidationInject: { force_no_formal_ask: true },
         primaryQaLunaCaller: async (input) => {
           const payload = parseUser(
             input.messages as Array<{ role: string; content: string }>,
           );
           const tc = payload.turn_control as Record<string, unknown> | undefined;
-          assert.equal(tc?.current_intake_layer, "problem_understanding");
+          const legal = legalCands(payload);
+          primaryLayer = String(tc?.current_intake_layer ?? "");
+          primaryLegal = legal.length;
+          assert.equal(primaryLayer, "problem_understanding");
+          assert.equal(legal.length, 0, "Primary USER legal_candidates must be empty");
           return lunaOk(
             JSON.stringify(
               jointJson({
@@ -1061,32 +1151,56 @@ async function main() {
                 },
                 layerHint: "problem_understanding",
                 problemSufficient: false,
-                initOnly: true,
               }),
             ),
           );
         },
       },
     });
+
+    assert.equal(primaryLayer, "problem_understanding");
+    assert.equal(primaryLegal, 0);
     assert.equal(turn.authorized_question, null);
+    assert.equal(turn.plan, null);
+    assert.equal(turn.understanding?.readiness.verdict, "continue");
+    assert.notEqual(
+      turn.understanding?.readiness.verdict,
+      "ready_for_final_confirm",
+    );
     assert.notEqual(
       turn.understanding?.readiness.verdict,
       "ready_for_delivery",
     );
-    // Soft-open may still leave continue / reject paths; never silent delivery.
+    const postBlocking = (
+      turn.understanding?.need_to_understand.items ?? []
+    ).filter((n) => n.kind === "dir_based" && n.must_continue);
     assert.ok(
-      turn.understanding?.readiness.verdict === "continue" ||
-        turn.outcome === "ask_authorization_rejected" ||
-        turn.understanding?.readiness.can_ask === true ||
-        turn.understanding?.readiness.can_ask === false,
+      postBlocking.length >= 1,
+      "blocking Needs must remain after no-selectable early-layer path",
     );
-    const source = fs.readFileSync(
-      path.join(process.cwd(), "lib/poju/decision-intake/adaptive-turn.ts"),
-      "utf8",
+    assert.ok(
+      turn.outcome === "planner_blocked" ||
+        (turn.understanding?.readiness.reasons ?? []).includes(
+          "intake_layer_no_selectable_candidate",
+        ),
+      "recoverable no-candidate / planner_blocked state required",
     );
-    assert.match(source, /protectOpenBlocking/);
-    assert.match(source, /!earlyIntakeLayer/);
-    assert.match(source, /intake_layer_no_selectable_candidate/);
+    const path = turn.understanding?.investigation_path ?? null;
+    const sessionPath =
+      turn.session.decision_understanding?.investigation_path ?? null;
+    assert.equal(path?.selected_candidate_id ?? null, null);
+    assert.equal(path?.selected_need_id ?? null, null);
+    assert.equal(sessionPath?.selected_candidate_id ?? null, null);
+    assert.equal(sessionPath?.selected_need_id ?? null, null);
+    // H2-R6: returned Path and Session Path stay equal (both absent is equal).
+    if (path || sessionPath) {
+      assertSessionPathEqualsReturned(turn);
+    } else {
+      assert.equal(path, sessionPath);
+    }
+    console.log(
+      `    D3: layer=${turn.understanding?.current_intake_layer} primary_legal=${primaryLegal} blocking=${postBlocking.length} verdict=${turn.understanding?.readiness.verdict} outcome=${turn.outcome}`,
+    );
   });
 
   await check("E1: INPUT 8 with ≥9 real ranked candidate ids", () => {
@@ -1159,13 +1273,13 @@ async function main() {
     );
   });
 
-  await check("E2: plan omitted from ranked + plan late in ranked still kept once", () => {
+  await check("E2a/b/c: current plan always first under INPUT 8 (incl. late ranked)", () => {
     const session = sessionManyUnknownDirs();
     const real = buildIntakeCandidatesFromDc(
       session.decision_context!,
       session.decision_blueprint,
-    );
-    assert.ok(real.length >= 9, `got ${real.length}`);
+    ).filter((c) => c.dir_ids.every((d) => candidateHasPurpose(d)));
+    assert.ok(real.length >= 9, `need ≥9 real legal candidates, got ${real.length}`);
     const planCand = real[real.length - 1]!;
     const plan: AdaptiveQuestionPlan = {
       plan_id: "qp_e2",
@@ -1191,6 +1305,39 @@ async function main() {
     };
     session.adaptive_ask_plan = plan;
 
+    const assertPlanFirst = (
+      label: string,
+      ranked: string[],
+      legal: ReturnType<typeof buildLegalCandidatesForUnderstanding>,
+    ) => {
+      assert.ok(legal.length <= 8, `${label}: INPUT 8 violated (${legal.length})`);
+      assert.equal(
+        new Set(legal.map((c) => c.candidate_id)).size,
+        legal.length,
+        `${label}: duplicate candidate ids`,
+      );
+      assert.equal(
+        legal.filter((c) => c.candidate_id === plan.candidate_id).length,
+        1,
+        `${label}: current plan must appear exactly once`,
+      );
+      assert.equal(
+        legal[0]?.candidate_id,
+        plan.candidate_id,
+        `${label}: current plan must be legal_candidates[0]`,
+      );
+      const rankedWithoutPlan = ranked.filter((id) => id !== plan.candidate_id);
+      const rest = legal.slice(1).map((c) => c.candidate_id);
+      const expectedRest = rankedWithoutPlan
+        .filter((id) => real.some((c) => c.candidate_id === id))
+        .slice(0, 7);
+      assert.deepEqual(
+        rest,
+        expectedRest.slice(0, rest.length),
+        `${label}: other candidates relative order must be preserved`,
+      );
+    };
+
     // E2a: ranked omits plan entirely
     const others = real
       .filter((c) => c.candidate_id !== plan.candidate_id)
@@ -1198,7 +1345,7 @@ async function main() {
     assert.ok(others.length >= 8);
     session.intake_ask_plan = {
       scored_at: NOW,
-      scoring_path: "fu1-e2a",
+      scoring_path: "fu2-e2a",
       selected_candidate_id: null,
       ranked_candidate_ids: others,
       unresolved_counts: {},
@@ -1209,26 +1356,20 @@ async function main() {
       plan,
       locale: "zh",
     });
-    assert.ok(legalOmit.length <= 8);
-    assert.equal(
-      legalOmit.filter((c) => c.candidate_id === plan.candidate_id).length,
-      1,
-      "omitted plan must be injected exactly once",
-    );
+    assertPlanFirst("E2a", others, legalOmit);
 
-    // E2b: plan placed first among ≥9 real ranked ids — occupies a slot under INPUT 8.
-    // Note: R1 prepend only runs when plan is *absent* from ranked; late-only
-    // membership without re-prioritize is a residual (not modified in FU1).
+    // E2b: plan already first in ranked
+    const rankedFirst = [
+      plan.candidate_id,
+      ...real
+        .filter((c) => c.candidate_id !== plan.candidate_id)
+        .map((c) => c.candidate_id),
+    ];
     session.intake_ask_plan = {
       scored_at: NOW,
-      scoring_path: "fu1-e2b",
+      scoring_path: "fu2-e2b",
       selected_candidate_id: plan.candidate_id,
-      ranked_candidate_ids: [
-        plan.candidate_id,
-        ...real
-          .filter((c) => c.candidate_id !== plan.candidate_id)
-          .map((c) => c.candidate_id),
-      ],
+      ranked_candidate_ids: rankedFirst,
       unresolved_counts: {},
       gap_types: {},
     };
@@ -1237,24 +1378,24 @@ async function main() {
       plan,
       locale: "zh",
     });
-    assert.ok(legalFirst.length <= 8);
-    assert.equal(
-      legalFirst.filter((c) => c.candidate_id === plan.candidate_id).length,
-      1,
-      "plan first in ranked must appear once under INPUT 8",
-    );
+    assertPlanFirst("E2b", rankedFirst, legalFirst);
 
-    // E2c: residual observation — late-only ranked membership is truncated today.
+    // E2c: plan only at ranked tail (≥9th) — must still occupy slot 0
+    const rankedLate = [
+      ...real
+        .filter((c) => c.candidate_id !== plan.candidate_id)
+        .map((c) => c.candidate_id),
+      plan.candidate_id,
+    ];
+    assert.ok(
+      rankedLate.indexOf(plan.candidate_id) >= 8,
+      `E2c plan must be at index ≥8, got ${rankedLate.indexOf(plan.candidate_id)}`,
+    );
     session.intake_ask_plan = {
       scored_at: NOW,
-      scoring_path: "fu1-e2c",
+      scoring_path: "fu2-e2c",
       selected_candidate_id: plan.candidate_id,
-      ranked_candidate_ids: [
-        ...real
-          .filter((c) => c.candidate_id !== plan.candidate_id)
-          .map((c) => c.candidate_id),
-        plan.candidate_id,
-      ],
+      ranked_candidate_ids: rankedLate,
       unresolved_counts: {},
       gap_types: {},
     };
@@ -1263,23 +1404,18 @@ async function main() {
       plan,
       locale: "zh",
     });
-    assert.ok(legalLate.length <= 8);
+    assertPlanFirst("E2c", rankedLate, legalLate);
     const lateHits = legalLate.filter(
       (c) => c.candidate_id === plan.candidate_id,
     ).length;
+    assert.equal(lateHits, 1, "E2c late_hits must be exactly 1");
     console.log(
-      `    E2: real=${real.length} omit_out=${legalOmit.length} first_out=${legalFirst.length} late_hits=${lateHits} (residual if 0)`,
-    );
-    // FU1 does not change production: document residual without failing the suite
-    // when omit-inject (E2a) and first-slot (E2b) guarantees hold.
-    assert.ok(
-      lateHits === 0 || lateHits === 1,
-      "late ranked plan hit count must be 0 (residual) or 1",
+      `    E2: real=${real.length} omit_out=${legalOmit.length} first_out=${legalFirst.length} late_out=${legalLate.length} late_hits=${lateHits} plan0=${legalLate[0]?.candidate_id}`,
     );
   });
 
   console.log(
-    `\nDI21-H H3-R1-FU1 done: ${passed} passed, ${failed} failed`,
+    `\nDI21-H H3-R1-FU2 done: ${passed} passed, ${failed} failed`,
   );
   if (failed > 0) process.exit(1);
 }
