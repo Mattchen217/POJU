@@ -43,4 +43,4 @@
 | Start HEAD | `2a39ec6a213e730f92bf0f6c443a9c7604db42b2` |
 | Implementation | `30cec6a00f96b8207ca3bdd553ad4883cd54d6d0` |
 | Test | `297c51b3b1012a40f4adb2b80ff341ef031f4f73` |
-| Docs / Final Tip | _(filled at tip-lock)_ |
+| Docs / Final Tip | `90dec55cf81e08deb8ef1aa0e61f9a124b4716c0` |

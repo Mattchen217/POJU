@@ -9,9 +9,9 @@
 | Start HEAD | `2a39ec6a213e730f92bf0f6c443a9c7604db42b2` |
 | Implementation SHA | `30cec6a00f96b8207ca3bdd553ad4883cd54d6d0` |
 | Test SHA | `297c51b3b1012a40f4adb2b80ff341ef031f4f73` |
-| Docs SHA | _(this Docs Tip commit)_ |
-| Final Tip | _(Docs Tip)_ |
-| origin/main HEAD after tip-lock | _(tip-lock successor)_ |
+| Docs SHA | `90dec55cf81e08deb8ef1aa0e61f9a124b4716c0` |
+| Final Tip | `90dec55cf81e08deb8ef1aa0e61f9a124b4716c0` |
+| origin/main HEAD after tip-lock | _(this tip-lock commit)_ |
 
 ## Parent chain
 
@@ -19,9 +19,13 @@
 2a39ec6a (H2-R6 tip-lock / Start)
   └─ 30cec6a0 (Implementation — Layer soft-open)
        └─ 297c51b3 (Test — H3-R1 + H2 contract R3-C1 replace)
-            └─ Docs / Final Tip
-                 └─ tip-lock
+            └─ 90dec55c (Docs / Final Tip)
+                 └─ tip-lock (this commit)
 ```
+
+Compare: https://github.com/Mattchen217/POJU/compare/2a39ec6a213e730f92bf0f6c443a9c7604db42b2...90dec55cf81e08deb8ef1aa0e61f9a124b4716c0
+
+Diff (Start → Docs Final Tip): `6 files changed, 1011 insertions(+), 65 deletions(-)`
 
 ## Changed files
 
