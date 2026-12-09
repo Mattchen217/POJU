@@ -13,6 +13,10 @@ import type {
   PrimaryPartialSubstatus,
   UnderstandingState,
 } from "@/lib/poju/decision-intake/types";
+import {
+  clearInvestigationPathSelectedPair,
+  type StoredInvestigationPath,
+} from "@/lib/poju/decision-intake/report-need-primary-contract";
 
 export type InvalidateUnauthorizedAskPlanInput = {
   session: POJUSessionState;
@@ -102,12 +106,22 @@ export function buildAskAuthorizationRejectedResult(
   input: InvalidateUnauthorizedAskPlanInput,
 ): AdaptiveTurnResult {
   const rejectedId = input.rejected_plan?.plan_id?.trim() || null;
+  // H2-R3: formal ask rejected ⇒ Path selected pair must not look "chosen".
+  // Preserve StoredInvestigationPath version / context identity.
+  const priorPath = input.understanding.investigation_path;
+  const clearedPath = clearInvestigationPathSelectedPair({
+    path: priorPath,
+    reason: "ask_authorization_rejected",
+  });
   const nextUnderstanding: UnderstandingState = {
     ...input.understanding,
     next_question_plan: clearMatchingPlan(
       input.understanding.next_question_plan,
       rejectedId,
     ),
+    ...(clearedPath
+      ? { investigation_path: clearedPath as StoredInvestigationPath }
+      : {}),
   };
   const nextSession: POJUSessionState = {
     ...input.session,

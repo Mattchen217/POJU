@@ -806,6 +806,50 @@ export function syncInvestigationPathToCandidate(input: {
   };
 }
 
+/**
+ * H2-R3 — clear Path selected pair on formal-ask rejection without destroying
+ * StoredInvestigationPath version / context identity.
+ */
+export function clearInvestigationPathSelectedPair(input: {
+  path: StoredInvestigationPath | InvestigationPathModelOutput | null | undefined;
+  reason: string;
+}): StoredInvestigationPath | InvestigationPathModelOutput | null {
+  const path = input.path;
+  if (!path) return null;
+  const cleared = syncInvestigationPathToCandidate({
+    path: {
+      current_focus: path.current_focus,
+      selected_need_id: null,
+      selected_candidate_id: null,
+      selection_reason: input.reason,
+      deferred_need_ids: [...path.deferred_need_ids],
+      not_relevant_need_ids: [...path.not_relevant_need_ids],
+      already_sufficient_need_ids: [...path.already_sufficient_need_ids],
+      insufficient_evidence_need_ids: [...path.insufficient_evidence_need_ids],
+      topic_reassessment_required: path.topic_reassessment_required,
+      next_focus_hints: [...path.next_focus_hints],
+    },
+    candidate_id: null,
+    need_id: null,
+    reason: input.reason,
+  });
+  if (
+    "report_information_needs_version" in path &&
+    typeof path.report_information_needs_version === "string"
+  ) {
+    const stored = path as StoredInvestigationPath;
+    return {
+      ...cleared,
+      report_information_needs_version: stored.report_information_needs_version,
+      context_id: stored.context_id,
+      context_version: stored.context_version,
+      blueprint_version: stored.blueprint_version,
+      assessed_at: stored.assessed_at,
+    };
+  }
+  return cleared;
+}
+
 export function storeReportNeedAssessment(input: {
   items: ReportNeedAssessmentItem[];
   understanding: UnderstandingState;

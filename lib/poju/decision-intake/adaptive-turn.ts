@@ -1193,7 +1193,8 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       Boolean(result.plan?.conflict_clarification) ||
       isPendingClarificationPlan(result.plan) ||
       isIntakeControlPlan(result.plan);
-    // H2-R2: one decision for Primary pick / Code Gate / refuse → Path sync.
+    // H2-R2/R3: decide Primary/Gate eligibility here, but do NOT commit Path
+    // selected pair until continueEnrich finalizes (scope/budget/rank may fail).
     let syncedPath: InvestigationPathModelOutput;
     if (codeGateDedicated) {
       // Conflict / pending / intake-control keep dedicated authority — do not
@@ -1208,23 +1209,20 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
         assessment: assessmentItems,
         blueprint: blueprintPost,
       });
-      syncedPath = askDecision.authorize
-        ? syncInvestigationPathToCandidate({
-            path: basePath,
-            candidate_id: askDecision.candidate_id,
-            need_id: askDecision.need_id,
-            reason:
-              askDecision.source === "primary_selected" &&
-              basePath.selected_candidate_id === askDecision.candidate_id
-                ? basePath.selection_reason || "post_dc_retained"
-                : askDecision.selection_reason,
-          })
-        : syncInvestigationPathToCandidate({
-            path: basePath,
-            candidate_id: null,
-            need_id: null,
-            reason: askDecision.reason || prefClearCause || "post_dc_no_ask",
-          });
+      // Drop ineligible Primary picks before enrich; Path selected stays null
+      // until final nextPlan is confirmed (H2-R3).
+      if (!askDecision.authorize && picked) {
+        picked = null;
+        prefClearCause = prefClearCause ?? "candidate_rejected_after_dc";
+      }
+      syncedPath = syncInvestigationPathToCandidate({
+        path: basePath,
+        candidate_id: null,
+        need_id: null,
+        reason: askDecision.authorize
+          ? "pending_final_ask_validation"
+          : askDecision.reason || prefClearCause || "post_dc_no_ask",
+      });
     }
     const adjusted: PrimaryQaModelOutput = {
       ...stashed,
@@ -1504,27 +1502,22 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
         assessment: assessmentItemsInit,
         blueprint: blueprintInit,
       });
-      syncedPathInit = askDecisionInit.authorize
-        ? syncInvestigationPathToCandidate({
-            path: basePathInit,
-            candidate_id: askDecisionInit.candidate_id,
-            need_id: askDecisionInit.need_id,
-            reason:
-              askDecisionInit.source === "primary_selected" &&
-              basePathInit.selected_candidate_id ===
-                askDecisionInit.candidate_id
-                ? basePathInit.selection_reason || "post_dc_retained"
-                : askDecisionInit.selection_reason,
-          })
-        : syncInvestigationPathToCandidate({
-            path: basePathInit,
-            candidate_id: null,
-            need_id: null,
-            reason:
-              askDecisionInit.reason ||
-              prefClearCauseInit ||
-              "post_dc_no_ask",
-          });
+      // H2-R3: same as ordinary — no Path selected pair until enrich finalizes.
+      if (!askDecisionInit.authorize && pickedInit) {
+        pickedInit = null;
+        prefClearCauseInit =
+          prefClearCauseInit ?? "candidate_rejected_after_dc";
+      }
+      syncedPathInit = syncInvestigationPathToCandidate({
+        path: basePathInit,
+        candidate_id: null,
+        need_id: null,
+        reason: askDecisionInit.authorize
+          ? "pending_final_ask_validation"
+          : askDecisionInit.reason ||
+            prefClearCauseInit ||
+            "post_dc_no_ask",
+      });
     }
     const adjustedInit: PrimaryQaModelOutput = {
       ...primary.output,
@@ -1851,7 +1844,7 @@ async function continueEnrichAfterPrimary(args: {
     };
   }
 
-  // H2-R2: keep investigation_path identical to the authorized formal ask.
+  // H2-R3: commit Path selected pair only after final nextPlan is confirmed.
   const nowIso = new Date().toISOString();
   let nextPath = understanding.investigation_path ?? null;
   const pathBase: InvestigationPathModelOutput =
@@ -1867,36 +1860,57 @@ async function continueEnrichAfterPrimary(args: {
       topic_reassessment_required: false,
       next_focus_hints: [],
     };
-  if (!dedicatedAuthorityPlan && ordinaryAsk?.authorize && nextPlan) {
-    nextPath = storeInvestigationPath({
-      path: syncInvestigationPathToCandidate({
-        path: pathBase,
-        candidate_id: ordinaryAsk.candidate_id,
-        need_id: ordinaryAsk.need_id,
-        reason:
-          ordinaryAsk.source === "primary_selected" &&
-          pathBase.selected_candidate_id === ordinaryAsk.candidate_id
-            ? pathBase.selection_reason || "post_dc_retained"
-            : ordinaryAsk.selection_reason,
-      }),
-      understanding,
-      now: nowIso,
+  if (!dedicatedAuthorityPlan && nextPlan?.candidate_id) {
+    const finalResolved = resolveFormalAskCandidateNeed({
+      candidate_id: nextPlan.candidate_id,
+      legal_candidates,
+      assessment: assessmentItems,
+      blueprint,
     });
-  } else if (!dedicatedAuthorityPlan && !nextPlan) {
-    if (pathBase.selected_candidate_id || pathBase.selected_need_id) {
+    if (!finalResolved.ok) {
+      // Final plan cannot map to an eligible Need — refuse formal ask.
+      nextPlan = null;
       nextPath = storeInvestigationPath({
         path: syncInvestigationPathToCandidate({
           path: pathBase,
           candidate_id: null,
           need_id: null,
-          reason: ordinaryAsk?.authorize
-            ? "post_dc_no_ask"
-            : ordinaryAsk?.reason || "post_dc_no_ask",
+          reason: finalResolved.reason,
+        }),
+        understanding,
+        now: nowIso,
+      });
+    } else {
+      nextPath = storeInvestigationPath({
+        path: syncInvestigationPathToCandidate({
+          path: pathBase,
+          candidate_id: finalResolved.candidate_id,
+          need_id: finalResolved.need_id,
+          reason:
+            ordinaryAsk?.authorize &&
+            ordinaryAsk.candidate_id === finalResolved.candidate_id
+              ? ordinaryAsk.selection_reason
+              : selectedId
+                ? "post_dc_fallback_synced"
+                : "mandatory_code_gate_fallback",
         }),
         understanding,
         now: nowIso,
       });
     }
+  } else if (!dedicatedAuthorityPlan && !nextPlan) {
+    nextPath = storeInvestigationPath({
+      path: syncInvestigationPathToCandidate({
+        path: pathBase,
+        candidate_id: null,
+        need_id: null,
+        reason: ordinaryAsk?.authorize
+          ? "final_ask_validation_failed"
+          : ordinaryAsk?.reason || "post_dc_no_ask",
+      }),
+      understanding,
+      now: nowIso,
+    });
   }
 
   // Persist code-validated intake layer (model proposal cannot advance gates).
