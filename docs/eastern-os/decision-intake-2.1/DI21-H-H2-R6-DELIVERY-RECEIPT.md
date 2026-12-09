@@ -9,20 +9,22 @@
 | Start HEAD | `9d4dbaa0eedbb35e956b035888157d06c27cf70e` |
 | Implementation SHA | _none — test-only; no production file changes_ |
 | Test SHA | `bacc469bd10d5727e4c763c2b60b2250829edea9` |
-| Docs SHA | _(this Docs Tip commit)_ |
-| Final Tip | _(Docs Tip)_ |
-| origin/main HEAD after tip-lock | _(tip-lock successor)_ |
+| Docs SHA | `0d7050149ff6ba4aaa194b174055df5d1ae9906e` |
+| Final Tip | `0d7050149ff6ba4aaa194b174055df5d1ae9906e` |
+| origin/main HEAD after tip-lock | _(this tip-lock commit)_ |
 
 ## Parent chain
 
 ```
 9d4dbaa0 (H2-R5 tip-lock / Start)
   └─ bacc469b (Test — Session Path equality assertions)
-       └─ Docs / Final Tip
-            └─ tip-lock
+       └─ 0d705014 (Docs / Final Tip)
+            └─ tip-lock (this commit)
 ```
 
-Compare: filled after Docs Tip.
+Compare: https://github.com/Mattchen217/POJU/compare/9d4dbaa0eedbb35e956b035888157d06c27cf70e...0d7050149ff6ba4aaa194b174055df5d1ae9906e
+
+Diff (Start → Docs Final Tip): `3 files changed, 158 insertions(+), 30 deletions(-)`
 
 ## Changed files
 

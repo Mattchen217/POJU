@@ -34,4 +34,4 @@
 | Start HEAD | `9d4dbaa0eedbb35e956b035888157d06c27cf70e` |
 | Implementation | _none — test-only round; production files unmodified_ |
 | Test | `bacc469bd10d5727e4c763c2b60b2250829edea9` |
-| Docs / Final Tip | _(filled at tip-lock)_ |
+| Docs / Final Tip | `0d7050149ff6ba4aaa194b174055df5d1ae9906e` |
