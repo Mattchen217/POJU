@@ -1,9 +1,9 @@
 /**
- * DI21-H H3-R1 / FU1 / FU2 — End-to-end Intake Layer soft-open (strict proofs).
+ * DI21-H H3-R1 / FU1 / FU2 / FU3 — End-to-end Intake Layer soft-open (strict proofs).
  *
  *   pnpm exec tsx scripts/test-di21-h-h3-r1-layer-soft-open.ts
  *
- * FU2: promote current plan to INPUT-8 slot 0; real early-layer no-candidate D3.
+ * FU3: D3 blocking Need identity equality + strict Path/Session Path existence.
  */
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
@@ -33,9 +33,13 @@ import {
   intakeLayerForDir,
 } from "../lib/poju/decision-intake/investigation-report-map";
 import { reportInformationNeedsForDirIds } from "../lib/poju/decision-intake/report-information-needs.v1";
-import { needEligibleForImmediateAsk } from "../lib/poju/decision-intake/report-need-primary-contract";
+import {
+  needEligibleForImmediateAsk,
+  storeInvestigationPath,
+} from "../lib/poju/decision-intake/report-need-primary-contract";
 import type {
   AdaptiveQuestionPlan,
+  NeedItem,
   UnderstandingState,
 } from "../lib/poju/decision-intake/types";
 import { buildUnderstandingState } from "../lib/poju/decision-intake/understanding-state";
@@ -43,7 +47,7 @@ import type { POJUSessionState } from "../lib/poju/types";
 import { testSessionState } from "./fixtures/intake-r6-session";
 import { installIntakeR6TestGlobals } from "./fixtures/test-browser-globals";
 
-installIntakeR6TestGlobals("dev_di21_h_h3_r1_fu2");
+installIntakeR6TestGlobals("dev_di21_h_h3_r1_fu3");
 bindClarificationCasApi({
   reserveClarificationClaimCas,
   releaseClarificationClaimCas,
@@ -352,11 +356,28 @@ function sessionProblemLayer(): POJUSessionState {
   });
 }
 
+/** Sorted unique identity keys for must_continue DIR-based Needs. */
+function blockingNeedIdentityKeys(
+  items: readonly NeedItem[] | undefined,
+): string[] {
+  const keys = (items ?? [])
+    .filter(
+      (n): n is Extract<NeedItem, { kind: "dir_based" }> =>
+        n.kind === "dir_based" && n.must_continue === true,
+    )
+    .map((n) => `${n.need_id ?? ""}|${n.dir_id}`);
+  return [...new Set(keys)].sort();
+}
+
 /**
- * FU2 D3: early problem layer + blocking Need, but zero selectable formal candidates.
+ * FU2/FU3 D3: early problem layer + blocking Need, but zero selectable formal candidates.
  * All Blueprint DIRs are already on DC (so band activation cannot seed new rows);
  * unknown dirs keep empty required_fact_roles so buildIntakeCandidatesFromDc
  * yields []. STATUS stays known. Uses real Blueprint / SSOT — no fake Needs.
+ *
+ * FU3: seed a version-valid investigation_path with null selected pair so the
+ * planner_blocked early-layer path can prove H2-R6 Path/Session equality
+ * (Primary stash is not enrich-applied when outcome is planner_blocked).
  */
 function sessionEarlyLayerNoSelectableCandidate(): POJUSessionState {
   const seeded = baseSession({
@@ -405,11 +426,30 @@ function sessionEarlyLayerNoSelectableCandidate(): POJUSessionState {
     ],
   };
   const session = { ...seeded, decision_context: dc };
-  const understanding = buildUnderstandingState({
+  const understanding0 = buildUnderstandingState({
     session,
     blueprint: bp,
     now: NOW,
   });
+  const understanding: UnderstandingState = {
+    ...understanding0,
+    investigation_path: storeInvestigationPath({
+      path: {
+        current_focus: "keep-focus",
+        selected_need_id: null,
+        selected_candidate_id: null,
+        selection_reason: "",
+        deferred_need_ids: [],
+        not_relevant_need_ids: [],
+        already_sufficient_need_ids: [],
+        insufficient_evidence_need_ids: [],
+        topic_reassessment_required: false,
+        next_focus_hints: ["hint-fu3"],
+      },
+      understanding: understanding0,
+      now: NOW,
+    }),
+  };
   return {
     ...session,
     locked_output_locale: "zh",
@@ -505,7 +545,7 @@ function sessionManyUnknownDirs(): POJUSessionState {
 }
 
 async function main() {
-  console.log("DI21-H H3-R1-FU2 strict soft-open proofs");
+  console.log("DI21-H H3-R1-FU3 strict soft-open proofs");
   console.log(`  askable SSOT DIRs available: ${ASKABLE_DIRS.length}`);
   assert.ok(
     ASKABLE_DIRS.length >= 9,
@@ -1103,11 +1143,11 @@ async function main() {
     assert.ok(
       (session.decision_understanding?.budget.remaining_hard_budget ?? 0) > 0,
     );
-    const preBlocking = (
-      session.decision_understanding?.need_to_understand.items ?? []
-    ).filter((n) => n.kind === "dir_based" && n.must_continue);
+    const preBlockingKeys = blockingNeedIdentityKeys(
+      session.decision_understanding?.need_to_understand.items,
+    );
     assert.ok(
-      preBlocking.length >= 1,
+      preBlockingKeys.length >= 1,
       "fixture must keep at least one blocking SSOT Need",
     );
     const preCands = buildIntakeCandidatesFromDc(
@@ -1125,7 +1165,7 @@ async function main() {
     const turn = await runAdaptiveQuestionTurn({
       session,
       statement: "还不确定具体要问什么",
-      source_turn_id: "turn_fu2_d3",
+      source_turn_id: "turn_fu3_d3",
       now: NOW,
       locale: "zh",
       test_hooks: {
@@ -1171,12 +1211,13 @@ async function main() {
       turn.understanding?.readiness.verdict,
       "ready_for_delivery",
     );
-    const postBlocking = (
-      turn.understanding?.need_to_understand.items ?? []
-    ).filter((n) => n.kind === "dir_based" && n.must_continue);
-    assert.ok(
-      postBlocking.length >= 1,
-      "blocking Needs must remain after no-selectable early-layer path",
+    const postBlockingKeys = blockingNeedIdentityKeys(
+      turn.understanding?.need_to_understand.items,
+    );
+    assert.deepEqual(
+      postBlockingKeys,
+      preBlockingKeys,
+      "blocking Need identity set must be unchanged (need_id|dir_id)",
     );
     assert.ok(
       turn.outcome === "planner_blocked" ||
@@ -1185,21 +1226,18 @@ async function main() {
         ),
       "recoverable no-candidate / planner_blocked state required",
     );
-    const path = turn.understanding?.investigation_path ?? null;
-    const sessionPath =
-      turn.session.decision_understanding?.investigation_path ?? null;
-    assert.equal(path?.selected_candidate_id ?? null, null);
-    assert.equal(path?.selected_need_id ?? null, null);
-    assert.equal(sessionPath?.selected_candidate_id ?? null, null);
-    assert.equal(sessionPath?.selected_need_id ?? null, null);
-    // H2-R6: returned Path and Session Path stay equal (both absent is equal).
-    if (path || sessionPath) {
-      assertSessionPathEqualsReturned(turn);
-    } else {
-      assert.equal(path, sessionPath);
-    }
+    // H2-R6: Path objects must exist; dual-absence is not a pass.
+    assertSessionPathEqualsReturned(turn);
+    assert.equal(
+      turn.understanding!.investigation_path!.selected_candidate_id,
+      null,
+    );
+    assert.equal(
+      turn.understanding!.investigation_path!.selected_need_id,
+      null,
+    );
     console.log(
-      `    D3: layer=${turn.understanding?.current_intake_layer} primary_legal=${primaryLegal} blocking=${postBlocking.length} verdict=${turn.understanding?.readiness.verdict} outcome=${turn.outcome}`,
+      `    D3: layer=${turn.understanding?.current_intake_layer} primary_legal=${primaryLegal} blocking_keys=${JSON.stringify(postBlockingKeys)} verdict=${turn.understanding?.readiness.verdict} outcome=${turn.outcome} path_ok=1`,
     );
   });
 
@@ -1415,7 +1453,7 @@ async function main() {
   });
 
   console.log(
-    `\nDI21-H H3-R1-FU2 done: ${passed} passed, ${failed} failed`,
+    `\nDI21-H H3-R1-FU3 done: ${passed} passed, ${failed} failed`,
   );
   if (failed > 0) process.exit(1);
 }
