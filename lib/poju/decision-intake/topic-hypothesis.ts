@@ -277,15 +277,17 @@ export function validateTopicHypothesis(
  * NOT Blueprint.topic_tags (tags are classifier notes; PRIMARY_ORDER may have
  * seeded only one pack into formal DIR scope).
  *
- * Fail-closed when Catalog cannot load. Empty codes when page_07 off,
- * starter_fallback scope, or no Catalog Topic DIRs present in dir_ids.
+ * Fail-closed when Blueprint is missing or Catalog cannot load.
+ * Empty codes (ok:true) when page_07 off, starter_fallback scope, or no
+ * Catalog Topic DIRs present in dir_ids — never treat missing Blueprint as [].
  */
 export function formalBlueprintTopicPackCodes(
   blueprint: DecisionBlueprint | null | undefined,
   opts?: { catalogLoad?: TopicApplicabilityLoadResult },
 ): FormalBlueprintTopicPacksResult {
-  if (!blueprint) {
-    return { ok: true, codes: [] };
+  // Missing Blueprint ≠ empty formal packs — cannot compare for reassessment.
+  if (blueprint === null || blueprint === undefined) {
+    return { ok: false, reason: "blueprint_unavailable" };
   }
 
   const load = resolveCatalogLoad(opts?.catalogLoad);
