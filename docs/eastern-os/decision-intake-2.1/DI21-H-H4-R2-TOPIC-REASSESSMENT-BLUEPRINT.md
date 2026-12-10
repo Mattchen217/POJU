@@ -16,6 +16,12 @@
 - `No, I accept…` / `2. No, I accept…` → `uncertain` (not silent decline).
 - `I do not accept…` remains explicit `decline`; numbered 1/2 must agree with free-text polarity.
 
+### H4-R2-FU3 (Chinese polarity contradiction)
+
+- Chinese decline spans (`不同意…` / `不接受…` / `不愿意接受` / `拒绝…建议` / bare `不，`) enter the same classifier as English.
+- Decline spans are stripped before positive accept so `不同意` is never read as `同意`.
+- `不同意，但接受建议` / `不，我接受这个主题范围` → `uncertain`.
+
 ## Goal
 
 Bridge H4-R1’s non-authoritative Topic Reassessment Proposal into a **user-confirmed**, Catalog-driven formal Blueprint rebuild — without silent scope expansion, without Goal Change semantics, and without inventing RealityFacts.
