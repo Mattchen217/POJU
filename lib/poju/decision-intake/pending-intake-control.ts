@@ -98,32 +98,81 @@ export function parseGoalChangeConfirmation(statement: string): GoalChangeChoice
   return "uncertain";
 }
 
+/**
+ * Positive topic-accept phrases. English tokens are word-bounded so bare stems
+ * inside longer words do not match; negation is handled separately (fail-closed).
+ */
 const TOPIC_ACCEPT_RE =
-  /接受建议|接受主题|确认调整主题|确认主题范围|接受主题范围|yes|confirm|accept/i;
+  /接受建议|接受主题|确认调整主题|确认主题范围|接受主题范围|\byes\b|\bconfirm(?:ed|ing)?\b|\baccept(?:ed|ing)?\b/i;
 const TOPIC_KEEP_RE =
-  /保持当前主题|维持当前主题|不调整主题|拒绝主题|保持主题范围|不接受/;
+  /保持当前主题|维持当前主题|不调整主题|拒绝主题|保持主题范围|不接受|keep\s+(?:the\s+)?current(?:\s+topic)?(?:\s+scope)?|keep\s+(?:the\s+)?(?:current\s+)?scope/i;
+/** English negation that must defeat unanchored accept/confirm stems. */
+const TOPIC_EN_NEGATION_RE =
+  /\b(?:do\s+not|don'?t|does\s+not|doesn'?t|did\s+not|didn'?t|will\s+not|won'?t|would\s+not|wouldn'?t|cannot|can'?t|should\s+not|shouldn'?t|must\s+not|mustn'?t|never|not)\b|\bno\b/i;
 
-/** Same numbered 1/2 contract as goal change; topic-specific wording also accepted. */
+function isTopicKeepOrDecline(text: string): boolean {
+  return TOPIC_KEEP_RE.test(text) || GOAL_DECLINE_RE.test(text);
+}
+
+function isTopicAcceptPhrase(text: string): boolean {
+  return (
+    TOPIC_ACCEPT_RE.test(text) || /^(确认|是的|是|同意|接受)$/u.test(text)
+  );
+}
+
+function hasTopicNegation(text: string): boolean {
+  return TOPIC_EN_NEGATION_RE.test(text) || POLARITY_BLOCK_RE.test(text);
+}
+
+/**
+ * Topic reassessment confirm/decline. Fail-closed: negation and option/text
+ * contradictions never confirm. Decline / keep beats bare accept/confirm stems.
+ */
 export function parseTopicReassessmentConfirmation(
   statement: string,
 ): GoalChangeChoice {
   const t = statement.trim();
   if (!t) return "uncertain";
+
   const numbered = /^([1-9]\d*)(?:[.、.)）]|\s|$)/.exec(t);
   if (numbered) {
     const rest = t.slice(numbered[0].length).trim();
     const n = Number(numbered[1]);
-    if (rest && UNCERTAIN_RE.test(rest)) return "uncertain";
-    if (n === 1 && rest && POLARITY_BLOCK_RE.test(rest)) return "uncertain";
-    if (n === 1 && (!rest || !POLARITY_BLOCK_RE.test(rest))) return "confirm";
-    if (n === 2) return "decline";
+    if (n === 2) {
+      // "2. I accept…" is contradictory → uncertain; plain 2 / keep wording → decline.
+      if (
+        rest &&
+        isTopicAcceptPhrase(rest) &&
+        !isTopicKeepOrDecline(rest) &&
+        !hasTopicNegation(rest)
+      ) {
+        return "uncertain";
+      }
+      return "decline";
+    }
+    if (n === 1) {
+      if (!rest) return "confirm";
+      if (UNCERTAIN_RE.test(rest)) return "uncertain";
+      // Numbered accept cannot override explicit refusal / negation in the rest.
+      if (isTopicKeepOrDecline(rest) || hasTopicNegation(rest)) {
+        return "uncertain";
+      }
+      if (isTopicAcceptPhrase(rest)) return "confirm";
+      // Non-empty rest without a clear accept phrase → do not confirm.
+      return "uncertain";
+    }
+    return "uncertain";
   }
+
   if (UNCERTAIN_RE.test(t)) return "uncertain";
-  if (TOPIC_KEEP_RE.test(t) || GOAL_DECLINE_RE.test(t)) return "decline";
-  if (POLARITY_BLOCK_RE.test(t)) return "uncertain";
-  if (TOPIC_ACCEPT_RE.test(t) || /^(确认|是的|是|同意|接受)$/u.test(t)) {
-    return "confirm";
+  // Keep / decline (incl. 不接受, keep current scope) before positive accept stems.
+  if (isTopicKeepOrDecline(t)) return "decline";
+  // "I do not accept…" / "don't confirm…" — explicit refusal of acceptance.
+  if (hasTopicNegation(t) && /accept|confirm|接受|确认/i.test(t)) {
+    return "decline";
   }
+  if (hasTopicNegation(t)) return "uncertain";
+  if (isTopicAcceptPhrase(t)) return "confirm";
   return "uncertain";
 }
 

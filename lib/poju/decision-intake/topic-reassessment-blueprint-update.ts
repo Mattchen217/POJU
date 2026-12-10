@@ -134,16 +134,24 @@ function bindingMatchesSession(
   const bp = session.decision_blueprint;
   const dc = session.decision_context;
   if (!u || !bp || !dc) return "session_missing_authority";
-  if (bind.context_id !== u.context_id || bind.context_id !== dc.context_id) {
+  // Reality authority: live Decision Context, not Understanding cache alone.
+  if (bind.context_id !== dc.context_id || bind.context_id !== u.context_id) {
     return "context_id_mismatch";
+  }
+  if (bp.context_id !== dc.context_id || bp.context_id !== u.context_id) {
+    return "blueprint_context_id_mismatch";
+  }
+  const dcVersion = dc.version ?? 1;
+  if (bind.context_version !== dcVersion) {
+    return "context_version_mismatch";
   }
   if (bind.context_version !== u.context_version) {
     return "context_version_mismatch";
   }
-  if (bind.blueprint_version !== u.blueprint_version) {
+  if (bind.blueprint_version !== bp.blueprint_version) {
     return "blueprint_version_mismatch";
   }
-  if (bind.blueprint_version !== bp.blueprint_version) {
+  if (bind.blueprint_version !== u.blueprint_version) {
     return "blueprint_version_mismatch";
   }
   if (bind.report_information_needs_version !== RIN_VERSION) {
