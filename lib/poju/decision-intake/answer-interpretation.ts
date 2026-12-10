@@ -811,25 +811,30 @@ export function answerEventFromModelDraft(input: {
     const goalChangeTarget = extractedTarget.proposed_decision_target;
     for (const r of extractedTarget.rejections) notes.push(`rejected_${r.reason}`);
     if (!goalChangeTarget) notes.push("goal_change_target_unresolved");
-    controlItems.push({
-      item_id: intakeControlItemId(input.source_turn_id, "goal_change"),
-      kind: "goal_change",
-      source_turn_id: input.source_turn_id,
-      text: statement.slice(0, 2000),
-      ...(goalChangeTarget
-        ? {
-            proposed_decision_target: goalChangeTarget,
-            target_source_turn_id: input.source_turn_id,
-            target_source_statement: statement,
-          }
-        : {}),
-      sent_question_id: sentQuestionId,
-      authorized_role_codes: [...authorizedRoleCodes],
-      authorized_dir_ids: [...authorizedDirIds],
-      status: "pending",
-      source_statement: statement,
-      attempts: 0,
-    });
+    {
+      const goalItemId = intakeControlItemId(input.source_turn_id, "goal_change");
+      controlItems.push({
+        item_id: goalItemId,
+        kind: "goal_change",
+        source_turn_id: input.source_turn_id,
+        text: statement.slice(0, 2000),
+        ...(goalChangeTarget
+          ? {
+              proposed_decision_target: goalChangeTarget,
+              target_source_turn_id: input.source_turn_id,
+              target_source_statement: statement,
+            }
+          : {}),
+        sent_question_id: sentQuestionId,
+        authorized_role_codes: [...authorizedRoleCodes],
+        authorized_dir_ids: [...authorizedDirIds],
+        status: "pending",
+        source_statement: statement,
+        attempts: 0,
+        proposal_origin_item_id: goalItemId,
+        proposal_revision: 1,
+      });
+    }
   } else if (cls === "insight_mismatch") {
     controlItems.push({
       item_id: intakeControlItemId(input.source_turn_id, "insight_mismatch"),

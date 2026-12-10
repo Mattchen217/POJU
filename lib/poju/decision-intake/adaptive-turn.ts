@@ -159,7 +159,9 @@ import {
   isIntakeControlPlan,
   nextPendingControlItem,
   recordUncertainControlAttempt,
+  reviseGoalChangePending,
   updateControlItemStatus,
+  withControlSourceTurn,
   withPendingIntakeControl,
 } from "./pending-intake-control";
 import { authorizePendingControlResolution } from "./pending-control-resolution";
@@ -4724,15 +4726,21 @@ async function handlePendingIntakeControlTurn(input: {
               target_source_turn_id: input.source_turn_id,
               target_source_statement: input.statement,
               status: "pending" as const,
+              proposal_origin_item_id:
+                item.proposal_origin_item_id ?? item.item_id,
+              proposal_revision: item.proposal_revision ?? 1,
             }
           : item,
       );
-      const updated: PendingIntakeControl = {
-        ...control,
-        items,
-        clarification_plan: null,
-        clarification_plan_id: null,
-      };
+      const updated = withControlSourceTurn(
+        {
+          ...control,
+          items,
+          clarification_plan: null,
+          clarification_plan_id: null,
+        },
+        input.source_turn_id,
+      );
       // Stay on confirmation surface — do not enrich with Primary preferences.
       discardPrimaryOutput(input.primaryScope);
       return presentControl(
@@ -4819,29 +4827,16 @@ async function handlePendingIntakeControlTurn(input: {
           r.event,
         );
       }
-      const items = control.items.map((item) =>
-        item.item_id === resolving.item_id
-          ? {
-              ...item,
-              proposed_decision_target: extracted.proposed_decision_target,
-              target_source_turn_id: input.source_turn_id,
-              target_source_statement: input.statement,
-              status: "pending" as const,
-              attempts: 0,
-            }
-          : item,
-      );
-      const updated: PendingIntakeControl = {
-        ...control,
-        items,
-        clarification_plan: null,
-        clarification_plan_id: null,
-        resolving_item_id: resolving.item_id,
-        status: "pending",
-      };
+      const revised = reviseGoalChangePending({
+        control,
+        item: resolving,
+        proposed_decision_target: extracted.proposed_decision_target,
+        revise_turn_id: input.source_turn_id,
+        revise_statement: input.statement,
+      });
       return presentControl(
-        updated,
-        items.find((item) => item.item_id === resolving.item_id) ?? resolving,
+        revised.control,
+        revised.item,
         "pending_intake_control_goal_change_revised",
         r.event,
       );

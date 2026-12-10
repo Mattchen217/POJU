@@ -346,8 +346,79 @@ function questionTextForItem(
 
 export function controlSourceTurnIds(control: PendingIntakeControl): string[] {
   const ids = new Set<string>([control.source_turn_id, ...(control.source_turn_ids ?? [])]);
-  for (const item of control.items) ids.add(item.source_turn_id);
+  for (const item of control.items) {
+    ids.add(item.source_turn_id);
+    if (item.target_source_turn_id) ids.add(item.target_source_turn_id);
+    if (item.last_revise_turn_id) ids.add(item.last_revise_turn_id);
+  }
   return [...ids].filter(Boolean);
+}
+
+/** Record a handled turn on an active control so duplicate submits replay without Primary. */
+export function withControlSourceTurn(
+  control: PendingIntakeControl,
+  turnId: string,
+): PendingIntakeControl {
+  const t = turnId.trim();
+  if (!t) return control;
+  if (controlSourceTurnIds(control).includes(t)) return control;
+  const existing = control.source_turn_ids ?? [];
+  return {
+    ...control,
+    source_turn_ids: [...existing, t],
+  };
+}
+
+function mintRevisedItemId(item: IntakeControlItem, nextRevision: number): string {
+  const origin = (item.proposal_origin_item_id ?? item.item_id).replace(
+    /_r\d+$/u,
+    "",
+  );
+  return `${origin}_r${nextRevision}`.replace(/[^A-Za-z0-9_#:-]/g, "_").slice(0, 100);
+}
+
+/**
+ * H5-R1-FU2: revise in-flight goal proposal identity + provenance.
+ * Never Applies Blueprint; mints a new item_id so prior accepts cannot authorize.
+ */
+export function reviseGoalChangePending(input: {
+  control: PendingIntakeControl;
+  item: IntakeControlItem;
+  proposed_decision_target: string;
+  revise_turn_id: string;
+  revise_statement: string;
+}): { control: PendingIntakeControl; item: IntakeControlItem } {
+  const nextRevision = (input.item.proposal_revision ?? 1) + 1;
+  const origin = input.item.proposal_origin_item_id ?? input.item.item_id;
+  const updatedItem: IntakeControlItem = {
+    ...input.item,
+    item_id: mintRevisedItemId(input.item, nextRevision),
+    proposal_origin_item_id: origin,
+    proposal_revision: nextRevision,
+    last_revise_turn_id: input.revise_turn_id,
+    // Preserve original proposal turn; revise provenance is last_revise_turn_id.
+    source_turn_id: input.item.source_turn_id,
+    proposed_decision_target: input.proposed_decision_target,
+    target_source_turn_id: input.revise_turn_id,
+    target_source_statement: input.revise_statement,
+    status: "pending",
+    attempts: 0,
+  };
+  const items = input.control.items.map((row) =>
+    row.item_id === input.item.item_id ? updatedItem : row,
+  );
+  const control = withControlSourceTurn(
+    {
+      ...input.control,
+      items,
+      clarification_plan: null,
+      clarification_plan_id: null,
+      resolving_item_id: updatedItem.item_id,
+      status: "pending",
+    },
+    input.revise_turn_id,
+  );
+  return { control, item: updatedItem };
 }
 
 /**

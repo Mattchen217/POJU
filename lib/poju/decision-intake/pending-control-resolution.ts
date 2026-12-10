@@ -63,6 +63,9 @@ export type PendingControlContextPayload = {
   proposed_decision_target: string | null;
   validated_topic_codes: string[] | null;
   requires_pending_control_resolution: boolean;
+  /** H5-R1-FU2: current proposal identity for authorize binding. */
+  proposal_origin_item_id: string | null;
+  proposal_revision: number | null;
 };
 
 function asString(value: unknown, max: number): string {
@@ -183,6 +186,11 @@ export function buildPendingControlContextPayload(
   const item = nextPendingControlItem(control as PendingIntakeControl);
   if (!item) return null;
 
+  const identity = {
+    proposal_origin_item_id: item.proposal_origin_item_id ?? item.item_id,
+    proposal_revision: item.proposal_revision ?? 1,
+  };
+
   if (item.kind === "goal_change") {
     const awaitingTarget = !hasResolvedProposedDecisionTarget(item);
     return {
@@ -196,6 +204,7 @@ export function buildPendingControlContextPayload(
       proposed_decision_target: item.proposed_decision_target?.slice(0, 2000) ?? null,
       validated_topic_codes: null,
       requires_pending_control_resolution: !awaitingTarget,
+      ...identity,
     };
   }
 
@@ -213,6 +222,7 @@ export function buildPendingControlContextPayload(
         ...(item.topic_reassessment_binding?.validated_topic_codes ?? []),
       ],
       requires_pending_control_resolution: true,
+      ...identity,
     };
   }
 
@@ -227,5 +237,6 @@ export function buildPendingControlContextPayload(
     proposed_decision_target: null,
     validated_topic_codes: null,
     requires_pending_control_resolution: false,
+    ...identity,
   };
 }

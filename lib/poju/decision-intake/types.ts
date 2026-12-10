@@ -290,6 +290,15 @@ export type IntakeControlItem = {
   /** Uncertain follow-up replies so far. */
   attempts?: number;
   /**
+   * H5-R1-FU2: first item_id in this proposal lineage (unchanged across revises).
+   * Current `item_id` may change on revise so stale accepts cannot authorize a new proposal.
+   */
+  proposal_origin_item_id?: string;
+  /** H5-R1-FU2: starts at 1; increments on each successful revise. */
+  proposal_revision?: number;
+  /** H5-R1-FU2: latest successful revise source_turn_id (original remains `source_turn_id`). */
+  last_revise_turn_id?: string;
+  /**
    * H4-R2 topic_reassessment: version-bound snapshot of the effective proposal
    * at queue time. Accept must rematch live session versions.
    */

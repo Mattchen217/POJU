@@ -33,6 +33,7 @@ import {
   isActivePendingIntakeControl,
   originalDecisionTargetOf,
   updateControlItemStatus,
+  withControlSourceTurn,
 } from "./pending-intake-control";
 import { REPORT_INFORMATION_NEEDS_VERSION as RIN_VERSION } from "./report-information-needs.v1";
 
@@ -195,6 +196,8 @@ export function queueTopicReassessmentControl(input: {
     authorized_dir_ids: last?.dir_ids ? [...last.dir_ids] : [...(input.session.decision_blueprint?.dir_ids ?? [])].slice(0, 4),
     status: "pending",
     source_statement: hit.hypothesis.evidence_summary.slice(0, 2000),
+    proposal_origin_item_id: itemId,
+    proposal_revision: 1,
     topic_reassessment_binding: {
       context_id: u.context_id,
       context_version: u.context_version,
@@ -283,8 +286,19 @@ export function reviseTopicReassessmentPending(input: {
     return { ok: false, reason: proposal.reason || "proposal_not_effective" };
   }
 
+  const nextRevision = (input.item.proposal_revision ?? 1) + 1;
+  const origin = input.item.proposal_origin_item_id ?? input.item.item_id;
+  const revisedId = `${origin.replace(/_r\d+$/u, "")}_r${nextRevision}`
+    .replace(/[^A-Za-z0-9_#:-]/g, "_")
+    .slice(0, 100);
   const updatedItem: IntakeControlItem = {
     ...input.item,
+    item_id: revisedId,
+    proposal_origin_item_id: origin,
+    proposal_revision: nextRevision,
+    last_revise_turn_id: input.revise_turn_id,
+    // Keep original proposal turn; revise turn is last_revise_turn_id + source_turn_ids.
+    source_turn_id: input.item.source_turn_id,
     text: `建议调整正式调查主题：${proposal.validated_topic_codes.join("、")}`,
     source_statement: hyp.evidence_summary.slice(0, 2000),
     status: "pending",
@@ -302,14 +316,17 @@ export function reviseTopicReassessmentPending(input: {
   const items = input.control.items.map((row) =>
     row.item_id === input.item.item_id ? updatedItem : row,
   );
-  const control: PendingIntakeControl = {
-    ...input.control,
-    items,
-    clarification_plan: null,
-    clarification_plan_id: null,
-    resolving_item_id: updatedItem.item_id,
-    status: "pending",
-  };
+  const control = withControlSourceTurn(
+    {
+      ...input.control,
+      items,
+      clarification_plan: null,
+      clarification_plan_id: null,
+      resolving_item_id: updatedItem.item_id,
+      status: "pending",
+    },
+    input.revise_turn_id,
+  );
   return { ok: true, control, item: updatedItem };
 }
 
