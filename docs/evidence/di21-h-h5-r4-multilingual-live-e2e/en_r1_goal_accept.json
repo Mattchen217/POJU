@@ -1,0 +1,26 @@
+{
+  "case_id": "en_r1_goal_accept",
+  "locale": "en",
+  "stage": "H5-R1",
+  "scenario": "explicit_goal_change_accept",
+  "input_fixture_id": "fixture_en_r1_goal_accept",
+  "primary_call_count": 1,
+  "requested_model": "openai/gpt-6-luna-pro",
+  "served_model": "",
+  "served_provider": "",
+  "reasoning_effort": "high",
+  "outcome": "failed",
+  "semantic_result": "none:none",
+  "authorization_result": "not_applied:answer_interpretation_failed",
+  "state_before_hash": "98d97febbacde410",
+  "state_after_hash": "98d97febbacde410",
+  "response_text": "",
+  "question_text": "",
+  "language_review": "warn",
+  "notes": [
+    "goal_accept_failed pe=undefined out=answer_interpretation_failed",
+    "empty_user_facing_text",
+    "transport_error=openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"failed_routing_step\":\"Gate Endpoints with Geo Restrictions\"}}}"
+  ],
+  "structured_snapshot": null
+}

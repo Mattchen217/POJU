@@ -1,0 +1,1724 @@
+{
+  "started_at": "2026-12-10T16:09:28.104Z",
+  "start_head": "457f11e971d2215da829daf7b38c91b8848b7277",
+  "total_cases": 57,
+  "completed": 0,
+  "failed": 1,
+  "not_run": 56,
+  "locales": {
+    "en": {
+      "total": 15,
+      "passed": 0,
+      "failed": 1
+    },
+    "es": {
+      "total": 14,
+      "passed": 0,
+      "failed": 0
+    },
+    "fr": {
+      "total": 15,
+      "passed": 0,
+      "failed": 0
+    },
+    "zh": {
+      "total": 13,
+      "passed": 0,
+      "failed": 0
+    }
+  },
+  "stages": {
+    "H5-R1": {
+      "total": 12,
+      "passed": 0,
+      "failed": 1
+    },
+    "H5-R2": {
+      "total": 14,
+      "passed": 0,
+      "failed": 0
+    },
+    "H5-R3": {
+      "total": 23,
+      "passed": 0,
+      "failed": 0
+    },
+    "H5-R3-FU1": {
+      "total": 8,
+      "passed": 0,
+      "failed": 0
+    }
+  },
+  "resolution_coverage": {
+    "H5-R1:none:none": [
+      "en_r1_goal_accept"
+    ]
+  },
+  "primary_generation_count": 1,
+  "models": [],
+  "providers": [],
+  "failures": [
+    {
+      "case_id": "en_r1_goal_accept",
+      "notes": [
+        "goal_accept_failed pe=undefined out=answer_interpretation_failed",
+        "empty_user_facing_text",
+        "transport_error=openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"failed_routing_step\":\"Gate Endpoints with Geo Restrictions\"}}}"
+      ]
+    },
+    {
+      "case_id": "en_r1_topic_accept",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r1_goal_accept",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r1_topic_accept",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r1_goal_accept",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r1_topic_accept",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r1_goal_accept",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r1_topic_accept",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r1_goal_decline",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r1_goal_uncertain",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r1_goal_revise",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r1_goal_unrelated",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r2_select_role",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r2_select_role",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r2_select_role",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r2_select_role",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r2_explicit",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r2_estimated",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r2_cannot_determine",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r2_confirm_constraint",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r2_keep_estimate",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r2_still_uncertain",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r2_definition_as_fact",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r2_refuse",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r2_unrelated",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r2_unclear",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r3_valid_answer",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r3_valid_answer",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r3_valid_answer",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r3_valid_answer",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r3_valid_unknown",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r3_invalid_off_topic",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r3_valid_declined",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r3_invalid_unusable",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r3_valid_skip",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r3_valid_correction",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r3_valid_uncertain",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r3_initial_topic",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r3_initial_topic",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r3_initial_topic",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r3_initial_topic",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r3_insight_mismatch",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r3_unresolved_aspect",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r3_insight_mismatch",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r3_unresolved_aspect",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r3_insight_mismatch",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r3_unresolved_aspect",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r3_insight_mismatch",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r3_unresolved_aspect",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r3_conflict_select",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r3_conflict_select",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r3_conflict_select",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r3_conflict_select",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r3_conflict_uncertain",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r3_conflict_unrelated",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r3_conflict_neither",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r3_conflict_ambiguous",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    }
+  ],
+  "live_api": "executed",
+  "finished_at": "2026-12-10T16:09:30.827Z",
+  "cases": [
+    {
+      "case_id": "en_r1_goal_accept",
+      "locale": "en",
+      "stage": "H5-R1",
+      "scenario": "explicit_goal_change_accept",
+      "input_fixture_id": "fixture_en_r1_goal_accept",
+      "primary_call_count": 1,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "failed",
+      "semantic_result": "none:none",
+      "authorization_result": "not_applied:answer_interpretation_failed",
+      "state_before_hash": "98d97febbacde410",
+      "state_after_hash": "98d97febbacde410",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "warn",
+      "notes": [
+        "goal_accept_failed pe=undefined out=answer_interpretation_failed",
+        "empty_user_facing_text",
+        "transport_error=openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"failed_routing_step\":\"Gate Endpoints with Geo Restrictions\"}}}"
+      ],
+      "structured_snapshot": null
+    },
+    {
+      "case_id": "en_r1_topic_accept",
+      "locale": "en",
+      "stage": "H5-R1",
+      "scenario": "explicit_topic_reassessment_accept",
+      "input_fixture_id": "fixture_en_r1_topic_accept",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r1_goal_accept",
+      "locale": "es",
+      "stage": "H5-R1",
+      "scenario": "explicit_goal_change_accept",
+      "input_fixture_id": "fixture_es_r1_goal_accept",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r1_topic_accept",
+      "locale": "es",
+      "stage": "H5-R1",
+      "scenario": "explicit_topic_reassessment_accept",
+      "input_fixture_id": "fixture_es_r1_topic_accept",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r1_goal_accept",
+      "locale": "fr",
+      "stage": "H5-R1",
+      "scenario": "explicit_goal_change_accept",
+      "input_fixture_id": "fixture_fr_r1_goal_accept",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r1_topic_accept",
+      "locale": "fr",
+      "stage": "H5-R1",
+      "scenario": "explicit_topic_reassessment_accept",
+      "input_fixture_id": "fixture_fr_r1_topic_accept",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r1_goal_accept",
+      "locale": "zh",
+      "stage": "H5-R1",
+      "scenario": "explicit_goal_change_accept",
+      "input_fixture_id": "fixture_zh_r1_goal_accept",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r1_topic_accept",
+      "locale": "zh",
+      "stage": "H5-R1",
+      "scenario": "explicit_topic_reassessment_accept",
+      "input_fixture_id": "fixture_zh_r1_topic_accept",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r1_goal_decline",
+      "locale": "en",
+      "stage": "H5-R1",
+      "scenario": "explicit_goal_change_decline",
+      "input_fixture_id": "fixture_en_r1_goal_decline",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r1_goal_uncertain",
+      "locale": "es",
+      "stage": "H5-R1",
+      "scenario": "qualified_goal_change_accept",
+      "input_fixture_id": "fixture_es_r1_goal_uncertain",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r1_goal_revise",
+      "locale": "fr",
+      "stage": "H5-R1",
+      "scenario": "goal_change_revise",
+      "input_fixture_id": "fixture_fr_r1_goal_revise",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r1_goal_unrelated",
+      "locale": "zh",
+      "stage": "H5-R1",
+      "scenario": "goal_change_unrelated",
+      "input_fixture_id": "fixture_zh_r1_goal_unrelated",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r2_select_role",
+      "locale": "en",
+      "stage": "H5-R2",
+      "scenario": "pending_answer_select_role",
+      "input_fixture_id": "fixture_en_r2_select_role",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r2_select_role",
+      "locale": "es",
+      "stage": "H5-R2",
+      "scenario": "pending_answer_select_role",
+      "input_fixture_id": "fixture_es_r2_select_role",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r2_select_role",
+      "locale": "fr",
+      "stage": "H5-R2",
+      "scenario": "pending_answer_select_role",
+      "input_fixture_id": "fixture_fr_r2_select_role",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r2_select_role",
+      "locale": "zh",
+      "stage": "H5-R2",
+      "scenario": "pending_answer_select_role",
+      "input_fixture_id": "fixture_zh_r2_select_role",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r2_explicit",
+      "locale": "en",
+      "stage": "H5-R2",
+      "scenario": "pending_answer_explicit",
+      "input_fixture_id": "fixture_en_r2_explicit",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r2_estimated",
+      "locale": "en",
+      "stage": "H5-R2",
+      "scenario": "pending_answer_estimated",
+      "input_fixture_id": "fixture_en_r2_estimated",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r2_cannot_determine",
+      "locale": "en",
+      "stage": "H5-R2",
+      "scenario": "pending_answer_cannot_determine",
+      "input_fixture_id": "fixture_en_r2_cannot_determine",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r2_confirm_constraint",
+      "locale": "es",
+      "stage": "H5-R2",
+      "scenario": "pending_answer_confirm_constraint",
+      "input_fixture_id": "fixture_es_r2_confirm_constraint",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r2_keep_estimate",
+      "locale": "es",
+      "stage": "H5-R2",
+      "scenario": "pending_answer_keep_estimate",
+      "input_fixture_id": "fixture_es_r2_keep_estimate",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r2_still_uncertain",
+      "locale": "fr",
+      "stage": "H5-R2",
+      "scenario": "pending_answer_still_uncertain",
+      "input_fixture_id": "fixture_fr_r2_still_uncertain",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r2_definition_as_fact",
+      "locale": "fr",
+      "stage": "H5-R2",
+      "scenario": "pending_answer_definition_as_fact",
+      "input_fixture_id": "fixture_fr_r2_definition_as_fact",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r2_refuse",
+      "locale": "fr",
+      "stage": "H5-R2",
+      "scenario": "pending_answer_refuse",
+      "input_fixture_id": "fixture_fr_r2_refuse",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r2_unrelated",
+      "locale": "zh",
+      "stage": "H5-R2",
+      "scenario": "pending_answer_unrelated",
+      "input_fixture_id": "fixture_zh_r2_unrelated",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r2_unclear",
+      "locale": "zh",
+      "stage": "H5-R2",
+      "scenario": "pending_answer_unclear",
+      "input_fixture_id": "fixture_zh_r2_unclear",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r3_valid_answer",
+      "locale": "en",
+      "stage": "H5-R3",
+      "scenario": "intake_valid_answer",
+      "input_fixture_id": "fixture_en_r3_valid_answer",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r3_valid_answer",
+      "locale": "es",
+      "stage": "H5-R3",
+      "scenario": "intake_valid_answer",
+      "input_fixture_id": "fixture_es_r3_valid_answer",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r3_valid_answer",
+      "locale": "fr",
+      "stage": "H5-R3",
+      "scenario": "intake_valid_answer",
+      "input_fixture_id": "fixture_fr_r3_valid_answer",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r3_valid_answer",
+      "locale": "zh",
+      "stage": "H5-R3",
+      "scenario": "intake_valid_answer",
+      "input_fixture_id": "fixture_zh_r3_valid_answer",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r3_valid_unknown",
+      "locale": "en",
+      "stage": "H5-R3",
+      "scenario": "intake_valid_unknown",
+      "input_fixture_id": "fixture_en_r3_valid_unknown",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r3_invalid_off_topic",
+      "locale": "en",
+      "stage": "H5-R3",
+      "scenario": "intake_invalid_off_topic",
+      "input_fixture_id": "fixture_en_r3_invalid_off_topic",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r3_valid_declined",
+      "locale": "es",
+      "stage": "H5-R3",
+      "scenario": "intake_valid_declined",
+      "input_fixture_id": "fixture_es_r3_valid_declined",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r3_invalid_unusable",
+      "locale": "es",
+      "stage": "H5-R3",
+      "scenario": "intake_invalid_unusable",
+      "input_fixture_id": "fixture_es_r3_invalid_unusable",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r3_valid_skip",
+      "locale": "fr",
+      "stage": "H5-R3",
+      "scenario": "intake_valid_skip",
+      "input_fixture_id": "fixture_fr_r3_valid_skip",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r3_valid_correction",
+      "locale": "fr",
+      "stage": "H5-R3",
+      "scenario": "intake_valid_correction",
+      "input_fixture_id": "fixture_fr_r3_valid_correction",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r3_valid_uncertain",
+      "locale": "zh",
+      "stage": "H5-R3",
+      "scenario": "intake_valid_uncertain",
+      "input_fixture_id": "fixture_zh_r3_valid_uncertain",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r3_initial_topic",
+      "locale": "en",
+      "stage": "H5-R3",
+      "scenario": "initial_topic_bootstrap",
+      "input_fixture_id": "fixture_en_r3_initial_topic",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r3_initial_topic",
+      "locale": "es",
+      "stage": "H5-R3",
+      "scenario": "initial_topic_bootstrap",
+      "input_fixture_id": "fixture_es_r3_initial_topic",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r3_initial_topic",
+      "locale": "fr",
+      "stage": "H5-R3",
+      "scenario": "initial_topic_bootstrap",
+      "input_fixture_id": "fixture_fr_r3_initial_topic",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r3_initial_topic",
+      "locale": "zh",
+      "stage": "H5-R3",
+      "scenario": "initial_topic_bootstrap",
+      "input_fixture_id": "fixture_zh_r3_initial_topic",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r3_insight_mismatch",
+      "locale": "en",
+      "stage": "H5-R3",
+      "scenario": "insight_mismatch_clarification",
+      "input_fixture_id": "fixture_en_r3_insight_mismatch",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r3_unresolved_aspect",
+      "locale": "en",
+      "stage": "H5-R3",
+      "scenario": "unresolved_aspect_clarification",
+      "input_fixture_id": "fixture_en_r3_unresolved_aspect",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r3_insight_mismatch",
+      "locale": "es",
+      "stage": "H5-R3",
+      "scenario": "insight_mismatch_clarification",
+      "input_fixture_id": "fixture_es_r3_insight_mismatch",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r3_unresolved_aspect",
+      "locale": "es",
+      "stage": "H5-R3",
+      "scenario": "unresolved_aspect_clarification",
+      "input_fixture_id": "fixture_es_r3_unresolved_aspect",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r3_insight_mismatch",
+      "locale": "fr",
+      "stage": "H5-R3",
+      "scenario": "insight_mismatch_clarification",
+      "input_fixture_id": "fixture_fr_r3_insight_mismatch",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r3_unresolved_aspect",
+      "locale": "fr",
+      "stage": "H5-R3",
+      "scenario": "unresolved_aspect_clarification",
+      "input_fixture_id": "fixture_fr_r3_unresolved_aspect",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r3_insight_mismatch",
+      "locale": "zh",
+      "stage": "H5-R3",
+      "scenario": "insight_mismatch_clarification",
+      "input_fixture_id": "fixture_zh_r3_insight_mismatch",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r3_unresolved_aspect",
+      "locale": "zh",
+      "stage": "H5-R3",
+      "scenario": "unresolved_aspect_clarification",
+      "input_fixture_id": "fixture_zh_r3_unresolved_aspect",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r3_conflict_select",
+      "locale": "en",
+      "stage": "H5-R3-FU1",
+      "scenario": "conflict_select_fact_explicit",
+      "input_fixture_id": "fixture_en_r3_conflict_select",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r3_conflict_select",
+      "locale": "es",
+      "stage": "H5-R3-FU1",
+      "scenario": "conflict_select_fact_explicit",
+      "input_fixture_id": "fixture_es_r3_conflict_select",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r3_conflict_select",
+      "locale": "fr",
+      "stage": "H5-R3-FU1",
+      "scenario": "conflict_select_fact_explicit",
+      "input_fixture_id": "fixture_fr_r3_conflict_select",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r3_conflict_select",
+      "locale": "zh",
+      "stage": "H5-R3-FU1",
+      "scenario": "conflict_select_fact_explicit",
+      "input_fixture_id": "fixture_zh_r3_conflict_select",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "en_r3_conflict_uncertain",
+      "locale": "en",
+      "stage": "H5-R3-FU1",
+      "scenario": "conflict_uncertain",
+      "input_fixture_id": "fixture_en_r3_conflict_uncertain",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "es_r3_conflict_unrelated",
+      "locale": "es",
+      "stage": "H5-R3-FU1",
+      "scenario": "conflict_unrelated",
+      "input_fixture_id": "fixture_es_r3_conflict_unrelated",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "fr_r3_conflict_neither",
+      "locale": "fr",
+      "stage": "H5-R3-FU1",
+      "scenario": "conflict_neither_accurate",
+      "input_fixture_id": "fixture_fr_r3_conflict_neither",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    },
+    {
+      "case_id": "zh_r3_conflict_ambiguous",
+      "locale": "zh",
+      "stage": "H5-R3-FU1",
+      "scenario": "conflict_ambiguous",
+      "input_fixture_id": "fixture_zh_r3_conflict_ambiguous",
+      "primary_call_count": 0,
+      "requested_model": "openai/gpt-6-luna-pro",
+      "served_model": "",
+      "served_provider": "",
+      "reasoning_effort": "high",
+      "outcome": "not_run",
+      "semantic_result": "not_run",
+      "authorization_result": "not_run",
+      "state_before_hash": "",
+      "state_after_hash": "",
+      "response_text": "",
+      "question_text": "",
+      "language_review": "n/a",
+      "notes": [
+        "skipped_after_transport_block:openrouter_http_403: {\"error\":{\"message\":\"This model is not available in your region.\",\"code\":403,\"metadata\":{\"routing_funnel\":[{\"step\":\"Initial Endpoints\",\"endpoint_count\":9},{\"step\":\"Filter by Regional Surcharge\",\"endpoint_count\":7}],\"fai"
+      ]
+    }
+  ]
+}
