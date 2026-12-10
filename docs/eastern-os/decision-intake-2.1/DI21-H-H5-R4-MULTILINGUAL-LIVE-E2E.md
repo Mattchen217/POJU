@@ -1,4 +1,4 @@
-# DI21-H H5-R4 — Full Multilingual Live-Model E2E
+﻿# DI21-H H5-R4 — Full Multilingual Live-Model E2E
 
 | Field | Value |
 |-------|-------|
@@ -6,7 +6,7 @@
 | **Production HEAD** | none (no production code change) |
 | **Tests HEAD** | `782138cbea1c1abd91c6bf4ca6d416c9e6109808` |
 | **Docs HEAD** | `da15f03f36ab2c20765698ce314098a04b641f66` |
-| **Final HEAD** | _(SHA-fill)_ |
+| **Final HEAD** | `a81c4a3ce872aa7caecaea41487bd1aff00526a9` |
 | **Branch** | `main` |
 | **main = origin/main** | true after push |
 | **Verdict** | **NOT PASS** — live transport geo-blocked |
