@@ -4,6 +4,10 @@
  *   pnpm exec tsx scripts/test-di21-h-h4-r2-topic-reassessment-blueprint.ts
  */
 import assert from "node:assert/strict";
+import {
+  attachAuthorizedAssistantQuestion,
+  releaseAuthorizedQuestionClaim,
+} from "../lib/poju/decision-intake/adaptive-turn";
 import { activeTargets } from "../lib/poju/decision-intake/answer-interpretation";
 import { ensureDecisionBlueprint } from "../lib/poju/decision-intake/blueprint";
 import { parseTopicReassessmentConfirmation } from "../lib/poju/decision-intake/pending-intake-control";
@@ -21,9 +25,7 @@ import {
 } from "../lib/poju/decision-intake/topic-reassessment-blueprint-update";
 import { buildUnderstandingState } from "../lib/poju/decision-intake/understanding-state";
 import type {
-  DecisionBlueprint,
-  IntakeControlItem,
-  PendingIntakeControl,
+  AdaptiveQuestionPlan,
   UnderstandingState,
 } from "../lib/poju/decision-intake/types";
 import type { DecisionContext, RealityFact } from "../lib/poju/decision-context/types";
@@ -108,20 +110,22 @@ function dirRow(
   };
 }
 
+/** Production-legal confirmed fact that intake reaggregation recognizes. */
 function factFor(
   fact_id: string,
   dir_id: string,
   statement: string,
+  roles: string[] = ["option"],
 ): RealityFact {
   return {
     fact_id,
     statement,
-    fact_roles: ["user_stated_fact"],
+    fact_roles: [...roles],
     related_dir_ids: [dir_id],
     source_turn_id: "t_fact",
-    source_stage: "collecting_context",
-    status: "asserted",
-    verification_level: "user_confirmed",
+    source_stage: "collecting",
+    status: "confirmed",
+    verification_level: "user_asserted",
     user_confirmed: true,
     updated_at: NOW,
   };
@@ -158,10 +162,9 @@ function sessionWithTopics(
     extraDirs?: DecisionContext["dirs"];
   },
 ): POJUSessionState {
-  const seedDirs = [
-    dirRow("DIR-OPT-ON-TABLE"),
-    ...(extras?.extraDirs ?? []),
-  ];
+  // Empty DC dirs → Catalog seed (do not pre-seed with wrong required_fact_roles;
+  // mergeCatalogDirsIntoDc preserves existing roles and would break reaggregation).
+  const seedDirs = [...(extras?.extraDirs ?? [])];
   const seeded = bareSession(draftDc(seedDirs, extras?.facts ?? []));
   const rebuilt = ensureDecisionBlueprint(seeded, {
     now: NOW,
@@ -650,7 +653,7 @@ async function main() {
         context_version: -1,
       },
     };
-    const { persist } = mockPersist();
+    const mock = mockPersist();
     const applied = await applyConfirmedTopicReassessment({
       original: s,
       session: s,
@@ -659,9 +662,102 @@ async function main() {
       confirm_turn_id: "t_b11_ans",
       confirmation_statement: "1",
       now: NOW,
-      persist,
+      persist: mock.persist,
     });
     assert.equal(applied.ok, false);
+    assert.equal(JSON.stringify(s.decision_blueprint), snap.bp);
+    assert.equal(JSON.stringify(s.decision_context!.dirs), snap.dirs);
+    assert.equal(JSON.stringify(s.blueprint_change_log ?? []), snap.log);
+    assert.equal(mock.calls.length, 0);
+  });
+
+  await check("B12 DC version changed, Understanding version stale → reject", async () => {
+    let s = attachEffectiveProposal(sessionWithTopics(["career"]), [
+      "relocation",
+    ]);
+    s = queueTopicReassessmentControl({
+      session: s,
+      now: NOW,
+      source_turn_id: "t_b12",
+    });
+    const uVersion = s.decision_understanding!.context_version;
+    const bindVersion =
+      s.pending_intake_control!.items[0]!.topic_reassessment_binding!
+        .context_version;
+    assert.equal(uVersion, bindVersion);
+    // Live DC advances; Understanding (and binding) stay stale.
+    s = {
+      ...s,
+      decision_context: {
+        ...s.decision_context!,
+        version: (s.decision_context!.version ?? 1) + 1,
+      },
+    };
+    assert.notEqual(
+      s.decision_understanding!.context_version,
+      s.decision_context!.version,
+    );
+    const snap = {
+      bp: JSON.stringify(s.decision_blueprint),
+      dirs: JSON.stringify(s.decision_context!.dirs),
+      log: JSON.stringify(s.blueprint_change_log ?? []),
+    };
+    const mock = mockPersist();
+    const applied = await applyConfirmedTopicReassessment({
+      original: s,
+      session: s,
+      control: s.pending_intake_control!,
+      item: s.pending_intake_control!.items[0]!,
+      confirm_turn_id: "t_b12_ans",
+      confirmation_statement: "1",
+      now: NOW,
+      persist: mock.persist,
+    });
+    assert.equal(applied.ok, false);
+    if (applied.ok) return;
+    assert.equal(applied.reason, "context_version_mismatch");
+    assert.equal(mock.calls.length, 0);
+    assert.equal(JSON.stringify(s.decision_blueprint), snap.bp);
+    assert.equal(JSON.stringify(s.decision_context!.dirs), snap.dirs);
+    assert.equal(JSON.stringify(s.blueprint_change_log ?? []), snap.log);
+  });
+
+  await check("B13 Blueprint context_id mismatch → reject", async () => {
+    let s = attachEffectiveProposal(sessionWithTopics(["career"]), [
+      "relocation",
+    ]);
+    s = queueTopicReassessmentControl({
+      session: s,
+      now: NOW,
+      source_turn_id: "t_b13",
+    });
+    s = {
+      ...s,
+      decision_blueprint: {
+        ...s.decision_blueprint!,
+        context_id: "bp_wrong_context",
+      },
+    };
+    const snap = {
+      bp: JSON.stringify(s.decision_blueprint),
+      dirs: JSON.stringify(s.decision_context!.dirs),
+      log: JSON.stringify(s.blueprint_change_log ?? []),
+    };
+    const mock = mockPersist();
+    const applied = await applyConfirmedTopicReassessment({
+      original: s,
+      session: s,
+      control: s.pending_intake_control!,
+      item: s.pending_intake_control!.items[0]!,
+      confirm_turn_id: "t_b13_ans",
+      confirmation_statement: "1",
+      now: NOW,
+      persist: mock.persist,
+    });
+    assert.equal(applied.ok, false);
+    if (applied.ok) return;
+    assert.equal(applied.reason, "blueprint_context_id_mismatch");
+    assert.equal(mock.calls.length, 0);
     assert.equal(JSON.stringify(s.decision_blueprint), snap.bp);
     assert.equal(JSON.stringify(s.decision_context!.dirs), snap.dirs);
     assert.equal(JSON.stringify(s.blueprint_change_log ?? []), snap.log);
@@ -779,15 +875,8 @@ async function main() {
 
   // --- D. RealityFacts / DIR state ---
   await check("D20 old topic-only DIR no longer blocks readiness", async () => {
-    const facts = [
-      factFor("rf_job", "DIR-JOB-OFFER", "有 offer"),
-    ];
-    // Seed career with job DIR known-blocking unknown sibling via understanding rebuild.
-    let s = sessionWithTopics(["career"], {
-      facts,
-      extraDirs: [dirRow("DIR-JOB-OFFER", "unknown")],
-    });
-    // Force job DIR unknown so it would block under career.
+    // Same session object must flow through proposal → queue → apply.
+    let s = sessionWithTopics(["career"]);
     s = {
       ...s,
       decision_context: {
@@ -799,15 +888,50 @@ async function main() {
         ),
       },
     };
-    const next = await applyTopicShift(["career"], ["relocation"], { facts });
-    // Merge session from applyTopicShift already did shift; rebuild understanding.
+    assert.equal(s.decision_blueprint!.dir_ids.includes("DIR-JOB-OFFER"), true);
+    const beforeNeeds = buildUnderstandingState({
+      session: s,
+      blueprint: s.decision_blueprint!,
+      now: NOW,
+    });
+    assert.ok(
+      beforeNeeds.need_to_understand.items.some(
+        (n) => n.dir_id === "DIR-JOB-OFFER",
+      ),
+      "precondition: career Job DIR must be an open need",
+    );
+    s = attachEffectiveProposal(s, ["relocation"]);
+    s = queueTopicReassessmentControl({
+      session: s,
+      now: NOW,
+      source_turn_id: "t_d20",
+    });
+    const mock = mockPersist();
+    const applied = await applyConfirmedTopicReassessment({
+      original: s,
+      session: s,
+      control: s.pending_intake_control!,
+      item: s.pending_intake_control!.items[0]!,
+      confirm_turn_id: "t_d20_ans",
+      confirmation_statement: "1",
+      now: NOW,
+      persist: mock.persist,
+    });
+    assert.equal(applied.ok, true, applied.ok ? "" : applied.reason);
+    if (!applied.ok) return;
+    const next = applied.session;
+    assert.equal(next.decision_blueprint!.dir_ids.includes("DIR-JOB-OFFER"), false);
+    const job = next.decision_context!.dirs.find((d) => d.dir_id === "DIR-JOB-OFFER");
+    if (job) assert.equal(job.id_lifecycle, "deprecated");
     const u = buildUnderstandingState({
       session: next,
       blueprint: next.decision_blueprint!,
       now: NOW,
     });
-    const needDirs = u.need_to_understand.items.map((n) => n.dir_id);
-    assert.equal(needDirs.includes("DIR-JOB-OFFER"), false);
+    assert.equal(
+      u.need_to_understand.items.some((n) => n.dir_id === "DIR-JOB-OFFER"),
+      false,
+    );
   });
 
   await check("D21 old topic RealityFacts are not deleted", async () => {
@@ -828,11 +952,43 @@ async function main() {
   });
 
   await check("D23 shared DIR facts reaggregate (not force-unknown)", async () => {
-    // Shared base DIR with a confirming fact should not be wiped.
+    // Catalog role for DIR-OPT-ON-TABLE is "option" — confirmed fact must reaggregate to known.
     const facts = [
-      factFor("rf_opt", "DIR-OPT-ON-TABLE", "桌上有两个选项"),
+      factFor("rf_opt", "DIR-OPT-ON-TABLE", "桌上有两个选项", ["option"]),
     ];
-    const next = await applyTopicShift(["career"], ["relocation"], { facts });
+    let s = sessionWithTopics(["career"], { facts });
+    // Pre-state: mark known so a forced-reset would be observable.
+    s = {
+      ...s,
+      decision_context: {
+        ...s.decision_context!,
+        dirs: s.decision_context!.dirs.map((d) =>
+          d.dir_id === "DIR-OPT-ON-TABLE"
+            ? { ...d, current_state: "known", id_lifecycle: "active" }
+            : d,
+        ),
+      },
+    };
+    s = attachEffectiveProposal(s, ["relocation"]);
+    s = queueTopicReassessmentControl({
+      session: s,
+      now: NOW,
+      source_turn_id: "t_d23",
+    });
+    const mock = mockPersist();
+    const applied = await applyConfirmedTopicReassessment({
+      original: s,
+      session: s,
+      control: s.pending_intake_control!,
+      item: s.pending_intake_control!.items[0]!,
+      confirm_turn_id: "t_d23_ans",
+      confirmation_statement: "1",
+      now: NOW,
+      persist: mock.persist,
+    });
+    assert.equal(applied.ok, true, applied.ok ? "" : applied.reason);
+    if (!applied.ok) return;
+    const next = applied.session;
     assert.ok(
       next.decision_context!.reality_facts.some((f) => f.fact_id === "rf_opt"),
     );
@@ -840,7 +996,12 @@ async function main() {
       (d) => d.dir_id === "DIR-OPT-ON-TABLE",
     );
     assert.ok(opt);
-    assert.notEqual(opt!.id_lifecycle, "deprecated");
+    assert.equal(opt!.id_lifecycle, "active");
+    assert.equal(
+      opt!.current_state,
+      "known",
+      "shared DIR must reaggregate from confirmed option fact, not force-unknown",
+    );
   });
 
   await check("D24 no blanket DIR zeroing", async () => {
@@ -897,23 +1058,71 @@ async function main() {
     assert.equal(next.decision_understanding!.next_question_plan, null);
   });
 
-  await check("E28 failed send must not restore old last_sent", async () => {
+  await check("E28 planned-but-unsent must not restore old last_sent", async () => {
     const last_sent = {
       question_text: "旧主题问题？",
       plan_id: "qp_old_career3",
       direction_id: "DIRN-TOPIC",
       dir_ids: ["DIR-JOB-OFFER"],
       ddr_ids: [],
-      fact_role_codes: ["user_stated_fact"],
+      fact_role_codes: ["v1/dir/DIR-JOB-OFFER/role/job_offer"],
       turn_id: "t_old3",
       conflict_clarification: null,
     };
     const next = await applyTopicShift(["career"], ["relocation"], {
       last_sent,
     });
-    // Simulate planned-but-unsent: still null last_sent, no restore.
     assert.equal(next.decision_understanding!.last_sent_question, null);
-    assert.equal(activeTargets(next).auth_error, "missing_authorized_answer_target");
+
+    // New Blueprint plan is attached (would become last_sent), then release
+    // simulates send failure / unsent — old career ask must not come back.
+    const newPlan: AdaptiveQuestionPlan = {
+      plan_id: "qp_new_reloc_unsent",
+      candidate_id: "cq_new_reloc_unsent",
+      direction_id: "DIRN-TOPIC",
+      ddr_ids: ["DDR-07-TOPIC-DEPTH"],
+      dir_ids: ["DIR-LOCALE-MOVE"],
+      fact_role_codes: ["v1/dir/DIR-LOCALE-MOVE/role/locale_move"],
+      missing_info: "locale",
+      decision_value: "supporting",
+      ask_now_reason: "post_topic_rebuild",
+      expected_info: "relocation constraints",
+      depth: 1,
+      budget_cost: 0,
+      remaining_hard_budget: 13,
+      gate_class: "P0",
+      scope_boundary: "new topic scope",
+      rationale: "planned after topic accept",
+      question_text: "新主题下的搬迁约束？",
+      built_at: NOW,
+      scoring_path: "test_e28",
+      conflict_clarification: null,
+      collection_mode: "clarification",
+    };
+    const attached = attachAuthorizedAssistantQuestion(
+      next,
+      newPlan,
+      "t_e28_attach",
+      NOW,
+    );
+    assert.equal(attached.attached, true, attached.block_reason ?? "attach failed");
+    assert.equal(
+      attached.session.decision_understanding!.last_sent_question?.plan_id,
+      "qp_new_reloc_unsent",
+    );
+    const released = releaseAuthorizedQuestionClaim(
+      attached.session,
+      newPlan.plan_id,
+      NOW,
+    );
+    assert.equal(released.decision_understanding!.last_sent_question, null);
+    assert.notEqual(
+      released.decision_understanding!.last_sent_question?.plan_id,
+      "qp_old_career3",
+    );
+    const targets = activeTargets(released);
+    assert.equal(targets.auth_error, "missing_authorized_answer_target");
+    assert.equal(targets.dir_ids.includes("DIR-JOB-OFFER"), false);
   });
 
   await check("E29 new last_sent under new Blueprint can authorize", () => {
@@ -969,18 +1178,67 @@ async function main() {
     assert.equal(u.investigation_path?.context_version, next.decision_context!.version);
   });
 
-  // --- Parse helpers ---
-  await check("parse: accept / keep wording", () => {
+  // --- Parse helpers (FU1 fail-closed) ---
+  await check("parse FU1: numbered and Chinese accept/decline", () => {
     assert.equal(parseTopicReassessmentConfirmation("1"), "confirm");
+    assert.equal(parseTopicReassessmentConfirmation("2"), "decline");
     assert.equal(
       parseTopicReassessmentConfirmation("1. 接受建议的主题范围"),
       "confirm",
     );
-    assert.equal(parseTopicReassessmentConfirmation("2"), "decline");
     assert.equal(
       parseTopicReassessmentConfirmation("保持当前主题范围"),
       "decline",
     );
+  });
+
+  await check("parse FU1: English accept / explicit refusal", () => {
+    assert.equal(
+      parseTopicReassessmentConfirmation("I accept the proposed topic scope"),
+      "confirm",
+    );
+    assert.notEqual(
+      parseTopicReassessmentConfirmation(
+        "I do not accept the proposed topic scope",
+      ),
+      "confirm",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation(
+        "I do not accept the proposed topic scope",
+      ),
+      "decline",
+    );
+    assert.notEqual(
+      parseTopicReassessmentConfirmation("I don't accept this proposal"),
+      "confirm",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation("I don't accept this proposal"),
+      "decline",
+    );
+  });
+
+  await check("parse FU1: numbered + negation is not confirm", () => {
+    assert.notEqual(parseTopicReassessmentConfirmation("1. no"), "confirm");
+    assert.equal(parseTopicReassessmentConfirmation("1. no"), "uncertain");
+    assert.notEqual(
+      parseTopicReassessmentConfirmation("1. I do not accept"),
+      "confirm",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation("1. I do not accept"),
+      "uncertain",
+    );
+  });
+
+  await check("parse FU1: mixed / uncertain never confirm", () => {
+    const mixed = parseTopicReassessmentConfirmation(
+      "I accept, but keep the current scope",
+    );
+    assert.notEqual(mixed, "confirm");
+    assert.ok(mixed === "decline" || mixed === "uncertain");
+    assert.equal(parseTopicReassessmentConfirmation("I'm not sure"), "uncertain");
   });
 
   // --- F notes (regressions run separately) ---
