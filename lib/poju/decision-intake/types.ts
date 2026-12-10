@@ -250,7 +250,8 @@ export type UnresolvedModelAspect = {
 export type IntakeControlItemKind =
   | "unresolved_aspect"
   | "goal_change"
-  | "insight_mismatch";
+  | "insight_mismatch"
+  | "topic_reassessment";
 
 export type IntakeControlItemStatus =
   | "pending"
@@ -288,12 +289,25 @@ export type IntakeControlItem = {
   target_source_statement?: string;
   /** Uncertain follow-up replies so far. */
   attempts?: number;
+  /**
+   * H4-R2 topic_reassessment: version-bound snapshot of the effective proposal
+   * at queue time. Accept must rematch live session versions.
+   */
+  topic_reassessment_binding?: {
+    context_id: string;
+    context_version: number;
+    blueprint_version: number;
+    report_information_needs_version: string;
+    validated_topic_codes: string[];
+    topic_proposal_dir_ids: string[];
+    proposal_reason: string;
+  };
 };
 
 /** Append-only audit of one formal Blueprint update. */
 export type BlueprintChangeRecord = {
   change_id: string;
-  kind: "goal_change";
+  kind: "goal_change" | "topic_reassessment";
   from_blueprint_version: number;
   to_blueprint_version: number;
   old_decision_target: string | null;
@@ -321,6 +335,9 @@ export type BlueprintChangeRecord = {
   new_decision_question_fact_id: string | null;
   invalidated_understanding_id: string | null;
   invalidated_plan_id: string | null;
+  /** H4-R2 topic_reassessment audit. */
+  old_topic_codes?: string[];
+  new_topic_codes?: string[];
 };
 
 export type IntakeControlResolutionStatus =

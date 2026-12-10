@@ -98,6 +98,35 @@ export function parseGoalChangeConfirmation(statement: string): GoalChangeChoice
   return "uncertain";
 }
 
+const TOPIC_ACCEPT_RE =
+  /接受建议|接受主题|确认调整主题|确认主题范围|接受主题范围|yes|confirm|accept/i;
+const TOPIC_KEEP_RE =
+  /保持当前主题|维持当前主题|不调整主题|拒绝主题|保持主题范围|不接受/;
+
+/** Same numbered 1/2 contract as goal change; topic-specific wording also accepted. */
+export function parseTopicReassessmentConfirmation(
+  statement: string,
+): GoalChangeChoice {
+  const t = statement.trim();
+  if (!t) return "uncertain";
+  const numbered = /^([1-9]\d*)(?:[.、.)）]|\s|$)/.exec(t);
+  if (numbered) {
+    const rest = t.slice(numbered[0].length).trim();
+    const n = Number(numbered[1]);
+    if (rest && UNCERTAIN_RE.test(rest)) return "uncertain";
+    if (n === 1 && rest && POLARITY_BLOCK_RE.test(rest)) return "uncertain";
+    if (n === 1 && (!rest || !POLARITY_BLOCK_RE.test(rest))) return "confirm";
+    if (n === 2) return "decline";
+  }
+  if (UNCERTAIN_RE.test(t)) return "uncertain";
+  if (TOPIC_KEEP_RE.test(t) || GOAL_DECLINE_RE.test(t)) return "decline";
+  if (POLARITY_BLOCK_RE.test(t)) return "uncertain";
+  if (TOPIC_ACCEPT_RE.test(t) || /^(确认|是的|是|同意|接受)$/u.test(t)) {
+    return "confirm";
+  }
+  return "uncertain";
+}
+
 export function isControlClarificationUncertain(statement: string): boolean {
   const t = statement.trim();
   if (!t || t.length < 2) return true;
@@ -141,6 +170,22 @@ function questionTextForItem(
       "",
       "1. 确认更换决策目标",
       "2. 保持原来的决策目标",
+    ].join("\n");
+  }
+  if (item.kind === "topic_reassessment") {
+    const codes =
+      item.topic_reassessment_binding?.validated_topic_codes?.join("、") ||
+      "（未记录）";
+    return [
+      "系统识别到当前决策主题可能已经变化，建议将正式调查主题调整为：",
+      "",
+      `「${codes}」`,
+      "",
+      "在你确认之前，正式调查蓝图与调查范围不会改变。",
+      "确认后会按新主题集合重建正式调查范围；拒绝则保持当前主题范围。",
+      "",
+      "1. 接受建议的主题范围",
+      "2. 保持当前主题范围",
     ].join("\n");
   }
   if (item.kind === "insight_mismatch") {
@@ -255,10 +300,13 @@ export function buildIntakeControlPlan(input: {
         ? hasResolvedProposedDecisionTarget(item)
           ? "请确认是否更换决策目标"
           : "请重述建议的新决策目标"
-        : "请澄清当前未决项",
+        : item.kind === "topic_reassessment"
+          ? "请确认是否调整正式调查主题范围"
+          : "请澄清当前未决项",
     depth: 0,
-    // Confirming the user's own target change is not an investigation question.
-    budget_cost: item.kind === "goal_change" ? 0 : 1,
+    // Confirming the user's own target/topic change is not an investigation question.
+    budget_cost:
+      item.kind === "goal_change" || item.kind === "topic_reassessment" ? 0 : 1,
     remaining_hard_budget: budget?.remaining_hard_budget ?? 0,
     gate_class: "P0",
     scope_boundary:

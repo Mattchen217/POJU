@@ -94,6 +94,11 @@ import {
   recordAnswerSource,
 } from "./answer-source-record";
 import { applyConfirmedGoalChange } from "./goal-change-blueprint-update";
+import {
+  applyConfirmedTopicReassessment,
+  queueTopicReassessmentControl,
+  rejectTopicReassessment,
+} from "./topic-reassessment-blueprint-update";
 import type {
   ModelInterpretationResult,
 } from "./answer-interpretation-model";
@@ -153,6 +158,7 @@ import {
   isIntakeControlPlan,
   nextPendingControlItem,
   parseGoalChangeConfirmation,
+  parseTopicReassessmentConfirmation,
   recordUncertainControlAttempt,
   updateControlItemStatus,
   withPendingIntakeControl,
@@ -816,11 +822,13 @@ function shouldEnrichWithUnderstandingModel(result: AdaptiveTurnResult): boolean
   // Off-topic / invalid: Primary may have run for classification, but must not author the next ask.
   const cls = result.answer_event?.classification;
   if (cls === "off_topic" || cls === "invalid_input") return false;
-  // Goal-change confirm/decline is deterministic in this turn — do not invent a Primary ask.
+  // Goal/topic confirm/decline is deterministic in this turn — do not invent a Primary ask.
   const pe = result.persist_error ?? "";
   if (
     pe.startsWith("goal_change_") ||
-    pe === "pending_intake_control_goal_change_declined"
+    pe.startsWith("topic_reassessment_") ||
+    pe === "pending_intake_control_goal_change_declined" ||
+    pe === "pending_intake_control_topic_reassessment_declined"
   ) {
     return false;
   }
@@ -2172,12 +2180,40 @@ async function continueEnrichAfterPrimary(args: {
     ...(nextPath ? { investigation_path: nextPath } : {}),
   };
   const askSnap = result.session.intake_ask_plan ?? null;
-  const nextSession = withUnderstanding(
+  let nextSession = withUnderstanding(
     result.session,
     nextUnderstanding,
     nextPlan,
     askSnap,
   );
+  // H4-R2: effective Topic Reassessment Proposal → pending confirm (Blueprint untouched).
+  nextSession = queueTopicReassessmentControl({
+    session: nextSession,
+    now: nowIso,
+    source_turn_id:
+      result.answer_event?.client_turn_id ?? `primary_${nowIso}`,
+  });
+  const topicControl = nextSession.pending_intake_control;
+  const topicItem = topicControl
+    ? nextPendingControlItem(topicControl)
+    : null;
+  const topicConfirmPlan =
+    topicItem?.kind === "topic_reassessment"
+      ? topicControl?.clarification_plan ?? null
+      : null;
+  if (topicConfirmPlan) {
+    nextPlan = topicConfirmPlan;
+    nextSession = {
+      ...nextSession,
+      adaptive_ask_plan: topicConfirmPlan,
+      decision_understanding: nextSession.decision_understanding
+        ? {
+            ...nextSession.decision_understanding,
+            next_question_plan: topicConfirmPlan,
+          }
+        : nextSession.decision_understanding,
+    };
+  }
 
   const readinessBlocksAsk = understanding.readiness.can_ask === false;
   let primary_partial: import("./types").PrimaryPartialSubstatus;
@@ -2224,7 +2260,8 @@ async function continueEnrichAfterPrimary(args: {
   return {
     ...result,
     session: nextSession,
-    understanding: nextUnderstanding,
+    understanding:
+      nextSession.decision_understanding ?? nextUnderstanding,
     plan: nextPlan,
     authorized_question: nextPlan?.question_text ?? null,
     model_response_text: modelResult.output.response_text,
@@ -4768,6 +4805,84 @@ async function handlePendingIntakeControlTurn(input: {
       last_resolved_turn_id: input.source_turn_id,
     });
     return advance(declined, null, "pending_intake_control_goal_change_declined");
+  }
+
+  if (resolving.kind === "topic_reassessment") {
+    const choice = parseTopicReassessmentConfirmation(input.statement);
+    if (choice === "uncertain") {
+      return uncertainAttempt(null, "pending_intake_control_uncertain");
+    }
+    discardPrimaryOutput(input.primaryScope);
+    if (choice === "confirm") {
+      let applied: Awaited<ReturnType<typeof applyConfirmedTopicReassessment>>;
+      try {
+        applied = await applyConfirmedTopicReassessment({
+          original: input.original,
+          session: current,
+          control,
+          item: resolving,
+          confirm_turn_id: input.source_turn_id,
+          confirmation_statement: input.statement,
+          now: input.now,
+          persist: persistFn,
+        });
+      } catch (e) {
+        return {
+          session: input.original,
+          outcome: "dc_persist_threw",
+          answer_event: null,
+          understanding: null,
+          plan: null,
+          authorized_question: null,
+          persist_error: errorText(e),
+        };
+      }
+      if (!applied.ok) {
+        if (applied.reason.startsWith("persist_failed")) {
+          return {
+            session: input.original,
+            outcome: "dc_persist_failed",
+            answer_event: null,
+            understanding: null,
+            plan: null,
+            authorized_question: null,
+            persist_error: applied.reason,
+          };
+        }
+        return presentControl(
+          control,
+          resolving,
+          `topic_reassessment_blueprint_update_failed:${applied.reason}`,
+          null,
+        );
+      }
+      current = applied.session;
+      return advance(
+        current.pending_intake_control ?? control,
+        null,
+        "topic_reassessment_blueprint_updated",
+      );
+    }
+    const declined = rejectTopicReassessment({
+      session: current,
+      control,
+      item: resolving,
+      reject_turn_id: input.source_turn_id,
+    });
+    if (!declined.ok) {
+      return presentControl(
+        control,
+        resolving,
+        `topic_reassessment_decline_failed:${declined.reason}`,
+        null,
+      );
+    }
+    current = declined.session;
+    return advance(
+      current.pending_intake_control ?? control,
+      null,
+      "pending_intake_control_topic_reassessment_declined",
+    );
   }
 
   if (resolving.kind === "insight_mismatch") {

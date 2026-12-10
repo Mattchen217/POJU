@@ -156,10 +156,11 @@ export function selectWaitCopyGroup(
   // 8 K — deep synthesis from real readiness / layer + volume
   if (isDeepSynthesisContext(input)) return "deep_synthesis";
 
-  // 9 B — answering clarification / unresolved aspect / pending goal_change confirm
+  // 9 B — answering clarification / unresolved aspect / pending goal/topic confirm
   if (
     input.pending_intake_control_kind === "unresolved_aspect" ||
     input.pending_intake_control_kind === "goal_change" ||
+    input.pending_intake_control_kind === "topic_reassessment" ||
     input.pending_answer_resolution ||
     input.clarification_collection_mode ||
     input.answering_clarification

@@ -191,6 +191,15 @@ export {
   type FormalBlueprintTopicPacksResult,
 } from "./topic-hypothesis";
 export {
+  getEffectiveTopicReassessmentFromPath,
+  queueTopicReassessmentControl,
+  rejectTopicReassessment,
+  applyConfirmedTopicReassessment,
+  topicReassessmentPersistKey,
+  type TopicReassessmentApplyResult,
+  type TopicReassessmentBinding,
+} from "./topic-reassessment-blueprint-update";
+export {
   generateQaPersonalFeatureAnalysis,
   parseQaPersonalFeatureModelOutput,
   validateQaPersonalFeatureModelOutput,

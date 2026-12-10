@@ -82,6 +82,7 @@ export type WaitCopySelectInput = {
     | "unresolved_aspect"
     | "goal_change"
     | "insight_mismatch"
+    | "topic_reassessment"
     | null;
   /** last_sent_question.conflict_clarification present. */
   conflict_clarification?: boolean;

@@ -10,8 +10,10 @@ import type { POJUSessionState } from "@/lib/poju/types";
 import {
   ACTIVE_DDR_CATALOG_VERSION,
   ACTIVE_DIR_DEFINITION_CATALOG_VERSION,
+  ACTIVE_TOPIC_APPLICABILITY_VERSION,
   loadDdrCatalog,
   loadDirDefinitionCatalog,
+  loadTopicApplicability,
   type DdrDefinitionEntry,
   type DdrPriority,
   type DirDefinitionEntry,
@@ -20,9 +22,69 @@ import {
   classifyDecisionTopic,
   filterCatalogLegalIds,
   type TopicClassifyResult,
+  type TopicTag,
 } from "./topic-classify";
+import { topicPackDirUnion } from "./topic-hypothesis";
 import { isDirAnsweredForIntake } from "./intake-answer-coverage";
 import type { DecisionBlueprint, InvestigationDirection } from "./types";
+
+/**
+ * H4-R2: map a user-confirmed Topic Pack set through Active Catalog only.
+ * Returns null when override not requested.
+ */
+function resolveConfirmedTopicScope(
+  codes: readonly string[] | undefined,
+):
+  | null
+  | { ok: true; topic: TopicClassifyResult }
+  | { ok: false; reason_code: string; rejected_ids: string[] } {
+  if (codes === undefined) return null;
+  const load = loadTopicApplicability(ACTIVE_TOPIC_APPLICABILITY_VERSION);
+  if (!load.ok) {
+    return {
+      ok: false,
+      reason_code: `topic_catalog_${load.reason_code}`,
+      rejected_ids: [],
+    };
+  }
+  const legal = new Set(
+    load.rules
+      .map((r) => (typeof r.topic_code === "string" ? r.topic_code.trim() : ""))
+      .filter(Boolean),
+  );
+  const validated: string[] = [];
+  const rejected: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of codes) {
+    const code = typeof raw === "string" ? raw.trim() : "";
+    if (!code) continue;
+    if (seen.has(code)) continue;
+    seen.add(code);
+    if (legal.has(code)) validated.push(code);
+    else rejected.push(code);
+  }
+  if (rejected.length > 0) {
+    return {
+      ok: false,
+      reason_code: "confirmed_topic_codes_illegal",
+      rejected_ids: rejected,
+    };
+  }
+  const topic_dir_ids = topicPackDirUnion(validated, load.rules);
+  const topic_tags = validated as TopicTag[];
+  return {
+    ok: true,
+    topic: {
+      topic_tags,
+      page_07_emit: topic_dir_ids.length > 0,
+      topic_dir_ids,
+      confidence: "high",
+      classifier: "deterministic_m23_v1",
+      notes: [`confirmed_topic_codes:${validated.join(",") || "none"}`],
+      used_uncertain_fallback: false,
+    },
+  };
+}
 
 const SOFT = 12;
 const HARD = 15;
@@ -239,11 +301,31 @@ export function buildCatalogBlueprintScope(input: {
   proposed_dir_ids?: readonly string[];
   proposed_ddr_ids?: readonly string[];
   include_stakeholders?: boolean;
+  /**
+   * H4-R2: user-confirmed complete Topic Pack set. Overrides Regex classifier
+   * for topic DIR / page_07. Catalog is the only legality source.
+   */
+  confirmed_topic_codes?: readonly string[];
 }): BuildCatalogBlueprintScopeResult {
-  const topic = classifyDecisionTopic({
-    decision_question: input.decision_question,
-    extra_text: input.extra_text,
-  });
+  const confirmed = resolveConfirmedTopicScope(input.confirmed_topic_codes);
+  if (confirmed && !confirmed.ok) {
+    return {
+      ok: false,
+      reason_code: confirmed.reason_code,
+      topic: classifyDecisionTopic({
+        decision_question: input.decision_question,
+        extra_text: input.extra_text,
+      }),
+      rejected_ids: confirmed.rejected_ids,
+    };
+  }
+  const topic =
+    confirmed && confirmed.ok
+      ? confirmed.topic
+      : classifyDecisionTopic({
+          decision_question: input.decision_question,
+          extra_text: input.extra_text,
+        });
 
   const dirLoad = loadDirDefinitionCatalog(ACTIVE_DIR_DEFINITION_CATALOG_VERSION);
   const ddrLoad = loadDdrCatalog(ACTIVE_DDR_CATALOG_VERSION);
@@ -490,6 +572,11 @@ export function ensureDecisionBlueprint(
      * this target alone; earlier opening text must not leak old topics in.
      */
     goal_target?: string;
+    /**
+     * H4-R2: user-confirmed complete Topic Pack set. Forces Catalog scope rebuild
+     * from these codes (not Regex). Pass with recompute_scope / accept path.
+     */
+    confirmed_topic_codes?: readonly string[];
   },
 ): {
   session: POJUSessionState;
@@ -503,6 +590,8 @@ export function ensureDecisionBlueprint(
   }
   const now = opts?.now ?? new Date().toISOString();
   const goalTarget = opts?.goal_target?.trim() || null;
+  const confirmedTopicCodes = opts?.confirmed_topic_codes;
+  const hasConfirmedTopics = confirmedTopicCodes !== undefined;
   const decision_question =
     goalTarget ??
     dc0.definition.decision_question ??
@@ -524,7 +613,8 @@ export function ensureDecisionBlueprint(
     existing.session_id === session.session_id &&
     existing.dir_ids.length > 0 &&
     !opts?.recompute_scope &&
-    !goalTarget
+    !goalTarget &&
+    !hasConfirmedTopics
   ) {
     const missing = dc0.dirs
       .filter(
@@ -567,10 +657,19 @@ export function ensureDecisionBlueprint(
     );
   }
 
-  const topic = classifyDecisionTopic({
-    decision_question,
-    extra_text: extra,
-  });
+  const confirmedResolved = resolveConfirmedTopicScope(confirmedTopicCodes);
+  if (confirmedResolved && !confirmedResolved.ok) {
+    throw new Error(
+      `ensureDecisionBlueprint:${confirmedResolved.reason_code}:${confirmedResolved.rejected_ids.join(",")}`,
+    );
+  }
+  const topic =
+    confirmedResolved && confirmedResolved.ok
+      ? confirmedResolved.topic
+      : classifyDecisionTopic({
+          decision_question,
+          extra_text: extra,
+        });
 
   const activeOnDc = dc0.dirs.filter((d) => d.id_lifecycle === "active");
   /**
@@ -580,7 +679,10 @@ export function ensureDecisionBlueprint(
    * to the full always-on set.
    */
   const useFullCatalogScope =
-    Boolean(opts?.recompute_scope) || Boolean(goalTarget) || activeOnDc.length === 0;
+    Boolean(opts?.recompute_scope) ||
+    Boolean(goalTarget) ||
+    hasConfirmedTopics ||
+    activeOnDc.length === 0;
 
   let scope_source: BlueprintScopeSource = "catalog";
   let dir_defs: DirDefinitionEntry[] = [];
@@ -590,6 +692,7 @@ export function ensureDecisionBlueprint(
   let dir_catalog_version: string = dirLoad.snapshot.dir_catalog_version;
   /** First-wave DC seed; defaults to full dir_defs until Catalog scope sets subset. */
   let initial_seed_dir_ids: string[] = [];
+  let scopeTopic = topic;
 
   if (useFullCatalogScope) {
     const scope = buildCatalogBlueprintScope({
@@ -598,6 +701,7 @@ export function ensureDecisionBlueprint(
       proposed_dir_ids: opts?.proposed_dir_ids,
       proposed_ddr_ids: opts?.proposed_ddr_ids,
       include_stakeholders: stakeholdersHint(extra),
+      confirmed_topic_codes: confirmedTopicCodes,
     });
     if (scope.ok) {
       dir_defs = scope.dir_defs;
@@ -607,6 +711,12 @@ export function ensureDecisionBlueprint(
       dir_catalog_version = scope.dir_catalog_version as typeof dir_catalog_version;
       scope_source = "catalog";
       initial_seed_dir_ids = [...scope.initial_seed_dir_ids];
+      scopeTopic = scope.topic;
+    } else if (hasConfirmedTopics) {
+      // Topic reassessment must not silently degrade to starter_fallback.
+      throw new Error(
+        `ensureDecisionBlueprint:confirmed_topic_scope_failed:${scope.reason_code}`,
+      );
     } else {
       scope_source = "starter_fallback";
       rejected_ids = scope.rejected_ids;
@@ -711,8 +821,8 @@ export function ensureDecisionBlueprint(
     directions,
     dir_ids: dir_defs.map((d) => d.dir_id),
     ddr_ids,
-    topic_tags: [...topic.topic_tags],
-    page_07_emit: topic.page_07_emit,
+    topic_tags: [...scopeTopic.topic_tags],
+    page_07_emit: scopeTopic.page_07_emit,
     scope_source,
     initial_seed_dir_ids: [...initial_seed_dir_ids],
     scope_locked: true,
@@ -735,7 +845,7 @@ export function ensureDecisionBlueprint(
     created: !existing,
     meta: {
       scope_source,
-      topic,
+      topic: scopeTopic,
       rejected_ids,
       selected_ddr_ids: ddr_ids,
     },
