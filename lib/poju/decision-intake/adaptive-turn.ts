@@ -157,12 +157,11 @@ import {
   isControlClarificationUncertain,
   isIntakeControlPlan,
   nextPendingControlItem,
-  parseGoalChangeConfirmation,
-  parseTopicReassessmentConfirmation,
   recordUncertainControlAttempt,
   updateControlItemStatus,
   withPendingIntakeControl,
 } from "./pending-intake-control";
+import { authorizePendingControlResolution } from "./pending-control-resolution";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -4596,9 +4595,9 @@ async function handlePendingIntakeControlTurn(input: {
   };
 
   /**
-   * DI21-B: semantic intake-control clarification uses Primary Q&A once
-   * (answer_interpretation + joint understanding/preferences). Deterministic
-   * goal-change confirm / decline never enters this helper.
+   * DI21-B / H5-R1: intake-control semantic turns use Primary Q&A once
+   * (answer_interpretation + joint understanding/preferences + pending_control_resolution).
+   * Goal/topic confirm polarity is Primary-owned; code only authorizes Apply.
    */
   const interpret = async (): Promise<
     | { ok: true; event: AnswerEvent; draft: Extract<ModelInterpretationResult, { ok: true }>["draft"] }
@@ -4709,9 +4708,6 @@ async function handlePendingIntakeControlTurn(input: {
 
   if (resolving.kind === "goal_change") {
     if (!hasResolvedProposedDecisionTarget(resolving)) {
-      if (isControlClarificationUncertain(input.statement)) {
-        return uncertainAttempt(null, "pending_intake_control_goal_change_target_unresolved");
-      }
       const r = await interpret();
       if (!r.ok) return r.result;
       const extracted = extractGroundedProposedDecisionTarget(r.draft, input.statement);
@@ -4736,7 +4732,7 @@ async function handlePendingIntakeControlTurn(input: {
         clarification_plan: null,
         clarification_plan_id: null,
       };
-      // Confirmation UI is code-owned — do not enrich with Primary preferences.
+      // Stay on confirmation surface — do not enrich with Primary preferences.
       discardPrimaryOutput(input.primaryScope);
       return presentControl(
         updated,
@@ -4745,9 +4741,16 @@ async function handlePendingIntakeControlTurn(input: {
         r.event,
       );
     }
-    const choice = parseGoalChangeConfirmation(input.statement);
+    // H5-R1: confirmation semantics from Primary structured resolution (one call).
+    const r = await interpret();
+    if (!r.ok) return r.result;
+    const choice = authorizePendingControlResolution(
+      input.primaryScope.primaryOutput?.pending_control_resolution ?? null,
+      { item_id: resolving.item_id, kind: "goal_change" },
+    );
+    discardPrimaryOutput(input.primaryScope);
     if (choice === "uncertain") {
-      return uncertainAttempt(null, "pending_intake_control_uncertain");
+      return uncertainAttempt(r.event, "pending_intake_control_uncertain");
     }
     if (choice === "confirm") {
       let applied: Awaited<ReturnType<typeof applyConfirmedGoalChange>>;
@@ -4789,7 +4792,7 @@ async function handlePendingIntakeControlTurn(input: {
           control,
           resolving,
           `goal_change_blueprint_update_failed:${applied.reason}`,
-          null,
+          r.event,
         );
       }
       current = applied.session;
@@ -4808,11 +4811,17 @@ async function handlePendingIntakeControlTurn(input: {
   }
 
   if (resolving.kind === "topic_reassessment") {
-    const choice = parseTopicReassessmentConfirmation(input.statement);
-    if (choice === "uncertain") {
-      return uncertainAttempt(null, "pending_intake_control_uncertain");
-    }
+    // H5-R1: confirmation semantics from Primary structured resolution (one call).
+    const r = await interpret();
+    if (!r.ok) return r.result;
+    const choice = authorizePendingControlResolution(
+      input.primaryScope.primaryOutput?.pending_control_resolution ?? null,
+      { item_id: resolving.item_id, kind: "topic_reassessment" },
+    );
     discardPrimaryOutput(input.primaryScope);
+    if (choice === "uncertain") {
+      return uncertainAttempt(r.event, "pending_intake_control_uncertain");
+    }
     if (choice === "confirm") {
       let applied: Awaited<ReturnType<typeof applyConfirmedTopicReassessment>>;
       try {
@@ -4853,7 +4862,7 @@ async function handlePendingIntakeControlTurn(input: {
           control,
           resolving,
           `topic_reassessment_blueprint_update_failed:${applied.reason}`,
-          null,
+          r.event,
         );
       }
       current = applied.session;
@@ -4874,7 +4883,7 @@ async function handlePendingIntakeControlTurn(input: {
         control,
         resolving,
         `topic_reassessment_decline_failed:${declined.reason}`,
-        null,
+        r.event,
       );
     }
     current = declined.session;

@@ -173,7 +173,23 @@ export {
   pickPreferenceAfterDcUpdate,
   PRIMARY_QA_CALL_TYPE,
 } from "./primary-qa-model";
-export { PRIMARY_QA_DEVELOPER_PROMPT } from "./primary-qa-developer-prompt";
+export {
+  PRIMARY_QA_DEVELOPER_PROMPT,
+  PRIMARY_AGENT_WORK_PROTOCOL_MARKER,
+} from "./primary-qa-developer-prompt";
+export {
+  authorizePendingControlResolution,
+  buildPendingControlContextPayload,
+  parsePendingControlResolution,
+  resolveAwaitingConfirmationControl,
+  PENDING_CONTROL_RESOLUTIONS,
+  PENDING_CONTROL_INTENT_CERTAINTIES,
+  type PendingControlResolution,
+  type PendingControlContextPayload,
+  type PendingControlResolutionKind,
+  type PendingControlResolutionValue,
+  type PendingControlIntentCertainty,
+} from "./pending-control-resolution";
 export {
   CATALOG_TOPIC_PACK_CODES,
   validateTopicHypothesis,

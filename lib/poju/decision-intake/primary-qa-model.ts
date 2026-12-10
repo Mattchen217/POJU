@@ -20,6 +20,12 @@ import {
 } from "./answer-interpretation-model";
 import { PRIMARY_QA_DEVELOPER_PROMPT } from "./primary-qa-developer-prompt";
 import type { PersonalProfileContext } from "./personal-profile-context";
+import {
+  buildPendingControlContextPayload,
+  parsePendingControlResolution,
+  resolveAwaitingConfirmationControl,
+  type PendingControlResolution,
+} from "./pending-control-resolution";
 import type {
   AdaptiveQuestionPlan,
   IntakeLayerFocus,
@@ -95,6 +101,8 @@ export type PrimaryQaModelOutput = {
     response_text: string;
     suggested_replies: SuggestedReply[];
   };
+  /** H5-R1: Primary semantic judgment for active goal/topic confirmation; else null. */
+  pending_control_resolution: PendingControlResolution | null;
 };
 
 export type PrimaryQaCallMeta = {
@@ -727,6 +735,42 @@ export function parsePrimaryQaModelOutput(
   const response_text = responseValidated.text;
   const normalizedReplies = normalizeSuggestedReplies(responseRaw.suggested_replies);
 
+  // H5-R1: pending control semantic resolution (structure only; authorize separately).
+  const awaitingConfirm = resolveAwaitingConfirmationControl(opts.session);
+  const rawResolution =
+    "pending_control_resolution" in root ? root.pending_control_resolution : null;
+  const resolutionParsed = parsePendingControlResolution(rawResolution);
+  let pending_control_resolution: PendingControlResolution | null = null;
+  if (!resolutionParsed.ok) {
+    // Invalid structure → fail-closed null (no Apply). Do not fail the whole
+    // Primary turn when natural reply / understanding already validated.
+    pending_control_resolution = null;
+    preference_error =
+      preference_error ?? `pending_control_resolution_${resolutionParsed.reason}`;
+  } else if (resolutionParsed.value) {
+    const value = resolutionParsed.value;
+    if (
+      awaitingConfirm &&
+      value.control_id === awaitingConfirm.item_id &&
+      value.control_kind === awaitingConfirm.kind
+    ) {
+      pending_control_resolution = value;
+    } else if (!awaitingConfirm) {
+      // Spurious resolution with no awaiting confirm — ignore.
+      pending_control_resolution = null;
+    } else {
+      // Mismatched id/kind → fail-closed.
+      pending_control_resolution = null;
+      preference_error =
+        preference_error ?? "pending_control_resolution_binding_mismatch";
+    }
+  } else if (awaitingConfirm) {
+    // Required but missing → fail-closed null (clarify; never regex fallback).
+    pending_control_resolution = null;
+    preference_error =
+      preference_error ?? "pending_control_resolution_required";
+  }
+
   return {
     ok: true,
     ...(preference_error ? { preference_error } : {}),
@@ -748,6 +792,7 @@ export function parsePrimaryQaModelOutput(
         response_text,
         suggested_replies: normalizedReplies.replies,
       },
+      pending_control_resolution,
     },
   };
 }
@@ -883,6 +928,8 @@ function buildPrimaryUserPayload(input: {
     context_version: input.answer_interpretation_context.context_version,
     blueprint_version: input.answer_interpretation_context.blueprint_version,
   };
+  // H5-R1: full pending control context for semantic resolution (never pre-classified).
+  parsed.pending_control_context = buildPendingControlContextPayload(input.session);
   return { text: JSON.stringify(parsed), audit: payload.audit };
 }
 

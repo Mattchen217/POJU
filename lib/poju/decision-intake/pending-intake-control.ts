@@ -77,6 +77,11 @@ export function originalDecisionTargetOf(
   );
 }
 
+/**
+ * @deprecated H5-R1 — not used on the production Goal Change confirm path.
+ * Formal confirm/decline authorization uses Primary `pending_control_resolution`
+ * + `authorizePendingControlResolution`. Do not reintroduce as Apply authority.
+ */
 export function parseGoalChangeConfirmation(statement: string): GoalChangeChoice {
   const t = statement.trim();
   if (!t) return "uncertain";
@@ -232,8 +237,10 @@ function resolveTopicPolarityChoice(
 }
 
 /**
- * Topic reassessment confirm/decline (H4-R2-FU2/FU3).
- * Fail-closed: EN/ZH contradictory polarity never confirms or silently declines.
+ * @deprecated H5-R1 — not used on the production Topic Reassessment confirm path.
+ * Formal confirm/decline authorization uses Primary `pending_control_resolution`
+ * + `authorizePendingControlResolution`. Do not reintroduce as Apply authority.
+ * Retained only for legacy unit references; must not gate Blueprint mutation.
  */
 export function parseTopicReassessmentConfirmation(
   statement: string,
