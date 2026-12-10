@@ -1144,7 +1144,81 @@ check("FU2-F: topic anomaly must not strip valid formal ask / authorization", ()
 });
 
 console.log(
+  "\n=== H4-R1-FU3 · Fail-closed when Blueprint unavailable ===\n",
+);
+
+check("FU3-A: formalBlueprintTopicPackCodes(null) → blueprint_unavailable", () => {
+  const r = formalBlueprintTopicPackCodes(null);
+  assert.equal(r.ok, false);
+  if (r.ok) return;
+  assert.equal(r.reason, "blueprint_unavailable");
+});
+
+check("FU3-B: formalBlueprintTopicPackCodes(undefined) → blueprint_unavailable", () => {
+  const r = formalBlueprintTopicPackCodes(undefined);
+  assert.equal(r.ok, false);
+  if (r.ok) return;
+  assert.equal(r.reason, "blueprint_unavailable");
+});
+
+check("FU3-C: valid high hypothesis + Blueprint null → no effective proposal", () => {
+  const h = validateTopicHypothesis({
+    primary_topic_code: "career",
+    secondary_topic_codes: ["relocation"],
+    confidence: "high",
+    evidence_summary: "无 Blueprint 基准时不得出有效提议",
+  });
+  assert.equal(h.status, "valid");
+  const p = evaluateTopicReassessmentProposal({
+    topic_reassessment_required: true,
+    hypothesis: h,
+    blueprint: null,
+  });
+  assert.equal(p.is_effective_proposal, false);
+  assert.equal(p.reason, "blueprint_unavailable");
+  assert.deepEqual(p.blueprint_pack_topic_codes, []);
+});
+
+check("FU3-D: parseInvestigationPath without Blueprint stays fail-soft", () => {
+  const path = parseInvestigationPath(
+    {
+      current_focus: "keep_focus",
+      selected_need_id: null,
+      selected_candidate_id: null,
+      selection_reason: "defer",
+      deferred_need_ids: [],
+      not_relevant_need_ids: [],
+      already_sufficient_need_ids: [],
+      insufficient_evidence_need_ids: [],
+      topic_reassessment_required: true,
+      topic_hypothesis: {
+        primary_topic_code: "career",
+        secondary_topic_codes: ["relocation"],
+        confidence: "high",
+        evidence_summary: "no blueprint",
+      },
+      next_focus_hints: ["later"],
+    },
+    { ssotNeedIds: ssotIds(), ...emptyLegal() },
+  );
+  assert.equal(path.ok, true);
+  if (!path.ok) return;
+  assert.equal(path.path.current_focus, "keep_focus");
+  assert.equal(path.path.selected_need_id, null);
+  assert.equal(path.path.selected_candidate_id, null);
+  assert.equal(path.path.topic_hypothesis?.status, "valid");
+  assert.equal(
+    path.path.topic_reassessment_proposal?.is_effective_proposal,
+    false,
+  );
+  assert.equal(
+    path.path.topic_reassessment_proposal?.reason,
+    "blueprint_unavailable",
+  );
+});
+
+console.log(
   `\nH4-R1 topic semantic recognition: ${passed} passed, ${failed} failed\n`,
 );
 if (failed > 0) process.exit(1);
-console.log("ok: DI21-H H4-R1 Topic Semantic Recognition (+ FU1/FU2)");
+console.log("ok: DI21-H H4-R1 Topic Semantic Recognition (+ FU1/FU2/FU3)");
