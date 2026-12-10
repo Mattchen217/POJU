@@ -1178,8 +1178,8 @@ async function main() {
     assert.equal(u.investigation_path?.context_version, next.decision_context!.version);
   });
 
-  // --- Parse helpers (FU1 fail-closed) ---
-  await check("parse FU1: numbered and Chinese accept/decline", () => {
+  // --- Parse helpers (FU1 + FU2 polarity classes) ---
+  await check("parse FU2: numbered and Chinese accept/decline", () => {
     assert.equal(parseTopicReassessmentConfirmation("1"), "confirm");
     assert.equal(parseTopicReassessmentConfirmation("2"), "decline");
     assert.equal(
@@ -1192,15 +1192,13 @@ async function main() {
     );
   });
 
-  await check("parse FU1: English accept / explicit refusal", () => {
+  await check("parse FU2: English accept / explicit refusal", () => {
     assert.equal(
       parseTopicReassessmentConfirmation("I accept the proposed topic scope"),
       "confirm",
     );
-    assert.notEqual(
-      parseTopicReassessmentConfirmation(
-        "I do not accept the proposed topic scope",
-      ),
+    assert.equal(
+      parseTopicReassessmentConfirmation("1. I accept"),
       "confirm",
     );
     assert.equal(
@@ -1209,30 +1207,42 @@ async function main() {
       ),
       "decline",
     );
-    assert.notEqual(
-      parseTopicReassessmentConfirmation("I don't accept this proposal"),
-      "confirm",
-    );
     assert.equal(
       parseTopicReassessmentConfirmation("I don't accept this proposal"),
       "decline",
     );
+    assert.equal(
+      parseTopicReassessmentConfirmation("2. I do not accept"),
+      "decline",
+    );
+    assert.equal(parseTopicReassessmentConfirmation("2. no"), "decline");
   });
 
-  await check("parse FU1: numbered + negation is not confirm", () => {
-    assert.notEqual(parseTopicReassessmentConfirmation("1. no"), "confirm");
-    assert.equal(parseTopicReassessmentConfirmation("1. no"), "uncertain");
-    assert.notEqual(
-      parseTopicReassessmentConfirmation("1. I do not accept"),
-      "confirm",
-    );
+  await check("parse FU2: option/text conflict → uncertain", () => {
+    assert.equal(parseTopicReassessmentConfirmation("2. I accept"), "uncertain");
     assert.equal(
       parseTopicReassessmentConfirmation("1. I do not accept"),
       "uncertain",
     );
+    assert.equal(parseTopicReassessmentConfirmation("1. no"), "uncertain");
   });
 
-  await check("parse FU1: mixed / uncertain never confirm", () => {
+  await check("parse FU2: contradictory polarity → uncertain", () => {
+    assert.equal(
+      parseTopicReassessmentConfirmation(
+        "No, I accept the proposed topic scope",
+      ),
+      "uncertain",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation(
+        "2. No, I accept the proposed topic scope",
+      ),
+      "uncertain",
+    );
+  });
+
+  await check("parse FU2: mixed keep / unsure never confirm", () => {
     const mixed = parseTopicReassessmentConfirmation(
       "I accept, but keep the current scope",
     );
