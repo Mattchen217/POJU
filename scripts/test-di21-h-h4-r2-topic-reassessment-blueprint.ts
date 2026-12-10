@@ -331,6 +331,7 @@ async function main() {
       session: before,
       now: NOW,
       source_turn_id: "t_queue_1",
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     assert.equal(JSON.stringify(after.decision_blueprint), bpBefore);
     assert.ok(after.pending_intake_control);
@@ -350,6 +351,7 @@ async function main() {
       session: before,
       now: NOW,
       source_turn_id: "t_queue_2",
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     assert.equal(JSON.stringify(after.decision_context!.dirs), dirsBefore);
     assert.equal(
@@ -366,6 +368,7 @@ async function main() {
       session: s,
       now: NOW,
       source_turn_id: "t_dec_1",
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     const control = s.pending_intake_control!;
     const item = control.items[0]!;
@@ -397,6 +400,7 @@ async function main() {
       session: s,
       now: NOW,
       source_turn_id: "t_acc_1",
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     const control = s.pending_intake_control!;
     const item = control.items[0]!;
@@ -431,6 +435,7 @@ async function main() {
       session: s,
       now: NOW,
       source_turn_id: "t_idemp",
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     const control = s.pending_intake_control!;
     const item = control.items[0]!;
@@ -474,6 +479,7 @@ async function main() {
       session: s,
       now: NOW,
       source_turn_id: "t_once",
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     const declined = rejectTopicReassessment({
       session: s,
@@ -492,6 +498,7 @@ async function main() {
       session: cleared,
       now: NOW,
       source_turn_id: "t_once_2",
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     assert.equal(again.pending_intake_control, null);
   });
@@ -505,6 +512,7 @@ async function main() {
       session: s,
       now: NOW,
       source_turn_id: "t_b7",
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     const item = {
       ...s.pending_intake_control!.items[0]!,
@@ -540,6 +548,7 @@ async function main() {
       session: s,
       now: NOW,
       source_turn_id: "t_b8",
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     const item = {
       ...s.pending_intake_control!.items[0]!,
@@ -573,6 +582,7 @@ async function main() {
       session: s,
       now: NOW,
       source_turn_id: "t_b9",
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     const item = {
       ...s.pending_intake_control!.items[0]!,
@@ -607,6 +617,7 @@ async function main() {
       session: s,
       now: NOW,
       source_turn_id: "t_b10",
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     const item = {
       ...s.pending_intake_control!.items[0]!,
@@ -642,6 +653,7 @@ async function main() {
       session: s,
       now: NOW,
       source_turn_id: "t_b11",
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     const snap = {
       bp: JSON.stringify(s.decision_blueprint),
@@ -681,6 +693,7 @@ async function main() {
       session: s,
       now: NOW,
       source_turn_id: "t_b12",
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     const uVersion = s.decision_understanding!.context_version;
     const bindVersion =
@@ -732,6 +745,7 @@ async function main() {
       session: s,
       now: NOW,
       source_turn_id: "t_b13",
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     s = {
       ...s,
@@ -776,6 +790,7 @@ async function main() {
       session: s,
       now: NOW,
       source_turn_id: `t_${from.join("_")}_to_${to.join("_")}`,
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     const { persist } = mockPersist();
     const applied = await applyConfirmedTopicReassessment({
@@ -907,6 +922,7 @@ async function main() {
       session: s,
       now: NOW,
       source_turn_id: "t_d20",
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     const mock = mockPersist();
     const applied = await applyConfirmedTopicReassessment({
@@ -976,6 +992,7 @@ async function main() {
       session: s,
       now: NOW,
       source_turn_id: "t_d23",
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     const mock = mockPersist();
     const applied = await applyConfirmedTopicReassessment({
@@ -1163,6 +1180,7 @@ async function main() {
       session: s0,
       now: NOW,
       source_turn_id: "t_noop",
+    source_statement: "用户明确提出要调整正式调查主题",
     });
     assert.equal(
       s1.decision_understanding!.last_sent_question?.plan_id,
