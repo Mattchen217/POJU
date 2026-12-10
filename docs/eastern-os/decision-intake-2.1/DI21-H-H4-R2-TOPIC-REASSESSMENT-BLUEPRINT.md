@@ -1,8 +1,14 @@
 # DI21-H H4-R2 — Confirmed Topic Reassessment & Controlled Blueprint Rebuild
 
-**Status:** implemented on `main` (awaiting independent review)  
-**Start HEAD:** `4ca2262e5c333efe8ba915bfa23bee847e3a8d82` (H4-R1-FU3 PASS)  
+**Status:** H4-R2-FU1 on `main` (awaiting independent review)  
+**H4-R2 Start HEAD:** `4ca2262e5c333efe8ba915bfa23bee847e3a8d82` (H4-R1-FU3 PASS)  
+**H4-R2-FU1 Start HEAD:** `f86b6754e5ee5bc6e7cf97901757567c661921ba`  
 **Stops before:** H4-R3
+
+### H4-R2-FU1 (confirmation fail-closed + DC binding)
+
+- `parseTopicReassessmentConfirmation`: negation / option–text contradiction never confirms (`I do not accept…`, `1. no`, mixed keep+accept).
+- `bindingMatchesSession`: live `dc.version` and `bp.context_id` are authoritative alongside Understanding; stale Understanding alone cannot accept.
 
 ## Goal
 
