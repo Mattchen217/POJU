@@ -97,6 +97,14 @@ type PrimaryQaModelOutput = {
     response_text: string;
     suggested_replies: SuggestedReply[]; // 0 or 3
   };
+  /** H5-R1 — null when no awaiting goal/topic confirmation. */
+  pending_control_resolution: {
+    control_id: string;
+    control_kind: "goal_change" | "topic_reassessment";
+    resolution: "accept" | "decline" | "uncertain" | "revise" | "unrelated";
+    intent_certainty: "explicit" | "qualified" | "ambiguous";
+    evidence_summary: string;
+  } | null;
 };
 ```
 

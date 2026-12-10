@@ -1,9 +1,9 @@
 # DI21-H H4-R2 — Confirmed Topic Reassessment & Controlled Blueprint Rebuild
 
-**Status:** H4-R2-FU6 on `main` (awaiting independent review — not PASS)
+**Status:** H4-R2-FU6 **FAIL** on independent review (D1 High — NL confirm lexicon incomplete). H4-R2 overall **not PASS**. Confirmation semantics moved to **H5-R1** (Primary `pending_control_resolution`); FU7 / lexicon expansion **rejected**. Formal Catalog Blueprint shell from this phase remains.
 **H4-R2 Start HEAD:** `4ca2262e5c333efe8ba915bfa23bee847e3a8d82` (H4-R1-FU3 PASS)
 **H4-R2-FU6 Start HEAD:** `90f96130106dbc92699bf437a4b11c6725a1b828`
-**Stops before:** H4-R3
+**Stops before:** H4-R3 (do not start); see `DI21-H-H5-R1-PRIMARY-PENDING-CONTROL.md`
 
 ### H4-R2-FU1 (confirmation fail-closed + DC binding)
 

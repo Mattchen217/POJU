@@ -10,7 +10,9 @@
 
 ## 1. Role
 
-One call per ordinary Q&A turn that jointly covers:
+Primary is the **semantic decision center** for Decision Intake Q&A (H5-R1 Agent work protocol is mounted on every Primary developer prompt).
+
+One call per user turn that jointly covers:
 
 1. User-answer understanding  
 2. Answer classification  
@@ -23,8 +25,11 @@ One call per ordinary Q&A turn that jointly covers:
 9. Legal candidate preference ranking  
 10. User-visible natural chat reply  
 11. Natural wording for preferred next questions  
+12. **Pending control resolution** when Goal Change / Topic Reassessment confirmation is awaiting (H5-R1)
 
-It is a **new unified contract**, not a naive concatenation of the two old prompts.
+Natural-language intent for formal confirm/decline is **Primary-owned**. Code authorizes Apply only when `pending_control_resolution.resolution=accept` and `intent_certainty=explicit`, after Schema / control_id / version / Catalog checks. No regex polarity fallback.
+
+It is a **unified Agent contract**, not a naive concatenation of the two old prompts.
 
 ---
 

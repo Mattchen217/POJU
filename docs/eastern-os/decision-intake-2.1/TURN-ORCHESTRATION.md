@@ -107,9 +107,12 @@ See also `PERSONAL-FEATURE-ANALYSIS.md` §3.1.
 |---|---|---|---|
 | In-scope turn + usable chart | **exactly 1** | **exactly 1** (parallel) | **0** |
 | In-scope turn + no usable chart | **exactly 1** | **0** (code `unavailable`) | **0** |
+| Pending Goal/Topic **confirmation** (H5-R1) | **exactly 1** (structured `pending_control_resolution`) | **0** (out of Task B scope) | **0** |
 | Out-of-scope system/control (no normal Primary reply) | per existing machine | **0** | **0** |
 | Primary JSON/schema fail | 1 failed attempt | must **not** attach to a missing assistant turn if CAS failed | **0** auto-retry Primary |
 | User explicit retry of analysis | 0 | 1 (that message / `attempt_id` only) | 0 |
+
+**H5-R1:** Goal Change / Topic Reassessment confirmation no longer uses NL regex as Apply authority. Primary judges semantics once; code authorizes Apply only for explicit accept after binding/Catalog checks. No second LLM and no regex fallback.
 
 Network/provider transport retries must be auditable in logs as HTTP attempts — they must not be marketed as “one logical call” if multiple completion requests fire. Product rule for **generation**: Primary path has **no** automatic second generation invoke for JSON repair (unlike legacy Understanding JSON retry).
 
