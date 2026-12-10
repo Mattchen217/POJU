@@ -1,10 +1,11 @@
 # DI21-H H5-R1 — Primary Agent Work Protocol & Pending Control Semantic Ownership
 
-**Status:** H5-R1-FU3 on `main` (awaiting independent review — not PASS)
+**Status:** H5-R1-FU4 on `main` (awaiting independent review — not PASS)
 **Start HEAD (H5-R1):** `60988e94dbc205bf074c857cb92e2f9ca705cde0`
 **H5-R1-FU1 Start HEAD:** `6f5bca830029c8d903c92ce4d237fbf87db6ae64`
 **H5-R1-FU2 Start HEAD:** `7b93335b5975acceade43321c305d665def53ab6`
 **H5-R1-FU3 Start HEAD:** `c416b8d7de5eb94fa609acf09a0be698a263ed74`
+**H5-R1-FU4 Start HEAD:** `a5c5aa34480151f06a4d8c7caffaf08c80956ccd`
 **Stops before:** H5-R2
 
 ## Goal
@@ -31,7 +32,13 @@
 - **D1:** `BlueprintChangeRecord` uses `appliedProposalProvenance`: Goal prefers `target_source_*`; Topic prefers `last_revise_turn_id` + raw `last_revise_statement`. Original `source_*` preserved. Topic revise no longer writes model `evidence_summary` into raw provenance.
 - **D2:** Shared `mintRevisedProposalItemId` keeps `_rN` suffix untruncated; long origins get a stable hash so lineages do not collide.
 - **Deferred:** unrelated park-and-resume (unchanged).
-- **Commits:** Production `f500341649efe3abf99ad9387cafb4de65214cf2` · Tests `5ad3861cc64fad952751d0ffb024289bd921d1d7` · Docs (this commit).
+- **Commits:** Production `f500341649efe3abf99ad9387cafb4de65214cf2` · Tests `5ad3861cc64fad952751d0ffb024289bd921d1d7` · Docs `a5c5aa34480151f06a4d8c7caffaf08c80956ccd`.
+
+### H5-R1-FU4 (Topic initial provenance guard)
+
+- **D1:** `queueTopicReassessmentControl` / `applyConfirmedTopicReassessment` fail closed without attributable raw user provenance; `continueEnrichAfterPrimary` never invents `primary_*` user source turns on `init_only`. Path hypothesis may remain non-authoritative until a real answer turn provides provenance.
+- **Deferred:** unrelated park-and-resume (unchanged).
+- **Commits:** Production `6babe541cc8cb5aef775de98360ef959999bec6e` · Tests `4d0cd7c77bc313d1b15f3e1dd30475f1f5076f2f` · Docs (this commit).
 
 ## Architecture
 
