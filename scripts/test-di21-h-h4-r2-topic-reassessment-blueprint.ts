@@ -10,8 +10,10 @@ import {
 } from "../lib/poju/decision-intake/adaptive-turn";
 import { activeTargets } from "../lib/poju/decision-intake/answer-interpretation";
 import { ensureDecisionBlueprint } from "../lib/poju/decision-intake/blueprint";
-import { parseTopicReassessmentConfirmation } from "../lib/poju/decision-intake/pending-intake-control";
+import { authorizePendingControlResolution } from "../lib/poju/decision-intake/pending-control-resolution";
 import { REPORT_INFORMATION_NEEDS_VERSION } from "../lib/poju/decision-intake/report-information-needs.v1";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   evaluateTopicReassessmentProposal,
   formalBlueprintTopicPackCodes,
@@ -1178,417 +1180,104 @@ async function main() {
     assert.equal(u.investigation_path?.context_version, next.decision_context!.version);
   });
 
-  // --- Parse helpers (FU1 + FU2 polarity classes) ---
-  await check("parse FU2: numbered and Chinese accept/decline", () => {
-    assert.equal(parseTopicReassessmentConfirmation("1"), "confirm");
-    assert.equal(parseTopicReassessmentConfirmation("2"), "decline");
+  // --- H5-R1: confirm authorization is structured Primary judgment (not NL regex) ---
+  await check("H5-R1 authorize: explicit accept/decline only", () => {
+    const id = "topic_item_1";
     assert.equal(
-      parseTopicReassessmentConfirmation("1. 接受建议的主题范围"),
+      authorizePendingControlResolution(
+        {
+          control_id: id,
+          control_kind: "topic_reassessment",
+          resolution: "accept",
+          intent_certainty: "explicit",
+          evidence_summary: "User clearly accepted the full proposal",
+        },
+        { item_id: id, kind: "topic_reassessment" },
+      ),
       "confirm",
     );
     assert.equal(
-      parseTopicReassessmentConfirmation("保持当前主题范围"),
-      "decline",
-    );
-  });
-
-  await check("parse FU2: English accept / explicit refusal", () => {
-    assert.equal(
-      parseTopicReassessmentConfirmation("I accept the proposed topic scope"),
-      "confirm",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation("1. I accept"),
-      "confirm",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation(
-        "I do not accept the proposed topic scope",
+      authorizePendingControlResolution(
+        {
+          control_id: id,
+          control_kind: "topic_reassessment",
+          resolution: "decline",
+          intent_certainty: "explicit",
+          evidence_summary: "User clearly declined the proposal",
+        },
+        { item_id: id, kind: "topic_reassessment" },
       ),
       "decline",
     );
-    assert.equal(
-      parseTopicReassessmentConfirmation("I don't accept this proposal"),
-      "decline",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation("2. I do not accept"),
-      "decline",
-    );
-    assert.equal(parseTopicReassessmentConfirmation("2. no"), "decline");
   });
 
-  await check("parse FU2: option/text conflict → uncertain", () => {
-    assert.equal(parseTopicReassessmentConfirmation("2. I accept"), "uncertain");
-    assert.equal(
-      parseTopicReassessmentConfirmation("1. I do not accept"),
-      "uncertain",
-    );
-    assert.equal(parseTopicReassessmentConfirmation("1. no"), "uncertain");
-  });
-
-  await check("parse FU2: contradictory polarity → uncertain", () => {
-    assert.equal(
-      parseTopicReassessmentConfirmation(
-        "No, I accept the proposed topic scope",
+  await check("H5-R1 authorize: hedges / mismatch / missing never confirm", () => {
+    const id = "topic_item_1";
+    const base = {
+      control_id: id,
+      control_kind: "topic_reassessment" as const,
+      evidence_summary: "sample",
+    };
+    for (const r of [
+      authorizePendingControlResolution(null, {
+        item_id: id,
+        kind: "topic_reassessment",
+      }),
+      authorizePendingControlResolution(
+        { ...base, resolution: "accept", intent_certainty: "qualified" },
+        { item_id: id, kind: "topic_reassessment" },
       ),
-      "uncertain",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation(
-        "2. No, I accept the proposed topic scope",
+      authorizePendingControlResolution(
+        { ...base, resolution: "accept", intent_certainty: "ambiguous" },
+        { item_id: id, kind: "topic_reassessment" },
       ),
-      "uncertain",
-    );
-  });
-
-  await check("parse FU2: mixed keep / unsure never confirm", () => {
-    const mixed = parseTopicReassessmentConfirmation(
-      "I accept, but keep the current scope",
-    );
-    assert.notEqual(mixed, "confirm");
-    assert.ok(mixed === "decline" || mixed === "uncertain");
-    assert.equal(parseTopicReassessmentConfirmation("I'm not sure"), "uncertain");
-  });
-
-  await check("parse FU3: Chinese decline", () => {
-    assert.equal(
-      parseTopicReassessmentConfirmation("不同意调整主题范围"),
-      "decline",
-    );
-    assert.equal(parseTopicReassessmentConfirmation("我不接受建议"), "decline");
-    assert.equal(
-      parseTopicReassessmentConfirmation("保持当前主题范围"),
-      "decline",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation("我不同意调整主题"),
-      "decline",
-    );
-  });
-
-  await check("parse FU3: Chinese accept", () => {
-    assert.equal(parseTopicReassessmentConfirmation("我接受建议"), "confirm");
-    assert.equal(
-      parseTopicReassessmentConfirmation("我同意调整主题范围"),
-      "confirm",
-    );
-  });
-
-  await check("parse FU3: Chinese contradiction → uncertain", () => {
-    assert.equal(
-      parseTopicReassessmentConfirmation("不同意，但接受建议"),
-      "uncertain",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation("不，我接受这个主题范围"),
-      "uncertain",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation("我不同意调整，但接受这个建议"),
-      "uncertain",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation("1. 不同意，但接受建议"),
-      "uncertain",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation("2. 不同意，但接受建议"),
-      "uncertain",
-    );
-  });
-
-  await check("parse FU3: no contradiction path reaches confirm", () => {
-    const contradictory = [
-      "不同意，但接受建议",
-      "不，我接受这个主题范围",
-      "我不同意调整，但接受这个建议",
-      "1. 不同意，但接受建议",
-      "2. 不同意，但接受建议",
-      "No, I accept the proposed topic scope",
-      "2. No, I accept the proposed topic scope",
-      "1. I do not accept",
-      "2. I accept",
-      "I accept, but keep the current scope",
-    ];
-    for (const s of contradictory) {
-      assert.notEqual(
-        parseTopicReassessmentConfirmation(s),
-        "confirm",
-        `must not confirm: ${s}`,
-      );
-    }
-  });
-
-  await check("parse FU4: refusal-prefix → decline", () => {
-    assert.equal(parseTopicReassessmentConfirmation("拒绝接受建议"), "decline");
-    assert.equal(
-      parseTopicReassessmentConfirmation("我拒绝接受这个建议"),
-      "decline",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation("拒绝接受主题范围"),
-      "decline",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation("拒绝调整主题范围"),
-      "decline",
-    );
-    assert.equal(parseTopicReassessmentConfirmation("不能接受建议"), "decline");
-    assert.equal(
-      parseTopicReassessmentConfirmation("我不能接受这个主题范围"),
-      "decline",
-    );
-    assert.equal(parseTopicReassessmentConfirmation("无法接受建议"), "decline");
-    assert.equal(
-      parseTopicReassessmentConfirmation("不愿意接受建议"),
-      "decline",
-    );
-  });
-
-  await check("parse FU4: refusal + independent accept → uncertain", () => {
-    assert.equal(
-      parseTopicReassessmentConfirmation("拒绝接受建议，但接受主题范围"),
-      "uncertain",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation("不能接受建议，但同意调整主题范围"),
-      "uncertain",
-    );
-  });
-
-  await check("parse FU4: numbered conflicts with refusal/accept", () => {
-    assert.equal(
-      parseTopicReassessmentConfirmation("1. 拒绝接受建议"),
-      "uncertain",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation("2. 我接受建议"),
-      "uncertain",
-    );
-  });
-
-  await check("parse FU4: positive accept still confirm", () => {
-    assert.equal(parseTopicReassessmentConfirmation("我接受建议"), "confirm");
-    assert.equal(
-      parseTopicReassessmentConfirmation("我同意调整主题范围"),
-      "confirm",
-    );
-  });
-
-  await check("parse FU4: refusal-prefix never confirms", () => {
-    const mustNotConfirm = [
-      "拒绝接受建议",
-      "我拒绝接受这个建议",
-      "拒绝接受主题范围",
-      "拒绝调整主题范围",
-      "不能接受建议",
-      "我不能接受这个主题范围",
-      "无法接受建议",
-      "不愿意接受建议",
-      "拒绝接受建议，但接受主题范围",
-      "不能接受建议，但同意调整主题范围",
-      "1. 拒绝接受建议",
-      "2. 我接受建议",
-    ];
-    for (const s of mustNotConfirm) {
-      assert.notEqual(
-        parseTopicReassessmentConfirmation(s),
-        "confirm",
-        `must not confirm: ${s}`,
-      );
-    }
-  });
-
-  // FU5: critical invariant — negative/ambiguous Chinese must never authorize
-  // Blueprint mutation via confirm → applyConfirmedTopicReassessment.
-  await check("parse FU5: Chinese negation never confirms", () => {
-    const negatives = [
-      "不要接受建议",
-      "千万不要接受这个主题范围",
-      "别接受这个主题范围",
-      "不必接受建议",
-      "不需要接受这个建议",
-      "我没有接受建议",
-      "我不会接受这个建议",
-      "我不能同意调整主题范围",
-      "我不要同意调整主题范围",
-      "我不太接受这个主题范围",
-      "我不太同意调整主题范围",
-    ];
-    for (const s of negatives) {
-      assert.notEqual(
-        parseTopicReassessmentConfirmation(s),
-        "confirm",
-        `must not confirm: ${s}`,
-      );
-    }
-  });
-
-  await check("parse FU5: Chinese negation + independent accept → uncertain", () => {
-    assert.equal(
-      parseTopicReassessmentConfirmation("不要接受建议，但接受主题范围"),
-      "uncertain",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation(
-        "我不能同意调整主题范围，但我同意新的主题范围",
+      authorizePendingControlResolution(
+        { ...base, resolution: "uncertain", intent_certainty: "explicit" },
+        { item_id: id, kind: "topic_reassessment" },
       ),
-      "uncertain",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation(
-        "我不太接受这个主题范围，但我接受另一个主题范围",
+      authorizePendingControlResolution(
+        { ...base, resolution: "revise", intent_certainty: "explicit" },
+        { item_id: id, kind: "topic_reassessment" },
       ),
-      "uncertain",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation("1. 不要接受建议"),
-      "uncertain",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation("2. 我接受建议"),
-      "uncertain",
-    );
-  });
-
-  await check("parse FU5: positive accept / decline regressions hold", () => {
-    assert.equal(parseTopicReassessmentConfirmation("我接受建议"), "confirm");
-    assert.equal(
-      parseTopicReassessmentConfirmation("我接受这个主题范围"),
-      "confirm",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation("我同意调整主题范围"),
-      "confirm",
-    );
-    assert.equal(parseTopicReassessmentConfirmation("1"), "confirm");
-    assert.equal(
-      parseTopicReassessmentConfirmation("1. 我接受建议"),
-      "confirm",
-    );
-    assert.equal(parseTopicReassessmentConfirmation("拒绝接受建议"), "decline");
-    assert.equal(parseTopicReassessmentConfirmation("不能接受建议"), "decline");
-    assert.equal(parseTopicReassessmentConfirmation("无法接受建议"), "decline");
-    assert.equal(
-      parseTopicReassessmentConfirmation("不同意调整主题范围"),
-      "decline",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation("保持当前主题范围"),
-      "decline",
-    );
-    assert.equal(parseTopicReassessmentConfirmation("2"), "decline");
-  });
-
-  // FU6: formal Blueprint mutation authorization — negative / non-acceptance
-  // Chinese constructions must never return confirm merely because they contain
-  // a positive accept substring. Bounded negation + strip; no unbounded 不.*接受.
-  await check("parse FU6: expanded Chinese negation never confirms", () => {
-    const negatives = [
-      "我不愿接受建议",
-      "我不肯接受建议",
-      "我不赞成接受建议",
-      "我不赞同接受建议",
-      "我不认可接受建议",
-      "我不支持接受建议",
-      "我不想接受建议",
-      "我不打算接受建议",
-      "我不准备接受建议",
-      "我不应该接受建议",
-      "我不应接受建议",
-      "我不该接受建议",
-      "我不可以接受建议",
-      "我不能够接受建议",
-      "我无需接受建议",
-      "我无须接受建议",
-      "我尚未同意调整主题范围",
-      "我还没确认主题范围",
-      "我未能同意调整主题范围",
-      "我不认为应该接受建议",
-      "我不要轻易接受建议",
-      "请别直接接受这个主题范围",
-      "我不想再接受建议",
-      "我不愿意去接受建议",
-    ];
-    for (const s of negatives) {
-      assert.notEqual(
-        parseTopicReassessmentConfirmation(s),
-        "confirm",
-        `must not confirm: ${s}`,
-      );
+      authorizePendingControlResolution(
+        { ...base, resolution: "unrelated", intent_certainty: "explicit" },
+        { item_id: id, kind: "topic_reassessment" },
+      ),
+      authorizePendingControlResolution(
+        {
+          ...base,
+          control_id: "other",
+          resolution: "accept",
+          intent_certainty: "explicit",
+        },
+        { item_id: id, kind: "topic_reassessment" },
+      ),
+      authorizePendingControlResolution(
+        {
+          ...base,
+          control_kind: "goal_change",
+          resolution: "accept",
+          intent_certainty: "explicit",
+        },
+        { item_id: id, kind: "topic_reassessment" },
+      ),
+    ]) {
+      assert.notEqual(r, "confirm");
     }
   });
 
   await check(
-    "parse FU6: Chinese negation + independent accept → uncertain",
+    "H5-R1: adaptive-turn production path does not call NL confirm parsers",
     () => {
-      assert.equal(
-        parseTopicReassessmentConfirmation(
-          "我不愿接受建议，但我接受另一个主题范围",
-        ),
-        "uncertain",
+      const src = readFileSync(
+        join(process.cwd(), "lib/poju/decision-intake/adaptive-turn.ts"),
+        "utf8",
       );
-      assert.equal(
-        parseTopicReassessmentConfirmation(
-          "我不赞成接受建议，不过我同意新的主题范围",
-        ),
-        "uncertain",
-      );
-      assert.equal(
-        parseTopicReassessmentConfirmation(
-          "我尚未同意调整主题范围，但我接受这个建议",
-        ),
-        "uncertain",
-      );
-      assert.equal(
-        parseTopicReassessmentConfirmation(
-          "我不打算接受建议；我同意调整主题范围",
-        ),
-        "uncertain",
-      );
-      assert.equal(
-        parseTopicReassessmentConfirmation(
-          "我不认为应该接受建议，但我同意调整主题范围",
-        ),
-        "uncertain",
-      );
-      // Multiple negative clauses, no independent positive → never confirm.
-      assert.notEqual(
-        parseTopicReassessmentConfirmation(
-          "我不愿接受建议，也不想同意调整主题范围",
-        ),
-        "confirm",
-      );
-      assert.equal(
-        parseTopicReassessmentConfirmation(
-          "我不愿接受建议，也不想同意调整主题范围",
-        ),
-        "decline",
-      );
+      assert.equal(src.includes("parseTopicReassessmentConfirmation("), false);
+      assert.equal(src.includes("parseGoalChangeConfirmation("), false);
+      assert.match(src, /authorizePendingControlResolution/);
     },
   );
-
-  await check("parse FU6: positive accept regressions hold", () => {
-    assert.equal(parseTopicReassessmentConfirmation("我接受建议"), "confirm");
-    assert.equal(
-      parseTopicReassessmentConfirmation("我接受这个主题范围"),
-      "confirm",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation("我同意调整主题范围"),
-      "confirm",
-    );
-    assert.equal(
-      parseTopicReassessmentConfirmation("我同意新的主题范围"),
-      "confirm",
-    );
-    assert.equal(parseTopicReassessmentConfirmation("1"), "confirm");
-    assert.equal(
-      parseTopicReassessmentConfirmation("1. 我接受建议"),
-      "confirm",
-    );
-  });
 
   // --- F notes (regressions run separately) ---
   await check("F marker: Primary still single-call (static)", () => {

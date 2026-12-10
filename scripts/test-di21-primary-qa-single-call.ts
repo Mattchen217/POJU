@@ -216,6 +216,8 @@ async function main() {
   assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /answer_interpretation/);
   assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /must_ask/);
   assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /report_need_assessment/);
+  assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /PRIMARY_AGENT_WORK_PROTOCOL_H5_R1/);
+  assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /pending_control_resolution/);
   assert.doesNotMatch(PRIMARY_QA_DEVELOPER_PROMPT, /personal_profile\.structured/);
   assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /不得输出 personal_pattern_insight/);
   assert.doesNotMatch(
