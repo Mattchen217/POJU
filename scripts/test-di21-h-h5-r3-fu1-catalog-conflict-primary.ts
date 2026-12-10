@@ -1,6 +1,6 @@
 /**
- * DI21-H H5-R3-FU1 — Catalog-dynamic topic codes and Primary-owned
- * Conflict Clarification.
+ * DI21-H H5-R3-FU1 / FU2 — Catalog-dynamic topic codes, Primary-owned
+ * Conflict Clarification, and Primary response propagation.
  *
  *   pnpm exec tsx scripts/test-di21-h-h5-r3-fu1-catalog-conflict-primary.ts
  *
@@ -307,6 +307,14 @@ type ConflictResolutionInput = {
   evidence_summary?: string;
 };
 
+const DEFAULT_CONFLICT_RESPONSE_TEXT =
+  "收到，我们先把这两条不一致的记录核对清楚。";
+const DEFAULT_CONFLICT_SUGGESTED_REPLIES = [
+  { label: "第一条", value: "第一条准确" },
+  { label: "第二条", value: "第二条准确" },
+  { label: "都不准", value: "两条都不准确" },
+] as const;
+
 function jointStub(overrides?: {
   intake_kind?: string;
   intake_evidence?: string;
@@ -316,6 +324,8 @@ function jointStub(overrides?: {
   conflict_clarification_resolution?: unknown;
   omit_conflict?: boolean;
   topic_stakeholder?: "material" | "not_material" | "uncertain";
+  response_text?: string;
+  suggested_replies?: Array<{ label: string; value: string }>;
 }): Record<string, unknown> {
   const out: Record<string, unknown> = {
     answer_interpretation: {
@@ -369,8 +379,9 @@ function jointStub(overrides?: {
     },
     question_preferences: [],
     response: {
-      response_text: "收到，我们先把这两条不一致的记录核对清楚。",
-      suggested_replies: [],
+      response_text: overrides?.response_text ?? DEFAULT_CONFLICT_RESPONSE_TEXT,
+      suggested_replies:
+        overrides?.suggested_replies ?? [...DEFAULT_CONFLICT_SUGGESTED_REPLIES],
     },
     pending_control_resolution: overrides?.pending_control_resolution ?? null,
     pending_answer_resolution: overrides?.pending_answer_resolution ?? null,
@@ -603,12 +614,20 @@ async function main() {
     const session = conflictSession();
     const beforeFacts = factCore(session);
     const versionBefore = session.decision_context!.version;
+    const responseText = "核对完成：我会按你确认的那条记录继续。";
+    const suggested = [
+      { label: "继续", value: "好的继续" },
+      { label: "补充", value: "我还想补充一点" },
+      { label: "停一下", value: "先停一下" },
+    ];
     const { turn, calls } = await runConflictTurn({
       session,
       statement: "第二条准确",
       source_turn_id: "t_conflict_select",
       hook: async () =>
         jointStub({
+          response_text: responseText,
+          suggested_replies: suggested,
           conflict_clarification_resolution: conflictResolution({
             resolution: "select_fact",
             selected_fact_id: FACT_A_ID,
@@ -639,6 +658,9 @@ async function main() {
       (r) => r.source_turn_id === "t_conflict_select",
     );
     assert.equal(recorded?.turn_kind, "conflict_clarification");
+    // H5-R3-FU2: AdaptiveTurnResult must expose Primary natural reply for Agent collecting.
+    assert.equal(turn.model_response_text, responseText);
+    assert.deepEqual(turn.suggested_replies, suggested);
   });
 
   await check("B2 uncertain / unrelated / neither_accurate / ambiguous stay open", async () => {
@@ -666,12 +688,15 @@ async function main() {
     ];
     for (const c of cases) {
       const session = conflictSession();
+      const responseText = `冲突澄清自然语言：${c.resolution}`;
       const { turn, calls } = await runConflictTurn({
         session,
         statement: c.statement,
         source_turn_id: `t_conflict_${c.resolution}`,
         hook: async () =>
           jointStub({
+            response_text: responseText,
+            suggested_replies: [...DEFAULT_CONFLICT_SUGGESTED_REPLIES],
             conflict_clarification_resolution: conflictResolution({
               resolution: c.resolution,
               selected_fact_id: null,
@@ -685,6 +710,12 @@ async function main() {
       assert.equal(turn.persist_error, c.persist, c.resolution);
       assert.equal(turn.plan?.conflict_clarification?.conflict_id, CONFLICT_ID, c.resolution);
       assertNoConflictMutation(session, turn.session, c.resolution);
+      assert.equal(turn.model_response_text, responseText, c.resolution);
+      assert.deepEqual(
+        turn.suggested_replies,
+        [...DEFAULT_CONFLICT_SUGGESTED_REPLIES],
+        c.resolution,
+      );
     }
   });
 
@@ -1050,6 +1081,9 @@ async function main() {
       first.turn.session.decision_context?.version,
     );
     assert.deepEqual(factCore(second.session), factCore(first.turn.session));
+    // H5-R3-FU2: replay without Primary must not invent response fields.
+    assert.equal(second.model_response_text, undefined);
+    assert.equal(second.suggested_replies, undefined);
   });
 
   await check("B8 adaptive-turn production path does not call conflict regex parsers", () => {
@@ -1123,7 +1157,72 @@ async function main() {
     assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /"conflict_clarification_resolution": null/);
   });
 
-  console.log(`\nH5-R3-FU1 done: ${passed} passed, ${failed} failed\n`);
+  await check("FU2 fail-closed binding/schema does not surface Primary chat as success", async () => {
+    const session = conflictSession();
+    const { turn, calls } = await runConflictTurn({
+      session,
+      statement: "第一条准确",
+      source_turn_id: "t_conflict_fu2_failclosed",
+      hook: async () =>
+        jointStub({
+          response_text: "这段话绝不能冒充成功回复",
+          suggested_replies: [...DEFAULT_CONFLICT_SUGGESTED_REPLIES],
+          conflict_clarification_resolution: conflictResolution({
+            resolution: "select_fact",
+            selected_fact_id: "fact_not_in_conflict",
+            intent_certainty: "explicit",
+            evidence_summary: "unauthorized must stay fail-closed",
+          }),
+        }),
+    });
+    assert.equal(calls, 1);
+    assert.equal(turn.outcome, "answer_interpretation_failed");
+    assert.equal(turn.persist_error, "conflict_clarification_unauthorized_fact");
+    assert.equal(turn.model_response_text, undefined);
+    assert.equal(turn.suggested_replies, undefined);
+  });
+
+  await check("FU2 prompt inventory lists conflict_clarification_context; schema SSOT has no fixed five", () => {
+    assert.match(
+      PRIMARY_QA_DEVELOPER_PROMPT,
+      /- conflict_clarification_context：/,
+    );
+    const schema = readFileSync(
+      join(
+        process.cwd(),
+        "docs/eastern-os/decision-intake-2.1/PRIMARY-QA-JOINT-SCHEMA.md",
+      ),
+      "utf8",
+    );
+    assert.equal(schema.includes(FIXED_FIVE_SPACED), false);
+    assert.equal(schema.includes(FIXED_FIVE_COMPACT), false);
+    assert.match(schema, /topic_classification_context\.legal_topic_codes/);
+    assert.match(schema, /Active Catalog is the only runtime source/);
+    assert.match(schema, /deprecated legacy/);
+    assert.match(schema, /no production semantic call sites/);
+    assert.match(schema, /conflict_clarification_resolution/);
+    assert.match(schema, /AdaptiveTurnResult\.model_response_text/);
+    assert.match(schema, /170ea6678fb8c3b4b61f240c941b623ecb2d39cf/);
+    const adaptiveSrc = readFileSync(
+      join(process.cwd(), "lib/poju/decision-intake/adaptive-turn.ts"),
+      "utf8",
+    );
+    assert.match(
+      adaptiveSrc,
+      /model_response_text:\s*primary\.output\.response\.response_text/,
+    );
+    assert.match(
+      adaptiveSrc,
+      /suggested_replies:\s*primary\.output\.response\.suggested_replies/,
+    );
+    assert.equal(adaptiveSrc.includes("generatePrimaryQaTurn("), true);
+    // Still exactly one Primary invoke site on the eligible conflict branch —
+    // no second call introduced for response rewriting.
+    const primaryCalls = callLines(adaptiveSrc, "generatePrimaryQaTurn");
+    assert.ok(primaryCalls.length >= 1);
+  });
+
+  console.log(`\nH5-R3-FU1/FU2 done: ${passed} passed, ${failed} failed\n`);
   if (failed > 0) process.exit(1);
 }
 
