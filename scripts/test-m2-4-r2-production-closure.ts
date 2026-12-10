@@ -41,8 +41,25 @@ async function main() {
   const { createPOJUSession, loadPOJUSession, savePOJUSession } = await import(
     "../lib/poju/session-manager"
   );
-  const { handleUserMessage } = await import("../lib/poju/agent");
-  const { runM1ProductionPreLlmTurn } = await import("../lib/poju/collecting-dc-turn");
+  const { handleUserMessage: handleUserMessageRaw } = await import("../lib/poju/agent");
+  const { runM1ProductionPreLlmTurn: runM1ProductionPreLlmTurnRaw } = await import(
+    "../lib/poju/collecting-dc-turn"
+  );
+  const {
+    withDeterministicHandleHooks,
+    mergeAnswerInterpretationTestHooks,
+  } = await import("./fixtures/test-answer-interpretation-hook");
+  const handleUserMessage = (
+    input: Parameters<typeof handleUserMessageRaw>[0],
+  ) => handleUserMessageRaw(withDeterministicHandleHooks(input));
+  const runM1ProductionPreLlmTurn = (
+    session: Parameters<typeof runM1ProductionPreLlmTurnRaw>[0],
+    input: Parameters<typeof runM1ProductionPreLlmTurnRaw>[1],
+  ) =>
+    runM1ProductionPreLlmTurnRaw(session, {
+      ...input,
+      test_hooks: mergeAnswerInterpretationTestHooks(input.test_hooks),
+    });
   const {
     interpretAnswerWithModel,
     buildModelInterpretationContext,
@@ -56,7 +73,7 @@ async function main() {
   type Session = import("../lib/poju/types").POJUSessionState;
   type Draft = import("../lib/poju/decision-intake/types").ModelAnswerDraft;
   type Ctx = import("../lib/poju/decision-intake/answer-interpretation-model").ModelInterpretationContext;
-  type Hooks = NonNullable<Parameters<typeof handleUserMessage>[0]["__testOnlyM1Hooks"]>;
+  type Hooks = NonNullable<Parameters<typeof handleUserMessageRaw>[0]["__testOnlyM1Hooks"]>;
 
   await __resetPojuDbForTests();
   await ensurePojuDbReady();
@@ -424,7 +441,8 @@ async function main() {
       assert.ok(s1.pending_intake_control?.items.some((i) => i.kind === "goal_change" && i.proposed_decision_target === "要不要接受杭州那家公司的offer"));
       hookCalls = 0;
       const s2 = await say(sid, "1");
-      assert.equal(hookCalls, 0, "confirmation is deterministic");
+      // H5-R1: Goal confirm polarity is Primary-owned (one Primary call); code only Applies.
+      assert.ok(hookCalls >= 1, "goal confirm uses Primary pending_control_resolution");
       assert.equal(s2.decision_blueprint!.blueprint_version, bp1 + 1);
       assert.equal(s2.decision_blueprint!.decision_question, "要不要接受杭州那家公司的offer");
       assert.equal(s2.decision_context!.definition.decision_question, "要不要接受杭州那家公司的offer");

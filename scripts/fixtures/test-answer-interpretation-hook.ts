@@ -27,6 +27,28 @@ import {
   releaseClarificationClaimCas,
   reserveClarificationClaimCas,
 } from "../../lib/poju/decision-intake/clarification-claim-cas";
+import {
+  authorizedRoleOptions,
+  isActivePendingAnswerResolution,
+  isCannotDetermineSelection,
+  isClarificationRefusal,
+  isRoleBindingReason,
+  nextResolvingItem,
+  parseCertaintyChoice,
+  parseClarificationRoleChoice,
+  parseConstraintConfirmChoice,
+  parseDefinitionPatchChoice,
+} from "../../lib/poju/decision-intake/pending-answer-resolution";
+import type { PendingAnswerResolutionJudgment } from "../../lib/poju/decision-intake/pending-answer-resolution-primary";
+import type { PendingAnswerResolution } from "../../lib/poju/decision-intake/types";
+import {
+  parseGoalChangeConfirmation,
+  parseTopicReassessmentConfirmation,
+} from "../../lib/poju/decision-intake/pending-intake-control";
+import {
+  resolveAwaitingConfirmationControl,
+  type PendingControlResolution,
+} from "../../lib/poju/decision-intake/pending-control-resolution";
 
 // handleUserMessage tests skip executeAuthoritativeChatTurn — bind CAS here.
 bindClarificationCasApi({
@@ -97,6 +119,146 @@ export const deterministicAnswerModelHook: AnswerInterpretationModelHook = (inpu
     session: input.session,
     statement: input.statement,
   });
+
+/**
+ * TEST-ONLY: map Goal/Topic confirm NL → structured pending_control_resolution
+ * via the deprecated H5-R1 parsers. Production never imports this.
+ */
+export function synthesizePendingControlResolutionForTests(input: {
+  session: POJUSessionState;
+  statement: string;
+}): PendingControlResolution | null {
+  const awaiting = resolveAwaitingConfirmationControl(input.session);
+  if (!awaiting) return null;
+  // resolveAwaitingConfirmationControl already requires a resolved goal target.
+  const choice =
+    awaiting.kind === "goal_change"
+      ? parseGoalChangeConfirmation(input.statement)
+      : parseTopicReassessmentConfirmation(input.statement);
+  if (choice === "confirm") {
+    return {
+      control_id: awaiting.item_id,
+      control_kind: awaiting.kind,
+      resolution: "accept",
+      intent_certainty: "explicit",
+      evidence_summary: "test_bridge_synthesized_control_accept",
+    };
+  }
+  if (choice === "decline") {
+    return {
+      control_id: awaiting.item_id,
+      control_kind: awaiting.kind,
+      resolution: "decline",
+      intent_certainty: "explicit",
+      evidence_summary: "test_bridge_synthesized_control_decline",
+    };
+  }
+  return {
+    control_id: awaiting.item_id,
+    control_kind: awaiting.kind,
+    resolution: "uncertain",
+    intent_certainty: "ambiguous",
+    evidence_summary: "test_bridge_synthesized_control_uncertain",
+  };
+}
+
+/**
+ * TEST-ONLY: map clarification NL → structured pending_answer_resolution via the
+ * deprecated parsers. Production never imports this; H5-R2 production uses Primary.
+ */
+export function synthesizePendingAnswerResolutionForTests(input: {
+  session: POJUSessionState;
+  statement: string;
+}): PendingAnswerResolutionJudgment | null {
+  const pending = input.session.pending_answer_resolution;
+  if (!isActivePendingAnswerResolution(pending)) return null;
+  const item = nextResolvingItem(pending as PendingAnswerResolution);
+  if (!item) return null;
+
+  const base = {
+    item_id: item.item_id,
+    source_turn_id: item.source_turn_id,
+    evidence_summary: "test_bridge_synthesized_from_legacy_parser",
+  };
+
+  if (isClarificationRefusal(input.statement)) {
+    return { ...base, resolution: "refuse", role_code: null };
+  }
+
+  if (isRoleBindingReason(item.reason)) {
+    if (isCannotDetermineSelection(input.statement)) {
+      return { ...base, resolution: "cannot_determine", role_code: null };
+    }
+    const options = authorizedRoleOptions(
+      input.session,
+      item.authorized_role_codes,
+    );
+    const parsed = parseClarificationRoleChoice(input.statement, options);
+    if (!parsed.ok) {
+      if (parsed.reason === "refused") {
+        return { ...base, resolution: "refuse", role_code: null };
+      }
+      return { ...base, resolution: "unclear", role_code: null };
+    }
+    return {
+      ...base,
+      resolution: "select_role",
+      role_code: parsed.role_code,
+    };
+  }
+
+  if (item.reason === "unclear_certainty") {
+    // Option "3 / 目前无法确定" is cannot_determine; free-form hedges stay unclear.
+    if (isCannotDetermineSelection(input.statement)) {
+      return { ...base, resolution: "cannot_determine", role_code: null };
+    }
+    const parsed = parseCertaintyChoice(input.statement);
+    if (!parsed.ok) {
+      if (parsed.reason === "refused") {
+        return { ...base, resolution: "refuse", role_code: null };
+      }
+      return { ...base, resolution: "unclear", role_code: null };
+    }
+    if (parsed.certainty === "unclear") {
+      return { ...base, resolution: "unclear", role_code: null };
+    }
+    return {
+      ...base,
+      resolution: parsed.certainty === "explicit" ? "explicit" : "estimated",
+      role_code: null,
+    };
+  }
+
+  if (item.reason === "estimated_constraint_not_persistable") {
+    const parsed = parseConstraintConfirmChoice(input.statement);
+    if (!parsed.ok) {
+      if (parsed.reason === "refused") {
+        return { ...base, resolution: "refuse", role_code: null };
+      }
+      return { ...base, resolution: "unclear", role_code: null };
+    }
+    if (parsed.confirmed) {
+      return { ...base, resolution: "confirm_constraint", role_code: null };
+    }
+    if (parsed.still_uncertain) {
+      return { ...base, resolution: "still_uncertain", role_code: null };
+    }
+    return { ...base, resolution: "keep_estimate", role_code: null };
+  }
+
+  if (item.reason === "definition_patch_not_persistable") {
+    const parsed = parseDefinitionPatchChoice(input.statement);
+    if (!parsed.ok) {
+      if (parsed.reason === "refused") {
+        return { ...base, resolution: "refuse", role_code: null };
+      }
+      return { ...base, resolution: "unclear", role_code: null };
+    }
+    return { ...base, resolution: "definition_as_fact", role_code: null };
+  }
+
+  return { ...base, resolution: "unclear", role_code: null };
+}
 
 /**
  * Deterministic Understanding hook for offline regressions.
@@ -261,6 +423,14 @@ export const deterministicPrimaryQaModelHook: PrimaryQaTestHook = async (input) 
       response_text: prefs[0]?.question_text || understandingOut.response_text,
       suggested_replies: understandingOut.suggested_replies,
     },
+    pending_control_resolution: synthesizePendingControlResolutionForTests({
+      session: input.session,
+      statement: input.user_statement,
+    }),
+    pending_answer_resolution: synthesizePendingAnswerResolutionForTests({
+      session: input.session,
+      statement: input.user_statement,
+    }),
   };
 };
 
@@ -379,6 +549,14 @@ export function primaryQaHookFromInterpret(
           prefs[0]?.question_text || understandingOut.response_text,
         suggested_replies: understandingOut.suggested_replies,
       },
+      pending_control_resolution: synthesizePendingControlResolutionForTests({
+        session: input.session,
+        statement: input.user_statement,
+      }),
+      pending_answer_resolution: synthesizePendingAnswerResolutionForTests({
+        session: input.session,
+        statement: input.user_statement,
+      }),
     };
   };
 }
