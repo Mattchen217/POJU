@@ -1,12 +1,14 @@
 # DI21-H H4-R1 — Topic Semantic Recognition
 
-**Stage:** H4-R1-FU2 tests completed — stop for independent review. **Do not start H4-R2.**
+**Stage:** H4-R1-FU3 implemented — stop for independent review. **Do not start H4-R2.**
 
 **H4-R1 Start HEAD:** `9e5da84cf2bcf6d5473ddcd9c4883e2a9c2a4aa1`
 
 **H4-R1-FU1 Start HEAD:** `850b5af0fc40e5dea5af53f25705dd6b00c885d0`
 
 **H4-R1-FU2 Start HEAD:** `e764944750c4e2e9838bb14e52a153c2bc47a278`
+
+**H4-R1-FU3 Start HEAD:** `0137609a65ccbcf70bcf5041f24ae92c30014f76`
 
 ## 1. Goal & boundary
 
@@ -79,6 +81,7 @@ Regex init path still uses its own primary-selection behavior for **deterministi
 
 `formalBlueprintTopicPackCodes(blueprint)` reverse-maps:
 
+- `blueprint === null | undefined` → fail-closed (`ok: false`, `reason: blueprint_unavailable`) — missing Blueprint is **not** “zero packs” (FU3).
 - Require `page_07_emit === true` and `scope_source !== "starter_fallback"`.
 - Intersect `Blueprint.dir_ids` with Active Catalog `target_dir_id`.
 - Emit distinct `topic_code` in Catalog rule order.
@@ -110,15 +113,19 @@ Stored on existing `StoredInvestigationPath`:
 
 Carry-forward uses `isDerivedJudgmentCurrent` / `carryForwardDerivedJudgments`. Version mismatch drops the entire Path (including topic proposal). No second Topic database.
 
-## 8. Tests (H4-R1-FU2 executed)
+## 8. Tests (H4-R1-FU3 executed)
 
 ### FU2 addendum (test-only)
 
-`FU2-F` calls real `parsePrimaryQaModelOutput` with a SSOT `always` Need (`need:dc:DIR-DEF-QUESTION`), mapped `cand_a`, non-null Path selected pair, and a legal `question_preferences` row. Under topic missing / malformed / illegal-code anomalies it asserts prefs + selected pair survive, then `decideOrdinaryFormalAskAuthorization` returns `authorize=true` for the same candidate/need. **No production code changes in FU2.**
+`FU2-F` calls real `parsePrimaryQaModelOutput` with a SSOT `always` Need (`need:dc:DIR-DEF-QUESTION`), mapped `cand_a`, non-null Path selected pair, and a legal `question_preferences` row. Under topic missing / malformed / illegal-code anomalies it asserts prefs + selected pair survive, then `decideOrdinaryFormalAskAuthorization` returns `authorize=true` for the same candidate/need.
+
+### FU3 addendum
+
+`formalBlueprintTopicPackCodes(null|undefined)` returns `ok: false` / `blueprint_unavailable`. Valid high hypothesis + `topic_reassessment_required` with Blueprint null does **not** yield an effective proposal. Path parse without Blueprint stays fail-soft.
 
 | Suite | Command | Result |
 | --- | --- | --- |
-| H4-R1 Topic Semantic Recognition (+ FU1/FU2) | `pnpm exec tsx scripts/test-di21-h-h4-r1-topic-semantic-recognition.ts` | **PASS** (43) — executed |
+| H4-R1 Topic Semantic Recognition (+ FU1/FU2/FU3) | `pnpm exec tsx scripts/test-di21-h-h4-r1-topic-semantic-recognition.ts` | **PASS** (47) — executed |
 | H2 contract (33) | `pnpm exec tsx scripts/test-di21-h-h2-report-need-contract.ts` | **PASS** (33) — executed |
 | H2-R6 (6) | `pnpm exec tsx scripts/test-di21-h-h2-r3-final-ask-path.ts` | **PASS** (6) — executed |
 | H3-R1-FU4 (13) | `pnpm exec tsx scripts/test-di21-h-h3-r1-layer-soft-open.ts` | **PASS** (13) — executed |
