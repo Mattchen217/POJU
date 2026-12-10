@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | **Normative for DI21-A** | Yes — implementation must preserve these fields/validators |
-| **Audited against** | `main` @ `ed4ec0fd` code: `types.ts`, `answer-interpretation*.ts`, `understanding-response-model.ts` |
+| **Audited against** | `main` @ `170ea6678fb8c3b4b61f240c941b623ecb2d39cf` (H5-R3-FU1 reviewed HEAD; H5-R3-FU2 aligns this inventory) · code: `primary-qa-model.ts`, `primary-qa-developer-prompt.ts`, `topic-classify.ts`, `conflict-clarification-primary.ts`, Adaptive Turn |
 | **Product rules** | `PRIMARY-QA-MODEL-CONTRACT.md` |
 
 This document is the **schema audit** required before merging Answer Interpretation + Understanding Response into one Primary call. Developers must not invent a thinner JSON from the contract’s “minimum” wording alone.
@@ -97,39 +97,67 @@ type PrimaryQaModelOutput = {
     response_text: string;
     suggested_replies: SuggestedReply[]; // 0 or 3
   };
-  /** H5-R1 — null when no awaiting goal/topic confirmation. */
-  pending_control_resolution: {
-    control_id: string;
-    control_kind: "goal_change" | "topic_reassessment";
-    resolution: "accept" | "decline" | "uncertain" | "revise" | "unrelated";
-    intent_certainty: "explicit" | "qualified" | "ambiguous";
-    evidence_summary: string;
-  } | null;
+  /** H5-R1 — null when no awaiting goal/topic confirmation. Independent contract. */
+  pending_control_resolution: PendingControlResolution | null;
+  /** H5-R2 — null when no active pending answer. Independent contract. */
+  pending_answer_resolution: PendingAnswerResolution | null;
+  /** H5-R3 — required on eligible collecting turns; protection state machine only. */
+  intake_protection_resolution: IntakeProtectionResolution;
+  /**
+   * H5-R3-FU1 — null when no active Conflict Clarification.
+   * Independent contract; must not merge with H5-R1 / H5-R2 fields.
+   */
+  conflict_clarification_resolution: ConflictClarificationResolution | null;
 };
 ```
 
+These four semantic resolution fields are **separate contracts**. Do not merge, overload, or substitute one for another.
+
+| Field | Round | Owns |
+|---|---|---|
+| `pending_control_resolution` | H5-R1 | Goal Change / Topic Reassessment confirmation only |
+| `pending_answer_resolution` | H5-R2 | Pending Answer clarification only |
+| `intake_protection_resolution` | H5-R3 | Intake Protection classification / streak / lockout input only |
+| `conflict_clarification_resolution` | H5-R3-FU1 | Active Conflict Clarification fact selection only |
+
+**Conflict Clarification user-facing reply (H5-R3-FU2):** On valid Conflict Clarification outcomes (authorized select with successful C1 persist, or keep-open uncertain / unrelated / neither_accurate / ambiguous), Adaptive Turn must surface the same Primary `response.response_text` (and validated `suggested_replies`) via `AdaptiveTurnResult.model_response_text` / `suggested_replies`. Response text never authorizes a fact, conflict mutation, formal ask, or DC write. Fail-closed paths (schema/binding failure, protection block, transport failure, idempotent replay without Primary) must not invent or promote a chat body to appear successful.
+
+**Conflict Clarification USER payload (read-only):** `conflict_clarification_context` when active includes:
+
+- `conflict_id` — active open conflict
+- `authorized_fact_ids` — exact current option set
+- corresponding option statements
+- `clarification_question_text`
+- `requires_conflict_clarification_resolution: true`
+
+**Conflict authorization rule:** only `select_fact` + `intent_certainty: "explicit"` + `selected_fact_id` exactly in the current authorized option set may enter `clarifyConflict` + C1 persist. All other resolutions keep the conflict open.
+
 ---
 
-## 3b. Investigation Path · Topic Hypothesis (H4-R1)
+## 3b. Investigation Path · Topic Hypothesis (H4-R1 → H5-R3-FU1)
 
 Source: `investigation_path` in Primary joint JSON · parsers `parseInvestigationPath` + `validateTopicHypothesis`.
 
 | Field | Required | Notes |
 |---|---|---|
-| `topic_hypothesis.primary_topic_code` | soft | Catalog pack only: career \| entrepreneurship \| relationship \| relocation \| education; or `null` |
-| `topic_hypothesis.secondary_topic_codes[]` | soft | Same closed set; dedupe; drop primary dup; ignore illegal |
+| `topic_hypothesis.primary_topic_code` | soft | **Only** an exact value from `USER.topic_classification_context.legal_topic_codes` (Active Catalog), or `null` |
+| `topic_hypothesis.secondary_topic_codes[]` | soft | Exact values from the same supplied list only; dedupe; drop primary dup; ignore illegal |
 | `topic_hypothesis.confidence` | soft | `high` \| `medium` \| `low` (default `low` if missing) |
 | `topic_hypothesis.evidence_summary` | soft | Natural-language rationale only — never RealityFact |
 | `topic_reassessment_required` | yes (bool) | Model flag only; **not** program authorization |
 
+**Active Catalog is the only runtime source of legal Topic Pack codes.** There is no fixed five-code allowlist in the Primary prompt or schema. Future Catalog additions must not require prompt/enum edits.
+
+When `topic_classification_context.catalog_ok` is false, the legal list is empty, confidence is low, or codes are missing/invalid: remain **core-only** (`primary_topic_code=null`, `secondary_topic_codes=[]`). **No regex classifier fallback** is permitted in production initial topic classification or Goal Change scope rebuilding.
+
 **Code-derived (never model-authored authority):**
 
-- `validated_topic_codes` / `topic_proposal_dir_ids` (Catalog union)
+- `validated_topic_codes` / `topic_proposal_dir_ids` (Catalog union via `validateTopicHypothesis`)
 - `topic_reassessment_proposal` (effective only when required + high + legal primary + set ≠ Blueprint packs)
 
 **Hard boundaries:** Topic hypothesis must not mutate Blueprint `topic_tags` / `topic_dir_ids` / `page_07_emit` / legal_candidates / Need SSOT. Fail-soft: malformed topic fields never fail Primary natural reply or formal-ask parse. No second LLM / JSON repair for topic.
 
-Regex `classifyDecisionTopic()` remains the deterministic init / fallback path and stays separate from model hypothesis provenance.
+`classifyDecisionTopic()` is **deprecated legacy** code retained for historical tests only. It has **no production semantic call sites** and must not be described or used as an active initialization or fallback path.
 
 ---
 
