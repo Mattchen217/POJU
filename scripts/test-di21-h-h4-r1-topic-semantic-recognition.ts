@@ -15,6 +15,7 @@ import { TOPIC_APPLICABILITY_V1_RULES } from "../lib/poju/decision-context/catal
 import { PRIMARY_QA_DEVELOPER_PROMPT } from "../lib/poju/decision-intake/primary-qa-developer-prompt";
 import {
   carryForwardDerivedJudgments,
+  decideOrdinaryFormalAskAuthorization,
   isDerivedJudgmentCurrent,
   parseInvestigationPath,
   storeInvestigationPath,
@@ -944,28 +945,72 @@ check("FU1-E: injected Catalog code outside static list is accepted", () => {
   assert.deepEqual(formal.codes, ["custom_pack_fu1"]);
 });
 
-console.log("\n=== H4-R1-FU1 F · Primary parser integration (fail-soft topic) ===\n");
+console.log(
+  "\n=== H4-R1-FU2 · Primary parser fail-soft preserves valid formal ask ===\n",
+);
 
-function primaryParseOpts(sessionBp?: DecisionBlueprint) {
+/** SSOT always-applicable askable Need — no Page07 dependency. */
+const FORMAL_ASK_NEED = REPORT_INFORMATION_NEEDS.find(
+  (n) =>
+    n.source_kind === "decision_context" &&
+    n.ask_policy === "ask_if_material" &&
+    n.applicability === "always" &&
+    n.need_id === "need:dc:DIR-DEF-QUESTION",
+);
+assert.ok(
+  FORMAL_ASK_NEED,
+  "SSOT must expose need:dc:DIR-DEF-QUESTION as always askable",
+);
+const FORMAL_NEED_ID = FORMAL_ASK_NEED!.need_id;
+const FORMAL_ASK_TEXT =
+  "关于当前决策——你真正要解决的具体问题是什么？";
+
+function formalAskBlueprint(): DecisionBlueprint {
+  return baseBlueprint({
+    dir_ids: ["DIR-DEF-QUESTION", "DIR-JOB-OFFER"],
+    page_07_emit: true,
+    scope_source: "catalog",
+    topic_tags: ["career"],
+  });
+}
+
+function formalAskParseOpts(bp: DecisionBlueprint) {
   const legal = new Set(["cand_a"]);
   const session = {
-    session_id: "s_h4r1_fu1",
+    session_id: "s_h4r1_fu2",
     messages: [],
-    decision_blueprint: sessionBp ?? baseBlueprint(),
+    decision_blueprint: bp,
   } as unknown as POJUSessionState;
   return {
     legalCandidateIds: legal,
     readinessCanAsk: true,
     mustAsk: false,
     ssotNeedIds: ssotIds(),
-    candidateNeedIds: new Map([["cand_a", [] as readonly string[]]]),
+    candidateNeedIds: new Map<string, readonly string[]>([
+      ["cand_a", [FORMAL_NEED_ID]],
+    ]),
     session,
     codeLayer: "report_details" as const,
     init_only: false,
   };
 }
 
-function primaryJoint(topicHypothesis: unknown) {
+function formalAskJoint(topicHypothesis: unknown) {
+  const path: Record<string, unknown> = {
+    current_focus: "decision_question",
+    selected_need_id: FORMAL_NEED_ID,
+    selected_candidate_id: "cand_a",
+    selection_reason: "blocking clarity on decision object",
+    deferred_need_ids: [],
+    not_relevant_need_ids: [],
+    already_sufficient_need_ids: [],
+    insufficient_evidence_need_ids: [],
+    topic_reassessment_required: false,
+    next_focus_hints: [],
+  };
+  if (topicHypothesis !== undefined) {
+    path.topic_hypothesis = topicHypothesis;
+  }
   return {
     answer_interpretation: {
       classification: "clear_answer",
@@ -993,21 +1038,21 @@ function primaryJoint(topicHypothesis: unknown) {
       report_coverage_assessment: { missing_required_sections: [], notes: "" },
       current_intake_layer: "report_details",
     },
-    report_need_assessment: [],
-    investigation_path: {
-      current_focus: "career_offer",
-      selected_need_id: null,
-      selected_candidate_id: null,
-      selection_reason: "no formal ask this turn",
-      deferred_need_ids: [],
-      not_relevant_need_ids: [],
-      already_sufficient_need_ids: [],
-      insufficient_evidence_need_ids: [],
-      topic_reassessment_required: false,
-      topic_hypothesis: topicHypothesis,
-      next_focus_hints: [],
-    },
-    question_preferences: [],
+    report_need_assessment: [
+      {
+        need_id: FORMAL_NEED_ID,
+        status: "relevant_now",
+        rationale: "决策对象仍待澄清",
+      },
+    ],
+    investigation_path: path,
+    question_preferences: [
+      {
+        candidate_id: "cand_a",
+        question_text: FORMAL_ASK_TEXT,
+        rationale: "clarify decision object",
+      },
+    ],
     response: {
       response_text:
         "高压加班确实会把判断压得很窄。我们先把财务缓冲说清楚，再谈去留会更稳。",
@@ -1016,33 +1061,85 @@ function primaryJoint(topicHypothesis: unknown) {
   };
 }
 
-check("FU1-F: Primary parse keeps natural/path when topic missing/malformed/illegal", () => {
-  const cases: unknown[] = [
-    undefined,
-    "broken",
+check("FU2-F: topic anomaly must not strip valid formal ask / authorization", () => {
+  const bp = formalAskBlueprint();
+  const legal_candidates = [
+    { candidate_id: "cand_a", need_ids: [FORMAL_NEED_ID] },
+  ];
+  const assessment = [
     {
-      primary_topic_code: "finance",
-      secondary_topic_codes: ["health"],
-      confidence: "high",
-      evidence_summary: "illegal",
+      need_id: FORMAL_NEED_ID,
+      status: "relevant_now" as const,
+      rationale: "决策对象仍待澄清",
     },
   ];
-  for (const th of cases) {
-    const joint = primaryJoint(th);
-    if (th === undefined) {
-      delete (joint.investigation_path as { topic_hypothesis?: unknown })
-        .topic_hypothesis;
-    }
-    const parsed = parsePrimaryQaModelOutput(joint, primaryParseOpts());
-    assert.equal(parsed.ok, true, `topic case=${JSON.stringify(th)}`);
+  const cases: Array<{ label: string; topic: unknown }> = [
+    { label: "missing", topic: undefined },
+    { label: "malformed", topic: "broken" },
+    {
+      label: "illegal_codes",
+      topic: {
+        primary_topic_code: "finance",
+        secondary_topic_codes: ["health"],
+        confidence: "high",
+        evidence_summary: "illegal",
+      },
+    },
+  ];
+  for (const c of cases) {
+    const joint = formalAskJoint(c.topic);
+    const parsed = parsePrimaryQaModelOutput(joint, formalAskParseOpts(bp));
+    assert.equal(parsed.ok, true, `parse ok (${c.label})`);
     if (!parsed.ok) return;
     assert.equal(
       parsed.output.response.response_text.includes("财务缓冲"),
       true,
+      `natural kept (${c.label})`,
     );
-    assert.equal(parsed.output.investigation_path.selected_need_id, null);
-    assert.equal(parsed.output.investigation_path.selected_candidate_id, null);
-    assert.equal(parsed.output.question_preferences.length, 0);
+    assert.equal(
+      parsed.output.investigation_path.selected_candidate_id,
+      "cand_a",
+      `selected candidate (${c.label})`,
+    );
+    assert.equal(
+      parsed.output.investigation_path.selected_need_id,
+      FORMAL_NEED_ID,
+      `selected need (${c.label})`,
+    );
+    assert.equal(
+      parsed.output.question_preferences.length,
+      1,
+      `prefs retained (${c.label})`,
+    );
+    assert.equal(
+      parsed.output.question_preferences[0]?.candidate_id,
+      "cand_a",
+      `pref candidate (${c.label})`,
+    );
+    assert.equal(
+      parsed.output.question_preferences[0]?.question_text,
+      FORMAL_ASK_TEXT,
+      `pref text (${c.label})`,
+    );
+    assert.equal(
+      parsed.preference_error,
+      undefined,
+      `no preference_error (${c.label})`,
+    );
+
+    const auth = decideOrdinaryFormalAskAuthorization({
+      selected_candidate_id:
+        parsed.output.investigation_path.selected_candidate_id,
+      code_gate_candidate_id: null,
+      must_ask: false,
+      legal_candidates,
+      assessment,
+      blueprint: bp,
+    });
+    assert.equal(auth.authorize, true, `authorize (${c.label})`);
+    if (!auth.authorize) return;
+    assert.equal(auth.candidate_id, "cand_a", `auth candidate (${c.label})`);
+    assert.equal(auth.need_id, FORMAL_NEED_ID, `auth need (${c.label})`);
   }
 });
 
@@ -1050,4 +1147,4 @@ console.log(
   `\nH4-R1 topic semantic recognition: ${passed} passed, ${failed} failed\n`,
 );
 if (failed > 0) process.exit(1);
-console.log("ok: DI21-H H4-R1 Topic Semantic Recognition (+ FU1)");
+console.log("ok: DI21-H H4-R1 Topic Semantic Recognition (+ FU1/FU2)");
