@@ -11,11 +11,11 @@
 |-------|-----|-------|
 | Production | `3d6e02b72411eb0f7678fa97f41a4295759c533b` | Primary `pending_answer_resolution` + authorize + handler wiring |
 | Tests | `6f95e822726fc94d3ff3644721e87c1a4a05b817` | H5-R2 suite + offline bridge + m2-4 wrap |
-| Documentation | _(this commit)_ | Spec + this receipt |
+| Documentation | `7c7fdcc3fd498d59f40dae1e47fd16f885d2d361` | Spec + this receipt |
 
 ## Parent chain
 
-`9ad75fb9` → `3d6e02b7` (prod) → `6f95e822` (tests) → docs (HEAD)
+`9ad75fb9` → `3d6e02b7` (prod) → `6f95e822` (tests) → `7c7fdcc3` (docs / HEAD)
 
 ## Verification
 
