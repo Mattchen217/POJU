@@ -1400,6 +1400,87 @@ async function main() {
     }
   });
 
+  // FU5: critical invariant — negative/ambiguous Chinese must never authorize
+  // Blueprint mutation via confirm → applyConfirmedTopicReassessment.
+  await check("parse FU5: Chinese negation never confirms", () => {
+    const negatives = [
+      "不要接受建议",
+      "千万不要接受这个主题范围",
+      "别接受这个主题范围",
+      "不必接受建议",
+      "不需要接受这个建议",
+      "我没有接受建议",
+      "我不会接受这个建议",
+      "我不能同意调整主题范围",
+      "我不要同意调整主题范围",
+      "我不太接受这个主题范围",
+      "我不太同意调整主题范围",
+    ];
+    for (const s of negatives) {
+      assert.notEqual(
+        parseTopicReassessmentConfirmation(s),
+        "confirm",
+        `must not confirm: ${s}`,
+      );
+    }
+  });
+
+  await check("parse FU5: Chinese negation + independent accept → uncertain", () => {
+    assert.equal(
+      parseTopicReassessmentConfirmation("不要接受建议，但接受主题范围"),
+      "uncertain",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation(
+        "我不能同意调整主题范围，但我同意新的主题范围",
+      ),
+      "uncertain",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation(
+        "我不太接受这个主题范围，但我接受另一个主题范围",
+      ),
+      "uncertain",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation("1. 不要接受建议"),
+      "uncertain",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation("2. 我接受建议"),
+      "uncertain",
+    );
+  });
+
+  await check("parse FU5: positive accept / decline regressions hold", () => {
+    assert.equal(parseTopicReassessmentConfirmation("我接受建议"), "confirm");
+    assert.equal(
+      parseTopicReassessmentConfirmation("我接受这个主题范围"),
+      "confirm",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation("我同意调整主题范围"),
+      "confirm",
+    );
+    assert.equal(parseTopicReassessmentConfirmation("1"), "confirm");
+    assert.equal(
+      parseTopicReassessmentConfirmation("1. 我接受建议"),
+      "confirm",
+    );
+    assert.equal(parseTopicReassessmentConfirmation("拒绝接受建议"), "decline");
+    assert.equal(parseTopicReassessmentConfirmation("不能接受建议"), "decline");
+    assert.equal(parseTopicReassessmentConfirmation("无法接受建议"), "decline");
+    assert.equal(
+      parseTopicReassessmentConfirmation("不同意调整主题范围"),
+      "decline",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation("保持当前主题范围"),
+      "decline",
+    );
+    assert.equal(parseTopicReassessmentConfirmation("2"), "decline");
+  });
+
   // --- F notes (regressions run separately) ---
   await check("F marker: Primary still single-call (static)", () => {
     // Structural: applyConfirmedTopicReassessment has no LLM import/call.
