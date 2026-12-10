@@ -7,7 +7,7 @@
  * structured resolution. They must NOT be copied into production keyword tables.
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { runAdaptiveQuestionTurn } from "../lib/poju/decision-intake/adaptive-turn";
 import { ensureDecisionBlueprint } from "../lib/poju/decision-intake/blueprint";
@@ -511,6 +511,74 @@ async function main() {
     assert.equal(badEnum.ok, false);
   });
 
+  await check("parse: strict role_code schema (missing / malformed / empty)", () => {
+    const item = unresolvedItem({
+      item_id: "rc#0",
+      source_turn_id: "rc_src",
+      reason: "unlocated_role_code",
+    });
+    const base = {
+      item_id: item.item_id,
+      source_turn_id: item.source_turn_id,
+      evidence_summary: "schema sample",
+    };
+    for (const res of ["refuse", "unclear", "unrelated"] as const) {
+      const missing = parsePendingAnswerResolution({ ...base, resolution: res });
+      assert.equal(missing.ok, false, `missing role_code on ${res}`);
+      if (!missing.ok) {
+        assert.match(missing.reason, /missing_role_code/);
+      }
+    }
+    for (const bad of [123, {}, [], "", " ", true, false] as const) {
+      const parsed = parsePendingAnswerResolution({
+        ...base,
+        resolution: "refuse",
+        role_code: bad as unknown as string,
+      });
+      assert.equal(parsed.ok, false, `malformed role_code=${JSON.stringify(bad)}`);
+      if (!parsed.ok) {
+        assert.match(parsed.reason, /invalid_role_code|missing_role_code/);
+      }
+    }
+    const nullOk = parsePendingAnswerResolution({
+      ...base,
+      resolution: "refuse",
+      role_code: null,
+    });
+    assert.equal(nullOk.ok, true);
+    if (nullOk.ok) {
+      assert.equal(nullOk.value!.role_code, null);
+      assert.equal(nullOk.value!.resolution, "refuse");
+    }
+    const selectOk = parsePendingAnswerResolution({
+      ...base,
+      resolution: "select_role",
+      role_code: CODE_A,
+    });
+    assert.equal(selectOk.ok, true);
+    if (selectOk.ok) {
+      assert.equal(selectOk.value!.role_code, CODE_A);
+    }
+    const selectNull = parsePendingAnswerResolution({
+      ...base,
+      resolution: "select_role",
+      role_code: null,
+    });
+    assert.equal(selectNull.ok, false);
+    const selectEmpty = parsePendingAnswerResolution({
+      ...base,
+      resolution: "select_role",
+      role_code: "",
+    });
+    assert.equal(selectEmpty.ok, false);
+    const selectWs = parsePendingAnswerResolution({
+      ...base,
+      resolution: "select_role",
+      role_code: "   ",
+    });
+    assert.equal(selectWs.ok, false);
+  });
+
   await check("authorize: refuse / unclear / unrelated / certainty / constraint / definition", () => {
     const roleItem = unresolvedItem({
       item_id: "t1#0",
@@ -795,26 +863,51 @@ async function main() {
     );
     assert.ok(estimated.session.decision_context!.version > cs2.decision_context!.version);
 
-    const { session: cs3 } = attachPending(baseSession(), [certItem]);
+    const sibling = unresolvedItem({
+      item_id: "cert#1",
+      source_turn_id: "cert_src",
+      reason: "unclear_certainty",
+      text: "另外可能还会换城市。",
+      source_statement: "目前大概还在职吧。另外可能还会换城市。",
+      source_quote: "另外可能还会换城市。",
+      authorized_role_codes: [CODE_A],
+    });
+    const { session: cs3 } = attachPending(baseSession(), [certItem, sibling]);
     const cannot = await clarifyTurn(
       cs3,
       "clar_cannot",
       judgment(certItem, "cannot_determine"),
     );
-    const unknownFact = cannot.session.decision_context!.reality_facts.some(
-      (f) =>
-        f.source_turn_id === certItem.source_turn_id &&
-        f.status === "unknown",
+    const factsFromTurn = cannot.session.decision_context!.reality_facts.filter(
+      (f) => f.source_turn_id === certItem.source_turn_id,
     );
-    const rejectedCannot = (
-      cannot.session.pending_answer_resolution?.rejected_items ?? []
-    ).some((r) => r.terminal_reason === "user_cannot_determine");
+    for (const f of factsFromTurn) {
+      assert.equal(f.status, "unknown", `cannot_determine fact status=${f.status}`);
+      assert.equal(
+        f.verification_level,
+        "none",
+        `cannot_determine verification=${f.verification_level}`,
+      );
+      assert.notEqual(f.status, "unverified");
+      assert.notEqual(f.verification_level, "user_asserted");
+      assert.notEqual(f.verification_level, "user_estimate");
+    }
+    assert.equal(
+      cannot.session.decision_context!.constraints.filter(
+        (c) => c.source_turn_id === certItem.source_turn_id,
+      ).length,
+      0,
+      "cannot_determine must not create Constraint",
+    );
+    const remaining = cannot.session.pending_answer_resolution?.unresolved_items ?? [];
     assert.ok(
-      cannot.persist_error === "pending_item_cannot_determine" ||
-        rejectedCannot ||
-        unknownFact ||
-        cannot.session.pending_answer_resolution === null,
-      `cannot_determine outcome persist_error=${cannot.persist_error}`,
+      remaining.some((i) => i.item_id === sibling.item_id),
+      "cannot_determine must preserve sibling pending item",
+    );
+    assert.equal(
+      remaining.some((i) => i.item_id === certItem.item_id),
+      false,
+      "resolved cannot_determine item must leave the active queue",
     );
   });
 
@@ -957,7 +1050,7 @@ async function main() {
     assert.equal(resolvingItem(thrown.session).attempts ?? 0, attempts0);
   });
 
-  await check("production: one Primary per turn; duplicate turn idempotent", async () => {
+  await check("production: one Primary per turn; unclear duplicate turn idempotent", async () => {
     const item = unresolvedItem({
       item_id: "idem#0",
       source_turn_id: "idem_src",
@@ -998,6 +1091,200 @@ async function main() {
     assert.equal(primaryCalls, 1);
   });
 
+  await check("production: successful role bind replay — no second Primary or DC write", async () => {
+    const item = unresolvedItem({
+      item_id: "bind_replay#0",
+      source_turn_id: "bind_replay_src",
+      reason: "unlocated_role_code",
+    });
+    const { session } = attachPending(baseSession(), [item]);
+    const v0 = session.decision_context!.version;
+    const facts0 = session.decision_context!.reality_facts.length;
+    let primaryCalls = 0;
+    let persistCalls = 0;
+    const first = await runAdaptiveQuestionTurn({
+      session,
+      statement: "选第一个角色",
+      source_turn_id: "bind_replay_turn",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        primaryQaModel: async () => {
+          primaryCalls += 1;
+          return jointStub(
+            judgment(item, "select_role", { role_code: CODE_A }),
+          );
+        },
+        pendingBindPersist: async (prev, next) => {
+          persistCalls += 1;
+          return memoryPersist(prev, next);
+        },
+      },
+    });
+    assert.equal(primaryCalls, 1);
+    assert.equal(persistCalls, 1);
+    assert.ok(first.session.decision_context!.version > v0);
+    const facts1 = first.session.decision_context!.reality_facts.length;
+    assert.ok(facts1 > facts0);
+    const second = await runAdaptiveQuestionTurn({
+      session: first.session,
+      statement: "选第一个角色（重放）",
+      source_turn_id: "bind_replay_turn",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        primaryQaModel: async () => {
+          primaryCalls += 1;
+          throw new Error("must_not_second_primary_after_successful_bind");
+        },
+        pendingBindPersist: async (prev, next) => {
+          persistCalls += 1;
+          return memoryPersist(prev, next);
+        },
+      },
+    });
+    assert.equal(second.outcome, "idempotent_replay");
+    assert.equal(primaryCalls, 1);
+    assert.equal(persistCalls, 1);
+    assert.equal(second.session.decision_context!.version, first.session.decision_context!.version);
+    assert.equal(second.session.decision_context!.reality_facts.length, facts1);
+  });
+
+  await check("production: persist failure recoverable; retry succeeds without consuming turn", async () => {
+    const item = unresolvedItem({
+      item_id: "persist_fail#0",
+      source_turn_id: "persist_fail_src",
+      reason: "unlocated_role_code",
+    });
+    const { session } = attachPending(baseSession(), [item]);
+    const attempts0 = resolvingItem(session).attempts ?? 0;
+    const v0 = session.decision_context!.version;
+    let primaryCalls = 0;
+    const failed = await runAdaptiveQuestionTurn({
+      session,
+      statement: "选角色",
+      source_turn_id: "persist_fail_turn",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        primaryQaModel: async () => {
+          primaryCalls += 1;
+          return jointStub(
+            judgment(item, "select_role", { role_code: CODE_A }),
+          );
+        },
+        pendingBindPersist: async () => ({
+          session,
+          committed: false,
+          error: "injected_persist_failure",
+        }),
+      },
+    });
+    assert.equal(failed.outcome, "dc_persist_failed");
+    assert.match(String(failed.persist_error ?? ""), /injected_persist_failure|persist/);
+    assert.equal(failed.session.decision_context!.version, v0);
+    assert.ok(failed.session.pending_answer_resolution);
+    assert.equal(
+      failed.session.pending_answer_resolution!.unresolved_items.some(
+        (i) => i.item_id === item.item_id,
+      ),
+      true,
+    );
+    assert.equal(resolvingItem(failed.session).attempts ?? 0, attempts0);
+    const clarifKey = `pending_answer_clarif:${session.session_id}:persist_fail_turn`;
+    assert.equal(
+      (failed.session.decision_context_idempotency_keys ?? []).includes(clarifKey),
+      false,
+      "persist failure must not consume clarification turn idempotency marker",
+    );
+
+    const retry = await runAdaptiveQuestionTurn({
+      session: failed.session,
+      statement: "选角色（重试）",
+      source_turn_id: "persist_fail_turn",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        primaryQaModel: async () => {
+          primaryCalls += 1;
+          return jointStub(
+            judgment(item, "select_role", { role_code: CODE_A }),
+          );
+        },
+        pendingBindPersist: memoryPersist,
+      },
+    });
+    assert.equal(primaryCalls, 2, "retry after persist failure must call Primary again");
+    assert.ok(retry.session.decision_context!.version > v0);
+    assert.equal(
+      (retry.session.pending_answer_resolution?.unresolved_items ?? []).some(
+        (i) => i.item_id === item.item_id,
+      ),
+      false,
+    );
+  });
+
+  await check("production: malformed role_code refuse/explicit fail-closed", async () => {
+    const item = unresolvedItem({
+      item_id: "malformed#0",
+      source_turn_id: "malformed_src",
+      reason: "unlocated_role_code",
+    });
+    const { session } = attachPending(baseSession(), [item]);
+    const attempts0 = resolvingItem(session).attempts ?? 0;
+    const v0 = session.decision_context!.version;
+    const rejected0 =
+      session.pending_answer_resolution?.rejected_items?.length ?? 0;
+
+    const badRefuse = await clarifyTurn(session, "mal_refuse", {
+      item_id: item.item_id,
+      source_turn_id: item.source_turn_id,
+      resolution: "refuse",
+      role_code: 123,
+      evidence_summary: "user refused but role_code is a number",
+    });
+    assert.match(String(badRefuse.persist_error ?? ""), /pending_answer_resolution_/);
+    assert.equal(badRefuse.session.decision_context!.version, v0);
+    assert.equal(resolvingItem(badRefuse.session).attempts ?? 0, attempts0);
+    assert.equal(
+      badRefuse.session.pending_answer_resolution?.rejected_items?.length ?? 0,
+      rejected0,
+      "malformed refuse must not rejectPendingItem",
+    );
+    assert.equal(
+      badRefuse.session.pending_answer_resolution!.unresolved_items.some(
+        (i) => i.item_id === item.item_id,
+      ),
+      true,
+    );
+
+    const certItem = unresolvedItem({
+      item_id: "mal_explicit#0",
+      source_turn_id: "mal_explicit_src",
+      reason: "unclear_certainty",
+      text: "我目前仍在职。",
+      source_statement: "我目前仍在职。",
+      authorized_role_codes: [CODE_A],
+    });
+    const { session: cs } = attachPending(baseSession(), [certItem]);
+    const facts0 = cs.decision_context!.reality_facts.length;
+    const badExplicit = await clarifyTurn(cs, "mal_explicit", {
+      item_id: certItem.item_id,
+      source_turn_id: certItem.source_turn_id,
+      resolution: "explicit",
+      // missing role_code property
+      evidence_summary: "explicit but role_code omitted",
+    });
+    assert.match(String(badExplicit.persist_error ?? ""), /pending_answer_resolution_/);
+    assert.equal(badExplicit.session.decision_context!.reality_facts.length, facts0);
+    assert.equal(
+      badExplicit.session.pending_answer_resolution!.unresolved_items.some(
+        (i) => i.item_id === certItem.item_id,
+      ),
+      true,
+    );
+  });
+
   await check("production: multi-item resolve current, preserve sibling, advance", async () => {
     const src = "multi_src";
     const shared = "可能先做咨询，也可能做代运营。";
@@ -1031,18 +1318,66 @@ async function main() {
     assert.ok(first.session.decision_context!.version > session.decision_context!.version);
   });
 
-  await check("static: adaptive-turn has no legacy NL clarification parsers", () => {
-    const src = readFileSync(
-      join(process.cwd(), "lib/poju/decision-intake/adaptive-turn.ts"),
+  await check("static: production has no legacy Pending Answer semantic parser calls", () => {
+    const root = process.cwd();
+    const adaptive = readFileSync(
+      join(root, "lib/poju/decision-intake/adaptive-turn.ts"),
       "utf8",
     );
-    assert.equal(src.includes("parseClarificationRoleChoice("), false);
-    assert.equal(src.includes("parseCertaintyChoice("), false);
-    assert.equal(src.includes("parseConstraintConfirm("), false);
-    assert.equal(src.includes("parseDefinitionPatchChoice("), false);
-    assert.match(src, /authorizePendingAnswerResolution/);
-    assert.match(src, /pending_control_resolution/);
-    assert.match(src, /handlePendingAnswerResolutionTurn/);
+    assert.equal(adaptive.includes("parseClarificationRoleChoice("), false);
+    assert.equal(adaptive.includes("parseCertaintyChoice("), false);
+    assert.equal(adaptive.includes("parseConstraintConfirmChoice("), false);
+    assert.equal(adaptive.includes("parseDefinitionPatchChoice("), false);
+    assert.equal(adaptive.includes("isCannotDetermineSelection("), false);
+    assert.match(adaptive, /authorizePendingAnswerResolution/);
+    assert.match(adaptive, /pending_control_resolution/);
+    assert.match(adaptive, /handlePendingAnswerResolutionTurn/);
+
+    // Repository-wide call-site audit (definitions live only in pending-answer-resolution.ts;
+    // test/fixture/temp references are allowed; production semantic path must not call).
+    const skipDirs = new Set([
+      "node_modules",
+      ".next",
+      ".git",
+      "dist",
+      "coverage",
+      "temp",
+    ]);
+    const libFiles: string[] = [];
+    const walk = (dir: string) => {
+      for (const name of readdirSync(dir)) {
+        if (skipDirs.has(name)) continue;
+        const full = join(dir, name);
+        const st = statSync(full);
+        if (st.isDirectory()) walk(full);
+        else if (/\.(ts|tsx)$/.test(name)) libFiles.push(full);
+      }
+    };
+    walk(join(root, "lib"));
+    const patterns = [
+      "parseClarificationRoleChoice",
+      "parseCertaintyChoice",
+      "parseConstraintConfirmChoice",
+      "parseDefinitionPatchChoice",
+      "isCannotDetermineSelection",
+    ];
+    for (const name of patterns) {
+      const productionCalls: string[] = [];
+      for (const file of libFiles) {
+        const rel = file.slice(root.length + 1).replace(/\\/g, "/");
+        if (rel.includes("pending-answer-resolution.ts")) continue;
+        if (rel.includes("pending-answer-resolution-primary.ts")) continue;
+        const text = readFileSync(file, "utf8");
+        if (text.includes(`${name}(`)) {
+          productionCalls.push(rel);
+        }
+      }
+      assert.equal(
+        productionCalls.length,
+        0,
+        `${name} production call sites: ${productionCalls.join(" | ") || "(none)"}`,
+      );
+    }
   });
 
   console.log(`\nH5-R2 results: ${passed} passed, ${failed} failed\n`);
