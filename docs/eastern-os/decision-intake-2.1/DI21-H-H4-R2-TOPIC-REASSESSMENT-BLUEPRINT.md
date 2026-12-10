@@ -10,6 +10,12 @@
 - `parseTopicReassessmentConfirmation`: negation / option–text contradiction never confirms (`I do not accept…`, `1. no`, mixed keep+accept).
 - `bindingMatchesSession`: live `dc.version` and `bp.context_id` are authoritative alongside Understanding; stale Understanding alone cannot accept.
 
+### H4-R2-FU2 (contradictory polarity)
+
+- Polarity classes: positive accept, explicit decline (incl. negated-accept), independent `no`, uncertain, and **accept+decline contradiction → uncertain**.
+- `No, I accept…` / `2. No, I accept…` → `uncertain` (not silent decline).
+- `I do not accept…` remains explicit `decline`; numbered 1/2 must agree with free-text polarity.
+
 ## Goal
 
 Bridge H4-R1’s non-authoritative Topic Reassessment Proposal into a **user-confirmed**, Catalog-driven formal Blueprint rebuild — without silent scope expansion, without Goal Change semantics, and without inventing RealityFacts.
