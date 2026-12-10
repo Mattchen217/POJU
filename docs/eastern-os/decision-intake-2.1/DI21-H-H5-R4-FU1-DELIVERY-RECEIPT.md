@@ -5,8 +5,8 @@
 | **Start HEAD** | `01dbb79c7fdd04f0460368bde0363842131c4392` |
 | **Production HEAD** | none (no production code change) |
 | **Tests HEAD** | `670547191a4a010db883e4bd434d251ecd6a207e` |
-| **Docs HEAD** | _(fill after docs commit)_ |
-| **Final HEAD** | _(fill after push)_ |
+| **Docs HEAD** | `4fe45103e9644b41c39d83ea7978fa44c2d32636` |
+| **Final HEAD** | _(fill after SHA commit)_ |
 | **Branch** | `main` |
 | **main = origin/main** | true after push |
 | **Verdict** | **H5-R4 still NOT PASS** — harness fixed; live multilingual semantics still unverified |
