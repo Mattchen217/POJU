@@ -17,11 +17,11 @@
 |-------|-----|-------|
 | Production | `c80284c346d9010d2e11dbdb08f3e7de5101c2dc` | Response propagation + prompt inventory |
 | Tests | `f954b5767a62e8c7495fc9ef3532bf14730cce14` | FU2 assertions on AdaptiveTurnResult fields |
-| Documentation | _(this docs commit)_ | Joint Schema + this receipt |
+| Documentation | `aa7197519c137ae6401637a9a9dc29c4064ede5b` | Joint Schema + this receipt |
 
 ## Parent chain
 
-`170ea667` → `c80284c3` (production) → `f954b576` (tests) → docs / HEAD
+`170ea667` → `c80284c3` (production) → `f954b576` (tests) → `aa719751` (docs) → SHA-fill / HEAD
 
 ## Changed files (production)
 
