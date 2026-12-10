@@ -383,6 +383,32 @@ async function main() {
       }),
       "uncertain",
     );
+    assert.equal(
+      authorizePendingControlResolution(
+        {
+          control_id: id,
+          control_kind: "topic_reassessment",
+          resolution: "revise",
+          intent_certainty: "explicit",
+          evidence_summary: "sample",
+        },
+        { item_id: id, kind: "topic_reassessment" },
+      ),
+      "revise",
+    );
+    assert.equal(
+      authorizePendingControlResolution(
+        {
+          control_id: id,
+          control_kind: "topic_reassessment",
+          resolution: "unrelated",
+          intent_certainty: "explicit",
+          evidence_summary: "sample",
+        },
+        { item_id: id, kind: "topic_reassessment" },
+      ),
+      "unrelated",
+    );
   });
 
   await check("parsePendingControlResolution validates structure", () => {

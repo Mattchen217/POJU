@@ -1236,14 +1236,6 @@ async function main() {
         { item_id: id, kind: "topic_reassessment" },
       ),
       authorizePendingControlResolution(
-        { ...base, resolution: "revise", intent_certainty: "explicit" },
-        { item_id: id, kind: "topic_reassessment" },
-      ),
-      authorizePendingControlResolution(
-        { ...base, resolution: "unrelated", intent_certainty: "explicit" },
-        { item_id: id, kind: "topic_reassessment" },
-      ),
-      authorizePendingControlResolution(
         {
           ...base,
           control_id: "other",
@@ -1264,6 +1256,20 @@ async function main() {
     ]) {
       assert.notEqual(r, "confirm");
     }
+    assert.equal(
+      authorizePendingControlResolution(
+        { ...base, resolution: "revise", intent_certainty: "explicit" },
+        { item_id: id, kind: "topic_reassessment" },
+      ),
+      "revise",
+    );
+    assert.equal(
+      authorizePendingControlResolution(
+        { ...base, resolution: "unrelated", intent_certainty: "explicit" },
+        { item_id: id, kind: "topic_reassessment" },
+      ),
+      "unrelated",
+    );
   });
 
   await check(
