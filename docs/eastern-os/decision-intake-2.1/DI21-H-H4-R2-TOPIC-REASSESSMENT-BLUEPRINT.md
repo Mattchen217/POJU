@@ -1,8 +1,8 @@
 # DI21-H H4-R2 — Confirmed Topic Reassessment & Controlled Blueprint Rebuild
 
-**Status:** H4-R2-FU4 on `main` (awaiting independent review — not PASS)  
+**Status:** H4-R2-FU5 on `main` (awaiting independent review — not PASS)  
 **H4-R2 Start HEAD:** `4ca2262e5c333efe8ba915bfa23bee847e3a8d82` (H4-R1-FU3 PASS)  
-**H4-R2-FU4 Start HEAD:** `7f3ec01f724bbb0fb687f28f3ff8193c78420eca`  
+**H4-R2-FU5 Start HEAD:** `657bc51739630b8e20f14806e5ac239a83152dd2`  
 **Stops before:** H4-R3
 
 ### H4-R2-FU1 (confirmation fail-closed + DC binding)
@@ -27,6 +27,13 @@
 - Bounded refusal prefixes that embed accept stems: `拒绝接受…` / `拒绝调整主题…` / `不能接受…` / `无法接受…` / `不愿意接受…`.
 - Full refusal span stripped before accept check → `拒绝接受建议` is `decline`, not `confirm`.
 - Independent later accept still detectable → `拒绝接受建议，但接受主题范围` is `uncertain`.
+
+### H4-R2-FU5 (Chinese negation fail-closed closure)
+
+- **Defect:** Negators like `不要` / `别` / `没有` / `不会` / `不太` / `不能同意` left residual `接受…` / `同意…` unmatched as decline → false `confirm`.
+- **Fix:** Bounded `TOPIC_ZH_NEGATED_ACCEPT_RE` (intensifier + negator + accept/agree/confirm object); strip before positive-accept; no unbounded `不.*接受`.
+- **Cases:** `不要接受建议` never confirms; `不要接受建议，但接受主题范围` → `uncertain`; positive `我接受建议` / explicit `拒绝接受建议` unchanged.
+- H4-R2 remains **awaiting independent review** after FU5 — not closed / not PASS.
 
 ## Goal
 
