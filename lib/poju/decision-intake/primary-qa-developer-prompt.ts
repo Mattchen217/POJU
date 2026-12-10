@@ -58,6 +58,8 @@ export const PRIMARY_QA_DEVELOPER_PROMPT = [
   "必须输出 pending_control_resolution，结合完整语境判断用户是明确接受、明确拒绝、犹豫/限定、修正提议，还是未回应/无关。",
   "不得仅因出现「接受/同意/确认/拒绝」等字样就下结论。",
   "含不明确、犹豫、限定、反问、反向语气时，不得擅自推导为明确授权（accept+explicit）。",
+  "resolution=revise：用户在修改当前提议（非单纯犹豫）；同时在 answer_interpretation / topic_hypothesis 中给出可校验的修订内容。",
+  "resolution=unrelated：本轮未回应待确认事项（另提问题或离题）；不是拒绝，也不是不确定。",
   "无活动确认事项时 pending_control_resolution 必须为 null。",
   "",
   "### F · 输出边界",

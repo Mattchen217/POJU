@@ -12,7 +12,6 @@ import {
   hasResolvedProposedDecisionTarget,
   isActivePendingIntakeControl,
   nextPendingControlItem,
-  type GoalChangeChoice,
 } from "./pending-intake-control";
 import type { IntakeControlItem, PendingIntakeControl } from "./types";
 
@@ -120,14 +119,26 @@ export function parsePendingControlResolution(
 }
 
 /**
+ * Code-facing outcome after binding checks. Preserves revise/unrelated so the
+ * orchestrator does not collapse them into uncertainAttempt (which can close
+ * the pending item after CONTROL_ITEM_MAX_UNCERTAIN_ATTEMPTS).
+ */
+export type PendingControlAuthOutcome =
+  | "confirm"
+  | "decline"
+  | "uncertain"
+  | "revise"
+  | "unrelated";
+
+/**
  * Map Primary structured judgment → control outcome.
  * Only explicit accept authorizes Apply; explicit decline declines;
- * everything else stays uncertain (clarify / no Blueprint mutate).
+ * revise / unrelated stay distinct; hedges and missing structure → uncertain.
  */
 export function authorizePendingControlResolution(
   resolution: PendingControlResolution | null | undefined,
   expected: { item_id: string; kind: PendingControlResolutionKind },
-): GoalChangeChoice {
+): PendingControlAuthOutcome {
   if (!resolution) return "uncertain";
   if (resolution.control_id !== expected.item_id) return "uncertain";
   if (resolution.control_kind !== expected.kind) return "uncertain";
@@ -143,6 +154,8 @@ export function authorizePendingControlResolution(
   ) {
     return "decline";
   }
+  if (resolution.resolution === "revise") return "revise";
+  if (resolution.resolution === "unrelated") return "unrelated";
   return "uncertain";
 }
 

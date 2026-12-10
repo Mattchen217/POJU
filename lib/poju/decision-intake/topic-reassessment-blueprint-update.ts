@@ -17,6 +17,8 @@ import {
 import {
   evaluateTopicReassessmentProposal,
   formalBlueprintTopicPackCodes,
+  validateTopicHypothesis,
+  type TopicHypothesisConfidence,
   type TopicReassessmentProposal,
   type ValidatedTopicHypothesis,
 } from "./topic-hypothesis";
@@ -233,6 +235,82 @@ export function queueTopicReassessmentControl(input: {
     ...input.session,
     pending_intake_control: withPlan,
   };
+}
+
+/**
+ * H5-R1-FU1: revise an in-flight topic proposal from Primary hypothesis.
+ * Updates the pending item binding and restarts confirmation — never Applies Blueprint.
+ */
+export function reviseTopicReassessmentPending(input: {
+  session: POJUSessionState;
+  control: PendingIntakeControl;
+  item: IntakeControlItem;
+  primary_topic_code: string | null;
+  secondary_topic_codes: string[];
+  confidence: TopicHypothesisConfidence | string;
+  evidence_summary: string;
+  revise_turn_id: string;
+}):
+  | { ok: true; control: PendingIntakeControl; item: IntakeControlItem }
+  | { ok: false; reason: string } {
+  const invalid = validateTopicControlItem(input.control, input.item);
+  if (invalid) return { ok: false, reason: invalid };
+  const u = input.session.decision_understanding;
+  const bp = input.session.decision_blueprint;
+  if (!u || !bp) return { ok: false, reason: "session_missing_authority" };
+
+  const confidence: TopicHypothesisConfidence =
+    input.confidence === "high" ||
+    input.confidence === "medium" ||
+    input.confidence === "low"
+      ? input.confidence
+      : "low";
+  const hyp = validateTopicHypothesis({
+    primary_topic_code: input.primary_topic_code,
+    secondary_topic_codes: input.secondary_topic_codes,
+    confidence,
+    evidence_summary: input.evidence_summary || "revised topic proposal",
+  });
+  if (hyp.status !== "valid") {
+    return { ok: false, reason: `hypothesis_${hyp.status}` };
+  }
+  const proposal = evaluateTopicReassessmentProposal({
+    topic_reassessment_required: true,
+    hypothesis: hyp,
+    blueprint: bp,
+  });
+  if (!proposal.is_effective_proposal) {
+    return { ok: false, reason: proposal.reason || "proposal_not_effective" };
+  }
+
+  const updatedItem: IntakeControlItem = {
+    ...input.item,
+    text: `建议调整正式调查主题：${proposal.validated_topic_codes.join("、")}`,
+    source_statement: hyp.evidence_summary.slice(0, 2000),
+    status: "pending",
+    attempts: 0,
+    topic_reassessment_binding: {
+      context_id: u.context_id,
+      context_version: u.context_version,
+      blueprint_version: u.blueprint_version,
+      report_information_needs_version: RIN_VERSION,
+      validated_topic_codes: [...proposal.validated_topic_codes],
+      topic_proposal_dir_ids: [...proposal.topic_proposal_dir_ids],
+      proposal_reason: proposal.reason,
+    },
+  };
+  const items = input.control.items.map((row) =>
+    row.item_id === input.item.item_id ? updatedItem : row,
+  );
+  const control: PendingIntakeControl = {
+    ...input.control,
+    items,
+    clarification_plan: null,
+    clarification_plan_id: null,
+    resolving_item_id: updatedItem.item_id,
+    status: "pending",
+  };
+  return { ok: true, control, item: updatedItem };
 }
 
 /**

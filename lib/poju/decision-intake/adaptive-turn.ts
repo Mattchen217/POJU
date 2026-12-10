@@ -98,6 +98,7 @@ import {
   applyConfirmedTopicReassessment,
   queueTopicReassessmentControl,
   rejectTopicReassessment,
+  reviseTopicReassessmentPending,
 } from "./topic-reassessment-blueprint-update";
 import type {
   ModelInterpretationResult,
@@ -4741,17 +4742,15 @@ async function handlePendingIntakeControlTurn(input: {
         r.event,
       );
     }
-    // H5-R1: confirmation semantics from Primary structured resolution (one call).
+    // H5-R1 / FU1: confirmation semantics from Primary (one call); revise/unrelated distinct.
     const r = await interpret();
     if (!r.ok) return r.result;
+    const primaryOut = input.primaryScope.primaryOutput;
     const choice = authorizePendingControlResolution(
-      input.primaryScope.primaryOutput?.pending_control_resolution ?? null,
+      primaryOut?.pending_control_resolution ?? null,
       { item_id: resolving.item_id, kind: "goal_change" },
     );
     discardPrimaryOutput(input.primaryScope);
-    if (choice === "uncertain") {
-      return uncertainAttempt(r.event, "pending_intake_control_uncertain");
-    }
     if (choice === "confirm") {
       let applied: Awaited<ReturnType<typeof applyConfirmedGoalChange>>;
       try {
@@ -4802,27 +4801,74 @@ async function handlePendingIntakeControlTurn(input: {
         "goal_change_blueprint_updated",
       );
     }
-    // decline: retain the current target and resume its investigation.
-    const declined = updateControlItemStatus(control, resolving.item_id, "declined", {
-      entered_controlled_blueprint_update: false,
-      last_resolved_turn_id: input.source_turn_id,
-    });
-    return advance(declined, null, "pending_intake_control_goal_change_declined");
+    if (choice === "decline") {
+      const declined = updateControlItemStatus(control, resolving.item_id, "declined", {
+        entered_controlled_blueprint_update: false,
+        last_resolved_turn_id: input.source_turn_id,
+      });
+      return advance(declined, null, "pending_intake_control_goal_change_declined");
+    }
+    if (choice === "revise") {
+      const extracted = extractGroundedProposedDecisionTarget(r.draft, input.statement);
+      if (!extracted.proposed_decision_target) {
+        // Keep original pending; do not count as uncertain attempt / do not close.
+        return presentControl(
+          control,
+          resolving,
+          "pending_intake_control_goal_change_revise_unresolved",
+          r.event,
+        );
+      }
+      const items = control.items.map((item) =>
+        item.item_id === resolving.item_id
+          ? {
+              ...item,
+              proposed_decision_target: extracted.proposed_decision_target,
+              target_source_turn_id: input.source_turn_id,
+              target_source_statement: input.statement,
+              status: "pending" as const,
+              attempts: 0,
+            }
+          : item,
+      );
+      const updated: PendingIntakeControl = {
+        ...control,
+        items,
+        clarification_plan: null,
+        clarification_plan_id: null,
+        resolving_item_id: resolving.item_id,
+        status: "pending",
+      };
+      return presentControl(
+        updated,
+        items.find((item) => item.item_id === resolving.item_id) ?? resolving,
+        "pending_intake_control_goal_change_revised",
+        r.event,
+      );
+    }
+    if (choice === "unrelated") {
+      // Keep pending control; do not increment uncertain attempts.
+      return presentControl(
+        control,
+        resolving,
+        "pending_intake_control_unrelated",
+        r.event,
+      );
+    }
+    return uncertainAttempt(r.event, "pending_intake_control_uncertain");
   }
 
   if (resolving.kind === "topic_reassessment") {
-    // H5-R1: confirmation semantics from Primary structured resolution (one call).
+    // H5-R1 / FU1: confirmation semantics from Primary (one call); revise/unrelated distinct.
     const r = await interpret();
     if (!r.ok) return r.result;
+    const primaryOut = input.primaryScope.primaryOutput;
     const choice = authorizePendingControlResolution(
-      input.primaryScope.primaryOutput?.pending_control_resolution ?? null,
+      primaryOut?.pending_control_resolution ?? null,
       { item_id: resolving.item_id, kind: "topic_reassessment" },
     );
-    discardPrimaryOutput(input.primaryScope);
-    if (choice === "uncertain") {
-      return uncertainAttempt(r.event, "pending_intake_control_uncertain");
-    }
     if (choice === "confirm") {
+      discardPrimaryOutput(input.primaryScope);
       let applied: Awaited<ReturnType<typeof applyConfirmedTopicReassessment>>;
       try {
         applied = await applyConfirmedTopicReassessment({
@@ -4872,26 +4918,68 @@ async function handlePendingIntakeControlTurn(input: {
         "topic_reassessment_blueprint_updated",
       );
     }
-    const declined = rejectTopicReassessment({
-      session: current,
-      control,
-      item: resolving,
-      reject_turn_id: input.source_turn_id,
-    });
-    if (!declined.ok) {
-      return presentControl(
+    if (choice === "decline") {
+      discardPrimaryOutput(input.primaryScope);
+      const declined = rejectTopicReassessment({
+        session: current,
         control,
-        resolving,
-        `topic_reassessment_decline_failed:${declined.reason}`,
+        item: resolving,
+        reject_turn_id: input.source_turn_id,
+      });
+      if (!declined.ok) {
+        return presentControl(
+          control,
+          resolving,
+          `topic_reassessment_decline_failed:${declined.reason}`,
+          r.event,
+        );
+      }
+      current = declined.session;
+      return advance(
+        current.pending_intake_control ?? control,
+        null,
+        "pending_intake_control_topic_reassessment_declined",
+      );
+    }
+    if (choice === "revise") {
+      const hyp = primaryOut?.investigation_path?.topic_hypothesis;
+      discardPrimaryOutput(input.primaryScope);
+      const revised = reviseTopicReassessmentPending({
+        session: current,
+        control,
+        item: resolving,
+        primary_topic_code: hyp?.primary_topic_code ?? null,
+        secondary_topic_codes: [...(hyp?.secondary_topic_codes ?? [])],
+        confidence: hyp?.confidence ?? "low",
+        evidence_summary: hyp?.evidence_summary ?? "",
+        revise_turn_id: input.source_turn_id,
+      });
+      if (!revised.ok) {
+        return presentControl(
+          control,
+          resolving,
+          `pending_intake_control_topic_revise_unresolved:${revised.reason}`,
+          r.event,
+        );
+      }
+      return presentControl(
+        revised.control,
+        revised.item,
+        "pending_intake_control_topic_revised",
         r.event,
       );
     }
-    current = declined.session;
-    return advance(
-      current.pending_intake_control ?? control,
-      null,
-      "pending_intake_control_topic_reassessment_declined",
-    );
+    if (choice === "unrelated") {
+      discardPrimaryOutput(input.primaryScope);
+      return presentControl(
+        control,
+        resolving,
+        "pending_intake_control_unrelated",
+        r.event,
+      );
+    }
+    discardPrimaryOutput(input.primaryScope);
+    return uncertainAttempt(r.event, "pending_intake_control_uncertain");
   }
 
   if (resolving.kind === "insight_mismatch") {

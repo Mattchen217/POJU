@@ -189,6 +189,7 @@ export {
   type PendingControlResolutionKind,
   type PendingControlResolutionValue,
   type PendingControlIntentCertainty,
+  type PendingControlAuthOutcome,
 } from "./pending-control-resolution";
 export {
   CATALOG_TOPIC_PACK_CODES,
@@ -210,6 +211,7 @@ export {
   getEffectiveTopicReassessmentFromPath,
   queueTopicReassessmentControl,
   rejectTopicReassessment,
+  reviseTopicReassessmentPending,
   applyConfirmedTopicReassessment,
   topicReassessmentPersistKey,
   type TopicReassessmentApplyResult,
