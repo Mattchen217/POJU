@@ -108,10 +108,12 @@ const TOPIC_KEEP_RE =
   /保持当前主题|维持当前主题|不调整主题|拒绝主题|保持主题范围|不接受|keep\s+(?:the\s+)?current(?:\s+topic)?(?:\s+scope)?|keep\s+(?:the\s+)?(?:current\s+)?scope/i;
 /**
  * Chinese explicit refuse / keep-current (checked before bare 同意/接受).
- * Covers 不同意 / 不同意调整… / 不接受… / 不愿意接受 / 拒绝这个建议.
+ * Refusal prefixes that embed accept stems (拒绝接受… / 不能接受… / 无法接受…)
+ * must be listed as complete bounded spans so strip removes them before
+ * positive-accept matching — never unbounded across a later independent accept.
  */
 const TOPIC_ZH_DECLINE_RE =
-  /不同意(?:调整(?:主题(?:范围)?)?)?|不接受(?:这个)?(?:建议|主题|主题范围)?|不愿意接受|拒绝(?:这个)?建议|拒绝主题|不调整主题|保持当前主题范围|维持当前主题/;
+  /不同意(?:调整(?:主题(?:范围)?)?)?|不接受(?:这个)?(?:建议|主题(?:范围)?)?|不愿意接受(?:这个)?(?:建议|主题(?:范围)?)?|拒绝接受(?:这个)?(?:建议|主题(?:范围)?)?|拒绝调整主题(?:范围)?|不能接受(?:这个)?(?:建议|主题(?:范围)?)?|无法接受(?:这个)?(?:建议|主题(?:范围)?)?|拒绝(?:这个)?建议|拒绝主题|不调整主题|保持当前主题范围|维持当前主题/;
 /**
  * Negation that scopes over accept/confirm → explicit decline
  * ("I do not accept"), not an independent polarity token.
