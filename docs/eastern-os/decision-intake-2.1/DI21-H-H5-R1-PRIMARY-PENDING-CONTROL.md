@@ -6,7 +6,7 @@
 **H5-R1-FU2 Start HEAD:** `7b93335b5975acceade43321c305d665def53ab6`
 **H5-R1-FU3 Start HEAD:** `c416b8d7de5eb94fa609acf09a0be698a263ed74`
 **H5-R1-FU4 Start HEAD:** `a5c5aa34480151f06a4d8c7caffaf08c80956ccd`
-**Stops before:** H5-R2
+**Stops before:** H5-R2 _(H5-R2 delivered separately; see `DI21-H-H5-R2-PENDING-ANSWER-PRIMARY.md`)_
 
 ## Goal
 
