@@ -117,11 +117,12 @@ const TOPIC_ZH_DECLINE_RE =
   /不同意(?:调整(?:主题(?:范围)?)?)?|不接受(?:这个|另一个)?(?:建议|主题(?:范围)?)?|不愿意接受(?:这个|另一个)?(?:建议|主题(?:范围)?)?|拒绝接受(?:这个|另一个)?(?:建议|主题(?:范围)?)?|拒绝调整主题(?:范围)?|不能接受(?:这个|另一个)?(?:建议|主题(?:范围)?)?|无法接受(?:这个|另一个)?(?:建议|主题(?:范围)?)?|拒绝(?:这个)?建议|拒绝主题|不调整主题|保持当前主题范围|维持当前主题/;
 /**
  * Chinese negation scoped over accept / agree / confirm objects.
- * Bounded clause: optional intensifier + negator + accept-object.
+ * Bounded: optional intensifier + negator + optional short bridge + accept-object.
  * Never 不.*接受 — that would swallow a later independent positive clause.
+ * Longer negators first (不愿意 / 不能够 / 不应该 / 不认为应该).
  */
 const TOPIC_ZH_NEGATED_ACCEPT_RE =
-  /(?:千万)?(?:不要|别|不必|不需要|不会|没有|未曾|不太|不能|无法|并不)(?:同意调整主题(?:范围)?|同意(?:新的)?主题(?:范围)?|同意|确认调整主题|确认主题范围|确认|接受(?:这个|另一个)?(?:建议|主题(?:范围)?)|接受)/;
+  /(?:千万|请)?(?:不要|别|不必|不需要|无需|无须|不会|没有|未曾|不太|不能够|不能|不可以|无法|并不|不愿意|不愿|不肯|不赞成|不赞同|不认可|不支持|不想|不打算|不准备|不应该|不应|不该|不乐意|不喜欢|不认为(?:应该)?|尚未|未能|不曾|还没)(?:轻易|直接|再|去)?(?:同意调整主题(?:范围)?|同意(?:新的)?主题(?:范围)?|同意|确认调整主题|确认主题范围|确认|接受(?:这个|另一个)?(?:建议|主题(?:范围)?)|接受)/;
 /**
  * English negation that scopes over accept/confirm → explicit decline
  * ("I do not accept"), not an independent polarity token.
@@ -151,6 +152,12 @@ function isTopicAcceptPhrase(text: string): boolean {
   );
 }
 
+/** Strip every match. Keep source regexes non-global so .test() is lastIndex-safe. */
+function stripAllMatches(text: string, re: RegExp): string {
+  const flags = re.flags.includes("g") ? re.flags : `${re.flags}g`;
+  return text.replace(new RegExp(re.source, flags), " ");
+}
+
 function classifyTopicPolarity(text: string): TopicPolaritySignals {
   const uncertain =
     UNCERTAIN_RE.test(text) || TOPIC_UNCERTAIN_EXTRA_RE.test(text);
@@ -169,16 +176,26 @@ function classifyTopicPolarity(text: string): TopicPolaritySignals {
     keepOrRefuse ||
     bareNo;
 
-  // Strip decline / negation spans before positive accept so:
+  // Strip ALL decline / negation spans before positive accept so:
   // - "I do not accept" / 不要接受 / 不同意… are not also positive_accept
   // - "不要接受建议，但接受主题范围" keeps residual accept → contradiction
-  const remainder = text
-    .replace(TOPIC_NEGATED_ACCEPT_RE, " ")
-    .replace(TOPIC_ZH_NEGATED_ACCEPT_RE, " ")
-    .replace(TOPIC_ZH_DECLINE_RE, " ")
-    .replace(TOPIC_KEEP_RE, " ")
-    .replace(TOPIC_BARE_NO_RE, " ")
-    .replace(TOPIC_ZH_BARE_BU_RE, " ");
+  // - multiple negative clauses do not leave a later negator’s accept stem
+  const remainder = stripAllMatches(
+    stripAllMatches(
+      stripAllMatches(
+        stripAllMatches(
+          stripAllMatches(
+            stripAllMatches(text, TOPIC_NEGATED_ACCEPT_RE),
+            TOPIC_ZH_NEGATED_ACCEPT_RE,
+          ),
+          TOPIC_ZH_DECLINE_RE,
+        ),
+        TOPIC_KEEP_RE,
+      ),
+      TOPIC_BARE_NO_RE,
+    ),
+    TOPIC_ZH_BARE_BU_RE,
+  );
   const positive_accept = isTopicAcceptPhrase(remainder);
   return { uncertain, positive_accept, decline };
 }
