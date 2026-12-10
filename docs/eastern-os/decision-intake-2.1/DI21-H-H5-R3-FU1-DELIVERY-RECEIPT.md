@@ -16,11 +16,11 @@
 |-------|-----|-------|
 | Production | `618949014dc55c7ad9c735dc7e57b33ad4ab0c1f` | Catalog prompt + conflict Primary ownership |
 | Tests | `c743d9f1363dc9823fc595260834a50cf2f358f8` | FU1 suite + stub fields |
-| Documentation | _(filled after docs commit)_ | Spec note + this receipt |
+| Documentation | `ac606f9f9b5bf3f00cb0e7b52ac814ab984f4580` | Spec note + this receipt |
 
 ## Parent chain
 
-`1006c243` → `61894901` (production) → `c743d9f1` (tests) → docs / HEAD
+`1006c243` → `61894901` (production) → `c743d9f1` (tests) → `ac606f9f` (docs) → SHA-fill / HEAD
 
 ## Changed files (production)
 
