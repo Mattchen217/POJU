@@ -1,0 +1,60 @@
+# DI21-H H4-R2 — Confirmed Topic Reassessment & Controlled Blueprint Rebuild
+
+**Status:** implemented on `main` (awaiting independent review)  
+**Start HEAD:** `4ca2262e5c333efe8ba915bfa23bee847e3a8d82` (H4-R1-FU3 PASS)  
+**Stops before:** H4-R3
+
+## Goal
+
+Bridge H4-R1’s non-authoritative Topic Reassessment Proposal into a **user-confirmed**, Catalog-driven formal Blueprint rebuild — without silent scope expansion, without Goal Change semantics, and without inventing RealityFacts.
+
+## Product contract
+
+1. Proposal is **pending only** until the user explicitly Accepts or Keeps current scope.
+2. Pending never mutates `DecisionBlueprint.topic_tags` / `dir_ids` / `page_07_emit`, DIR set, Need range, or Readiness.
+3. Accept rebuilds formal Topic Scope from the **complete confirmed Topic Set** + Active Catalog Pack Union + non-topic base scope.
+4. Old topic-only DIRs leave formal scope (deprecated, facts retained); shared DIRs reaggregate; new DIRs stay unknown without evidence.
+5. On Accept, clear `last_sent_question`, `adaptive_ask_plan`, and `next_question_plan` (H4-A0 B2) so old asks cannot authorize answers under the new scope.
+6. Not `goal_change` — separate control kind `topic_reassessment` and apply path.
+
+## Key code
+
+| Area | Path |
+|------|------|
+| Catalog confirmed scope | `lib/poju/decision-intake/blueprint.ts` (`resolveConfirmedTopicScope`, `confirmed_topic_codes`) |
+| Queue / reject / apply | `lib/poju/decision-intake/topic-reassessment-blueprint-update.ts` |
+| Confirm copy + parse | `lib/poju/decision-intake/pending-intake-control.ts` |
+| Orchestration | `lib/poju/decision-intake/adaptive-turn.ts` (queue after Path persist; confirm/decline branch) |
+| Types | `lib/poju/decision-intake/types.ts` (`topic_reassessment`, binding, change log) |
+| Wait-copy | `lib/poju/qa-gpt-luna/wait-copy-types.ts` + `wait-copy-select.ts` |
+| Tests | `scripts/test-di21-h-h4-r2-topic-reassessment-blueprint.ts` |
+
+## Accept flow (deterministic)
+
+1. Binding check: `context_id`, `context_version`, `blueprint_version`, `report_information_needs_version`.
+2. `ensureDecisionBlueprint({ recompute_scope: true, confirmed_topic_codes })` — Catalog only; no starter_fallback on confirmed path.
+3. Deprecate out-of-scope DIRs; reactivate shared; seed new unknowns.
+4. `reaggregateDirsOnSession` from existing RealityFacts (no hypothesis→fact).
+5. Bump Blueprint + DC versions; Path carry-forward versions; append `blueprint_change_log` (`kind: topic_reassessment`).
+6. Clear ask authorization surfaces (`last_sent_question` + plans).
+7. Persist via existing C1 persist hook (`dc_topic_reassessment:…`); idempotent on change log / persist skip.
+
+## Decline
+
+Mark control declined; mark proposal `is_effective_proposal: false`; clear control ask surface; Blueprint untouched.
+
+## Explicit non-goals
+
+- No second Topic/DIR/Blueprint store or migration.
+- No second Primary LLM call / JSON repair.
+- No Regex or static Topic→DIR map as runtime formal authority.
+- No reuse of `applyConfirmedGoalChange` as the topic event.
+- No H4-R3 work in this phase.
+
+## Test command
+
+```bash
+pnpm exec tsx scripts/test-di21-h-h4-r2-topic-reassessment-blueprint.ts
+```
+
+Covers pending immutability, accept/decline/idempotency, version binding fail-closed, pack union swaps, RealityFacts retention, B2 ask invalidation, Path/Blueprint version alignment.
