@@ -1320,6 +1320,86 @@ async function main() {
     }
   });
 
+  await check("parse FU4: refusal-prefix → decline", () => {
+    assert.equal(parseTopicReassessmentConfirmation("拒绝接受建议"), "decline");
+    assert.equal(
+      parseTopicReassessmentConfirmation("我拒绝接受这个建议"),
+      "decline",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation("拒绝接受主题范围"),
+      "decline",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation("拒绝调整主题范围"),
+      "decline",
+    );
+    assert.equal(parseTopicReassessmentConfirmation("不能接受建议"), "decline");
+    assert.equal(
+      parseTopicReassessmentConfirmation("我不能接受这个主题范围"),
+      "decline",
+    );
+    assert.equal(parseTopicReassessmentConfirmation("无法接受建议"), "decline");
+    assert.equal(
+      parseTopicReassessmentConfirmation("不愿意接受建议"),
+      "decline",
+    );
+  });
+
+  await check("parse FU4: refusal + independent accept → uncertain", () => {
+    assert.equal(
+      parseTopicReassessmentConfirmation("拒绝接受建议，但接受主题范围"),
+      "uncertain",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation("不能接受建议，但同意调整主题范围"),
+      "uncertain",
+    );
+  });
+
+  await check("parse FU4: numbered conflicts with refusal/accept", () => {
+    assert.equal(
+      parseTopicReassessmentConfirmation("1. 拒绝接受建议"),
+      "uncertain",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation("2. 我接受建议"),
+      "uncertain",
+    );
+  });
+
+  await check("parse FU4: positive accept still confirm", () => {
+    assert.equal(parseTopicReassessmentConfirmation("我接受建议"), "confirm");
+    assert.equal(
+      parseTopicReassessmentConfirmation("我同意调整主题范围"),
+      "confirm",
+    );
+  });
+
+  await check("parse FU4: refusal-prefix never confirms", () => {
+    const mustNotConfirm = [
+      "拒绝接受建议",
+      "我拒绝接受这个建议",
+      "拒绝接受主题范围",
+      "拒绝调整主题范围",
+      "不能接受建议",
+      "我不能接受这个主题范围",
+      "无法接受建议",
+      "不愿意接受建议",
+      "拒绝接受建议，但接受主题范围",
+      "不能接受建议，但同意调整主题范围",
+      "1. 拒绝接受建议",
+      "2. 我接受建议",
+    ];
+    for (const s of mustNotConfirm) {
+      assert.notEqual(
+        parseTopicReassessmentConfirmation(s),
+        "confirm",
+        `must not confirm: ${s}`,
+      );
+    }
+  });
+
   // --- F notes (regressions run separately) ---
   await check("F marker: Primary still single-call (static)", () => {
     // Structural: applyConfirmedTopicReassessment has no LLM import/call.
