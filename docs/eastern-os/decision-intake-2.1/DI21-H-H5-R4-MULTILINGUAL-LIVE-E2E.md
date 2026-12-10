@@ -5,8 +5,8 @@
 | **Start HEAD** | `457f11e971d2215da829daf7b38c91b8848b7277` |
 | **Production HEAD** | none (no production code change) |
 | **Tests HEAD** | `782138cbea1c1abd91c6bf4ca6d416c9e6109808` |
-| **Docs HEAD** | _(this docs commit)_ |
-| **Final HEAD** | _(after docs)_ |
+| **Docs HEAD** | `da15f03f36ab2c20765698ce314098a04b641f66` |
+| **Final HEAD** | _(SHA-fill)_ |
 | **Branch** | `main` |
 | **main = origin/main** | true after push |
 | **Verdict** | **NOT PASS** — live transport geo-blocked |
