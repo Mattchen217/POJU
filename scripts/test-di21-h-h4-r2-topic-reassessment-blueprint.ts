@@ -1251,6 +1251,75 @@ async function main() {
     assert.equal(parseTopicReassessmentConfirmation("I'm not sure"), "uncertain");
   });
 
+  await check("parse FU3: Chinese decline", () => {
+    assert.equal(
+      parseTopicReassessmentConfirmation("不同意调整主题范围"),
+      "decline",
+    );
+    assert.equal(parseTopicReassessmentConfirmation("我不接受建议"), "decline");
+    assert.equal(
+      parseTopicReassessmentConfirmation("保持当前主题范围"),
+      "decline",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation("我不同意调整主题"),
+      "decline",
+    );
+  });
+
+  await check("parse FU3: Chinese accept", () => {
+    assert.equal(parseTopicReassessmentConfirmation("我接受建议"), "confirm");
+    assert.equal(
+      parseTopicReassessmentConfirmation("我同意调整主题范围"),
+      "confirm",
+    );
+  });
+
+  await check("parse FU3: Chinese contradiction → uncertain", () => {
+    assert.equal(
+      parseTopicReassessmentConfirmation("不同意，但接受建议"),
+      "uncertain",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation("不，我接受这个主题范围"),
+      "uncertain",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation("我不同意调整，但接受这个建议"),
+      "uncertain",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation("1. 不同意，但接受建议"),
+      "uncertain",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation("2. 不同意，但接受建议"),
+      "uncertain",
+    );
+  });
+
+  await check("parse FU3: no contradiction path reaches confirm", () => {
+    const contradictory = [
+      "不同意，但接受建议",
+      "不，我接受这个主题范围",
+      "我不同意调整，但接受这个建议",
+      "1. 不同意，但接受建议",
+      "2. 不同意，但接受建议",
+      "No, I accept the proposed topic scope",
+      "2. No, I accept the proposed topic scope",
+      "1. I do not accept",
+      "2. I accept",
+      "I accept, but keep the current scope",
+    ];
+    for (const s of contradictory) {
+      assert.notEqual(
+        parseTopicReassessmentConfirmation(s),
+        "confirm",
+        `must not confirm: ${s}`,
+      );
+    }
+  });
+
   // --- F notes (regressions run separately) ---
   await check("F marker: Primary still single-call (static)", () => {
     // Structural: applyConfirmedTopicReassessment has no LLM import/call.
