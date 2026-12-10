@@ -99,31 +99,39 @@ export function parseGoalChangeConfirmation(statement: string): GoalChangeChoice
 }
 
 /**
- * Positive topic-accept phrases. English tokens are word-bounded so bare stems
- * inside longer words do not match; polarity is classified separately.
+ * Positive topic-accept phrases. English tokens are word-bounded; Chinese
+ * accept is matched only after decline spans are stripped (so 不同意 ≠ 同意).
  */
 const TOPIC_ACCEPT_RE =
-  /接受建议|接受主题|确认调整主题|确认主题范围|接受主题范围|\byes\b|\bconfirm(?:ed|ing)?\b|\baccept(?:ed|ing)?\b/i;
+  /接受(?:这个)?建议|接受(?:这个)?主题(?:范围)?|确认调整主题|确认主题范围|同意调整主题(?:范围)?|\byes\b|\bconfirm(?:ed|ing)?\b|\baccept(?:ed|ing)?\b/i;
 const TOPIC_KEEP_RE =
   /保持当前主题|维持当前主题|不调整主题|拒绝主题|保持主题范围|不接受|keep\s+(?:the\s+)?current(?:\s+topic)?(?:\s+scope)?|keep\s+(?:the\s+)?(?:current\s+)?scope/i;
+/**
+ * Chinese explicit refuse / keep-current (checked before bare 同意/接受).
+ * Covers 不同意 / 不同意调整… / 不接受… / 不愿意接受 / 拒绝这个建议.
+ */
+const TOPIC_ZH_DECLINE_RE =
+  /不同意(?:调整(?:主题(?:范围)?)?)?|不接受(?:这个)?(?:建议|主题|主题范围)?|不愿意接受|拒绝(?:这个)?建议|拒绝主题|不调整主题|保持当前主题范围|维持当前主题/;
 /**
  * Negation that scopes over accept/confirm → explicit decline
  * ("I do not accept"), not an independent polarity token.
  */
 const TOPIC_NEGATED_ACCEPT_RE =
-  /(?:do\s+not|don'?t|does\s+not|doesn'?t|did\s+not|didn'?t|will\s+not|won'?t|would\s+not|wouldn'?t|cannot|can'?t|should\s+not|shouldn'?t|must\s+not|mustn'?t|never|not)\s+(?:\w+\s+){0,4}(?:accept|confirm)|不接受/i;
+  /(?:do\s+not|don'?t|does\s+not|doesn'?t|did\s+not|didn'?t|will\s+not|won'?t|would\s+not|wouldn'?t|cannot|can'?t|should\s+not|shouldn'?t|must\s+not|mustn'?t|never|not)\s+(?:\w+\s+){0,4}(?:accept|confirm)/i;
 /**
- * Independent "no" answer token (not the "no" inside don't / do not).
- * Anchored at start or after punctuation so "don't" does not match.
+ * Independent "no" / 「不」 answer token (not the "no" inside don't / do not,
+ * and not the 不 inside 不同意 which TOPIC_ZH_DECLINE_RE already covers).
+ * Anchored at start or after punctuation.
  */
 const TOPIC_BARE_NO_RE = /(?:^|\s*[,，.。;；:：]\s*)no\b/i;
+const TOPIC_ZH_BARE_BU_RE = /(?:^|[,，.。;；:：]\s*)不(?=[,，.。;；:：\s]|$)/;
 const TOPIC_UNCERTAIN_EXTRA_RE = /\bnot\s+sure\b|\bunsure\b/i;
 
 type TopicPolaritySignals = {
   uncertain: boolean;
-  /** Bare positive accept/confirm after stripping negated-accept spans. */
+  /** Bare positive accept/confirm after stripping decline spans. */
   positive_accept: boolean;
-  /** Keep-current / refuse / negated-accept / independent "no". */
+  /** Keep-current / refuse / negated-accept / independent no/不. */
   decline: boolean;
 };
 
@@ -136,16 +144,25 @@ function isTopicAcceptPhrase(text: string): boolean {
 function classifyTopicPolarity(text: string): TopicPolaritySignals {
   const uncertain =
     UNCERTAIN_RE.test(text) || TOPIC_UNCERTAIN_EXTRA_RE.test(text);
-  const negatedAccept = TOPIC_NEGATED_ACCEPT_RE.test(text);
-  // Strip negated-accept spans so "I do not accept" is not also positive_accept.
-  const withoutNegatedAccept = text
-    .replace(TOPIC_NEGATED_ACCEPT_RE, " ")
-    .replace(/不接受/g, " ");
-  const positive_accept = isTopicAcceptPhrase(withoutNegatedAccept);
+  const zhDecline = TOPIC_ZH_DECLINE_RE.test(text);
+  const zhBareBu = TOPIC_ZH_BARE_BU_RE.test(text);
+  const enNegatedAccept = TOPIC_NEGATED_ACCEPT_RE.test(text);
   const keepOrRefuse =
     TOPIC_KEEP_RE.test(text) || GOAL_DECLINE_RE.test(text);
   const bareNo = TOPIC_BARE_NO_RE.test(text);
-  const decline = negatedAccept || keepOrRefuse || bareNo;
+  const decline =
+    zhDecline || zhBareBu || enNegatedAccept || keepOrRefuse || bareNo;
+
+  // Strip decline spans before positive accept so:
+  // - "I do not accept" / 不接受 / 不同意… are not also positive_accept
+  // - "不同意，但接受建议" keeps residual 接受建议 as positive_accept → contradiction
+  const remainder = text
+    .replace(TOPIC_NEGATED_ACCEPT_RE, " ")
+    .replace(TOPIC_ZH_DECLINE_RE, " ")
+    .replace(TOPIC_KEEP_RE, " ")
+    .replace(TOPIC_BARE_NO_RE, " ")
+    .replace(TOPIC_ZH_BARE_BU_RE, " ");
+  const positive_accept = isTopicAcceptPhrase(remainder);
   return { uncertain, positive_accept, decline };
 }
 
@@ -181,8 +198,8 @@ function resolveTopicPolarityChoice(
 }
 
 /**
- * Topic reassessment confirm/decline (H4-R2-FU2).
- * Fail-closed: contradictory polarity never confirms or silently declines.
+ * Topic reassessment confirm/decline (H4-R2-FU2/FU3).
+ * Fail-closed: EN/ZH contradictory polarity never confirms or silently declines.
  */
 export function parseTopicReassessmentConfirmation(
   statement: string,
