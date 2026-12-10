@@ -11,11 +11,11 @@
 |-------|-----|-------|
 | Production | `38164c65979c548342cba7698cdc0db8a616080a` | Primary intake protection + Catalog initial/Goal Change topic + clarification wiring |
 | Tests | `133a14eaa9297b8b03819a6c4a7f45ca5ac6c120` | H5-R3 suite + regression stub intake fields |
-| Documentation | `cc2ef0a0a4253af659f55919eedfbeddb0b105b3` | Spec + this receipt |
+| Documentation | `55fdcbf32c40775f20d209d339ecf60c3d3adbe7` | Spec + this receipt (SHA filled by follow-up) |
 
 ## Parent chain
 
-`ea74664e` → `38164c65` (prod) → `133a14ea` (tests) → `cc2ef0a0` (docs / HEAD)
+`ea74664e` → `38164c65` (prod) → `133a14ea` (tests) → `55fdcbf3` (docs) → fill-SHA / HEAD
 
 ## Changed files (production)
 
