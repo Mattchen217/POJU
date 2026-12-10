@@ -12,6 +12,8 @@ import {
 import {
   CONTROL_ITEM_MAX_UNCERTAIN_ATTEMPTS,
   buildIntakeControlPlan,
+  controlSourceTurnIds,
+  isActivePendingIntakeControl,
   nextPendingControlItem,
 } from "../lib/poju/decision-intake/pending-intake-control";
 import { REPORT_INFORMATION_NEEDS_VERSION } from "../lib/poju/decision-intake/report-information-needs.v1";
@@ -262,6 +264,8 @@ function sessionWithGoalPending(opts?: {
     target_source_turn_id: "t_queue_goal",
     target_source_statement: "是否应该先稳住现有工作再考虑搬迁？",
     attempts: 0,
+    proposal_origin_item_id: "goal_change_item_1",
+    proposal_revision: 1,
   };
   const control: PendingIntakeControl = {
     status: "pending",
@@ -625,6 +629,14 @@ async function main() {
     assert.match(String(nextItem!.proposed_decision_target), /先完成现有项目再讨论搬家/);
     assert.equal(nextItem!.attempts ?? 0, 0);
     assert.notEqual(nextItem!.status, "closed_uncertain");
+    assert.notEqual(nextItem!.item_id, item.item_id);
+    assert.equal(nextItem!.proposal_origin_item_id, item.item_id);
+    assert.equal(nextItem!.proposal_revision, 2);
+    assert.equal(nextItem!.last_revise_turn_id, "t_goal_revise");
+    assert.equal(nextItem!.source_turn_id, item.source_turn_id);
+    assert.ok(
+      controlSourceTurnIds(turn.session.pending_intake_control!).includes("t_goal_revise"),
+    );
   });
 
   await check("Topic: revise forms new pending proposal without Apply", async () => {
@@ -674,6 +686,14 @@ async function main() {
     assert.deepEqual(codes, ["career", "relocation"].sort());
     assert.equal(nextItem!.attempts ?? 0, 0);
     assert.notEqual(nextItem!.status, "closed_uncertain");
+    assert.notEqual(nextItem!.item_id, item.item_id);
+    assert.equal(nextItem!.proposal_origin_item_id, item.proposal_origin_item_id ?? item.item_id);
+    assert.equal(nextItem!.proposal_revision, 2);
+    assert.equal(nextItem!.last_revise_turn_id, "t_topic_revise");
+    assert.equal(nextItem!.source_turn_id, item.source_turn_id);
+    assert.ok(
+      controlSourceTurnIds(turn.session.pending_intake_control!).includes("t_topic_revise"),
+    );
   });
 
   await check("unrelated twice does not close pending (topic + goal)", async () => {
@@ -744,9 +764,11 @@ async function main() {
   await check("Goal Change idempotent replay of applied change", async () => {
     const s = sessionWithGoalPending();
     const item = nextPendingControlItem(s.pending_intake_control!)!;
+    let calls = 0;
     const hook = {
-      primaryQaModel: async () =>
-        jointStub({
+      primaryQaModel: async () => {
+        calls += 1;
+        return jointStub({
           resolution: {
             control_id: item.item_id,
             control_kind: "goal_change",
@@ -754,27 +776,49 @@ async function main() {
             intent_certainty: "explicit",
             evidence_summary: "accept",
           },
-        }),
+        });
+      },
       intakeControlPersist: async (_p: POJUSessionState, next: POJUSessionState) => ({
         session: next,
         committed: true,
       }),
     };
+    const confirmTurnId = "t_goal_idemp_1";
     const first = await runAdaptiveQuestionTurn({
       session: s,
       statement: "确认更换",
-      source_turn_id: "t_goal_idemp_1",
+      source_turn_id: confirmTurnId,
       now: NOW,
       locale: "zh",
       test_hooks: hook,
     });
     assert.equal(first.persist_error, "goal_change_blueprint_updated");
+    assert.equal(calls, 1);
     const v1 = first.session.decision_blueprint!.blueprint_version;
-    // Re-apply same item via production apply path should replay (change log).
-    // Confirm turn already closed item; verify change log has one entry.
-    const changes = first.session.blueprint_change_log ?? [];
-    assert.equal(changes.filter((c) => c.control_item_id === item.item_id).length, 1);
+    const changes1 = first.session.blueprint_change_log ?? [];
+    assert.equal(changes1.filter((c) => c.control_item_id === item.item_id).length, 1);
     assert.ok(v1 >= s.decision_blueprint!.blueprint_version);
+
+    const second = await runAdaptiveQuestionTurn({
+      session: first.session,
+      statement: "确认更换",
+      source_turn_id: confirmTurnId,
+      now: NOW,
+      locale: "zh",
+      test_hooks: hook,
+    });
+    assert.equal(second.outcome, "idempotent_replay");
+    assert.equal(second.persist_error, "pending_intake_control_replay");
+    assert.equal(calls, 1, "replay must not call Primary again");
+    assert.equal(second.session.decision_blueprint!.blueprint_version, v1);
+    assert.equal(
+      (second.session.blueprint_change_log ?? []).length,
+      changes1.length,
+    );
+    assert.equal(
+      isActivePendingIntakeControl(second.session.pending_intake_control),
+      false,
+    );
   });
 
   console.log(`\nH5-R1-FU1 results: ${passed} passed, ${failed} failed\n`);
