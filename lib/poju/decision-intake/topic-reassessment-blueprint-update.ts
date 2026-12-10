@@ -31,7 +31,9 @@ import type {
 import {
   appliedProposalProvenance,
   buildIntakeControlPlan,
+  hasAttributableTopicProposalProvenance,
   isActivePendingIntakeControl,
+  isSyntheticPrimarySourceTurnId,
   mintRevisedProposalItemId,
   originalDecisionTargetOf,
   updateControlItemStatus,
@@ -179,6 +181,16 @@ export function queueTopicReassessmentControl(input: {
   if (isActivePendingIntakeControl(input.session.pending_intake_control)) {
     return input.session;
   }
+  // H5-R1-FU4: fail closed — no confirmable Topic control without real user provenance.
+  const sourceTurnId = String(input.source_turn_id ?? "").trim();
+  const rawStatement = (input.source_statement ?? "").trim().slice(0, 2000);
+  if (
+    !sourceTurnId ||
+    !rawStatement ||
+    isSyntheticPrimarySourceTurnId(sourceTurnId)
+  ) {
+    return input.session;
+  }
   const hit = getEffectiveTopicReassessmentFromPath(
     input.session.decision_understanding?.investigation_path,
     input.session,
@@ -186,21 +198,20 @@ export function queueTopicReassessmentControl(input: {
   if (!hit) return input.session;
   const u = input.session.decision_understanding!;
   const last = u.last_sent_question;
-  const itemId = `topic_reassess_${input.source_turn_id}_${hit.path.assessed_at}`.replace(
+  const itemId = `topic_reassess_${sourceTurnId}_${hit.path.assessed_at}`.replace(
     /[^A-Za-z0-9_#:-]/g,
     "_",
   ).slice(0, 100);
-  const rawStatement = (input.source_statement ?? "").trim().slice(0, 2000);
   const item: IntakeControlItem = {
     item_id: itemId,
     kind: "topic_reassessment",
-    source_turn_id: input.source_turn_id,
+    source_turn_id: sourceTurnId,
     text: `建议调整正式调查主题：${hit.proposal.validated_topic_codes.join("、")}`,
     sent_question_id: last?.plan_id ?? "",
     authorized_role_codes: last?.fact_role_codes ? [...last.fact_role_codes] : [],
     authorized_dir_ids: last?.dir_ids ? [...last.dir_ids] : [...(input.session.decision_blueprint?.dir_ids ?? [])].slice(0, 4),
     status: "pending",
-    // H5-R1-FU3: raw user provenance only; model evidence stays analytical.
+    // H5-R1-FU3/FU4: raw user provenance only; model evidence stays analytical.
     source_statement: rawStatement,
     proposal_origin_item_id: itemId,
     proposal_revision: 1,
@@ -216,7 +227,7 @@ export function queueTopicReassessmentControl(input: {
   };
   const control: PendingIntakeControl = {
     status: "pending",
-    source_turn_id: input.source_turn_id,
+    source_turn_id: sourceTurnId,
     original_statement: item.text,
     original_classification: "supplement",
     items: [item],
@@ -266,6 +277,10 @@ export function reviseTopicReassessmentPending(input: {
   | { ok: false; reason: string } {
   const invalid = validateTopicControlItem(input.control, input.item);
   if (invalid) return { ok: false, reason: invalid };
+  const reviseStatement = String(input.revise_statement ?? "").trim();
+  if (!reviseStatement || isSyntheticPrimarySourceTurnId(input.revise_turn_id)) {
+    return { ok: false, reason: "revise_statement_missing" };
+  }
   const u = input.session.decision_understanding;
   const bp = input.session.decision_blueprint;
   if (!u || !bp) return { ok: false, reason: "session_missing_authority" };
@@ -306,7 +321,7 @@ export function reviseTopicReassessmentPending(input: {
     proposal_origin_item_id: origin,
     proposal_revision: nextRevision,
     last_revise_turn_id: input.revise_turn_id,
-    last_revise_statement: input.revise_statement.trim().slice(0, 2000),
+    last_revise_statement: reviseStatement.slice(0, 2000),
     // Keep original proposal turn + raw statement; model evidence is analytical only.
     source_turn_id: input.item.source_turn_id,
     source_statement: input.item.source_statement,
@@ -452,6 +467,19 @@ export async function applyConfirmedTopicReassessment(input: {
 
   const invalid = validateTopicControlItem(input.control, input.item);
   if (invalid) return { ok: false, reason: invalid };
+  // H5-R1-FU4: refuse Apply when raw user provenance is missing (incl. legacy
+  // empty source_statement). A successful revise with last_revise_* can recover.
+  if (!hasAttributableTopicProposalProvenance(input.item)) {
+    return { ok: false, reason: "topic_proposal_provenance_missing" };
+  }
+  const appliedProposal = appliedProposalProvenance(input.item);
+  if (
+    !appliedProposal.proposal_source_turn_id.trim() ||
+    !appliedProposal.proposal_statement.trim() ||
+    isSyntheticPrimarySourceTurnId(appliedProposal.proposal_source_turn_id)
+  ) {
+    return { ok: false, reason: "topic_proposal_provenance_missing" };
+  }
   const bind = input.item.topic_reassessment_binding!;
   const bindErr = bindingMatchesSession(bind, session);
   if (bindErr) return { ok: false, reason: bindErr };
@@ -542,7 +570,6 @@ export async function applyConfirmedTopicReassessment(input: {
   };
 
   const prevUnderstanding = session.decision_understanding ?? null;
-  const appliedProposal = appliedProposalProvenance(input.item);
   const change: BlueprintChangeRecord = {
     change_id: `bpt_${input.item.item_id}`.slice(0, 120),
     kind: "topic_reassessment",
@@ -550,7 +577,7 @@ export async function applyConfirmedTopicReassessment(input: {
     to_blueprint_version: blueprintFinal.blueprint_version,
     old_decision_target: oldBlueprint.decision_question,
     new_decision_target: blueprintFinal.decision_question ?? "",
-    // H5-R1-FU3: audit the revision that was accepted when present.
+    // H5-R1-FU3/FU4: audit attributable raw user provenance only.
     proposal_statement: appliedProposal.proposal_statement,
     proposal_source_turn_id: appliedProposal.proposal_source_turn_id,
     control_item_id: input.item.item_id,

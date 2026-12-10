@@ -220,6 +220,8 @@ export {
 export {
   INTAKE_CONTROL_ITEM_ID_MAX_LEN,
   appliedProposalProvenance,
+  hasAttributableTopicProposalProvenance,
+  isSyntheticPrimarySourceTurnId,
   mintRevisedProposalItemId,
   reviseGoalChangePending,
   withControlSourceTurn,

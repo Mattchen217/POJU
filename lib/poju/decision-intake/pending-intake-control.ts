@@ -398,6 +398,34 @@ export function mintRevisedProposalItemId(input: {
   return `${prefix}_${digest}${suffix}`;
 }
 
+/** Synthetic Primary-generated turn ids must never count as user provenance. */
+export function isSyntheticPrimarySourceTurnId(turnId: string): boolean {
+  return /^primary_/i.test(String(turnId ?? "").trim());
+}
+
+/**
+ * H5-R1-FU4: Topic proposals require attributable raw user provenance
+ * (original source_* or a successful last_revise_*). Model text / item.text
+ * never qualifies.
+ */
+export function hasAttributableTopicProposalProvenance(
+  item: IntakeControlItem,
+): boolean {
+  if (item.kind !== "topic_reassessment") return true;
+  const reviseTurn = item.last_revise_turn_id?.trim() ?? "";
+  const reviseStmt = item.last_revise_statement?.trim() ?? "";
+  if (
+    reviseTurn &&
+    reviseStmt &&
+    !isSyntheticPrimarySourceTurnId(reviseTurn)
+  ) {
+    return true;
+  }
+  const turn = item.source_turn_id?.trim() ?? "";
+  const stmt = item.source_statement?.trim() ?? "";
+  return Boolean(turn && stmt && !isSyntheticPrimarySourceTurnId(turn));
+}
+
 /**
  * Provenance of the proposal that would actually be Applied (latest target /
  * revise when present; otherwise the original raw proposal).
@@ -415,18 +443,36 @@ export function appliedProposalProvenance(item: IntakeControlItem): {
         proposal_statement: stmt.slice(0, 2000),
       };
     }
+    return {
+      proposal_source_turn_id: item.source_turn_id,
+      proposal_statement: (item.source_statement ?? item.text).slice(0, 2000),
+    };
   }
-  const reviseTurn = item.last_revise_turn_id?.trim();
-  const reviseStmt = item.last_revise_statement?.trim();
-  if (reviseTurn && reviseStmt) {
+
+  // Topic: never substitute model text / control prompt for raw user statement.
+  const reviseTurn = item.last_revise_turn_id?.trim() ?? "";
+  const reviseStmt = item.last_revise_statement?.trim() ?? "";
+  if (
+    reviseTurn &&
+    reviseStmt &&
+    !isSyntheticPrimarySourceTurnId(reviseTurn)
+  ) {
     return {
       proposal_source_turn_id: reviseTurn,
       proposal_statement: reviseStmt.slice(0, 2000),
     };
   }
+  const turn = item.source_turn_id?.trim() ?? "";
+  const stmt = item.source_statement?.trim() ?? "";
+  if (turn && stmt && !isSyntheticPrimarySourceTurnId(turn)) {
+    return {
+      proposal_source_turn_id: turn,
+      proposal_statement: stmt.slice(0, 2000),
+    };
+  }
   return {
-    proposal_source_turn_id: item.source_turn_id,
-    proposal_statement: (item.source_statement ?? item.text).slice(0, 2000),
+    proposal_source_turn_id: turn,
+    proposal_statement: "",
   };
 }
 

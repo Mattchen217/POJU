@@ -2188,23 +2188,28 @@ async function continueEnrichAfterPrimary(args: {
     nextPlan,
     askSnap,
   );
-  // H4-R2: effective Topic Reassessment Proposal → pending confirm (Blueprint untouched).
+  // H4-R2 / H5-R1-FU4: promote Topic proposal to Pending Control only when this
+  // turn has real user-answer provenance. init_only / no AnswerEvent → keep
+  // Path hypothesis non-authoritative; never invent primary_* user sources.
   {
-    const topicSourceTurnId =
-      result.answer_event?.client_turn_id ?? `primary_${nowIso}`;
+    const topicSourceTurnId = result.answer_event?.client_turn_id?.trim() ?? "";
     const topicRawStatement =
       result.answer_event?.source_record?.raw_user_statement?.trim() ||
       result.answer_event?.raw_text?.trim() ||
-      nextSession.intake_answer_sources?.find(
-        (row) => row.source_turn_id === topicSourceTurnId,
-      )?.raw_user_statement?.trim() ||
+      (topicSourceTurnId
+        ? nextSession.intake_answer_sources?.find(
+            (row) => row.source_turn_id === topicSourceTurnId,
+          )?.raw_user_statement?.trim()
+        : "") ||
       "";
-    nextSession = queueTopicReassessmentControl({
-      session: nextSession,
-      now: nowIso,
-      source_turn_id: topicSourceTurnId,
-      source_statement: topicRawStatement,
-    });
+    if (topicSourceTurnId && topicRawStatement) {
+      nextSession = queueTopicReassessmentControl({
+        session: nextSession,
+        now: nowIso,
+        source_turn_id: topicSourceTurnId,
+        source_statement: topicRawStatement,
+      });
+    }
   }
   const topicControl = nextSession.pending_intake_control;
   const topicItem = topicControl
