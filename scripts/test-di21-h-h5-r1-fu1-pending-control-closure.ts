@@ -366,11 +366,16 @@ function jointStub(input: {
       already_sufficient_need_ids: [],
       insufficient_evidence_need_ids: [],
       topic_reassessment_required: Boolean(input.topic),
-      topic_hypothesis: input.topic ?? {
-        primary_topic_code: null,
-        secondary_topic_codes: [],
-        confidence: "low",
-        evidence_summary: "none",
+      topic_hypothesis: {
+        ...(input.topic ?? {
+          primary_topic_code: null,
+          secondary_topic_codes: [],
+          confidence: "low",
+          evidence_summary: "none",
+        }),
+        stakeholder_relevance:
+          (input.topic as { stakeholder_relevance?: string } | undefined)
+            ?.stakeholder_relevance ?? "uncertain",
       },
       next_focus_hints: [],
     },
@@ -380,6 +385,11 @@ function jointStub(input: {
       suggested_replies: [],
     },
     pending_control_resolution: input.resolution,
+    pending_answer_resolution: null,
+    intake_protection_resolution: {
+      kind: "valid_answer",
+      evidence_summary: "h5_r1_fu1_regression_default_valid_answer",
+    },
   };
 }
 

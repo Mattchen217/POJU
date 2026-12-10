@@ -352,6 +352,12 @@ function jointJson(args: {
         { label: "不清楚", value: "还不清楚" },
       ],
     },
+    pending_control_resolution: null,
+    pending_answer_resolution: null,
+    intake_protection_resolution: {
+      kind: "valid_answer",
+      evidence_summary: "h2_r3_default_valid_answer",
+    },
   };
 }
 

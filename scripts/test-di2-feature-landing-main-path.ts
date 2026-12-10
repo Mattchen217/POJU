@@ -275,7 +275,72 @@ function sessionForTurn(over: Partial<POJUSessionState> = {}): POJUSessionState 
   } as unknown as POJUSessionState;
 }
 
-await wrapAsync("A14 production turn: first invalid does not call the model hook", async () => {
+function invalidProtectionJointStub(kind: "invalid_unusable" | "invalid_off_topic") {
+  return {
+    answer_interpretation: {
+      classification: kind === "invalid_off_topic" ? "off_topic" : "invalid_input",
+      extracted_items: [],
+      unresolved_aspects: [],
+      explanation: "h5_r3_invalid_fixture",
+    },
+    understanding: {
+      current_understanding_narrative:
+        "本轮输入未形成可用决策信息，不新增调查事实。",
+      understood_labels: [],
+      need_to_understand: [],
+      problem_understanding_assessment: {
+        statement: "",
+        supporting_fact_ids: [],
+        unresolved_ambiguities: [],
+        sufficient_proposal: false,
+      },
+      desired_outcome_assessment: {
+        statement: "",
+        supporting_fact_ids: [],
+        unresolved_ambiguities: [],
+        sufficient_proposal: false,
+      },
+      report_coverage_assessment: {
+        missing_required_sections: [],
+        notes: "",
+      },
+      current_intake_layer: "report_details",
+    },
+    report_need_assessment: [],
+    investigation_path: {
+      current_focus: "intake_protection",
+      selected_need_id: null,
+      selected_candidate_id: null,
+      selection_reason: "intake_protection_block",
+      deferred_need_ids: [],
+      not_relevant_need_ids: [],
+      already_sufficient_need_ids: [],
+      insufficient_evidence_need_ids: [],
+      topic_reassessment_required: false,
+      topic_hypothesis: {
+        primary_topic_code: null,
+        secondary_topic_codes: [],
+        confidence: "low",
+        evidence_summary: "none",
+        stakeholder_relevance: "uncertain",
+      },
+      next_focus_hints: [],
+    },
+    question_preferences: [],
+    response: {
+      response_text: "请围绕当前决策问题重新回答。",
+      suggested_replies: [],
+    },
+    pending_control_resolution: null,
+    pending_answer_resolution: null,
+    intake_protection_resolution: {
+      kind,
+      evidence_summary: `h5_r3_feature_landing_${kind}`,
+    },
+  };
+}
+
+await wrapAsync("A14 production turn: first invalid warns after Primary classification", async () => {
   let modelCalls = 0;
   const result = await runAdaptiveQuestionTurn({
     session: sessionForTurn(),
@@ -284,20 +349,20 @@ await wrapAsync("A14 production turn: first invalid does not call the model hook
     now: now0,
     locale: "en",
     test_hooks: {
-      interpretAnswerModel: async () => {
+      primaryQaModel: async () => {
         modelCalls += 1;
-        throw new Error("model_must_not_run");
+        return invalidProtectionJointStub("invalid_unusable");
       },
     },
   });
   assert.equal(result.outcome, "intake_warned");
-  assert.equal(modelCalls, 0);
+  assert.equal(modelCalls, 1);
   assert.equal(result.session.intake_protection?.invalid_streak, 1);
   assert.equal(result.authorized_question, "What is the deadline?");
   assert.ok((result.user_visible_message ?? "").length > 0);
 });
 
-await wrapAsync("A14 production turn: second invalid locks and still skips the model", async () => {
+await wrapAsync("A14 production turn: second invalid locks after Primary classification", async () => {
   let modelCalls = 0;
   const first = await runAdaptiveQuestionTurn({
     session: sessionForTurn(),
@@ -305,7 +370,12 @@ await wrapAsync("A14 production turn: second invalid locks and still skips the m
     source_turn_id: "turn_invalid_1",
     now: now0,
     locale: "en",
-    test_hooks: { interpretAnswerModel: async () => { modelCalls += 1; throw new Error("model_must_not_run"); } },
+    test_hooks: {
+      primaryQaModel: async () => {
+        modelCalls += 1;
+        return invalidProtectionJointStub("invalid_unusable");
+      },
+    },
   });
   const second = await runAdaptiveQuestionTurn({
     session: first.session,
@@ -313,10 +383,15 @@ await wrapAsync("A14 production turn: second invalid locks and still skips the m
     source_turn_id: "turn_invalid_2",
     now: now0,
     locale: "en",
-    test_hooks: { interpretAnswerModel: async () => { modelCalls += 1; throw new Error("model_must_not_run"); } },
+    test_hooks: {
+      primaryQaModel: async () => {
+        modelCalls += 1;
+        return invalidProtectionJointStub("invalid_off_topic");
+      },
+    },
   });
   assert.equal(second.outcome, "intake_locked");
-  assert.equal(modelCalls, 0);
+  assert.equal(modelCalls, 2);
   assert.equal(second.session.intake_protection?.lockout_count, 1);
   assert.equal(second.session.decision_context?.dirs[0]?.current_state, "unknown");
 });

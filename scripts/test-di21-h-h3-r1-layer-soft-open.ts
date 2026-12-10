@@ -268,6 +268,17 @@ function jointJson(args: {
         { label: "不清楚", value: "还不清楚" },
       ],
     },
+    pending_control_resolution: null,
+    pending_answer_resolution: null,
+    // init_only may omit; ordinary hooks need structured protection judgment.
+    ...(args.initOnly
+      ? { intake_protection_resolution: null }
+      : {
+          intake_protection_resolution: {
+            kind: "valid_answer",
+            evidence_summary: "h3_r1_default_valid_answer",
+          },
+        }),
   };
 }
 

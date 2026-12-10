@@ -205,6 +205,12 @@ function jointHookPayload(candidateId: string) {
         { label: "暂时不清楚", value: "我现在还不确定能撑多久" },
       ],
     },
+    pending_control_resolution: null,
+    pending_answer_resolution: null,
+    intake_protection_resolution: {
+      kind: "valid_answer",
+      evidence_summary: "primary_single_call_default_valid_answer",
+    },
   };
 }
 

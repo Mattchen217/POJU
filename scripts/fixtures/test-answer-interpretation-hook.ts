@@ -261,6 +261,42 @@ export function synthesizePendingAnswerResolutionForTests(input: {
 }
 
 /**
+ * TEST-ONLY H5-R3 bridge. Production never imports this.
+ * Default intake kind is a substantive answer so offline regressions are not
+ * fail-closed. When a topic_hypothesis is present, stakeholder_relevance is
+ * uncertain unless the hook already set it. Does not invent a high-confidence topic.
+ */
+function synthesizeH5R3PrimaryFixtureFields<T extends Record<string, unknown>>(raw: T): T {
+  const intake_protection_resolution =
+    raw.intake_protection_resolution == null
+      ? {
+          kind: "valid_answer",
+          evidence_summary: "test_bridge_default_valid_answer",
+        }
+      : raw.intake_protection_resolution;
+  const path = raw.investigation_path;
+  if (!path || typeof path !== "object" || Array.isArray(path)) {
+    return { ...raw, intake_protection_resolution };
+  }
+  const pathRecord = { ...(path as Record<string, unknown>) };
+  const topic = pathRecord.topic_hypothesis;
+  if (topic && typeof topic === "object" && !Array.isArray(topic)) {
+    const topicRecord = topic as Record<string, unknown>;
+    if (topicRecord.stakeholder_relevance == null) {
+      pathRecord.topic_hypothesis = {
+        ...topicRecord,
+        stakeholder_relevance: "uncertain",
+      };
+    }
+  }
+  return {
+    ...raw,
+    intake_protection_resolution,
+    investigation_path: pathRecord,
+  };
+}
+
+/**
  * Deterministic Understanding hook for offline regressions.
  * Picks a legal candidate (prefer code plan / rank hint) and authors NL —
  * does not call OpenRouter. Production never imports this module.
@@ -403,7 +439,7 @@ export const deterministicPrimaryQaModelHook: PrimaryQaTestHook = async (input) 
       rationale: "deterministic_primary_fallback",
     });
   }
-  return {
+  return synthesizeH5R3PrimaryFixtureFields({
     answer_interpretation,
     understanding: {
       current_understanding_narrative:
@@ -431,7 +467,7 @@ export const deterministicPrimaryQaModelHook: PrimaryQaTestHook = async (input) 
       session: input.session,
       statement: input.user_statement,
     }),
-  };
+  });
 };
 
 /**
@@ -530,7 +566,7 @@ export function primaryQaHookFromInterpret(
         prefs.push(...rest);
       }
     }
-    return {
+    return synthesizeH5R3PrimaryFixtureFields({
       answer_interpretation,
       understanding: {
         current_understanding_narrative:
@@ -557,7 +593,7 @@ export function primaryQaHookFromInterpret(
         session: input.session,
         statement: input.user_statement,
       }),
-    };
+    });
   };
 }
 

@@ -341,6 +341,12 @@ function jointPayload(opts: {
       response_text: opts.response_text,
       suggested_replies: [],
     },
+    pending_control_resolution: null,
+    pending_answer_resolution: null,
+    intake_protection_resolution: {
+      kind: "valid_answer",
+      evidence_summary: "h2_report_need_default_valid_answer",
+    },
   };
 }
 

@@ -355,6 +355,7 @@ function jointStub(pending_answer_resolution: unknown) {
         secondary_topic_codes: [],
         confidence: "low",
         evidence_summary: "clarify",
+        stakeholder_relevance: "uncertain",
       },
       next_focus_hints: [],
     },
@@ -365,6 +366,10 @@ function jointStub(pending_answer_resolution: unknown) {
     },
     pending_control_resolution: null,
     pending_answer_resolution,
+    intake_protection_resolution: {
+      kind: "valid_answer",
+      evidence_summary: "h5_r2_regression_default_valid_answer",
+    },
   };
 }
 

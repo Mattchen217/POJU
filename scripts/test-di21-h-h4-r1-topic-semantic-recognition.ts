@@ -1053,6 +1053,12 @@ function formalAskJoint(topicHypothesis: unknown) {
         rationale: "clarify decision object",
       },
     ],
+    pending_control_resolution: null,
+    pending_answer_resolution: null,
+    intake_protection_resolution: {
+      kind: "valid_answer",
+      evidence_summary: "h4_r1_fu2_default_valid_answer",
+    },
     response: {
       response_text:
         "高压加班确实会把判断压得很窄。我们先把财务缓冲说清楚，再谈去留会更稳。",
