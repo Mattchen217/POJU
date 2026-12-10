@@ -1,9 +1,8 @@
 # DI21-H H5-R1 — Primary Agent Work Protocol & Pending Control Semantic Ownership
 
-**Status:** H5-R1 on `main` (awaiting independent review — not PASS)
-**Start HEAD:** `60988e94dbc205bf074c857cb92e2f9ca705cde0`
-**Production:** `187905aef4f4dceb9f1b068da83a68393eac53c1`
-**Tests:** `ecfcd36f1f477729fe80833f11be5050249e37ad`
+**Status:** H5-R1-FU1 on `main` (awaiting independent review — not PASS)
+**Start HEAD (H5-R1):** `60988e94dbc205bf074c857cb92e2f9ca705cde0`
+**H5-R1-FU1 Start HEAD:** `6f5bca830029c8d903c92ce4d237fbf87db6ae64`
 **Stops before:** H5-R2
 
 ## Goal
@@ -11,6 +10,12 @@
 1. Mount a durable **Primary Agent work protocol** on every Primary Q&A invoke.
 2. Move Goal Change / Topic Reassessment **confirmation semantics** from NL regex to Primary structured `pending_control_resolution`.
 3. Keep H4-R2 Catalog Blueprint apply, version binding, idempotency, and formal authorization in code.
+
+### H5-R1-FU1 (resolution closure)
+
+- **D1:** `revise` / `unrelated` are no longer collapsed into `uncertainAttempt` (which could `closed_uncertain` after 2 tries). Revise reforms pending proposal; unrelated keeps pending without attempt increment.
+- **D2:** Goal Change production-path integration tests cover accept / decline / hedges / missing / wrong binding / extract-without-Apply / revise / unrelated.
+- **Commits:** Production `dd84191fc90ff213034a62c4f29b7c036983067f` · Tests `b20fbfb4e3284180ffbd0df9a203e15b463a41b9` · Docs (this commit).
 
 ## Architecture
 
