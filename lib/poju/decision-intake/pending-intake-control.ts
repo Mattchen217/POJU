@@ -100,19 +100,32 @@ export function parseGoalChangeConfirmation(statement: string): GoalChangeChoice
 
 /**
  * Positive topic-accept phrases. English tokens are word-bounded so bare stems
- * inside longer words do not match; negation is handled separately (fail-closed).
+ * inside longer words do not match; polarity is classified separately.
  */
 const TOPIC_ACCEPT_RE =
   /接受建议|接受主题|确认调整主题|确认主题范围|接受主题范围|\byes\b|\bconfirm(?:ed|ing)?\b|\baccept(?:ed|ing)?\b/i;
 const TOPIC_KEEP_RE =
   /保持当前主题|维持当前主题|不调整主题|拒绝主题|保持主题范围|不接受|keep\s+(?:the\s+)?current(?:\s+topic)?(?:\s+scope)?|keep\s+(?:the\s+)?(?:current\s+)?scope/i;
-/** English negation that must defeat unanchored accept/confirm stems. */
-const TOPIC_EN_NEGATION_RE =
-  /\b(?:do\s+not|don'?t|does\s+not|doesn'?t|did\s+not|didn'?t|will\s+not|won'?t|would\s+not|wouldn'?t|cannot|can'?t|should\s+not|shouldn'?t|must\s+not|mustn'?t|never|not)\b|\bno\b/i;
+/**
+ * Negation that scopes over accept/confirm → explicit decline
+ * ("I do not accept"), not an independent polarity token.
+ */
+const TOPIC_NEGATED_ACCEPT_RE =
+  /(?:do\s+not|don'?t|does\s+not|doesn'?t|did\s+not|didn'?t|will\s+not|won'?t|would\s+not|wouldn'?t|cannot|can'?t|should\s+not|shouldn'?t|must\s+not|mustn'?t|never|not)\s+(?:\w+\s+){0,4}(?:accept|confirm)|不接受/i;
+/**
+ * Independent "no" answer token (not the "no" inside don't / do not).
+ * Anchored at start or after punctuation so "don't" does not match.
+ */
+const TOPIC_BARE_NO_RE = /(?:^|\s*[,，.。;；:：]\s*)no\b/i;
+const TOPIC_UNCERTAIN_EXTRA_RE = /\bnot\s+sure\b|\bunsure\b/i;
 
-function isTopicKeepOrDecline(text: string): boolean {
-  return TOPIC_KEEP_RE.test(text) || GOAL_DECLINE_RE.test(text);
-}
+type TopicPolaritySignals = {
+  uncertain: boolean;
+  /** Bare positive accept/confirm after stripping negated-accept spans. */
+  positive_accept: boolean;
+  /** Keep-current / refuse / negated-accept / independent "no". */
+  decline: boolean;
+};
 
 function isTopicAcceptPhrase(text: string): boolean {
   return (
@@ -120,13 +133,56 @@ function isTopicAcceptPhrase(text: string): boolean {
   );
 }
 
-function hasTopicNegation(text: string): boolean {
-  return TOPIC_EN_NEGATION_RE.test(text) || POLARITY_BLOCK_RE.test(text);
+function classifyTopicPolarity(text: string): TopicPolaritySignals {
+  const uncertain =
+    UNCERTAIN_RE.test(text) || TOPIC_UNCERTAIN_EXTRA_RE.test(text);
+  const negatedAccept = TOPIC_NEGATED_ACCEPT_RE.test(text);
+  // Strip negated-accept spans so "I do not accept" is not also positive_accept.
+  const withoutNegatedAccept = text
+    .replace(TOPIC_NEGATED_ACCEPT_RE, " ")
+    .replace(/不接受/g, " ");
+  const positive_accept = isTopicAcceptPhrase(withoutNegatedAccept);
+  const keepOrRefuse =
+    TOPIC_KEEP_RE.test(text) || GOAL_DECLINE_RE.test(text);
+  const bareNo = TOPIC_BARE_NO_RE.test(text);
+  const decline = negatedAccept || keepOrRefuse || bareNo;
+  return { uncertain, positive_accept, decline };
 }
 
 /**
- * Topic reassessment confirm/decline. Fail-closed: negation and option/text
- * contradictions never confirm. Decline / keep beats bare accept/confirm stems.
+ * Resolve polarity classes. Accept+decline together = contradiction → uncertain.
+ * Numbered 1/2 must agree with free-text polarity or the result is uncertain.
+ */
+function resolveTopicPolarityChoice(
+  signals: TopicPolaritySignals,
+  numbered: 1 | 2 | null,
+  restEmpty: boolean,
+): GoalChangeChoice {
+  if (signals.uncertain) return "uncertain";
+  // Independent accept + independent decline/no → contradiction.
+  if (signals.positive_accept && signals.decline) return "uncertain";
+
+  if (numbered === 1) {
+    if (restEmpty) return "confirm";
+    if (signals.decline && !signals.positive_accept) return "uncertain";
+    if (signals.positive_accept && !signals.decline) return "confirm";
+    return "uncertain";
+  }
+  if (numbered === 2) {
+    if (restEmpty) return "decline";
+    if (signals.positive_accept && !signals.decline) return "uncertain";
+    if (signals.decline && !signals.positive_accept) return "decline";
+    return "uncertain";
+  }
+
+  if (signals.decline && !signals.positive_accept) return "decline";
+  if (signals.positive_accept && !signals.decline) return "confirm";
+  return "uncertain";
+}
+
+/**
+ * Topic reassessment confirm/decline (H4-R2-FU2).
+ * Fail-closed: contradictory polarity never confirms or silently declines.
  */
 export function parseTopicReassessmentConfirmation(
   statement: string,
@@ -138,42 +194,20 @@ export function parseTopicReassessmentConfirmation(
   if (numbered) {
     const rest = t.slice(numbered[0].length).trim();
     const n = Number(numbered[1]);
-    if (n === 2) {
-      // "2. I accept…" is contradictory → uncertain; plain 2 / keep wording → decline.
-      if (
-        rest &&
-        isTopicAcceptPhrase(rest) &&
-        !isTopicKeepOrDecline(rest) &&
-        !hasTopicNegation(rest)
-      ) {
-        return "uncertain";
-      }
-      return "decline";
+    if (n !== 1 && n !== 2) return "uncertain";
+    const signals = classifyTopicPolarity(rest || t);
+    // Bare "1" / "2": classify the digit alone as empty rest.
+    if (!rest) {
+      return resolveTopicPolarityChoice(
+        { uncertain: false, positive_accept: false, decline: false },
+        n as 1 | 2,
+        true,
+      );
     }
-    if (n === 1) {
-      if (!rest) return "confirm";
-      if (UNCERTAIN_RE.test(rest)) return "uncertain";
-      // Numbered accept cannot override explicit refusal / negation in the rest.
-      if (isTopicKeepOrDecline(rest) || hasTopicNegation(rest)) {
-        return "uncertain";
-      }
-      if (isTopicAcceptPhrase(rest)) return "confirm";
-      // Non-empty rest without a clear accept phrase → do not confirm.
-      return "uncertain";
-    }
-    return "uncertain";
+    return resolveTopicPolarityChoice(signals, n as 1 | 2, false);
   }
 
-  if (UNCERTAIN_RE.test(t)) return "uncertain";
-  // Keep / decline (incl. 不接受, keep current scope) before positive accept stems.
-  if (isTopicKeepOrDecline(t)) return "decline";
-  // "I do not accept…" / "don't confirm…" — explicit refusal of acceptance.
-  if (hasTopicNegation(t) && /accept|confirm|接受|确认/i.test(t)) {
-    return "decline";
-  }
-  if (hasTopicNegation(t)) return "uncertain";
-  if (isTopicAcceptPhrase(t)) return "confirm";
-  return "uncertain";
+  return resolveTopicPolarityChoice(classifyTopicPolarity(t), null, false);
 }
 
 export function isControlClarificationUncertain(statement: string): boolean {
