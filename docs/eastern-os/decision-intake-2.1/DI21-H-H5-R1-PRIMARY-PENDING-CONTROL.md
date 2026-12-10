@@ -1,8 +1,9 @@
 # DI21-H H5-R1 — Primary Agent Work Protocol & Pending Control Semantic Ownership
 
-**Status:** H5-R1-FU1 on `main` (awaiting independent review — not PASS)
+**Status:** H5-R1-FU2 on `main` (awaiting independent review — not PASS)
 **Start HEAD (H5-R1):** `60988e94dbc205bf074c857cb92e2f9ca705cde0`
 **H5-R1-FU1 Start HEAD:** `6f5bca830029c8d903c92ce4d237fbf87db6ae64`
+**H5-R1-FU2 Start HEAD:** `7b93335b5975acceade43321c305d665def53ab6`
 **Stops before:** H5-R2
 
 ## Goal
@@ -15,7 +16,14 @@
 
 - **D1:** `revise` / `unrelated` are no longer collapsed into `uncertainAttempt` (which could `closed_uncertain` after 2 tries). Revise reforms pending proposal; unrelated keeps pending without attempt increment.
 - **D2:** Goal Change production-path integration tests cover accept / decline / hedges / missing / wrong binding / extract-without-Apply / revise / unrelated.
-- **Commits:** Production `dd84191fc90ff213034a62c4f29b7c036983067f` · Tests `b20fbfb4e3284180ffbd0df9a203e15b463a41b9` · Docs (this commit).
+- **Commits:** Production `dd84191fc90ff213034a62c4f29b7c036983067f` · Tests `b20fbfb4e3284180ffbd0df9a203e15b463a41b9` · Docs `7b93335b5975acceade43321c305d665def53ab6`.
+
+### H5-R1-FU2 (revision provenance + replay)
+
+- **D1:** Successful Goal/Topic `revise` records `last_revise_turn_id`, appends to `control.source_turn_ids` via `withControlSourceTurn`, and mints a new `item_id` (`proposal_revision` + `proposal_origin_item_id`) so stale accepts cannot authorize the new proposal. `controlSourceTurnIds` also indexes `target_source_turn_id` / `last_revise_turn_id`; active-control handling short-circuits duplicate `source_turn_id` before Primary.
+- **D2:** Real duplicate-submit proofs for Goal confirm apply, Goal revise, and Topic revise on `runAdaptiveQuestionTurn` (no second Primary; Blueprint/Change Log unchanged).
+- **Deferred:** unrelated “park confirm, answer other question, then resume” product behavior.
+- **Commits:** Production `435624a09fd6d6120873b46042d39cbccafa0074` · Tests `6e59ab932643cddb21b3aa19d9384a0e5ae0be4e` · Docs (this commit).
 
 ## Architecture
 
