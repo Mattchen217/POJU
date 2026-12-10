@@ -60,27 +60,48 @@ import type {
 } from "../lib/poju/decision-intake/types";
 import type { POJUSessionState } from "../lib/poju/types";
 import type { QaGptLunaJsonCallInput, QaGptLunaJsonCallResult } from "../lib/poju/qa-gpt-luna/call-json";
+import {
+  assertStrictModelIdentity,
+  emptySummaryBuckets,
+  evaluateAutomatedHarnessOk,
+  evaluateLiveCasePass,
+  evaluateTopicHypothesisResult,
+  expectedSelectRoleCodeForStatusQuoFixture,
+  H5R4_OPENROUTER_RESPONSES_URL,
+  H5R4_OPTION_ROLE,
+  H5R4_REQUESTED_MODEL,
+  H5R4_STATUS_QUO_ROLE,
+  inspectOpenRouterResponsesBody,
+  isTransportBlockError,
+  languageScriptSanity,
+  recordCaseBucket,
+  redactUserFacingText,
+  type HttpRequestObservation,
+  type TopicExpectation,
+} from "./h5-r4-live/harness-integrity";
 
 // ─── env ───────────────────────────────────────────────────────────────────
 
-function loadEnvLocal() {
-  const p = resolve(".env.local");
-  if (!existsSync(p)) return;
-  for (const line of readFileSync(p, "utf8").split(/\r?\n/)) {
-    const m = /^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/.exec(line);
-    if (!m) continue;
-    const key = m[1]!;
-    let val = m[2]!;
-    if (
-      (val.startsWith('"') && val.endsWith('"')) ||
-      (val.startsWith("'") && val.endsWith("'"))
-    ) {
-      val = val.slice(1, -1);
+function loadEnvFiles() {
+  for (const name of [".env.local", ".env"] as const) {
+    const p = resolve(name);
+    if (!existsSync(p)) continue;
+    for (const line of readFileSync(p, "utf8").split(/\r?\n/)) {
+      const m = /^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/.exec(line);
+      if (!m) continue;
+      const key = m[1]!;
+      let val = m[2]!;
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1);
+      }
+      if (!process.env[key]) process.env[key] = val;
     }
-    if (!process.env[key]) process.env[key] = val;
   }
 }
-loadEnvLocal();
+loadEnvFiles();
 
 const LOCALES = ["en", "es", "fr", "zh"] as const;
 type Locale = (typeof LOCALES)[number];
@@ -89,9 +110,9 @@ const EVIDENCE_DIR = join(
   process.cwd(),
   "docs/evidence/di21-h-h5-r4-multilingual-live-e2e",
 );
-const CODE_A = "v1/dir/DIR-STATUS-QUO/role/status_quo";
-const CODE_B = "v1/dir/DIR-OPT-ON-TABLE/role/option";
-const REQUESTED_MODEL = "openai/gpt-6-luna-pro";
+const CODE_A = H5R4_STATUS_QUO_ROLE;
+const CODE_B = H5R4_OPTION_ROLE;
+const REQUESTED_MODEL = H5R4_REQUESTED_MODEL;
 
 assert.equal(POJU_QA_GPT_LUNA_MODEL, REQUESTED_MODEL);
 assert.equal(POJU_QA_REASONING_EFFORT, "high");
@@ -112,7 +133,79 @@ type ObservedPrimary = {
   metas: CallMeta[];
   last_structured: Record<string, unknown> | null;
   last_error: string | null;
+  generation_completed: boolean;
+  http_request_count: number;
+  successful_response_count: number;
+  last_http: HttpRequestObservation | null;
 };
+
+function summarizeAnswerInterpretation(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const a = raw as Record<string, unknown>;
+  const items = Array.isArray(a.extracted_items) ? a.extracted_items : [];
+  return {
+    classification: typeof a.classification === "string" ? a.classification : null,
+    extracted_items_count: items.length,
+    semantic_kinds: items
+      .map((it) =>
+        it && typeof it === "object"
+          ? String((it as { semantic_kind?: unknown }).semantic_kind ?? "")
+          : "",
+      )
+      .filter(Boolean),
+    unresolved_aspects_count: Array.isArray(a.unresolved_aspects)
+      ? a.unresolved_aspects.length
+      : 0,
+  };
+}
+
+function installFetchObserver(observed: ObservedPrimary): () => void {
+  const originalFetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = (async (
+    input: RequestInfo | URL,
+    init?: RequestInit,
+  ): Promise<Response> => {
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    const endpoint = url.split("?")[0] ?? url;
+    if (endpoint === H5R4_OPENROUTER_RESPONSES_URL) {
+      observed.http_request_count += 1;
+      const bodyText =
+        typeof init?.body === "string"
+          ? init.body
+          : init?.body instanceof Uint8Array
+            ? Buffer.from(init.body).toString("utf8")
+            : "";
+      // Observe request copy only — never Authorization / prompts in evidence.
+      observed.last_http = bodyText
+        ? inspectOpenRouterResponsesBody(endpoint, bodyText)
+        : {
+            endpoint,
+            model: null,
+            provider_order: null,
+            provider_only: null,
+            allow_fallbacks: null,
+            reasoning_effort: null,
+            store: null,
+            stream: null,
+            verified: false,
+            missing_fields: ["body_unavailable"],
+          };
+    }
+    const response = await originalFetch(input as RequestInfo, init);
+    if (endpoint === H5R4_OPENROUTER_RESPONSES_URL && response.ok) {
+      observed.successful_response_count += 1;
+    }
+    return response;
+  }) as typeof fetch;
+  return () => {
+    globalThis.fetch = originalFetch;
+  };
+}
 
 function createObserver(): {
   observed: ObservedPrimary;
@@ -124,6 +217,10 @@ function createObserver(): {
     metas: [],
     last_structured: null,
     last_error: null,
+    generation_completed: false,
+    http_request_count: 0,
+    successful_response_count: 0,
+    last_http: null,
   };
   return {
     observed,
@@ -132,13 +229,17 @@ function createObserver(): {
       observed.metas = [];
       observed.last_structured = null;
       observed.last_error = null;
+      observed.generation_completed = false;
+      observed.http_request_count = 0;
+      observed.successful_response_count = 0;
+      observed.last_http = null;
     },
     caller: async (input) => {
       observed.call_count += 1;
       try {
         const result = await callQaGptLunaJson(input);
         observed.metas.push({
-          model: result.model || REQUESTED_MODEL,
+          model: result.model || "",
           provider: result.provider ?? null,
           tokens_used: result.tokens_used ?? 0,
           finish_reason: result.finish_reason ?? null,
@@ -146,6 +247,7 @@ function createObserver(): {
         try {
           const raw = extractJson(result.content || "");
           const parsed = JSON.parse(raw) as Record<string, unknown>;
+          observed.generation_completed = true;
           observed.last_structured = {
             pending_control_resolution: parsed.pending_control_resolution ?? null,
             pending_answer_resolution: parsed.pending_answer_resolution ?? null,
@@ -159,13 +261,16 @@ function createObserver(): {
                   | { topic_hypothesis?: unknown }
                   | undefined
               )?.topic_hypothesis ?? null,
-            response_text_len:
+            answer_interpretation: summarizeAnswerInterpretation(
+              parsed.answer_interpretation,
+            ),
+            response_text:
               typeof (parsed.response as { response_text?: unknown } | undefined)
                 ?.response_text === "string"
-                ? String(
+                ? redactUserFacingText(
                     (parsed.response as { response_text: string }).response_text,
-                  ).length
-                : 0,
+                  )
+                : "",
             suggested_replies_count: Array.isArray(
               (parsed.response as { suggested_replies?: unknown } | undefined)
                 ?.suggested_replies,
@@ -178,11 +283,13 @@ function createObserver(): {
           };
         } catch {
           observed.last_structured = { parse_error: true };
+          observed.generation_completed = false;
         }
         return result;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         observed.last_error = message.slice(0, 800);
+        observed.generation_completed = false;
         throw err;
       }
     },
@@ -230,43 +337,8 @@ function stateHash(session: POJUSessionState): string {
   return createHash("sha256").update(JSON.stringify(slice)).digest("hex").slice(0, 16);
 }
 
-function redactText(text: string | null | undefined, max = 280): string {
-  const t = (text ?? "").trim();
-  if (!t) return "";
-  return t.length > max ? `${t.slice(0, max)}…` : t;
-}
-
-function languageReview(
-  locale: Locale,
-  responseText: string | undefined,
-  questionText: string | null | undefined,
-): { language_review: "pass" | "warn" | "fail"; notes: string[] } {
-  const notes: string[] = [];
-  const body = `${responseText ?? ""} ${questionText ?? ""}`.trim();
-  if (!body) {
-    notes.push("empty_user_facing_text");
-    return { language_review: "warn", notes };
-  }
-  const leak =
-    /\b(pending_control_resolution|intake_protection_resolution|conflict_clarification_resolution|primary_topic_code)\b/.test(
-      body,
-    ) || /```/.test(body);
-  if (leak) {
-    notes.push("internal_field_or_fence_leak");
-    return { language_review: "fail", notes };
-  }
-  const cjk = /[\u4e00-\u9fff]/.test(body);
-  const latin = /[A-Za-zÀ-ÿ]/.test(body);
-  if (locale === "zh") {
-    if (!cjk) notes.push("zh_missing_cjk");
-  } else if (!latin) {
-    notes.push(`${locale}_missing_latin`);
-  }
-  // Soft check only — not a semantic lexicon.
-  return {
-    language_review: notes.length ? "warn" : "pass",
-    notes,
-  };
+function redactText(text: string | null | undefined, max = 4000): string {
+  return redactUserFacingText(text, max);
 }
 
 // ─── session fixtures ──────────────────────────────────────────────────────
@@ -883,7 +955,8 @@ function freshBareSession(locale: Locale, tag: string): POJUSessionState {
 
 type CaseOutcome =
   | "verified"
-  | "failed"
+  | "semantic_failed"
+  | "transport_blocked"
   | "not_run"
   | "blocked_missing_key";
 
@@ -894,10 +967,16 @@ type EvidenceCase = {
   scenario: string;
   input_fixture_id: string;
   primary_call_count: number;
+  http_request_count: number;
+  successful_response_count: number;
   requested_model: string;
   served_model: string;
   served_provider: string;
-  reasoning_effort: string;
+  reasoning_effort_requested: string;
+  reasoning_effort_observed: string | null;
+  http_request_verified: boolean | "not_verified";
+  http_missing_fields: string[];
+  generation_completed: boolean;
   outcome: CaseOutcome;
   semantic_result: string;
   authorization_result: string;
@@ -905,7 +984,10 @@ type EvidenceCase = {
   state_after_hash: string;
   response_text: string;
   question_text: string;
-  language_review: "pass" | "warn" | "fail" | "n/a";
+  /** Script sanity only — never language-identity PASS for en/es/fr. */
+  script_sanity: "pass" | "warn" | "fail" | "n/a";
+  /** Human language review; live runner always starts at pending. */
+  language_review: "pending" | "pass" | "fail" | "n/a";
   notes: string[];
   structured_snapshot?: Record<string, unknown> | null;
 };
@@ -1228,7 +1310,15 @@ for (const locale of LOCALES) {
         text: texts[locale],
         source_statement: texts[locale],
       });
-      const before = attachPending(base, [item]);
+      const sibling = unresolvedItem({
+        item_id: `${src}#sibling`,
+        source_turn_id: `${src}_sib`,
+        reason: "unclear_certainty",
+        certainty: "unclear",
+        text: "sibling pending must survive",
+        source_statement: "sibling pending must survive",
+      });
+      const before = attachPending(base, [item, sibling]);
       const v0 = before.decision_context!.version;
       const turn = await runAdaptiveQuestionTurn({
         session: before,
@@ -1243,23 +1333,43 @@ for (const locale of LOCALES) {
         resolution?: string;
         role_code?: string | null;
         item_id?: string;
+        source_turn_id?: string;
       } | null;
+      const expectedRole = expectedSelectRoleCodeForStatusQuoFixture();
+      const siblingIntact =
+        turn.session.pending_answer_resolution?.unresolved_items.some(
+          (i) => i.item_id === sibling.item_id,
+        ) === true;
+      const resolvingCleared =
+        turn.session.pending_answer_resolution === null ||
+        !turn.session.pending_answer_resolution.unresolved_items.some(
+          (i) => i.item_id === item.item_id,
+        );
       const bound =
-        turn.session.pending_answer_resolution === null &&
-        turn.session.decision_context!.version > v0;
+        resolvingCleared && turn.session.decision_context!.version > v0;
       const ok =
         observer.observed.call_count === 1 &&
+        observer.observed.generation_completed &&
         res?.resolution === "select_role" &&
-        (res.role_code === CODE_A || res.role_code === CODE_B) &&
+        res.role_code === expectedRole &&
         res.item_id === item.item_id &&
-        bound;
+        res.source_turn_id === item.source_turn_id &&
+        bound &&
+        siblingIntact;
       return {
         turn,
         before,
         semantic_result: `${res?.resolution}:${res?.role_code ?? "none"}`,
         authorization_result: bound ? "role_bound" : `not_bound:${turn.persist_error}`,
         ok: Boolean(ok),
-        notes: ok ? [] : ["select_role_failed"],
+        notes: ok
+          ? []
+          : [
+              "select_role_failed",
+              `expected_role=${expectedRole}`,
+              `got_role=${res?.role_code ?? "none"}`,
+              ...(siblingIntact ? [] : ["sibling_pending_destroyed"]),
+            ],
       };
     },
   });
@@ -1408,29 +1518,91 @@ for (const row of PA_EXTRA) {
         test_hooks: liveHooks(observer),
       });
       const res = observer.observed.last_structured
-        ?.pending_answer_resolution as { resolution?: string } | null;
-      const matched = res?.resolution === row.expectResolution;
+        ?.pending_answer_resolution as {
+        resolution?: string;
+        item_id?: string;
+        source_turn_id?: string;
+      } | null;
+      const matched =
+        res?.resolution === row.expectResolution &&
+        res?.item_id === item.item_id &&
+        res?.source_turn_id === item.source_turn_id;
+      const notes: string[] = [];
       let authOk = matched;
+      const factsAfter = turn.session.decision_context?.reality_facts ?? [];
+      const factsBefore = before.decision_context?.reality_facts ?? [];
+      const pendingAfter = turn.session.pending_answer_resolution;
+      const resolvingAfter = pendingAfter?.unresolved_items.find(
+        (i) => i.item_id === item.item_id,
+      );
       if (row.expectResolution === "unrelated") {
-        const attempts =
-          turn.session.pending_answer_resolution?.unresolved_items.find(
-            (i) => i.item_id === item.item_id,
-          )?.attempts ?? attempts0;
+        const attempts = resolvingAfter?.attempts ?? attempts0;
         authOk = matched && attempts === attempts0;
-      }
-      if (row.expectResolution === "refuse") {
+        if (!authOk) notes.push("unrelated_must_not_bump_attempts");
+      } else if (row.expectResolution === "refuse") {
         authOk =
           matched &&
-          (turn.session.decision_context?.reality_facts.length ?? 0) ===
-            (before.decision_context?.reality_facts.length ?? 0);
+          factsAfter.length === factsBefore.length &&
+          /rejected/.test(String(turn.persist_error ?? ""));
+        if (!authOk) notes.push("refuse_must_reject_without_fact_write");
+      } else if (row.expectResolution === "unclear") {
+        authOk =
+          matched &&
+          ((resolvingAfter?.attempts ?? 0) > attempts0 ||
+            /unresolved|closed_unclear/.test(String(turn.persist_error ?? "")));
+        if (!authOk) notes.push("unclear_must_use_bounded_retry");
+      } else if (row.expectResolution === "explicit") {
+        authOk =
+          matched && turn.session.decision_context!.version > before.decision_context!.version;
+        if (!authOk) notes.push("explicit_must_write_via_explicit_path");
+      } else if (row.expectResolution === "estimated") {
+        const est = factsAfter.find((f) => f.source_turn_id === item.source_turn_id);
+        authOk =
+          matched &&
+          turn.session.decision_context!.version > before.decision_context!.version &&
+          est?.verification_level === "user_estimate";
+        if (!authOk) notes.push("estimated_must_not_upgrade_to_asserted");
+      } else if (row.expectResolution === "cannot_determine") {
+        const fromTurn = factsAfter.filter((f) => f.source_turn_id === item.source_turn_id);
+        authOk =
+          matched &&
+          fromTurn.every((f) => f.status === "unknown" && f.verification_level === "none");
+        if (!authOk) notes.push("cannot_determine_must_not_bind_asserted_fact");
+      } else if (row.expectResolution === "confirm_constraint") {
+        authOk =
+          matched &&
+          (turn.session.decision_context?.constraints.length ?? 0) >
+            (before.decision_context?.constraints.length ?? 0);
+        if (!authOk) notes.push("confirm_constraint_must_write_constraint");
+      } else if (row.expectResolution === "keep_estimate") {
+        authOk =
+          matched &&
+          (turn.persist_error === "pending_answer_resolution_unresolved" ||
+            resolvingAfter != null);
+        if (!authOk) notes.push("keep_estimate_must_remain_estimate_path");
+      } else if (row.expectResolution === "still_uncertain") {
+        authOk =
+          matched &&
+          turn.persist_error === "pending_answer_resolution_unresolved" &&
+          resolvingAfter?.reason === "unclear_certainty";
+        if (!authOk) notes.push("still_uncertain_must_update_pending_uncertain");
+      } else if (row.expectResolution === "definition_as_fact") {
+        authOk =
+          matched &&
+          turn.session.decision_context!.version > before.decision_context!.version;
+        if (!authOk) notes.push("definition_as_fact_must_apply_authorized_patch");
       }
+      if (!matched) notes.push(`expected_${row.expectResolution}`);
       return {
         turn,
         before,
         semantic_result: String(res?.resolution ?? "none"),
-        authorization_result: matched ? "semantic_ok" : `mismatch:${turn.persist_error}`,
-        ok: observer.observed.call_count === 1 && Boolean(authOk),
-        notes: matched ? [] : [`expected_${row.expectResolution}`],
+        authorization_result: authOk ? "state_ok" : `mismatch:${turn.persist_error}`,
+        ok:
+          observer.observed.call_count === 1 &&
+          observer.observed.generation_completed &&
+          Boolean(authOk),
+        notes,
       };
     },
   });
@@ -1467,10 +1639,12 @@ for (const locale of LOCALES) {
       )?.kind;
       const ok =
         observer.observed.call_count === 1 &&
+        observer.observed.generation_completed &&
         kind === "valid_answer" &&
         turn.outcome !== "intake_warned" &&
         turn.outcome !== "intake_locked" &&
-        (turn.session.intake_protection?.invalid_streak ?? 0) === 0;
+        (turn.session.intake_protection?.invalid_streak ?? 0) === 0 &&
+        kind !== "invalid_gibberish";
       return {
         turn,
         before,
@@ -1567,12 +1741,26 @@ for (const row of PROT_EXTRA) {
         } | null
       )?.kind;
       const matched = kind === row.expectKind;
+      const streak0 = before.intake_protection?.invalid_streak ?? 0;
+      const streak1 = turn.session.intake_protection?.invalid_streak ?? 0;
       const warnOk = row.expectWarned
-        ? turn.outcome === "intake_warned" &&
-          (turn.session.intake_protection?.invalid_streak ?? 0) >= 1
+        ? turn.outcome === "intake_warned" && streak1 >= streak0 + 1
         : turn.outcome !== "intake_warned" &&
-          (turn.session.intake_protection?.invalid_streak ?? 0) === 0;
+          turn.outcome !== "intake_locked" &&
+          streak1 === 0;
       const noGibberish = kind !== "invalid_gibberish";
+      const notes: string[] = [];
+      if (!matched) notes.push(`expected_${row.expectKind}_got_${kind}`);
+      if (!warnOk) notes.push("intake_state_machine_mismatch");
+      if (!noGibberish) notes.push("invalid_gibberish_not_allowed");
+      let correctionOk = true;
+      if (row.expectKind === "valid_correction") {
+        const src = turn.session.intake_answer_sources?.find(
+          (r) => r.source_turn_id === `t_${tag}`,
+        );
+        correctionOk = Boolean(src) && streak1 === 0;
+        if (!correctionOk) notes.push("valid_correction_missing_provenance");
+      }
       return {
         turn,
         before,
@@ -1580,10 +1768,12 @@ for (const row of PROT_EXTRA) {
         authorization_result: row.expectWarned ? "warned" : "allowed",
         ok:
           observer.observed.call_count === 1 &&
+          observer.observed.generation_completed &&
           matched &&
           warnOk &&
-          noGibberish,
-        notes: matched ? [] : [`expected_${row.expectKind}_got_${kind}`],
+          noGibberish &&
+          correctionOk,
+        notes,
       };
     },
   });
@@ -1592,26 +1782,43 @@ for (const row of PROT_EXTRA) {
 // Initial topic × 4
 const FRESH_Q: Record<
   Locale,
-  { statement: string; expectStakeholder?: "material" | "not_material" | "uncertain" }
+  { statement: string; expectation: TopicExpectation }
 > = {
   en: {
     statement:
       "I need to decide whether to leave my corporate job to start a small business with two partners who will share ownership.",
-    expectStakeholder: "material",
+    expectation: {
+      mode: "high_confidence",
+      primary_topic_code: "entrepreneurship",
+      stakeholder_relevance: "material",
+    },
   },
   es: {
     statement:
       "Tengo que decidir si acepto un traslado interno de ciudad solo por el trabajo, sin cambiar de pareja ni de familia.",
-    expectStakeholder: "not_material",
+    expectation: {
+      mode: "high_confidence",
+      primary_topic_code: "relocation",
+      stakeholder_relevance: "not_material",
+    },
   },
   fr: {
     statement:
       "Je dois choisir entre rester dans mon poste actuel et accepter une promotion locale sans déménager.",
-    expectStakeholder: "uncertain",
+    expectation: {
+      mode: "high_confidence",
+      primary_topic_code: "career",
+      stakeholder_relevance: "uncertain",
+    },
   },
   zh: {
     statement:
       "我在考虑要不要辞职去创业，目前还没有合伙人细节，主要是职业路径选择。",
+    expectation: {
+      mode: "high_confidence",
+      primary_topic_code: "entrepreneurship",
+      stakeholder_relevance: "uncertain",
+    },
   },
 };
 for (const locale of LOCALES) {
@@ -1640,34 +1847,48 @@ for (const locale of LOCALES) {
           confidence?: string;
           stakeholder_relevance?: string;
         } | null;
-        const legal = new Set(
-          buildTopicClassificationContextPayload().legal_topic_codes,
-        );
-        const primaryOk =
-          hyp?.primary_topic_code == null ||
-          legal.has(String(hyp.primary_topic_code));
-        const secondaryOk = (hyp?.secondary_topic_codes ?? []).every((c) =>
-          legal.has(c),
-        );
-        const stakeholderOk = row.expectStakeholder
-          ? hyp?.stakeholder_relevance === row.expectStakeholder
-          : true;
+        const legal = buildTopicClassificationContextPayload().legal_topic_codes;
+        const topicEval = evaluateTopicHypothesisResult({
+          expectation: row.expectation,
+          legal_topic_codes: legal,
+          primary_topic_code: hyp?.primary_topic_code ?? null,
+          secondary_topic_codes: hyp?.secondary_topic_codes ?? [],
+          confidence: hyp?.confidence ?? null,
+          stakeholder_relevance: hyp?.stakeholder_relevance ?? null,
+        });
+        const packs = turn.session.decision_blueprint
+          ? formalBlueprintTopicPackCodes(turn.session.decision_blueprint)
+          : { ok: false as const, codes: [] as string[], reason: "blueprint_unavailable" };
+        const bp = turn.session.decision_blueprint;
+        const initialScoped =
+          row.expectation.mode === "high_confidence" &&
+          bp?.page_07_emit === true &&
+          bp.scope_source === "catalog" &&
+          packs.ok &&
+          packs.codes.includes(row.expectation.primary_topic_code);
+        // H5-R1 confirm path must not be silently applied on bootstrap.
+        const confirmedLeak =
+          turn.persist_error === "goal_change_blueprint_updated" ||
+          turn.persist_error === "topic_reassessment_blueprint_updated";
         const ok =
           observer.observed.call_count === 1 &&
-          primaryOk &&
-          secondaryOk &&
-          stakeholderOk &&
+          observer.observed.generation_completed &&
+          topicEval.ok &&
+          initialScoped &&
+          !confirmedLeak &&
           turn.outcome !== "answer_interpretation_failed";
         return {
           turn,
           before,
           semantic_result: `${hyp?.primary_topic_code ?? "null"}:${hyp?.stakeholder_relevance ?? "n/a"}`,
-          authorization_result: "bootstrap_ok",
+          authorization_result: initialScoped ? "initial_scope_ok" : "scope_miss",
           ok: Boolean(ok),
           notes: ok
             ? []
             : [
-                `topic_or_stakeholder_issue primary=${hyp?.primary_topic_code} stake=${hyp?.stakeholder_relevance}`,
+                ...topicEval.notes,
+                ...(initialScoped ? [] : ["initial_topic_not_in_blueprint_scope"]),
+                ...(confirmedLeak ? ["confirmed_topic_codes_must_not_bypass_h5_r1"] : []),
               ],
         };
       } finally {
@@ -1733,26 +1954,70 @@ for (const locale of LOCALES) {
           locale,
           test_hooks: liveHooks(observer),
         });
-        const primarySucceeded = Boolean(observer.observed.last_structured);
+        const ai = observer.observed.last_structured
+          ?.answer_interpretation as {
+          classification?: string | null;
+          extracted_items_count?: number;
+          semantic_kinds?: string[];
+          unresolved_aspects_count?: number;
+        } | null;
+        const controlRes =
+          observer.observed.last_structured?.pending_control_resolution;
+        const factsBefore = before.decision_context?.reality_facts.length ?? 0;
+        const factsAfter = turn.session.decision_context?.reality_facts.length ?? 0;
+        const invented =
+          (ai?.extracted_items_count ?? 0) > 0 &&
+          ["unknown", "vague_answer", "declined", "off_topic"].includes(
+            String(ai?.classification ?? ""),
+          );
+        const controlAuthLeak =
+          turn.persist_error === "goal_change_blueprint_updated" ||
+          turn.persist_error === "topic_reassessment_blueprint_updated" ||
+          controlRes != null;
+        const substantive =
+          (ai?.extracted_items_count ?? 0) >= 1 &&
+          (ai?.semantic_kinds ?? []).includes("reality_fact");
+        const pendingStill =
+          isActivePendingIntakeControl(turn.session.pending_intake_control) ||
+          nextPendingControlItem(turn.session.pending_intake_control ?? null)
+            ?.item_id === item.item_id ||
+          turn.session.pending_intake_control?.items.some(
+            (i) => i.item_id === item.item_id,
+          );
+        // unrelated must not wrongly close pending control — insight/unresolved should stay processable.
+        const unrelatedClose =
+          String(ai?.classification ?? "") === "off_topic" &&
+          !isActivePendingIntakeControl(turn.session.pending_intake_control);
         const ok =
           observer.observed.call_count === 1 &&
-          primarySucceeded &&
+          observer.observed.generation_completed &&
           !observer.observed.last_error &&
           turn.outcome !== "intake_warned" &&
           turn.outcome !== "answer_interpretation_failed" &&
-          turn.persist_error !== "goal_change_blueprint_updated";
+          !controlAuthLeak &&
+          !invented &&
+          substantive &&
+          !unrelatedClose &&
+          Boolean(pendingStill || factsAfter >= factsBefore);
         return {
           turn,
           before,
-          semantic_result: primarySucceeded
-            ? "clarification_turn"
+          semantic_result: substantive
+            ? `${kind}:${ai?.classification ?? "none"}:items=${ai?.extracted_items_count ?? 0}:aspects=${ai?.unresolved_aspects_count ?? 0}`
             : "primary_failed",
-          authorization_result: "no_control_apply",
+          authorization_result: controlAuthLeak
+            ? "control_apply_leak"
+            : "no_control_apply",
           ok: Boolean(ok),
           notes: ok
             ? []
             : [
                 `${kind}_failed pe=${turn.persist_error} out=${turn.outcome}`,
+                `facts_delta=${factsAfter - factsBefore}`,
+                `extracted=${ai?.extracted_items_count ?? 0}`,
+                ...(controlRes != null
+                  ? ["pending_control_resolution_must_not_authorize_clarification"]
+                  : []),
                 ...(observer.observed.last_error
                   ? [observer.observed.last_error.slice(0, 200)]
                   : []),
@@ -1877,22 +2142,65 @@ for (const row of CONFLICT_SAFE) {
         test_hooks: liveHooks(observer),
       });
       const res = observer.observed.last_structured
-        ?.conflict_clarification_resolution as { resolution?: string } | null;
+        ?.conflict_clarification_resolution as {
+        resolution?: string;
+        selected_fact_id?: string | null;
+      } | null;
       const rowAfter = turn.session.decision_context?.conflicts.find(
         (c) => c.conflict_id === conflictId,
       );
-      const ok =
+      const factsBefore = (before.decision_context?.reality_facts ?? []).map(
+        (f) => ({ id: f.fact_id, st: f.status, v: f.verification_level }),
+      );
+      const factsAfter = (turn.session.decision_context?.reality_facts ?? []).map(
+        (f) => ({ id: f.fact_id, st: f.status, v: f.verification_level }),
+      );
+      const factsUnchanged =
+        JSON.stringify(factsBefore) === JSON.stringify(factsAfter);
+      const noUnauthorizedSelect =
+        res?.selected_fact_id == null ||
+        res.selected_fact_id === "" ||
+        row.expect === "select_fact";
+      const semanticOk =
         observer.observed.call_count === 1 &&
+        observer.observed.generation_completed &&
         res?.resolution === row.expect &&
         rowAfter?.state === "open" &&
+        factsUnchanged &&
+        noUnauthorizedSelect &&
         Boolean(turn.model_response_text?.trim());
+      // Idempotent replay must not re-invoke Primary.
+      let replayOk = true;
+      if (semanticOk) {
+        const callsBeforeReplay = observer.observed.call_count;
+        const replay = await runAdaptiveQuestionTurn({
+          session: turn.session,
+          statement,
+          source_turn_id: `t_${tag}`,
+          now: NOW,
+          locale,
+          test_hooks: liveHooks(observer),
+        });
+        replayOk =
+          observer.observed.call_count === callsBeforeReplay &&
+          (replay.outcome === "idempotent_replay" ||
+            replay.outcome === turn.outcome);
+      }
+      const ok = semanticOk && replayOk;
       return {
         turn,
         before,
         semantic_result: String(res?.resolution ?? "none"),
         authorization_result: "kept_open",
         ok: Boolean(ok),
-        notes: ok ? [] : [`expected_${row.expect}`],
+        notes: ok
+          ? []
+          : [
+              `expected_${row.expect}`,
+              ...(factsUnchanged ? [] : ["reality_facts_changed"]),
+              ...(noUnauthorizedSelect ? [] : ["unauthorized_fact_selected"]),
+              ...(replayOk ? [] : ["idempotent_replay_reinvoked_primary"]),
+            ],
       };
     },
   });
@@ -1908,56 +2216,105 @@ type Summary = {
   start_head: string;
   total_cases: number;
   completed: number;
-  failed: number;
+  semantic_failed: number;
+  transport_blocked: number;
   not_run: number;
-  locales: Record<string, { total: number; passed: number; failed: number }>;
-  stages: Record<string, { total: number; passed: number; failed: number }>;
+  /** @deprecated Prefer semantic_failed + transport_blocked; kept for compatibility. */
+  failed: number;
+  transport_blocked_cases: Array<{ case_id: string; reason: string }>;
+  semantic_failures: Array<{ case_id: string; notes: string[] }>;
+  not_run_cases: Array<{ case_id: string; reason: string }>;
+  locales: Record<
+    string,
+    { total: number; passed: number; semantic_failed: number; not_run: number }
+  >;
+  stages: Record<
+    string,
+    { total: number; passed: number; semantic_failed: number; not_run: number }
+  >;
+  /** Only cases with real structured model output. */
   resolution_coverage: Record<string, string[]>;
-  primary_generation_count: number;
+  generation_completed: number;
+  primary_invocation_count: number;
+  http_request_count: number;
+  successful_response_count: number;
   models: string[];
   providers: string[];
+  reasoning_efforts_observed: string[];
+  /** @deprecated Prefer partitioned arrays above. */
   failures: Array<{ case_id: string; notes: string[] }>;
-  live_api: "executed" | "not_run";
+  live_api: "executed" | "not_run" | "transport_blocked";
+  verdict: "NOT PASS" | "PASS";
 };
+
+function emptyEvidenceShell(
+  c: LiveCase,
+  outcome: CaseOutcome,
+  notes: string[],
+): EvidenceCase {
+  return {
+    case_id: c.case_id,
+    locale: c.locale,
+    stage: c.stage,
+    scenario: c.scenario,
+    input_fixture_id: `fixture_${c.case_id}`,
+    primary_call_count: 0,
+    http_request_count: 0,
+    successful_response_count: 0,
+    requested_model: REQUESTED_MODEL,
+    served_model: "",
+    served_provider: "",
+    reasoning_effort_requested: POJU_QA_REASONING_EFFORT,
+    reasoning_effort_observed: null,
+    http_request_verified: "not_verified",
+    http_missing_fields: ["not_attempted"],
+    generation_completed: false,
+    outcome,
+    semantic_result: "not_run",
+    authorization_result: "not_run",
+    state_before_hash: "",
+    state_after_hash: "",
+    response_text: "",
+    question_text: "",
+    script_sanity: "n/a",
+    language_review: "n/a",
+    notes,
+  };
+}
 
 async function main() {
   mkdirSync(EVIDENCE_DIR, { recursive: true });
   console.log("\n=== DI21-H H5-R4 Multilingual Live-Model E2E ===\n");
-  console.log(`cases=${cases.length} model=${REQUESTED_MODEL} effort=${POJU_QA_REASONING_EFFORT}`);
+  console.log(
+    `cases=${cases.length} model=${REQUESTED_MODEL} effort=${POJU_QA_REASONING_EFFORT}`,
+  );
 
   const key = process.env.OPENROUTER_API_KEY?.trim();
   if (!key) {
-    const blocked: EvidenceCase[] = cases.map((c) => ({
-      case_id: c.case_id,
-      locale: c.locale,
-      stage: c.stage,
-      scenario: c.scenario,
-      input_fixture_id: `fixture_${c.case_id}`,
-      primary_call_count: 0,
-      requested_model: REQUESTED_MODEL,
-      served_model: "",
-      served_provider: "",
-      reasoning_effort: POJU_QA_REASONING_EFFORT,
-      outcome: "blocked_missing_key",
-      semantic_result: "not_run",
-      authorization_result: "not_run",
-      state_before_hash: "",
-      state_after_hash: "",
-      response_text: "",
-      question_text: "",
-      language_review: "n/a",
-      notes: ["OPENROUTER_API_KEY missing"],
-    }));
+    const buckets = emptySummaryBuckets(cases.length);
+    for (const c of cases) {
+      recordCaseBucket(buckets, "not_run", c.case_id, {
+        reason: "OPENROUTER_API_KEY missing",
+      });
+    }
+    const blocked = cases.map((c) =>
+      emptyEvidenceShell(c, "blocked_missing_key", [
+        "OPENROUTER_API_KEY missing",
+      ]),
+    );
     writeFileSync(
       join(EVIDENCE_DIR, "summary.json"),
       JSON.stringify(
         {
           live_api: "not_run",
           reason: "OPENROUTER_API_KEY missing",
-          total_cases: cases.length,
-          completed: 0,
-          failed: 0,
-          not_run: cases.length,
+          verdict: "NOT PASS",
+          ...buckets,
+          failed: buckets.not_run,
+          failures: buckets.not_run_cases.map((x) => ({
+            case_id: x.case_id,
+            notes: [x.reason],
+          })),
           cases: blocked,
         },
         null,
@@ -1968,217 +2325,382 @@ async function main() {
     process.exit(2);
   }
 
+  const buckets = emptySummaryBuckets(cases.length);
   const summary: Summary = {
     started_at: new Date().toISOString(),
-    start_head: "457f11e971d2215da829daf7b38c91b8848b7277",
+    start_head: "01dbb79c7fdd04f0460368bde0363842131c4392",
     total_cases: cases.length,
     completed: 0,
-    failed: 0,
+    semantic_failed: 0,
+    transport_blocked: 0,
     not_run: 0,
+    failed: 0,
+    transport_blocked_cases: [],
+    semantic_failures: [],
+    not_run_cases: [],
     locales: Object.fromEntries(
-      LOCALES.map((l) => [l, { total: 0, passed: 0, failed: 0 }]),
+      LOCALES.map((l) => [
+        l,
+        { total: 0, passed: 0, semantic_failed: 0, not_run: 0 },
+      ]),
     ),
     stages: {},
     resolution_coverage: {},
-    primary_generation_count: 0,
+    generation_completed: 0,
+    primary_invocation_count: 0,
+    http_request_count: 0,
+    successful_response_count: 0,
     models: [],
     providers: [],
+    reasoning_efforts_observed: [],
     failures: [],
     live_api: "executed",
+    verdict: "NOT PASS",
   };
 
   const evidenceCases: EvidenceCase[] = [];
   const observer = createObserver();
+  const restoreFetch = installFetchObserver(observer.observed);
   let transportBlockedReason: string | null = null;
 
-  for (let i = 0; i < cases.length; i++) {
-    const c = cases[i]!;
-    const tag = `${c.case_id}_${i}`;
-    observer.reset();
-    summary.locales[c.locale]!.total += 1;
-    summary.stages[c.stage] ??= { total: 0, passed: 0, failed: 0 };
-    summary.stages[c.stage]!.total += 1;
-
-    console.log(`\n[${i + 1}/${cases.length}] ${c.case_id}`);
-    let evidence: EvidenceCase;
-
-    if (transportBlockedReason) {
-      evidence = {
-        case_id: c.case_id,
-        locale: c.locale,
-        stage: c.stage,
-        scenario: c.scenario,
-        input_fixture_id: `fixture_${c.case_id}`,
-        primary_call_count: 0,
-        requested_model: REQUESTED_MODEL,
-        served_model: "",
-        served_provider: "",
-        reasoning_effort: POJU_QA_REASONING_EFFORT,
-        outcome: "not_run",
-        semantic_result: "not_run",
-        authorization_result: "not_run",
-        state_before_hash: "",
-        state_after_hash: "",
-        response_text: "",
-        question_text: "",
-        language_review: "n/a",
-        notes: [`skipped_after_transport_block:${transportBlockedReason}`],
+  try {
+    for (let i = 0; i < cases.length; i++) {
+      const c = cases[i]!;
+      const tag = `${c.case_id}_${i}`;
+      observer.reset();
+      summary.locales[c.locale]!.total += 1;
+      summary.stages[c.stage] ??= {
+        total: 0,
+        passed: 0,
+        semantic_failed: 0,
+        not_run: 0,
       };
-      summary.not_run += 1;
-      summary.failures.push({ case_id: c.case_id, notes: evidence.notes });
-      evidenceCases.push(evidence);
+      summary.stages[c.stage]!.total += 1;
+
+      console.log(`\n[${i + 1}/${cases.length}] ${c.case_id}`);
+      let evidence: EvidenceCase;
+
+      if (transportBlockedReason) {
+        evidence = emptyEvidenceShell(c, "not_run", [
+          `skipped_after_transport_block:${transportBlockedReason}`,
+        ]);
+        recordCaseBucket(buckets, "not_run", c.case_id, {
+          reason: evidence.notes[0]!,
+        });
+        summary.not_run += 1;
+        summary.locales[c.locale]!.not_run += 1;
+        summary.stages[c.stage]!.not_run += 1;
+        summary.not_run_cases.push({
+          case_id: c.case_id,
+          reason: evidence.notes[0]!,
+        });
+        evidenceCases.push(evidence);
+        writeFileSync(
+          join(EVIDENCE_DIR, `${c.case_id}.json`),
+          JSON.stringify(evidence, null, 2),
+        );
+        continue;
+      }
+
+      try {
+        const result = await c.run({
+          observer,
+          locale: c.locale,
+          tag,
+          statement: c.statement,
+        });
+        const meta = observer.observed.metas[0];
+        const identity = assertStrictModelIdentity({
+          served_model: meta?.model,
+          served_provider: meta?.provider,
+        });
+        const http = observer.observed.last_http;
+        const httpVerified = Boolean(http?.verified);
+        const responseText = redactText(result.turn.model_response_text);
+        const questionText = redactText(
+          result.turn.authorized_question ?? result.turn.plan?.question_text,
+        );
+        const sanity = languageScriptSanity({
+          locale: c.locale,
+          response_text: responseText,
+          question_text: questionText,
+        });
+        const language_review = "pending" as const;
+        const auto = evaluateAutomatedHarnessOk({
+          semantic_ok: result.ok,
+          model_identity_ok: identity.ok,
+          http_request_verified: httpVerified,
+          primary_call_count: observer.observed.call_count,
+          generation_completed: observer.observed.generation_completed,
+          script_sanity: sanity.script_sanity,
+        });
+        const gate = evaluateLiveCasePass({
+          semantic_ok: result.ok,
+          model_identity_ok: identity.ok,
+          http_request_verified: httpVerified,
+          primary_call_count: observer.observed.call_count,
+          generation_completed: observer.observed.generation_completed,
+          script_sanity: sanity.script_sanity,
+          language_review,
+        });
+        // Auto run always leaves language_review=pending → final gate.passed false.
+        const finalPassed = gate.passed;
+
+        evidence = {
+          case_id: c.case_id,
+          locale: c.locale,
+          stage: c.stage,
+          scenario: c.scenario,
+          input_fixture_id: `fixture_${c.case_id}`,
+          primary_call_count: observer.observed.call_count,
+          http_request_count: observer.observed.http_request_count,
+          successful_response_count: observer.observed.successful_response_count,
+          requested_model: REQUESTED_MODEL,
+          served_model: meta?.model ?? "",
+          served_provider: meta?.provider ?? "",
+          reasoning_effort_requested: POJU_QA_REASONING_EFFORT,
+          reasoning_effort_observed: http?.reasoning_effort ?? null,
+          http_request_verified: http ? http.verified : "not_verified",
+          http_missing_fields: http?.missing_fields ?? ["http_not_observed"],
+          generation_completed: observer.observed.generation_completed,
+          outcome: finalPassed
+            ? "verified"
+            : auto.ok
+              ? "verified"
+              : "semantic_failed",
+          semantic_result: result.semantic_result,
+          authorization_result: result.authorization_result,
+          state_before_hash: stateHash(result.before),
+          state_after_hash: stateHash(result.turn.session),
+          response_text: responseText,
+          question_text: questionText,
+          script_sanity: sanity.script_sanity,
+          language_review,
+          notes: [
+            ...result.notes,
+            ...sanity.notes,
+            ...gate.notes,
+            ...(identity.ok ? [] : [`model_identity:${identity.reason}`]),
+          ],
+          structured_snapshot: observer.observed.last_structured,
+        };
+
+        summary.primary_invocation_count += observer.observed.call_count;
+        summary.http_request_count += observer.observed.http_request_count;
+        summary.successful_response_count +=
+          observer.observed.successful_response_count;
+        if (observer.observed.generation_completed) {
+          summary.generation_completed += 1;
+        }
+        if (meta?.model) summary.models.push(meta.model);
+        if (meta?.provider) summary.providers.push(meta.provider);
+        if (http?.reasoning_effort) {
+          summary.reasoning_efforts_observed.push(http.reasoning_effort);
+        }
+
+        if (
+          observer.observed.last_error &&
+          isTransportBlockError(observer.observed.last_error)
+        ) {
+          transportBlockedReason = observer.observed.last_error.slice(0, 240);
+          evidence.outcome = "transport_blocked";
+          evidence.generation_completed = false;
+          recordCaseBucket(buckets, "transport_blocked", c.case_id, {
+            reason: transportBlockedReason,
+          });
+          summary.transport_blocked += 1;
+          summary.transport_blocked_cases.push({
+            case_id: c.case_id,
+            reason: transportBlockedReason,
+          });
+          summary.live_api = "transport_blocked";
+          summary.failures.push({
+            case_id: c.case_id,
+            notes: evidence.notes,
+          });
+          console.error(`  TRANSPORT_BLOCK  ${c.case_id}`, transportBlockedReason);
+        } else if (auto.ok) {
+          // Harness automation completed; language_review remains pending until human review.
+          recordCaseBucket(buckets, "completed", c.case_id, {});
+          summary.completed += 1;
+          summary.locales[c.locale]!.passed += 1;
+          summary.stages[c.stage]!.passed += 1;
+          console.log(
+            `  HARNESS_OK  ${c.case_id} · ${result.semantic_result} · language_review=pending`,
+          );
+        } else {
+          recordCaseBucket(buckets, "semantic_failed", c.case_id, {
+            notes: evidence.notes,
+          });
+          summary.semantic_failed += 1;
+          summary.locales[c.locale]!.semantic_failed += 1;
+          summary.stages[c.stage]!.semantic_failed += 1;
+          summary.semantic_failures.push({
+            case_id: c.case_id,
+            notes: evidence.notes,
+          });
+          summary.failures.push({
+            case_id: c.case_id,
+            notes: evidence.notes,
+          });
+          console.error(`  FAIL  ${c.case_id}`, evidence.notes.join("; "));
+        }
+
+        if (
+          observer.observed.generation_completed &&
+          result.semantic_result &&
+          result.semantic_result !== "none:none" &&
+          result.semantic_result !== "not_run" &&
+          result.semantic_result !== "exception"
+        ) {
+          const covKey = `${c.stage}:${result.semantic_result}`;
+          summary.resolution_coverage[covKey] ??= [];
+          summary.resolution_coverage[covKey]!.push(c.case_id);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const transportMsg = observer.observed.last_error ?? msg;
+        const blocked = isTransportBlockError(transportMsg);
+        if (blocked) {
+          transportBlockedReason = transportMsg.slice(0, 240);
+          summary.live_api = "transport_blocked";
+        }
+        evidence = {
+          case_id: c.case_id,
+          locale: c.locale,
+          stage: c.stage,
+          scenario: c.scenario,
+          input_fixture_id: `fixture_${c.case_id}`,
+          primary_call_count: observer.observed.call_count,
+          http_request_count: observer.observed.http_request_count,
+          successful_response_count: observer.observed.successful_response_count,
+          requested_model: REQUESTED_MODEL,
+          served_model: observer.observed.metas[0]?.model ?? "",
+          served_provider: observer.observed.metas[0]?.provider ?? "",
+          reasoning_effort_requested: POJU_QA_REASONING_EFFORT,
+          reasoning_effort_observed:
+            observer.observed.last_http?.reasoning_effort ?? null,
+          http_request_verified: observer.observed.last_http
+            ? observer.observed.last_http.verified
+            : "not_verified",
+          http_missing_fields:
+            observer.observed.last_http?.missing_fields ?? ["http_not_observed"],
+          generation_completed: false,
+          outcome: blocked ? "transport_blocked" : "semantic_failed",
+          semantic_result: "exception",
+          authorization_result: "exception",
+          state_before_hash: "",
+          state_after_hash: "",
+          response_text: "",
+          question_text: "",
+          script_sanity: "n/a",
+          language_review: "n/a",
+          notes: [transportMsg],
+          structured_snapshot: observer.observed.last_structured,
+        };
+        summary.primary_invocation_count += observer.observed.call_count;
+        summary.http_request_count += observer.observed.http_request_count;
+        summary.successful_response_count +=
+          observer.observed.successful_response_count;
+        if (blocked) {
+          recordCaseBucket(buckets, "transport_blocked", c.case_id, {
+            reason: transportBlockedReason ?? transportMsg,
+          });
+          summary.transport_blocked += 1;
+          summary.transport_blocked_cases.push({
+            case_id: c.case_id,
+            reason: transportBlockedReason ?? transportMsg,
+          });
+        } else {
+          recordCaseBucket(buckets, "semantic_failed", c.case_id, {
+            notes: [transportMsg],
+          });
+          summary.semantic_failed += 1;
+          summary.locales[c.locale]!.semantic_failed += 1;
+          summary.stages[c.stage]!.semantic_failed += 1;
+          summary.semantic_failures.push({
+            case_id: c.case_id,
+            notes: [transportMsg],
+          });
+        }
+        summary.failures.push({ case_id: c.case_id, notes: [transportMsg] });
+        console.error(
+          `  ${blocked ? "TRANSPORT_BLOCK" : "FAIL"}  ${c.case_id}`,
+          transportMsg,
+        );
+      }
+
+      evidenceCases.push(evidence!);
       writeFileSync(
         join(EVIDENCE_DIR, `${c.case_id}.json`),
-        JSON.stringify(evidence, null, 2),
+        JSON.stringify(evidence!, null, 2),
       );
-      continue;
-    }
-
-    try {
-      const result = await c.run({
-        observer,
-        locale: c.locale,
-        tag,
-        statement: c.statement,
-      });
-      const meta = observer.observed.metas[0];
-      const lang = languageReview(
-        c.locale,
-        result.turn.model_response_text,
-        result.turn.authorized_question ?? result.turn.plan?.question_text,
-      );
-      const modelOk = !meta || meta.model === REQUESTED_MODEL || meta.model.includes("gpt-6-luna-pro");
-      const callOk = observer.observed.call_count === 1;
-      const passed = result.ok && modelOk && callOk && lang.language_review !== "fail";
-      evidence = {
-        case_id: c.case_id,
-        locale: c.locale,
-        stage: c.stage,
-        scenario: c.scenario,
-        input_fixture_id: `fixture_${c.case_id}`,
-        primary_call_count: observer.observed.call_count,
-        requested_model: REQUESTED_MODEL,
-        served_model: meta?.model ?? "",
-        served_provider: meta?.provider ?? "",
-        reasoning_effort: POJU_QA_REASONING_EFFORT,
-        outcome: passed ? "verified" : "failed",
-        semantic_result: result.semantic_result,
-        authorization_result: result.authorization_result,
-        state_before_hash: stateHash(result.before),
-        state_after_hash: stateHash(result.turn.session),
-        response_text: redactText(result.turn.model_response_text),
-        question_text: redactText(
-          result.turn.authorized_question ?? result.turn.plan?.question_text,
+      writeFileSync(
+        join(EVIDENCE_DIR, "summary.json"),
+        JSON.stringify(
+          {
+            ...summary,
+            finished_at: new Date().toISOString(),
+            cases: evidenceCases,
+          },
+          null,
+          2,
         ),
-        language_review: lang.language_review,
-        notes: [
-          ...result.notes,
-          ...lang.notes,
-          ...(modelOk ? [] : ["model_mismatch"]),
-          ...(callOk ? [] : [`call_count=${observer.observed.call_count}`]),
-          ...(observer.observed.last_error
-            ? [`transport_error=${observer.observed.last_error}`]
-            : []),
-        ],
-        structured_snapshot: observer.observed.last_structured,
-      };
-      summary.primary_generation_count += observer.observed.call_count;
-      if (meta?.model) summary.models.push(meta.model);
-      if (meta?.provider) summary.providers.push(meta.provider);
-      if (
-        observer.observed.last_error &&
-        /not available in your region|openrouter_http_403|Geo Restrictions/i.test(
-          observer.observed.last_error,
-        )
-      ) {
-        transportBlockedReason = observer.observed.last_error.slice(0, 240);
-      }
-      if (passed) {
-        summary.completed += 1;
-        summary.locales[c.locale]!.passed += 1;
-        summary.stages[c.stage]!.passed += 1;
-        console.log(`  PASS  ${c.case_id} · ${result.semantic_result}`);
-      } else {
-        summary.failed += 1;
-        summary.locales[c.locale]!.failed += 1;
-        summary.stages[c.stage]!.failed += 1;
-        summary.failures.push({ case_id: c.case_id, notes: evidence.notes });
-        console.error(`  FAIL  ${c.case_id}`, evidence.notes.join("; "));
-      }
-      const covKey = `${c.stage}:${result.semantic_result}`;
-      summary.resolution_coverage[covKey] ??= [];
-      summary.resolution_coverage[covKey]!.push(c.case_id);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const transportMsg = observer.observed.last_error ?? msg;
-      if (
-        /not available in your region|openrouter_http_403|Geo Restrictions/i.test(
-          transportMsg,
-        )
-      ) {
-        transportBlockedReason = transportMsg.slice(0, 240);
-      }
-      evidence = {
-        case_id: c.case_id,
-        locale: c.locale,
-        stage: c.stage,
-        scenario: c.scenario,
-        input_fixture_id: `fixture_${c.case_id}`,
-        primary_call_count: observer.observed.call_count,
-        requested_model: REQUESTED_MODEL,
-        served_model: observer.observed.metas[0]?.model ?? "",
-        served_provider: observer.observed.metas[0]?.provider ?? "",
-        reasoning_effort: POJU_QA_REASONING_EFFORT,
-        outcome: "failed",
-        semantic_result: "exception",
-        authorization_result: "exception",
-        state_before_hash: "",
-        state_after_hash: "",
-        response_text: "",
-        question_text: "",
-        language_review: "n/a",
-        notes: [transportMsg],
-        structured_snapshot: observer.observed.last_structured,
-      };
-      summary.failed += 1;
-      summary.locales[c.locale]!.failed += 1;
-      summary.stages[c.stage]!.failed += 1;
-      summary.failures.push({ case_id: c.case_id, notes: [transportMsg] });
-      summary.primary_generation_count += observer.observed.call_count;
-      console.error(`  FAIL  ${c.case_id} exception`, transportMsg);
+      );
     }
-
-    evidenceCases.push(evidence);
-    writeFileSync(
-      join(EVIDENCE_DIR, `${c.case_id}.json`),
-      JSON.stringify(evidence, null, 2),
-    );
-    // Incremental summary for long runs
-    writeFileSync(
-      join(EVIDENCE_DIR, "summary.json"),
-      JSON.stringify(
-        { ...summary, finished_at: new Date().toISOString(), cases: evidenceCases },
-        null,
-        2,
-      ),
-    );
+  } finally {
+    restoreFetch();
   }
 
   summary.finished_at = new Date().toISOString();
+  summary.completed = buckets.completed;
+  summary.semantic_failed = buckets.semantic_failed;
+  summary.transport_blocked = buckets.transport_blocked;
+  summary.not_run = buckets.not_run;
+  summary.transport_blocked_cases = buckets.transport_blocked_cases;
+  summary.semantic_failures = buckets.semantic_failures;
+  summary.not_run_cases = buckets.not_run_cases;
+  summary.failed =
+    summary.semantic_failed + summary.transport_blocked + summary.not_run;
+  const allLanguagePass = evidenceCases.every(
+    (e) =>
+      e.language_review === "pass" ||
+      e.outcome === "not_run" ||
+      e.outcome === "blocked_missing_key",
+  );
+  // Final PASS requires every executed user-facing case language_review=pass.
+  summary.verdict =
+    summary.completed === summary.total_cases &&
+    summary.semantic_failed === 0 &&
+    summary.transport_blocked === 0 &&
+    summary.not_run === 0 &&
+    allLanguagePass &&
+    evidenceCases.every((e) => e.language_review === "pass")
+      ? "PASS"
+      : "NOT PASS";
+
   writeFileSync(
     join(EVIDENCE_DIR, "summary.json"),
     JSON.stringify({ ...summary, cases: evidenceCases }, null, 2),
   );
 
   console.log(
-    `\nH5-R4 live done: verified=${summary.completed} failed=${summary.failed} generations=${summary.primary_generation_count}\n`,
+    `\nH5-R4 live done: completed=${summary.completed} semantic_failed=${summary.semantic_failed} transport_blocked=${summary.transport_blocked} not_run=${summary.not_run} generation_completed=${summary.generation_completed} http=${summary.http_request_count} verdict=${summary.verdict}\n`,
   );
-  if (summary.failed > 0 || summary.completed !== summary.total_cases) {
+  if (summary.verdict !== "PASS") {
     process.exit(1);
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const isDirectLiveRun =
+  typeof process.argv[1] === "string" &&
+  /test-di21-h-h5-r4-multilingual-live-e2e\.(ts|js|mjs|cjs)$/.test(
+    process.argv[1].replace(/\\/g, "/"),
+  );
+
+if (isDirectLiveRun) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
