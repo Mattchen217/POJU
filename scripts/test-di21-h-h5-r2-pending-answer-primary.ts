@@ -370,6 +370,7 @@ function jointStub(pending_answer_resolution: unknown) {
       kind: "valid_answer",
       evidence_summary: "h5_r2_regression_default_valid_answer",
     },
+    conflict_clarification_resolution: null,
   };
 }
 

@@ -345,6 +345,7 @@ function jointStub(overrides?: {
     },
     pending_control_resolution: overrides?.pending_control_resolution ?? null,
     pending_answer_resolution: overrides?.pending_answer_resolution ?? null,
+    conflict_clarification_resolution: null,
   };
   if (overrides?.omit_intake) {
     // leave field absent

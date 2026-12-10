@@ -274,9 +274,17 @@ function synthesizeH5R3PrimaryFixtureFields<T extends Record<string, unknown>>(r
           evidence_summary: "test_bridge_default_valid_answer",
         }
       : raw.intake_protection_resolution;
+  const conflict_clarification_resolution =
+    Object.prototype.hasOwnProperty.call(raw, "conflict_clarification_resolution")
+      ? raw.conflict_clarification_resolution
+      : null;
   const path = raw.investigation_path;
   if (!path || typeof path !== "object" || Array.isArray(path)) {
-    return { ...raw, intake_protection_resolution };
+    return {
+      ...raw,
+      intake_protection_resolution,
+      conflict_clarification_resolution,
+    };
   }
   const pathRecord = { ...(path as Record<string, unknown>) };
   const topic = pathRecord.topic_hypothesis;
@@ -292,6 +300,7 @@ function synthesizeH5R3PrimaryFixtureFields<T extends Record<string, unknown>>(r
   return {
     ...raw,
     intake_protection_resolution,
+    conflict_clarification_resolution,
     investigation_path: pathRecord,
   };
 }

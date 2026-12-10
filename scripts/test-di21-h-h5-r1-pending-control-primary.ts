@@ -306,6 +306,7 @@ function jointStub(resolution: unknown) {
       kind: "valid_answer",
       evidence_summary: "h5_r1_regression_default_valid_answer",
     },
+    conflict_clarification_resolution: null,
   };
 }
 
