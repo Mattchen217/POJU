@@ -2659,6 +2659,37 @@ async function runAdaptiveQuestionTurnInner(
       });
     }
 
+    // H5-R2: clarification turn already finalized (bind / refuse / unclear / …).
+    // Even after pending clears, the same clarification source_turn_id must not
+    // re-enter ordinary Primary or write again.
+    const clarifHandledKey = pendingAnswerClarificationTurnKey(
+      current.session_id,
+      input.source_turn_id,
+    );
+    if (
+      (current.decision_context_idempotency_keys ?? []).includes(clarifHandledKey)
+    ) {
+      discardPrimaryOutput(primaryScope);
+      const stillPending = current.pending_answer_resolution;
+      if (isActivePendingAnswerResolution(stillPending)) {
+        return pendingOrchestrationResult({
+          session: current,
+          pending: stillPending as PendingAnswerResolution,
+          answer_event: null,
+          persist_error: "pending_answer_resolution_replay",
+          outcome: "idempotent_replay",
+        });
+      }
+      return idempotentOrdinaryReplayResult({
+        session: current,
+        source_turn_id: input.source_turn_id,
+        now: input.now,
+        persist_error: "pending_answer_resolution_replay",
+        buildUnderstanding,
+        planFromState,
+      });
+    }
+
     const existingControl = current.pending_intake_control;
     if (isActivePendingIntakeControl(existingControl)) {
       return handlePendingIntakeControlTurn({
@@ -4084,8 +4115,8 @@ async function handlePendingAnswerResolutionTurn(input: {
   }
 
   const parsed = auth;
-  // Semantic outcome accepted — mark clarification turn for idempotent replay.
-  current = withClarificationTurnMarked(current, input.source_turn_id);
+  // Do not mark the clarification turn until the outcome is finalized.
+  // Persist failure must leave the turn unmarked so a retry can re-invoke Primary.
 
   if (parsed.choice.type === "role") {
     const authorized = resolving.authorized_role_codes;
@@ -4097,6 +4128,7 @@ async function handlePendingAnswerResolutionTurn(input: {
       targets.fact_role_codes.length > 0 &&
       !targets.fact_role_codes.includes(parsed.choice.role_code)
     ) {
+      current = withClarificationTurnMarked(current, input.source_turn_id);
       return pendingOrchestrationResult({
         session: current,
         pending,
@@ -4106,6 +4138,7 @@ async function handlePendingAnswerResolutionTurn(input: {
       });
     }
     if (targets.auth_error === "missing_authorized_answer_target") {
+      current = withClarificationTurnMarked(current, input.source_turn_id);
       return pendingOrchestrationResult({
         session: current,
         pending,
@@ -4157,7 +4190,10 @@ async function handlePendingAnswerResolutionTurn(input: {
       rejected_items: updated.rejected_items,
       now: input.now,
     });
-    current = withPendingAnswerResolution(current, nextPending);
+    current = withClarificationTurnMarked(
+      withPendingAnswerResolution(current, nextPending),
+      input.source_turn_id,
+    );
     return pendingOrchestrationResult({
       session: current,
       pending: nextPending,
@@ -4224,8 +4260,12 @@ async function handlePendingAnswerResolutionTurn(input: {
       rejected_items: pending.rejected_items,
       now: input.now,
     });
+    current = withClarificationTurnMarked(
+      withPendingAnswerResolution(current, nextPending),
+      input.source_turn_id,
+    );
     return pendingOrchestrationResult({
-      session: withPendingAnswerResolution(current, nextPending),
+      session: current,
       pending: nextPending,
       answer_event,
       persist_error: "pending_answer_resolution_bind_failed",
@@ -4327,6 +4367,7 @@ async function handlePendingAnswerResolutionTurn(input: {
         };
         persistedOk = true;
       } else if (!persisted.committed) {
+        // Fail-closed: do not mark clarification turn; pending remains recoverable.
         return {
           session: input.original,
           outcome: "dc_persist_failed",
@@ -4370,6 +4411,9 @@ async function handlePendingAnswerResolutionTurn(input: {
         outcome: "planned",
       });
     }
+
+    // Persist (or equivalent) succeeded — mark clarification turn for replay.
+    current = withClarificationTurnMarked(current, input.source_turn_id);
 
     // Only after bind + DC persist success may this item be removed.
     const remaining = siblings;

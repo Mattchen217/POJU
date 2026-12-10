@@ -101,9 +101,6 @@ export function parsePendingAnswerResolution(
   const source_turn_id = asString(o.source_turn_id, 160);
   const resolution = asString(o.resolution, 40);
   const evidence_summary = asString(o.evidence_summary, 600);
-  const roleRaw = o.role_code;
-  const role_code =
-    roleRaw == null ? null : asString(roleRaw, 200) || null;
 
   if (!item_id) {
     return { ok: false, reason: "pending_answer_resolution_missing_item_id" };
@@ -125,6 +122,34 @@ export function parsePendingAnswerResolution(
     return { ok: false, reason: "pending_answer_resolution_empty_evidence" };
   }
 
+  // Fail-closed role_code: must be an explicit own property that is either a
+  // non-empty string or exactly null. Never coerce missing / wrong types /
+  // whitespace into a valid semantic null.
+  if (!Object.prototype.hasOwnProperty.call(o, "role_code")) {
+    return { ok: false, reason: "pending_answer_resolution_missing_role_code" };
+  }
+  const roleRaw = o.role_code;
+  let role_code: string | null;
+  if (roleRaw === null) {
+    role_code = null;
+  } else if (typeof roleRaw === "string") {
+    if (roleRaw.length === 0 || roleRaw.trim().length === 0) {
+      return {
+        ok: false,
+        reason: "pending_answer_resolution_invalid_role_code",
+      };
+    }
+    if (roleRaw.length > 200) {
+      return {
+        ok: false,
+        reason: "pending_answer_resolution_invalid_role_code",
+      };
+    }
+    role_code = roleRaw;
+  } else {
+    return { ok: false, reason: "pending_answer_resolution_invalid_role_code" };
+  }
+
   const value: PendingAnswerResolutionJudgment = {
     item_id,
     source_turn_id,
@@ -135,10 +160,10 @@ export function parsePendingAnswerResolution(
 
   // Detectable invalid combinations (structure only).
   if (value.resolution === "select_role") {
-    if (!value.role_code) {
+    if (value.role_code === null) {
       return { ok: false, reason: "pending_answer_resolution_role_required" };
     }
-  } else if (value.role_code) {
+  } else if (value.role_code !== null) {
     return { ok: false, reason: "pending_answer_resolution_role_not_allowed" };
   }
 
