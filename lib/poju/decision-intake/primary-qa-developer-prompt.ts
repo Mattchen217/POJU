@@ -139,6 +139,7 @@ export const PRIMARY_QA_DEVELOPER_PROMPT = [
   "- pending_control_context：当前活动控制事项（若有）——含 item_id、kind、phase、提议摘要、是否要求 pending_control_resolution",
   "- pending_answer_context：当前活动待澄清回答项（若有）——含 item_id、source_turn_id、原陈述、澄清问题、authorized_role_options、attempts",
   "- intake_protection_context：只读 streak / 锁定状态 / 是否要求 intake_protection_resolution，以及当前 pending 摘要",
+  "- conflict_clarification_context：活动冲突澄清（若有）——含 conflict_id、authorized_fact_ids、选项陈述、clarification_question_text、是否要求 conflict_clarification_resolution",
   "- topic_classification_context：Active Catalog 合法主题代码与 stakeholder_relevance 取值；主题分类的唯一代码来源",
   "本路径**不会**提供 personal_profile / 八字 / 紫微 / 个人分析结果 / PFA 正文。",
   "即使你拥有完整东方传统知识，也不得在没有个人命盘输入的情况下假设或编造个人命理分析。",

@@ -25,6 +25,7 @@ import { buildUnderstandingState } from "./understanding-state";
 import type {
   AdaptiveQuestionPlan,
   AdaptiveTurnResult,
+  AdaptiveTurnSuggestedReply,
   UnderstandingState,
 } from "./types";
 
@@ -116,6 +117,15 @@ export async function applyConflictClarificationFromPrimary(input: {
   target: ConflictClarificationTarget;
   resolution: ConflictClarificationResolution | null | undefined;
   /**
+   * Validated Primary user-facing body from the same Primary call.
+   * Surfaced on authorized conflict outcomes only — never authorizes writes.
+   */
+  model_response_text?: string;
+  /**
+   * Validated Primary suggested replies from the same Primary call (0 or 3).
+   */
+  suggested_replies?: AdaptiveTurnSuggestedReply[];
+  /**
    * @internal Test-only. Substitutes persistDcLifecycleChange for C1 fault injection.
    */
   persistOverride?: (
@@ -137,11 +147,20 @@ export async function applyConflictClarificationFromPrimary(input: {
   } = input;
   let current = input.current;
   const key = conflictClarificationIdempotencyKey(current.session_id, source_turn_id);
+  const primaryUserFacing = (() => {
+    const text = input.model_response_text?.trim() ?? "";
+    if (!text) return null;
+    return {
+      model_response_text: text,
+      suggested_replies: input.suggested_replies ?? [],
+    };
+  })();
 
   const finishFromCurrent = async (
     session: POJUSessionState,
     outcome: AdaptiveTurnResult["outcome"],
     persist_error?: string,
+    attachPrimaryResponse = false,
   ): Promise<AdaptiveTurnResult> => {
     const bp2 = ensureDecisionBlueprint(session, { now });
     session = bp2.session;
@@ -153,7 +172,7 @@ export async function applyConflictClarificationFromPrimary(input: {
       last_answer_event_id: null,
     });
     const planned = await planFromState(session, understanding, now);
-    return {
+    const base: AdaptiveTurnResult = {
       session: planned.session,
       outcome:
         outcome === "idempotent_replay"
@@ -168,9 +187,14 @@ export async function applyConflictClarificationFromPrimary(input: {
       authorized_question: planned.authorized_question,
       persist_error,
     };
+    if (attachPrimaryResponse && primaryUserFacing) {
+      return { ...base, ...primaryUserFacing };
+    }
+    return base;
   };
 
   if (isConflictClarificationTurnAlreadyApplied(current, source_turn_id, target)) {
+    // Replay did not invoke Primary — do not synthesize response fields.
     return finishFromCurrent(current, "idempotent_replay", "idempotent_skip");
   }
 
@@ -181,6 +205,7 @@ export async function applyConflictClarificationFromPrimary(input: {
   );
   if (!auth.ok) {
     // Schema / binding failure: recoverable, no conflict mutation, no key consume.
+    // Fail-closed: do not surface Primary chat body as a successful turn.
     return {
       session: input.original,
       outcome: "answer_interpretation_failed",
@@ -224,6 +249,7 @@ export async function applyConflictClarificationFromPrimary(input: {
       plan: samePlan,
       authorized_question: samePlan.question_text,
       persist_error: `conflict_clarification_${auth.reason}`,
+      ...(primaryUserFacing ?? {}),
     };
   }
 
@@ -322,7 +348,7 @@ export async function applyConflictClarificationFromPrimary(input: {
       session_revision: persisted.session.session_revision,
       dc_write_revision: persisted.session.dc_write_revision,
     };
-    return finishFromCurrent(current, "planned");
+    return finishFromCurrent(current, "planned", undefined, true);
   } catch (e) {
     return {
       session: input.original,

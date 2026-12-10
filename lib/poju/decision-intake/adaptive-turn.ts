@@ -2850,6 +2850,9 @@ async function runAdaptiveQuestionTurnInner(
         now: input.now,
         target: clarifyTarget,
         resolution: primary.output.conflict_clarification_resolution,
+        // H5-R3-FU2: surface the same Primary natural reply the Agent collecting path reads.
+        model_response_text: primary.output.response.response_text,
+        suggested_replies: primary.output.response.suggested_replies,
         buildUnderstanding,
         planFromState,
         withUnderstanding,
