@@ -1,9 +1,10 @@
 # DI21-H H5-R1 — Primary Agent Work Protocol & Pending Control Semantic Ownership
 
-**Status:** H5-R1-FU2 on `main` (awaiting independent review — not PASS)
+**Status:** H5-R1-FU3 on `main` (awaiting independent review — not PASS)
 **Start HEAD (H5-R1):** `60988e94dbc205bf074c857cb92e2f9ca705cde0`
 **H5-R1-FU1 Start HEAD:** `6f5bca830029c8d903c92ce4d237fbf87db6ae64`
 **H5-R1-FU2 Start HEAD:** `7b93335b5975acceade43321c305d665def53ab6`
+**H5-R1-FU3 Start HEAD:** `c416b8d7de5eb94fa609acf09a0be698a263ed74`
 **Stops before:** H5-R2
 
 ## Goal
@@ -23,7 +24,14 @@
 - **D1:** Successful Goal/Topic `revise` records `last_revise_turn_id`, appends to `control.source_turn_ids` via `withControlSourceTurn`, and mints a new `item_id` (`proposal_revision` + `proposal_origin_item_id`) so stale accepts cannot authorize the new proposal. `controlSourceTurnIds` also indexes `target_source_turn_id` / `last_revise_turn_id`; active-control handling short-circuits duplicate `source_turn_id` before Primary.
 - **D2:** Real duplicate-submit proofs for Goal confirm apply, Goal revise, and Topic revise on `runAdaptiveQuestionTurn` (no second Primary; Blueprint/Change Log unchanged).
 - **Deferred:** unrelated “park confirm, answer other question, then resume” product behavior.
-- **Commits:** Production `435624a09fd6d6120873b46042d39cbccafa0074` · Tests `6e59ab932643cddb21b3aa19d9384a0e5ae0be4e` · Docs (this commit).
+- **Commits:** Production `435624a09fd6d6120873b46042d39cbccafa0074` · Tests `6e59ab932643cddb21b3aa19d9384a0e5ae0be4e` · Docs `c416b8d7de5eb94fa609acf09a0be698a263ed74`.
+
+### H5-R1-FU3 (final proposal provenance + revision-ID uniqueness)
+
+- **D1:** `BlueprintChangeRecord` uses `appliedProposalProvenance`: Goal prefers `target_source_*`; Topic prefers `last_revise_turn_id` + raw `last_revise_statement`. Original `source_*` preserved. Topic revise no longer writes model `evidence_summary` into raw provenance.
+- **D2:** Shared `mintRevisedProposalItemId` keeps `_rN` suffix untruncated; long origins get a stable hash so lineages do not collide.
+- **Deferred:** unrelated park-and-resume (unchanged).
+- **Commits:** Production `f500341649efe3abf99ad9387cafb4de65214cf2` · Tests `5ad3861cc64fad952751d0ffb024289bd921d1d7` · Docs (this commit).
 
 ## Architecture
 
