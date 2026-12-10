@@ -19,21 +19,29 @@ import {
   type DirDefinitionEntry,
 } from "@/lib/poju/decision-context/catalog";
 import {
-  classifyDecisionTopic,
+  coreOnlyTopicClassifyResult,
   filterCatalogLegalIds,
   type TopicClassifyResult,
   type TopicTag,
 } from "./topic-classify";
-import { topicPackDirUnion } from "./topic-hypothesis";
+import {
+  topicPackDirUnion,
+  type StakeholderRelevance,
+} from "./topic-hypothesis";
 import { isDirAnsweredForIntake } from "./intake-answer-coverage";
 import type { DecisionBlueprint, InvestigationDirection } from "./types";
 
+type CatalogTopicCodeNote = "confirmed_topic_codes" | "initial_topic_codes";
+
 /**
- * H4-R2: map a user-confirmed Topic Pack set through Active Catalog only.
- * Returns null when override not requested.
+ * Map an explicit Topic Pack set through Active Catalog only.
+ * Returns null when that override was not requested.
+ * confirmed_topic_codes and initial_topic_codes share legality rules and
+ * differ only in notes / reason codes. No regex.
  */
-function resolveConfirmedTopicScope(
+function resolveCatalogTopicCodeScope(
   codes: readonly string[] | undefined,
+  noteKey: CatalogTopicCodeNote,
 ):
   | null
   | { ok: true; topic: TopicClassifyResult }
@@ -66,7 +74,7 @@ function resolveConfirmedTopicScope(
   if (rejected.length > 0) {
     return {
       ok: false,
-      reason_code: "confirmed_topic_codes_illegal",
+      reason_code: `${noteKey}_illegal`,
       rejected_ids: rejected,
     };
   }
@@ -80,10 +88,44 @@ function resolveConfirmedTopicScope(
       topic_dir_ids,
       confidence: "high",
       classifier: "deterministic_m23_v1",
-      notes: [`confirmed_topic_codes:${validated.join(",") || "none"}`],
+      notes: [`${noteKey}:${validated.join(",") || "none"}`],
       used_uncertain_fallback: false,
     },
   };
+}
+
+function topicFromExistingBlueprint(existing: DecisionBlueprint): TopicClassifyResult {
+  const tags = (
+    existing.topic_tags?.length ? existing.topic_tags : ["strategic_choice"]
+  ) as TopicTag[];
+  return {
+    topic_tags: tags,
+    page_07_emit: existing.page_07_emit ?? false,
+    topic_dir_ids: [],
+    confidence: existing.page_07_emit ? "high" : "low",
+    classifier: "deterministic_m23_v1",
+    notes: ["existing_blueprint_topic"],
+    used_uncertain_fallback: existing.page_07_emit !== true,
+  };
+}
+
+/**
+ * DIR-STAKEHOLDERS only when Primary says material, or a legacy caller still
+ * passes include_stakeholders without a Primary relevance value.
+ * uncertain / not_material never add the DIR. No regex.
+ */
+function stakeholderDirRequested(input: {
+  include_stakeholders?: boolean;
+  stakeholder_relevance?: StakeholderRelevance;
+}): boolean {
+  if (input.stakeholder_relevance === "material") return true;
+  if (
+    input.stakeholder_relevance === "not_material" ||
+    input.stakeholder_relevance === "uncertain"
+  ) {
+    return false;
+  }
+  return input.include_stakeholders === true;
 }
 
 const SOFT = 12;
@@ -302,30 +344,50 @@ export function buildCatalogBlueprintScope(input: {
   proposed_ddr_ids?: readonly string[];
   include_stakeholders?: boolean;
   /**
-   * H4-R2: user-confirmed complete Topic Pack set. Overrides Regex classifier
-   * for topic DIR / page_07. Catalog is the only legality source.
+   * H4-R2: user-confirmed complete Topic Pack set. Catalog is the only
+   * legality source. Wins over initial_topic_codes.
    */
   confirmed_topic_codes?: readonly string[];
+  /**
+   * H5-R3: Catalog codes from the same Primary turn (bootstrap or goal change).
+   * Distinct from confirmed_topic_codes. Not a regex classify.
+   */
+  initial_topic_codes?: readonly string[];
+  /**
+   * H5-R3: only "material" adds DIR-STAKEHOLDERS when the DIR Catalog has it.
+   * uncertain / not_material do not. Omit both this and include_stakeholders
+   * to leave stakeholders out.
+   */
+  stakeholder_relevance?: StakeholderRelevance;
 }): BuildCatalogBlueprintScopeResult {
-  const confirmed = resolveConfirmedTopicScope(input.confirmed_topic_codes);
+  const confirmed = resolveCatalogTopicCodeScope(
+    input.confirmed_topic_codes,
+    "confirmed_topic_codes",
+  );
   if (confirmed && !confirmed.ok) {
     return {
       ok: false,
       reason_code: confirmed.reason_code,
-      topic: classifyDecisionTopic({
-        decision_question: input.decision_question,
-        extra_text: input.extra_text,
-      }),
+      topic: coreOnlyTopicClassifyResult([confirmed.reason_code]),
       rejected_ids: confirmed.rejected_ids,
     };
   }
-  const topic =
+  const initial =
     confirmed && confirmed.ok
-      ? confirmed.topic
-      : classifyDecisionTopic({
-          decision_question: input.decision_question,
-          extra_text: input.extra_text,
-        });
+      ? null
+      : resolveCatalogTopicCodeScope(input.initial_topic_codes, "initial_topic_codes");
+  if (initial && !initial.ok) {
+    return {
+      ok: false,
+      reason_code: initial.reason_code,
+      topic: coreOnlyTopicClassifyResult([initial.reason_code]),
+      rejected_ids: initial.rejected_ids,
+    };
+  }
+  const topic =
+    (confirmed && confirmed.ok && confirmed.topic) ||
+    (initial && initial.ok && initial.topic) ||
+    coreOnlyTopicClassifyResult(["core_only_no_topic_codes"]);
 
   const dirLoad = loadDirDefinitionCatalog(ACTIVE_DIR_DEFINITION_CATALOG_VERSION);
   const ddrLoad = loadDdrCatalog(ACTIVE_DDR_CATALOG_VERSION);
@@ -387,8 +449,8 @@ export function buildCatalogBlueprintScope(input: {
   }
   for (const id of filtered.dir_ids) dirIdSet.add(id);
 
-  // Stakeholders only when multi-party signal (caller) and Catalog-legal.
-  if (input.include_stakeholders && legalDirs.has("DIR-STAKEHOLDERS")) {
+  // Stakeholders only for Primary material relevance (or legacy explicit flag) and Catalog-legal.
+  if (stakeholderDirRequested(input) && legalDirs.has("DIR-STAKEHOLDERS")) {
     dirIdSet.add("DIR-STAKEHOLDERS");
   }
 
@@ -476,7 +538,11 @@ export function mergeCatalogDirsIntoDc(
   };
 }
 
-function stakeholdersHint(text: string): boolean {
+/**
+ * @deprecated H5-R3 — stakeholder materiality is Primary `stakeholder_relevance`.
+ * Regex must not authorize DIR-STAKEHOLDERS. Retained for legacy tests.
+ */
+export function stakeholdersHint(text: string): boolean {
   // Multi-party decision signal — not mere household financial mentions (房贷).
   return /家人一起决定|配偶意见|伴侣不同意|合伙人|联合决策|多方利益相关|团队反对|父母反对/i.test(
     text,
@@ -574,9 +640,18 @@ export function ensureDecisionBlueprint(
     goal_target?: string;
     /**
      * H4-R2: user-confirmed complete Topic Pack set. Forces Catalog scope rebuild
-     * from these codes (not Regex). Pass with recompute_scope / accept path.
+     * from these codes. Pass with recompute_scope / accept path.
      */
     confirmed_topic_codes?: readonly string[];
+    /**
+     * H5-R3: Catalog codes from the same Primary turn (init_only or goal change).
+     * Separate from confirmed_topic_codes. Ignored when confirmed codes are set.
+     */
+    initial_topic_codes?: readonly string[];
+    /**
+     * H5-R3: only material adds DIR-STAKEHOLDERS when the Catalog defines it.
+     */
+    stakeholder_relevance?: StakeholderRelevance;
   },
 ): {
   session: POJUSessionState;
@@ -592,6 +667,9 @@ export function ensureDecisionBlueprint(
   const goalTarget = opts?.goal_target?.trim() || null;
   const confirmedTopicCodes = opts?.confirmed_topic_codes;
   const hasConfirmedTopics = confirmedTopicCodes !== undefined;
+  const initialTopicCodes = opts?.initial_topic_codes;
+  const hasInitialTopics = initialTopicCodes !== undefined && !hasConfirmedTopics;
+  const stakeholderRelevance = opts?.stakeholder_relevance;
   const decision_question =
     goalTarget ??
     dc0.definition.decision_question ??
@@ -614,7 +692,9 @@ export function ensureDecisionBlueprint(
     existing.dir_ids.length > 0 &&
     !opts?.recompute_scope &&
     !goalTarget &&
-    !hasConfirmedTopics
+    !hasConfirmedTopics &&
+    !hasInitialTopics &&
+    stakeholderRelevance !== "material"
   ) {
     const missing = dc0.dirs
       .filter(
@@ -657,19 +737,29 @@ export function ensureDecisionBlueprint(
     );
   }
 
-  const confirmedResolved = resolveConfirmedTopicScope(confirmedTopicCodes);
+  const confirmedResolved = resolveCatalogTopicCodeScope(
+    confirmedTopicCodes,
+    "confirmed_topic_codes",
+  );
   if (confirmedResolved && !confirmedResolved.ok) {
     throw new Error(
       `ensureDecisionBlueprint:${confirmedResolved.reason_code}:${confirmedResolved.rejected_ids.join(",")}`,
     );
   }
+  const initialResolved = hasConfirmedTopics
+    ? null
+    : resolveCatalogTopicCodeScope(initialTopicCodes, "initial_topic_codes");
+  if (initialResolved && !initialResolved.ok) {
+    throw new Error(
+      `ensureDecisionBlueprint:${initialResolved.reason_code}:${initialResolved.rejected_ids.join(",")}`,
+    );
+  }
   const topic =
-    confirmedResolved && confirmedResolved.ok
-      ? confirmedResolved.topic
-      : classifyDecisionTopic({
-          decision_question,
-          extra_text: extra,
-        });
+    (confirmedResolved && confirmedResolved.ok && confirmedResolved.topic) ||
+    (initialResolved && initialResolved.ok && initialResolved.topic) ||
+    (!opts?.recompute_scope && !goalTarget && existing
+      ? topicFromExistingBlueprint(existing)
+      : coreOnlyTopicClassifyResult(["core_only_no_regex"]));
 
   const activeOnDc = dc0.dirs.filter((d) => d.id_lifecycle === "active");
   /**
@@ -682,6 +772,8 @@ export function ensureDecisionBlueprint(
     Boolean(opts?.recompute_scope) ||
     Boolean(goalTarget) ||
     hasConfirmedTopics ||
+    hasInitialTopics ||
+    stakeholderRelevance === "material" ||
     activeOnDc.length === 0;
 
   let scope_source: BlueprintScopeSource = "catalog";
@@ -700,8 +792,9 @@ export function ensureDecisionBlueprint(
       extra_text: extra,
       proposed_dir_ids: opts?.proposed_dir_ids,
       proposed_ddr_ids: opts?.proposed_ddr_ids,
-      include_stakeholders: stakeholdersHint(extra),
       confirmed_topic_codes: confirmedTopicCodes,
+      initial_topic_codes: hasConfirmedTopics ? undefined : initialTopicCodes,
+      stakeholder_relevance: stakeholderRelevance,
     });
     if (scope.ok) {
       dir_defs = scope.dir_defs;
@@ -712,10 +805,10 @@ export function ensureDecisionBlueprint(
       scope_source = "catalog";
       initial_seed_dir_ids = [...scope.initial_seed_dir_ids];
       scopeTopic = scope.topic;
-    } else if (hasConfirmedTopics) {
-      // Topic reassessment must not silently degrade to starter_fallback.
+    } else if (hasConfirmedTopics || hasInitialTopics) {
+      // Explicit topic codes must not silently degrade to starter_fallback.
       throw new Error(
-        `ensureDecisionBlueprint:confirmed_topic_scope_failed:${scope.reason_code}`,
+        `ensureDecisionBlueprint:${hasConfirmedTopics ? "confirmed" : "initial"}_topic_scope_failed:${scope.reason_code}`,
       );
     } else {
       scope_source = "starter_fallback";

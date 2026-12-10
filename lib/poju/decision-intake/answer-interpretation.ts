@@ -26,8 +26,6 @@ import type {
 
 export const MODEL_ANSWER_INTERPRETER_VERSION = "model_m2_4_r2" as const;
 
-import { classifyIntakeInput } from "./intake-protection";
-
 const UNKNOWN_RE =
   /^(i\s*don'?t\s*know|不知道|不清楚|不了解|没印象|不确定|unsure|no\s*idea)(\b|$|[!。！?\s])/i;
 const DECLINED_RE =
@@ -448,6 +446,11 @@ export function activeTargets(session: POJUSessionState): {
   return missingTarget;
 }
 
+/**
+ * Deterministic statement classifier for legacy tests and interpretUserAnswer.
+ * Production turns take semantic class from Primary answer_interpretation and
+ * intake kind from intake_protection_resolution. This function is not that authority.
+ */
 export function classifyAnswer(input: {
   session: POJUSessionState;
   statement: string;
@@ -476,15 +479,9 @@ export function classifyAnswer(input: {
     return { cls: "invalid_input", notes: ["missing_authorized_fact_roles"] };
   }
 
-  // Intake 2.0 statement-level invalid/off-topic. Short relevant answers,
-  // unknown, declined, skip, and uncertainty are not invalid.
-  const intakeKind = classifyIntakeInput(t);
-  if (intakeKind === "invalid_off_topic") return { cls: "off_topic", notes: ["off_topic"] };
-  if (intakeKind === "invalid_gibberish" || intakeKind === "invalid_unusable" || intakeKind === "invalid_empty") {
-    return { cls: "invalid_input", notes: [intakeKind] };
-  }
-
   // off_topic
+  // Semantic off-topic / unusable intake kind is Primary-owned (H5-R3).
+  // This deterministic fallback keeps its own answer-class patterns for tests.
   if (OFF_TOPIC_RE.test(t)) return { cls: "off_topic", notes: ["off_topic"] };
 
   // unknown (exact CJK tokens first; \b unreliable for CJK)

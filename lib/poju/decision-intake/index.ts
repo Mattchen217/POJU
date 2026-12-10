@@ -36,6 +36,9 @@ export {
 } from "./blueprint";
 export {
   classifyDecisionTopic,
+  coreOnlyTopicClassifyResult,
+  topicScopeFromValidatedHypothesis,
+  buildTopicClassificationContextPayload,
   filterCatalogLegalIds,
 } from "./topic-classify";
 export {
@@ -133,11 +136,25 @@ export { seedOpeningAssertedFacts, matchOpeningClaims } from "./opening-asserted
 export {
   applyIntakeProtection,
   classifyIntakeInput,
+  isGibberish,
+  isUnusableNoise,
   INTAKE_CONTINUE_TOKEN,
   INTAKE_LOCKOUT_COOLDOWN_MS,
   INTAKE_LOCKOUT_LIMIT,
   INTAKE_SESSION_RETENTION_MS,
 } from "./intake-protection";
+export {
+  INTAKE_PROTECTION_RESOLUTION_KINDS,
+  authorizeOrFailIntakeProtection,
+  buildIntakeProtectionContextPayload,
+  mapIntakeProtectionKindToInputKind,
+  parseIntakeProtectionResolution,
+  sessionRequiresIntakeProtectionResolution,
+  type IntakeProtectionAuthResult,
+  type IntakeProtectionContextPayload,
+  type IntakeProtectionResolution,
+  type IntakeProtectionResolutionKind,
+} from "./intake-protection-primary";
 export {
   bindPersonalAnalysisProfile,
   evaluateQaPersonalPatternInsight,
@@ -205,6 +222,9 @@ export {
   type TopicReassessmentProposal,
   type TopicHypothesisConfidence,
   type TopicHypothesisStatus,
+  type StakeholderRelevance,
+  STAKEHOLDER_RELEVANCE_VALUES,
+  normalizeStakeholderRelevance,
   type FormalBlueprintTopicPacksResult,
 } from "./topic-hypothesis";
 export {

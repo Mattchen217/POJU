@@ -144,6 +144,11 @@ export function isIntakeContinueStatement(statement: string): boolean {
   return statement.trim() === INTAKE_CONTINUE_TOKEN;
 }
 
+/**
+ * @deprecated H5-R3 — semantic intake classification is Primary-owned
+ * (`intake_protection_resolution`). Do not call on production turns.
+ * Retained for legacy tests.
+ */
 export function classifyIntakeInput(statement: string): IntakeInputKind {
   const t = statement.trim();
   if (isIntakeContinueStatement(t)) return "continue";
@@ -171,7 +176,10 @@ export function classifyIntakeInput(statement: string): IntakeInputKind {
   return "valid_answer";
 }
 
-function isGibberish(t: string): boolean {
+/**
+ * @deprecated H5-R3 — not production semantic authority. Retained for legacy tests.
+ */
+export function isGibberish(t: string): boolean {
   if (/^(.)\1{5,}$/.test(t)) return true;
   const compact = t.replace(/\s+/g, "");
   if (!compact) return true;
@@ -186,7 +194,11 @@ function isGibberish(t: string): boolean {
   return false;
 }
 
-function isUnusableNoise(t: string): boolean {
+/**
+ * @deprecated H5-R3 — not production semantic authority. Retained for legacy tests.
+ * Primary maps unusable noise to invalid_unusable, never invalid_gibberish.
+ */
+export function isUnusableNoise(t: string): boolean {
   // Pure symbol runs that cannot form an answer, excluding a lone uncertainty mark.
   if (t === "?" || t === "？") return false;
   return /^[^\p{L}\p{N}\p{Script=Han}]+$/u.test(t) && t.length >= 2;

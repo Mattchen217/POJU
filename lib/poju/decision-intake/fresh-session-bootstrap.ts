@@ -25,9 +25,10 @@ import {
 } from "@/lib/poju/decision-context/production-dc-lifecycle";
 import { ensureDecisionBlueprint } from "./blueprint";
 import { runAdaptiveQuestionTurn } from "./adaptive-turn";
+import { topicScopeFromValidatedHypothesis } from "./topic-classify";
 import { bindPersonalAnalysisProfile } from "./personal-analysis-profile";
 import { seedOpeningAssertedFacts } from "./opening-asserted-facts";
-import type { AdaptiveTurnResult } from "./types";
+import type { AdaptiveTurnResult, UnderstandingState } from "./types";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -242,6 +243,42 @@ function withDecisionQuestion(
   };
 }
 
+/**
+ * H5-R3: after the single init_only Primary call, expand core-only scope when
+ * that same output carries a high-confidence Catalog topic hypothesis.
+ * Does not call Primary again. Low / missing / invalid stays core-only.
+ */
+function rebaseBlueprintFromInitialTopicHypothesis(
+  session: POJUSessionState,
+  understanding: UnderstandingState | null | undefined,
+  now: string,
+): POJUSessionState {
+  const hyp =
+    understanding?.investigation_path?.topic_hypothesis ??
+    session.decision_understanding?.investigation_path?.topic_hypothesis ??
+    null;
+  const scoped = topicScopeFromValidatedHypothesis(hyp);
+  if (
+    !hyp ||
+    scoped.used_uncertain_fallback ||
+    scoped.topic_dir_ids.length === 0 ||
+    hyp.validated_topic_codes.length === 0
+  ) {
+    return session;
+  }
+  try {
+    const bp = ensureDecisionBlueprint(session, {
+      now,
+      recompute_scope: true,
+      initial_topic_codes: hyp.validated_topic_codes,
+      stakeholder_relevance: hyp.stakeholder_relevance ?? "uncertain",
+    });
+    return bp.session;
+  } catch {
+    return session;
+  }
+}
+
 function applyBlueprintInit(
   session: POJUSessionState,
   statement: string,
@@ -364,7 +401,18 @@ export async function bootstrapFreshSessionMainLoop(input: {
       locale: input.locale,
       signal: input.signal,
     });
-    return { ...turn, bootstrapped: false, blueprint_scope_source: scope_source };
+    const session = rebaseBlueprintFromInitialTopicHypothesis(
+      turn.session,
+      turn.understanding,
+      input.now,
+    );
+    return {
+      ...turn,
+      session,
+      bootstrapped: false,
+      blueprint_scope_source:
+        session.decision_blueprint?.scope_source ?? scope_source,
+    };
   }
 
   const seeded = seedOpeningDraftDcOnSession(current, { now: input.now });
@@ -466,10 +514,17 @@ export async function bootstrapFreshSessionMainLoop(input: {
     locale: input.locale,
     signal: input.signal,
   });
+  const session = rebaseBlueprintFromInitialTopicHypothesis(
+    turn.session,
+    turn.understanding,
+    input.now,
+  );
 
   return {
     ...turn,
+    session,
     bootstrapped: true,
-    blueprint_scope_source: scope_source,
+    blueprint_scope_source:
+      session.decision_blueprint?.scope_source ?? scope_source,
   };
 }

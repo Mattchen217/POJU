@@ -82,12 +82,20 @@ import {
 import type { IntakeLayerFocus } from "./types";
 import {
   applyIntakeProtection,
-  classifyIntakeInput,
+  INTAKE_CONTINUE_TOKEN,
+  inspectIntakeProtectionGate,
   intakeProtectionUserMessage,
   mapIntakeProtectionOutcome,
   readIntakeProtection,
   withIntakeProtection,
+  type IntakeInputKind,
+  type IntakeProtectionDecision,
 } from "./intake-protection";
+import {
+  authorizeOrFailIntakeProtection,
+  type IntakeProtectionResolution,
+} from "./intake-protection-primary";
+import { topicScopeFromValidatedHypothesis } from "./topic-classify";
 import {
   answerSourceFor,
   recordAnswerInterpretation,
@@ -148,7 +156,6 @@ import {
   controlWithPlan,
   hasResolvedProposedDecisionTarget,
   isActivePendingIntakeControl,
-  isControlClarificationUncertain,
   isIntakeControlPlan,
   nextPendingControlItem,
   recordUncertainControlAttempt,
@@ -212,6 +219,123 @@ function interpretationFailureResult(
           understanding_model_status: "model_failed" as const,
         }
       : {}),
+  };
+}
+
+const INTAKE_INPUT_KIND_SET: ReadonlySet<string> = new Set([
+  "invalid_off_topic",
+  "invalid_gibberish",
+  "invalid_empty",
+  "invalid_unusable",
+  "valid_unknown",
+  "valid_declined",
+  "valid_skip",
+  "valid_uncertain",
+  "valid_short_relevant",
+  "valid_correction",
+  "valid_answer",
+  "continue",
+]);
+
+/** Structural placeholder when Primary must not run. Prefers the previous kind. */
+function placeholderIntakeKind(
+  kind: IntakeInputKind | null | undefined,
+): IntakeInputKind {
+  if (kind && INTAKE_INPUT_KIND_SET.has(kind)) return kind;
+  return "valid_answer";
+}
+
+function intakeProtectionTurnResult(
+  session: POJUSessionState,
+  decision: IntakeProtectionDecision,
+  locale: string,
+): AdaptiveTurnResult {
+  const live = liveNonClarificationPlan(session);
+  const originalQuestion =
+    session.decision_understanding?.last_sent_question?.question_text ??
+    live?.question_text ??
+    null;
+  const mapped = mapIntakeProtectionOutcome(decision.action);
+  const outcome = mapped ?? (decision.idempotent_replay ? "idempotent_replay" : "intake_warned");
+  return {
+    session,
+    outcome,
+    answer_event: null,
+    understanding: session.decision_understanding ?? null,
+    plan: live,
+    authorized_question: originalQuestion,
+    persist_error: mapped ?? "intake_protection_replay",
+    user_visible_message: intakeProtectionUserMessage(
+      decision,
+      locale,
+      originalQuestion,
+    ),
+  };
+}
+
+type IntakeProtectionCommit =
+  | { status: "allow"; session: POJUSessionState }
+  | { status: "blocked"; result: AdaptiveTurnResult }
+  | { status: "rejected"; reason: string };
+
+/**
+ * After Primary succeeds and before any DC write.
+ * Missing/invalid resolution: no streak update.
+ * Valid kind: apply the streak machine; block_dc_write skips DC.
+ */
+function commitIntakeProtectionFromPrimary(input: {
+  session: POJUSessionState;
+  resolution: IntakeProtectionResolution | null | undefined;
+  nowIso: string;
+  turnId: string;
+  locale: string;
+}): IntakeProtectionCommit {
+  const nowMs = Date.parse(input.nowIso);
+  const gate = inspectIntakeProtectionGate(
+    readIntakeProtection(input.session),
+    Number.isFinite(nowMs) ? nowMs : Date.now(),
+  );
+  if (gate.block_model) {
+    return { status: "rejected", reason: "intake_protection_structurally_blocked" };
+  }
+  const auth = authorizeOrFailIntakeProtection(input.resolution);
+  if (!auth.ok) {
+    return { status: "rejected", reason: auth.reason };
+  }
+  const decision = applyIntakeProtection({
+    state: readIntakeProtection(input.session),
+    kind: auth.kind,
+    nowIso: input.nowIso,
+    turnId: input.turnId,
+  });
+  const session = withIntakeProtection(input.session, decision.state);
+  if (decision.block_dc_write) {
+    return {
+      status: "blocked",
+      result: intakeProtectionTurnResult(session, decision, input.locale),
+    };
+  }
+  return { status: "allow", session };
+}
+
+const CLARIFICATION_UNCERTAIN_CLASSES: ReadonlySet<string> = new Set([
+  "unknown",
+  "declined",
+  "vague_answer",
+  "off_topic",
+  "invalid_input",
+]);
+
+function clarificationReplyIsUncertain(event: AnswerEvent): boolean {
+  return CLARIFICATION_UNCERTAIN_CLASSES.has(event.classification);
+}
+
+/** Drop proposed facts so an uncertain clarification cannot create DC writes. */
+function stripClarificationFacts(event: AnswerEvent): AnswerEvent {
+  return {
+    ...event,
+    proposed_writes: [],
+    control_items: [],
   };
 }
 
@@ -2485,6 +2609,7 @@ async function runAdaptiveQuestionTurnInner(
   // 2) Answer Interpretation → DC Update (unless init_only)
   if (!input.init_only) {
     const statement = input.statement.trim();
+    const protectionLocale = input.locale ?? current.locked_output_locale ?? "zh";
     if (!statement) {
       return {
         session: current,
@@ -2496,34 +2621,50 @@ async function runAdaptiveQuestionTurnInner(
         persist_error: "empty_statement",
       };
     }
-    const intakeDecision = applyIntakeProtection({
-      state: readIntakeProtection(current),
-      kind: classifyIntakeInput(statement),
-      nowIso: input.now,
-      turnId: input.source_turn_id,
-    });
-    current = withIntakeProtection(current, intakeDecision.state);
-    const protectionOutcome = mapIntakeProtectionOutcome(intakeDecision.action);
-    if (protectionOutcome) {
-      const live = liveNonClarificationPlan(current);
-      const originalQuestion =
-        current.decision_understanding?.last_sent_question?.question_text ??
-        live?.question_text ??
-        null;
-      return {
-        session: current,
-        outcome: protectionOutcome,
-        answer_event: null,
-        understanding: current.decision_understanding ?? null,
-        plan: live,
-        authorized_question: originalQuestion,
-        persist_error: protectionOutcome,
-        user_visible_message: intakeProtectionUserMessage(
-          intakeDecision,
-          input.locale ?? current.locked_output_locale ?? "zh",
-          originalQuestion,
-        ),
-      };
+    // H5-R3: code-only preflight. Semantic kind comes from Primary later.
+    // Duplicate source_turn_id: re-apply protection idempotently (no streak bump).
+    // Blocking protection surfaces (warn/lock/…) replay as protection outcomes.
+    // Previously-allowed turns fall through so Pending Answer / Pending Control
+    // can emit their specific replay labels — Primary must not run again.
+    const protectionState = readIntakeProtection(current);
+    const protectionTurnAlreadyProcessed =
+      Boolean(protectionState.last_processed_turn_id) &&
+      protectionState.last_processed_turn_id === input.source_turn_id;
+    if (protectionTurnAlreadyProcessed) {
+      const replay = applyIntakeProtection({
+        state: protectionState,
+        kind: placeholderIntakeKind(protectionState.last_kind),
+        nowIso: input.now,
+        turnId: input.source_turn_id,
+      });
+      current = withIntakeProtection(current, replay.state);
+      if (mapIntakeProtectionOutcome(replay.action)) {
+        return intakeProtectionTurnResult(current, replay, protectionLocale);
+      }
+    }
+    if (statement === INTAKE_CONTINUE_TOKEN) {
+      const continued = applyIntakeProtection({
+        state: readIntakeProtection(current),
+        kind: "continue",
+        nowIso: input.now,
+        turnId: input.source_turn_id,
+      });
+      current = withIntakeProtection(current, continued.state);
+      return intakeProtectionTurnResult(current, continued, protectionLocale);
+    }
+    const protectionGate = inspectIntakeProtectionGate(
+      readIntakeProtection(current),
+      Number.isFinite(Date.parse(input.now)) ? Date.parse(input.now) : Date.now(),
+    );
+    if (protectionGate.block_model) {
+      const structural = applyIntakeProtection({
+        state: readIntakeProtection(current),
+        kind: placeholderIntakeKind(readIntakeProtection(current).last_kind),
+        nowIso: input.now,
+        turnId: input.source_turn_id,
+      });
+      current = withIntakeProtection(current, structural.state);
+      return intakeProtectionTurnResult(current, structural, protectionLocale);
     }
     const priorClarify = findClarifiedConflictForTurn(
       current,
@@ -2730,6 +2871,20 @@ async function runAdaptiveQuestionTurnInner(
         planFromState,
       });
     }
+    // Protection already consumed this source_turn_id (valid Primary outcome).
+    // Pending Answer / Control replay above had first claim; ordinary path must
+    // not invoke Primary again.
+    if (protectionTurnAlreadyProcessed) {
+      discardPrimaryOutput(primaryScope);
+      return idempotentOrdinaryReplayResult({
+        session: current,
+        source_turn_id: input.source_turn_id,
+        now: input.now,
+        persist_error: "intake_protection_replay",
+        buildUnderstanding,
+        planFromState,
+      });
+    }
     // DI2.1: one Primary Q&A call (answer interpretation + understanding + preferences).
     // Do not call interpretAnswerWithModel + generateDecisionUnderstandingTurn as a pair.
     const understandingPre = current.decision_understanding;
@@ -2797,6 +2952,29 @@ async function runAdaptiveQuestionTurnInner(
         },
       );
     }
+    const ordinaryProtection = commitIntakeProtectionFromPrimary({
+      session: current,
+      resolution: primary.output.intake_protection_resolution,
+      nowIso: input.now,
+      turnId: input.source_turn_id,
+      locale: protectionLocale,
+    });
+    if (ordinaryProtection.status === "rejected") {
+      discardPrimaryOutput(primaryScope);
+      return {
+        ...interpretationFailureResult(failureSession, {
+          ok: false,
+          reason: "call_failed",
+          detail: ordinaryProtection.reason,
+        }),
+        persist_error: ordinaryProtection.reason,
+      };
+    }
+    if (ordinaryProtection.status === "blocked") {
+      discardPrimaryOutput(primaryScope);
+      return ordinaryProtection.result;
+    }
+    current = ordinaryProtection.session;
     // Request-scoped only — enrich reads this from the same call stack, never a module Map.
     stashPrimaryOutput(primaryScope, primary.output);
     const interpreted = {
@@ -4052,6 +4230,29 @@ async function handlePendingAnswerResolutionTurn(input: {
       outcome: "planned",
     });
   }
+  const pendingAnswerProtection = commitIntakeProtectionFromPrimary({
+    session: current,
+    resolution: primary.output.intake_protection_resolution,
+    nowIso: input.now,
+    turnId: input.source_turn_id,
+    locale: input.locale ?? current.locked_output_locale ?? "zh",
+  });
+  if (pendingAnswerProtection.status === "rejected") {
+    // No streak, no DC, pending item unchanged.
+    discardPrimaryOutput(input.primaryScope);
+    return pendingOrchestrationResult({
+      session: current,
+      pending,
+      answer_event: null,
+      persist_error: pendingAnswerProtection.reason,
+      outcome: "planned",
+    });
+  }
+  if (pendingAnswerProtection.status === "blocked") {
+    discardPrimaryOutput(input.primaryScope);
+    return pendingAnswerProtection.result;
+  }
+  current = pendingAnswerProtection.session;
   // Stay on pending clarification surface — do not apply Primary enrich / extracted facts.
   discardPrimaryOutput(input.primaryScope);
 
@@ -4840,6 +5041,37 @@ async function handlePendingIntakeControlTurn(input: {
         ),
       };
     }
+    const controlProtection = commitIntakeProtectionFromPrimary({
+      session: current,
+      resolution: primary.output.intake_protection_resolution,
+      nowIso: input.now,
+      turnId: input.source_turn_id,
+      locale: input.locale ?? current.locked_output_locale ?? "zh",
+    });
+    if (controlProtection.status === "rejected") {
+      // No streak, no DC write, pending control preserved.
+      discardPrimaryOutput(input.primaryScope);
+      const item = nextPendingControlItem(control);
+      if (!item) {
+        return {
+          ok: false,
+          result: interpretationFailureResult(input.original, {
+            ok: false,
+            reason: "call_failed",
+            detail: controlProtection.reason,
+          }),
+        };
+      }
+      return {
+        ok: false,
+        result: presentControl(control, item, controlProtection.reason, null),
+      };
+    }
+    if (controlProtection.status === "blocked") {
+      discardPrimaryOutput(input.primaryScope);
+      return { ok: false, result: controlProtection.result };
+    }
+    current = controlProtection.session;
     // Stash for possible ordinary enrich after control item closes; cleared if
     // the turn stays on a control/pending clarification surface.
     stashPrimaryOutput(input.primaryScope, primary.output);
@@ -4922,6 +5154,8 @@ async function handlePendingIntakeControlTurn(input: {
       primaryOut?.pending_control_resolution ?? null,
       { item_id: resolving.item_id, kind: "goal_change" },
     );
+    const goalHyp = primaryOut?.investigation_path?.topic_hypothesis ?? null;
+    const goalTopic = topicScopeFromValidatedHypothesis(goalHyp);
     discardPrimaryOutput(input.primaryScope);
     if (choice === "confirm") {
       let applied: Awaited<ReturnType<typeof applyConfirmedGoalChange>>;
@@ -4935,6 +5169,12 @@ async function handlePendingIntakeControlTurn(input: {
           confirmation_statement: input.statement,
           now: input.now,
           persist: persistFn,
+          ...(goalHyp &&
+          !goalTopic.used_uncertain_fallback &&
+          goalTopic.topic_dir_ids.length > 0
+            ? { initial_topic_codes: [...goalHyp.validated_topic_codes] }
+            : {}),
+          stakeholder_relevance: goalHyp?.stakeholder_relevance ?? "uncertain",
         });
       } catch (e) {
         return {
@@ -5026,6 +5266,9 @@ async function handlePendingIntakeControlTurn(input: {
       primaryOut?.pending_control_resolution ?? null,
       { item_id: resolving.item_id, kind: "topic_reassessment" },
     );
+    const topicConfirmRelevance =
+      primaryOut?.investigation_path?.topic_hypothesis?.stakeholder_relevance ??
+      "uncertain";
     if (choice === "confirm") {
       discardPrimaryOutput(input.primaryScope);
       let applied: Awaited<ReturnType<typeof applyConfirmedTopicReassessment>>;
@@ -5039,6 +5282,7 @@ async function handlePendingIntakeControlTurn(input: {
           confirmation_statement: input.statement,
           now: input.now,
           persist: persistFn,
+          stakeholder_relevance: topicConfirmRelevance,
         });
       } catch (e) {
         return {
@@ -5143,15 +5387,17 @@ async function handlePendingIntakeControlTurn(input: {
   }
 
   if (resolving.kind === "insight_mismatch") {
-    if (isControlClarificationUncertain(input.statement)) {
-      return uncertainAttempt(null, "pending_intake_control_uncertain");
-    }
     const r = await interpret();
     if (!r.ok) return r.result;
     const answer_event = r.event;
-    if (notAnAnswer(answer_event)) {
+    if (clarificationReplyIsUncertain(answer_event) || notAnAnswer(answer_event)) {
       discardPrimaryOutput(input.primaryScope);
-      return uncertainAttempt(answer_event, `${answer_event.classification}_no_dc_write`);
+      return uncertainAttempt(
+        stripClarificationFacts(answer_event),
+        clarificationReplyIsUncertain(answer_event)
+          ? "pending_intake_control_uncertain"
+          : `${answer_event.classification}_no_dc_write`,
+      );
     }
     const persisted = await applyAndPersistIntakeControlAnswer({
       current,
@@ -5213,17 +5459,19 @@ async function handlePendingIntakeControlTurn(input: {
     return advance(prepared, answer_event, "pending_intake_control_insight_clarified");
   }
 
-  // unresolved_aspect follow-up: interpret the clarification under the
-  // originally authorized question; new unresolved items are queued, not dropped.
-  if (isControlClarificationUncertain(input.statement)) {
-    return uncertainAttempt(null, "pending_intake_control_uncertain");
-  }
+  // unresolved_aspect follow-up: Primary interprets first. Unknown / vague /
+  // declined / off-topic do not become facts.
   const r = await interpret();
   if (!r.ok) return r.result;
   const answer_event = r.event;
-  if (notAnAnswer(answer_event)) {
+  if (clarificationReplyIsUncertain(answer_event) || notAnAnswer(answer_event)) {
     discardPrimaryOutput(input.primaryScope);
-    return uncertainAttempt(answer_event, `${answer_event.classification}_no_dc_write`);
+    return uncertainAttempt(
+      stripClarificationFacts(answer_event),
+      clarificationReplyIsUncertain(answer_event)
+        ? "pending_intake_control_uncertain"
+        : `${answer_event.classification}_no_dc_write`,
+    );
   }
   const persisted = await applyAndPersistIntakeControlAnswer({
     current,

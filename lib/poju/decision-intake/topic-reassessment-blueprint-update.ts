@@ -18,6 +18,7 @@ import {
   evaluateTopicReassessmentProposal,
   formalBlueprintTopicPackCodes,
   validateTopicHypothesis,
+  type StakeholderRelevance,
   type TopicHypothesisConfidence,
   type TopicReassessmentProposal,
   type ValidatedTopicHypothesis,
@@ -454,6 +455,11 @@ export async function applyConfirmedTopicReassessment(input: {
   confirmation_statement: string;
   now: string;
   persist: PersistFn;
+  /**
+   * H5-R3: from the confirming Primary turn. Only material adds
+   * DIR-STAKEHOLDERS. Does not start another Primary call.
+   */
+  stakeholder_relevance?: StakeholderRelevance;
 }): Promise<TopicReassessmentApplyResult> {
   const session = input.session;
   const priorChange = (session.blueprint_change_log ?? []).find(
@@ -509,6 +515,7 @@ export async function applyConfirmedTopicReassessment(input: {
       now: input.now,
       recompute_scope: true,
       confirmed_topic_codes: codes,
+      stakeholder_relevance: input.stakeholder_relevance ?? "uncertain",
     });
   } catch (e) {
     return {

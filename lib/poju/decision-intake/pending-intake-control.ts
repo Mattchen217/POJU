@@ -272,6 +272,10 @@ export function parseTopicReassessmentConfirmation(
   return resolveTopicPolarityChoice(classifyTopicPolarity(t), null, false);
 }
 
+/**
+ * @deprecated H5-R3 — clarification uncertainty is Primary answer_interpretation.
+ * Do not call from production adaptive turns. Retained for legacy tests.
+ */
 export function isControlClarificationUncertain(statement: string): boolean {
   const t = statement.trim();
   if (!t || t.length < 2) return true;

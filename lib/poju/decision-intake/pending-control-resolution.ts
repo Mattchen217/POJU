@@ -63,6 +63,12 @@ export type PendingControlContextPayload = {
   proposed_decision_target: string | null;
   validated_topic_codes: string[] | null;
   requires_pending_control_resolution: boolean;
+  /**
+   * H5-R3: question the user is answering during insight_mismatch /
+   * unresolved_aspect. Null on goal/topic confirmation phases.
+   * requires_pending_control_resolution stays false for clarification.
+   */
+  clarification_question_text: string | null;
   /** H5-R1-FU2: current proposal identity for authorize binding. */
   proposal_origin_item_id: string | null;
   proposal_revision: number | null;
@@ -204,6 +210,7 @@ export function buildPendingControlContextPayload(
       proposed_decision_target: item.proposed_decision_target?.slice(0, 2000) ?? null,
       validated_topic_codes: null,
       requires_pending_control_resolution: !awaitingTarget,
+      clarification_question_text: null,
       ...identity,
     };
   }
@@ -222,6 +229,7 @@ export function buildPendingControlContextPayload(
         ...(item.topic_reassessment_binding?.validated_topic_codes ?? []),
       ],
       requires_pending_control_resolution: true,
+      clarification_question_text: null,
       ...identity,
     };
   }
@@ -237,6 +245,9 @@ export function buildPendingControlContextPayload(
     proposed_decision_target: null,
     validated_topic_codes: null,
     requires_pending_control_resolution: false,
+    clarification_question_text: (
+      control?.clarification_plan?.question_text?.trim() || item.text
+    ).slice(0, 2000),
     ...identity,
   };
 }

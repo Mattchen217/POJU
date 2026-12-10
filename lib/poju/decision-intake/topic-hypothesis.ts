@@ -41,6 +41,20 @@ export type CatalogTopicPackCode = string;
 
 export type TopicHypothesisConfidence = "high" | "medium" | "low";
 
+/** H5-R3: Primary stakeholder materiality. Missing / unknown → uncertain. */
+export const STAKEHOLDER_RELEVANCE_VALUES = [
+  "material",
+  "not_material",
+  "uncertain",
+] as const;
+
+export type StakeholderRelevance = (typeof STAKEHOLDER_RELEVANCE_VALUES)[number];
+
+export function normalizeStakeholderRelevance(raw: unknown): StakeholderRelevance {
+  if (raw === "material" || raw === "not_material" || raw === "uncertain") return raw;
+  return "uncertain";
+}
+
 export type TopicHypothesisStatus =
   | "valid"
   | "empty"
@@ -56,6 +70,11 @@ export type ValidatedTopicHypothesis = {
   secondary_topic_codes: CatalogTopicPackCode[];
   confidence: TopicHypothesisConfidence;
   evidence_summary: string;
+  /**
+   * H5-R3: whether other parties materially change this decision.
+   * Missing or unrecognized values are uncertain (does not add DIR-STAKEHOLDERS).
+   */
+  stakeholder_relevance: StakeholderRelevance;
   /** Primary first (if any), then secondaries — stable, deduped pack codes. */
   validated_topic_codes: CatalogTopicPackCode[];
   /** Catalog DIR union for validated_topic_codes (deduped, stable rule order). */
@@ -151,6 +170,7 @@ function emptyHypothesis(
     secondary_topic_codes: [],
     confidence: "low",
     evidence_summary: "",
+    stakeholder_relevance: "uncertain",
     validated_topic_codes: [],
     topic_proposal_dir_ids: [],
     rejected_topic_codes: [],
@@ -189,6 +209,7 @@ export function validateTopicHypothesis(
       rejected_topic_codes: rejected,
       evidence_summary: asTrimmedString(o.evidence_summary, 400),
       confidence: normalizeConfidence(o.confidence),
+      stakeholder_relevance: normalizeStakeholderRelevance(o.stakeholder_relevance),
     });
   }
 
@@ -238,6 +259,7 @@ export function validateTopicHypothesis(
 
   const confidence = normalizeConfidence(o.confidence);
   const evidence_summary = asTrimmedString(o.evidence_summary, 400);
+  const stakeholder_relevance = normalizeStakeholderRelevance(o.stakeholder_relevance);
   const topic_proposal_dir_ids = topicPackDirUnion(validated, load.rules);
 
   const onlyIgnorableRejects =
@@ -262,6 +284,7 @@ export function validateTopicHypothesis(
     secondary_topic_codes: secondary,
     confidence,
     evidence_summary,
+    stakeholder_relevance,
     validated_topic_codes: validated,
     topic_proposal_dir_ids,
     rejected_topic_codes: rejected,

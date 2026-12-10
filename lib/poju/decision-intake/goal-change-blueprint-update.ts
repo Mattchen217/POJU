@@ -7,7 +7,9 @@
  * never edits the Blueprint and nothing here auto-confirms.
  *
  * Effects (one C1 commit): definition.decision_question → new target;
- * Blueprint scope recomputed from the new target with blueprint_version + 1;
+ * Blueprint scope recomputed from the new target. Topic packs come only from
+ * optional Catalog codes on this same Primary turn (no regex, no second call).
+ * blueprint_version + 1;
  * the previous Blueprint appended to history; DIRs out of the new scope
  * deprecated (never deleted); facts that answered the old target marked
  * not_applicable (prior state kept in the change record); target-dependent
@@ -20,6 +22,7 @@ import type { DIR, RealityFact } from "@/lib/poju/decision-context/types";
 import type { POJUSessionState } from "@/lib/poju/types";
 import { FACT_STATEMENT_MAX_CHARS } from "./answer-interpretation";
 import { ensureDecisionBlueprint } from "./blueprint";
+import type { StakeholderRelevance } from "./topic-hypothesis";
 import {
   appliedProposalProvenance,
   updateControlItemStatus,
@@ -84,6 +87,13 @@ export async function applyConfirmedGoalChange(input: {
   confirmation_statement: string;
   now: string;
   persist: PersistFn;
+  /**
+   * H5-R3: Catalog topic codes from the confirming Primary turn's
+   * topic_hypothesis. Omit when the hypothesis is not high-confidence.
+   */
+  initial_topic_codes?: readonly string[];
+  /** H5-R3: only material adds DIR-STAKEHOLDERS. Default uncertain. */
+  stakeholder_relevance?: StakeholderRelevance;
 }): Promise<GoalChangeApplyResult> {
   const session = input.session;
   const priorChange = (session.blueprint_change_log ?? []).find(
@@ -112,7 +122,14 @@ export async function applyConfirmedGoalChange(input: {
   };
   let rebuilt: ReturnType<typeof ensureDecisionBlueprint>;
   try {
-    rebuilt = ensureDecisionBlueprint(withTarget, { now: input.now, goal_target: target });
+    rebuilt = ensureDecisionBlueprint(withTarget, {
+      now: input.now,
+      goal_target: target,
+      ...(input.initial_topic_codes !== undefined
+        ? { initial_topic_codes: input.initial_topic_codes }
+        : {}),
+      stakeholder_relevance: input.stakeholder_relevance ?? "uncertain",
+    });
   } catch (e) {
     return { ok: false, reason: `blueprint_rebuild_failed:${e instanceof Error ? e.message : String(e)}` };
   }

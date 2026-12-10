@@ -32,6 +32,13 @@ import {
   resolveAwaitingPendingAnswerItem,
   type PendingAnswerResolutionJudgment,
 } from "./pending-answer-resolution-primary";
+import {
+  buildIntakeProtectionContextPayload,
+  parseIntakeProtectionResolution,
+  sessionRequiresIntakeProtectionResolution,
+  type IntakeProtectionResolution,
+} from "./intake-protection-primary";
+import { buildTopicClassificationContextPayload } from "./topic-classify";
 import type {
   AdaptiveQuestionPlan,
   IntakeLayerFocus,
@@ -111,6 +118,11 @@ export type PrimaryQaModelOutput = {
   pending_control_resolution: PendingControlResolution | null;
   /** H5-R2: Primary semantic judgment for active Pending Answer clarification; else null. */
   pending_answer_resolution: PendingAnswerResolutionJudgment | null;
+  /**
+   * H5-R3: intake protection kind for eligible non-init turns.
+   * Null on init_only or when the session is structurally blocked.
+   */
+  intake_protection_resolution: IntakeProtectionResolution | null;
 };
 
 export type PrimaryQaCallMeta = {
@@ -812,6 +824,63 @@ export function parsePrimaryQaModelOutput(
       preference_error ?? "pending_answer_resolution_required";
   }
 
+  // H5-R3: intake protection is required on eligible non-init turns.
+  // Invalid structure fails the turn (no coerce). init_only may be null.
+  const protectionRequired = sessionRequiresIntakeProtectionResolution(
+    opts.session,
+    opts.init_only,
+  );
+  const rawProtection = Object.prototype.hasOwnProperty.call(
+    root,
+    "intake_protection_resolution",
+  )
+    ? root.intake_protection_resolution
+    : undefined;
+  let intake_protection_resolution: IntakeProtectionResolution | null = null;
+  if (rawProtection === undefined || rawProtection === null) {
+    if (protectionRequired) {
+      return {
+        ok: false,
+        reason: "intake_protection_resolution_required",
+        salvage_response_text: response_text,
+        primary_partial: parseFailurePartial({
+          natural_response: "validated",
+          understanding: "validated",
+          question_preferences: preference_error
+            ? "invalid"
+            : preferences.length > 0
+              ? "valid"
+              : opts.mustAsk
+                ? "invalid"
+                : "not_required",
+        }),
+      };
+    }
+  } else {
+    const protectionParsed = parseIntakeProtectionResolution(rawProtection);
+    if (!protectionParsed.ok || !protectionParsed.value) {
+      return {
+        ok: false,
+        reason: protectionParsed.ok
+          ? "intake_protection_resolution_required"
+          : `intake_protection_${protectionParsed.reason}`,
+        salvage_response_text: response_text,
+        primary_partial: parseFailurePartial({
+          natural_response: "validated",
+          understanding: "validated",
+          question_preferences: preference_error
+            ? "invalid"
+            : preferences.length > 0
+              ? "valid"
+              : opts.mustAsk
+                ? "invalid"
+                : "not_required",
+        }),
+      };
+    }
+    intake_protection_resolution = protectionParsed.value;
+  }
+
   return {
     ok: true,
     ...(preference_error ? { preference_error } : {}),
@@ -835,6 +904,7 @@ export function parsePrimaryQaModelOutput(
       },
       pending_control_resolution,
       pending_answer_resolution,
+      intake_protection_resolution,
     },
   };
 }
@@ -974,6 +1044,9 @@ function buildPrimaryUserPayload(input: {
   parsed.pending_control_context = buildPendingControlContextPayload(input.session);
   // H5-R2: pending answer clarification context (never pre-classified).
   parsed.pending_answer_context = buildPendingAnswerContextPayload(input.session);
+  // H5-R3: intake protection streak/status and Catalog topic codes (read-only).
+  parsed.intake_protection_context = buildIntakeProtectionContextPayload(input.session);
+  parsed.topic_classification_context = buildTopicClassificationContextPayload();
   return { text: JSON.stringify(parsed), audit: payload.audit };
 }
 

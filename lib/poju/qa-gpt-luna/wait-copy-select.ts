@@ -8,7 +8,6 @@
  * constraint → add_constraint solely from pending type.
  */
 
-import { classifyIntakeInput } from "@/lib/poju/decision-intake/intake-protection";
 import { isActivePendingAnswerResolution } from "@/lib/poju/decision-intake/pending-answer-resolution";
 import {
   isActivePendingIntakeControl,
@@ -56,8 +55,8 @@ function hasDir(ids: string[] | undefined, dirId: string): boolean {
 }
 
 function isCorrectionIntent(msg: string): boolean {
-  if (CORRECTION_RE.test(msg)) return true;
-  return classifyIntakeInput(msg) === "valid_correction";
+  // Wait-copy UX heuristic only — Intake Protection semantics belong to Primary.
+  return CORRECTION_RE.test(msg);
 }
 
 /** True when the user is answering a pending goal_change confirm/decline ask. */
