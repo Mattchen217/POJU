@@ -1,8 +1,8 @@
 # DI21-H H4-R2 — Confirmed Topic Reassessment & Controlled Blueprint Rebuild
 
-**Status:** H4-R2-FU5 on `main` (awaiting independent review — not PASS)  
-**H4-R2 Start HEAD:** `4ca2262e5c333efe8ba915bfa23bee847e3a8d82` (H4-R1-FU3 PASS)  
-**H4-R2-FU5 Start HEAD:** `657bc51739630b8e20f14806e5ac239a83152dd2`  
+**Status:** H4-R2-FU6 on `main` (awaiting independent review — not PASS)
+**H4-R2 Start HEAD:** `4ca2262e5c333efe8ba915bfa23bee847e3a8d82` (H4-R1-FU3 PASS)
+**H4-R2-FU6 Start HEAD:** `90f96130106dbc92699bf437a4b11c6725a1b828`
 **Stops before:** H4-R3
 
 ### H4-R2-FU1 (confirmation fail-closed + DC binding)
@@ -33,7 +33,18 @@
 - **Defect:** Negators like `不要` / `别` / `没有` / `不会` / `不太` / `不能同意` left residual `接受…` / `同意…` unmatched as decline → false `confirm`.
 - **Fix:** Bounded `TOPIC_ZH_NEGATED_ACCEPT_RE` (intensifier + negator + accept/agree/confirm object); strip before positive-accept; no unbounded `不.*接受`.
 - **Cases:** `不要接受建议` never confirms; `不要接受建议，但接受主题范围` → `uncertain`; positive `我接受建议` / explicit `拒绝接受建议` unchanged.
-- H4-R2 remains **awaiting independent review** after FU5 — not closed / not PASS.
+
+### H4-R2-FU6 (Chinese negation scope closure)
+
+- **Defect:** FU5 bounded vocabulary still incomplete. Forms such as `不愿` / `不肯` / `不赞成` / `不赞同` / `不认可` / `不想` / `不打算` / `不应该` / `不可以` / `无需` / `尚未` / `不认为应该` left residual `接受…` / `同意…` → false `confirm`. Independent review reproduced confirm on those strings at `90f96130`.
+- **Root cause:** `TOPIC_ZH_NEGATED_ACCEPT_RE` enumerated too few negators; `TOPIC_ACCEPT_RE` still matched the embedded positive stem after incomplete strip.
+- **Fix:** Expand bounded negator set (incl. FU1–FU5 forms) + optional short bridge (`轻易` / `直接` / `再` / `去`) + intensifier `请`; strip **all** negation/decline spans before positive-accept (multi-clause); still **no** unbounded `不.*接受`.
+- **Newly covered constructions (bounded):** `不愿(意)` / `不肯` / `不赞成` / `不赞同` / `不认可` / `不支持` / `不想` / `不打算` / `不准备` / `不应(该)` / `不该` / `不可以` / `不能(够)` / `不认为(应该)` / `无须` / `无需` / `尚未` / `未能` / `不曾` / `还没` / `不乐意` / `不喜欢`, plus bridges as in `不要轻易接受建议` / `请别直接接受…` / `不想再接受…` / `不愿意去接受…`.
+- **Clause boundary:** negative clause + independent positive → `uncertain` (e.g. `我不愿接受建议，但我接受另一个主题范围`). Multiple negatives without independent positive → not `confirm`.
+- **Regression:** FU6 never-confirm matrix + mixed uncertain cases + positive `我接受建议` / `我同意新的主题范围` / `1` / `1. 我接受建议` retained; FU1–FU5 matrix retained.
+- **Commits:** Production `9c646a336c0b8f8f822844ba799120c21f9407d0` · Test `0b7a024bcf174001b7ff01edab5f2e4a461d9495` · Docs (this commit).
+- **Execution evidence (local):** H4-R2 54/0 PASS · H4-R1 47/0 PASS · H2 + H2-R6 PASS · H3-R1-FU4 13/0 PASS · H3-R2/FU1 15/0 PASS · G Primary reply decouple 11/0 PASS · Primary QA single-call PASS · `tsc --noEmit` PASS · `pnpm build` PASS · `git diff --check` PASS. Browser/Luna E2E NOT RUN.
+- H4-R2 remains **awaiting independent review** after FU6 — not closed / not PASS.
 
 ## Goal
 
