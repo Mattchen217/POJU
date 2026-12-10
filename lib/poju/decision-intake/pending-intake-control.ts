@@ -100,10 +100,11 @@ export function parseGoalChangeConfirmation(statement: string): GoalChangeChoice
 
 /**
  * Positive topic-accept phrases. English tokens are word-bounded; Chinese
- * accept is matched only after decline spans are stripped (so 不同意 ≠ 同意).
+ * accept is matched only after decline/negation spans are stripped
+ * (so 不同意 ≠ 同意, 不要接受 ≠ 接受).
  */
 const TOPIC_ACCEPT_RE =
-  /接受(?:这个)?建议|接受(?:这个)?主题(?:范围)?|确认调整主题|确认主题范围|同意调整主题(?:范围)?|\byes\b|\bconfirm(?:ed|ing)?\b|\baccept(?:ed|ing)?\b/i;
+  /接受(?:这个|另一个)?建议|接受(?:这个|另一个)?主题(?:范围)?|确认调整主题|确认主题范围|同意调整主题(?:范围)?|同意(?:新的)?主题(?:范围)?|\byes\b|\bconfirm(?:ed|ing)?\b|\baccept(?:ed|ing)?\b/i;
 const TOPIC_KEEP_RE =
   /保持当前主题|维持当前主题|不调整主题|拒绝主题|保持主题范围|不接受|keep\s+(?:the\s+)?current(?:\s+topic)?(?:\s+scope)?|keep\s+(?:the\s+)?(?:current\s+)?scope/i;
 /**
@@ -113,9 +114,16 @@ const TOPIC_KEEP_RE =
  * positive-accept matching — never unbounded across a later independent accept.
  */
 const TOPIC_ZH_DECLINE_RE =
-  /不同意(?:调整(?:主题(?:范围)?)?)?|不接受(?:这个)?(?:建议|主题(?:范围)?)?|不愿意接受(?:这个)?(?:建议|主题(?:范围)?)?|拒绝接受(?:这个)?(?:建议|主题(?:范围)?)?|拒绝调整主题(?:范围)?|不能接受(?:这个)?(?:建议|主题(?:范围)?)?|无法接受(?:这个)?(?:建议|主题(?:范围)?)?|拒绝(?:这个)?建议|拒绝主题|不调整主题|保持当前主题范围|维持当前主题/;
+  /不同意(?:调整(?:主题(?:范围)?)?)?|不接受(?:这个|另一个)?(?:建议|主题(?:范围)?)?|不愿意接受(?:这个|另一个)?(?:建议|主题(?:范围)?)?|拒绝接受(?:这个|另一个)?(?:建议|主题(?:范围)?)?|拒绝调整主题(?:范围)?|不能接受(?:这个|另一个)?(?:建议|主题(?:范围)?)?|无法接受(?:这个|另一个)?(?:建议|主题(?:范围)?)?|拒绝(?:这个)?建议|拒绝主题|不调整主题|保持当前主题范围|维持当前主题/;
 /**
- * Negation that scopes over accept/confirm → explicit decline
+ * Chinese negation scoped over accept / agree / confirm objects.
+ * Bounded clause: optional intensifier + negator + accept-object.
+ * Never 不.*接受 — that would swallow a later independent positive clause.
+ */
+const TOPIC_ZH_NEGATED_ACCEPT_RE =
+  /(?:千万)?(?:不要|别|不必|不需要|不会|没有|未曾|不太|不能|无法|并不)(?:同意调整主题(?:范围)?|同意(?:新的)?主题(?:范围)?|同意|确认调整主题|确认主题范围|确认|接受(?:这个|另一个)?(?:建议|主题(?:范围)?)|接受)/;
+/**
+ * English negation that scopes over accept/confirm → explicit decline
  * ("I do not accept"), not an independent polarity token.
  */
 const TOPIC_NEGATED_ACCEPT_RE =
@@ -147,19 +155,26 @@ function classifyTopicPolarity(text: string): TopicPolaritySignals {
   const uncertain =
     UNCERTAIN_RE.test(text) || TOPIC_UNCERTAIN_EXTRA_RE.test(text);
   const zhDecline = TOPIC_ZH_DECLINE_RE.test(text);
+  const zhNegatedAccept = TOPIC_ZH_NEGATED_ACCEPT_RE.test(text);
   const zhBareBu = TOPIC_ZH_BARE_BU_RE.test(text);
   const enNegatedAccept = TOPIC_NEGATED_ACCEPT_RE.test(text);
   const keepOrRefuse =
     TOPIC_KEEP_RE.test(text) || GOAL_DECLINE_RE.test(text);
   const bareNo = TOPIC_BARE_NO_RE.test(text);
   const decline =
-    zhDecline || zhBareBu || enNegatedAccept || keepOrRefuse || bareNo;
+    zhDecline ||
+    zhNegatedAccept ||
+    zhBareBu ||
+    enNegatedAccept ||
+    keepOrRefuse ||
+    bareNo;
 
-  // Strip decline spans before positive accept so:
-  // - "I do not accept" / 不接受 / 不同意… are not also positive_accept
-  // - "不同意，但接受建议" keeps residual 接受建议 as positive_accept → contradiction
+  // Strip decline / negation spans before positive accept so:
+  // - "I do not accept" / 不要接受 / 不同意… are not also positive_accept
+  // - "不要接受建议，但接受主题范围" keeps residual accept → contradiction
   const remainder = text
     .replace(TOPIC_NEGATED_ACCEPT_RE, " ")
+    .replace(TOPIC_ZH_NEGATED_ACCEPT_RE, " ")
     .replace(TOPIC_ZH_DECLINE_RE, " ")
     .replace(TOPIC_KEEP_RE, " ")
     .replace(TOPIC_BARE_NO_RE, " ")
