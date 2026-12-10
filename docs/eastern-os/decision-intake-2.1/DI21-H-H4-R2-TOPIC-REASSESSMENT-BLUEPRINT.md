@@ -1,8 +1,8 @@
 # DI21-H H4-R2 — Confirmed Topic Reassessment & Controlled Blueprint Rebuild
 
-**Status:** H4-R2-FU1 on `main` (awaiting independent review)  
+**Status:** H4-R2-FU4 on `main` (awaiting independent review — not PASS)  
 **H4-R2 Start HEAD:** `4ca2262e5c333efe8ba915bfa23bee847e3a8d82` (H4-R1-FU3 PASS)  
-**H4-R2-FU1 Start HEAD:** `f86b6754e5ee5bc6e7cf97901757567c661921ba`  
+**H4-R2-FU4 Start HEAD:** `7f3ec01f724bbb0fb687f28f3ff8193c78420eca`  
 **Stops before:** H4-R3
 
 ### H4-R2-FU1 (confirmation fail-closed + DC binding)
@@ -21,6 +21,12 @@
 - Chinese decline spans (`不同意…` / `不接受…` / `不愿意接受` / `拒绝…建议` / bare `不，`) enter the same classifier as English.
 - Decline spans are stripped before positive accept so `不同意` is never read as `同意`.
 - `不同意，但接受建议` / `不，我接受这个主题范围` → `uncertain`.
+
+### H4-R2-FU4 (refusal-prefix false-confirmation)
+
+- Bounded refusal prefixes that embed accept stems: `拒绝接受…` / `拒绝调整主题…` / `不能接受…` / `无法接受…` / `不愿意接受…`.
+- Full refusal span stripped before accept check → `拒绝接受建议` is `decline`, not `confirm`.
+- Independent later accept still detectable → `拒绝接受建议，但接受主题范围` is `uncertain`.
 
 ## Goal
 
