@@ -46,8 +46,9 @@ import {
 } from "./report-need-primary-contract";
 import { kickPersonalFeatureAnalysisParallel } from "./personal-feature-analysis-bridge";
 import {
+  applyConflictClarificationFromPrimary,
   findClarifiedConflictForTurn,
-  handleConflictClarificationAnswer,
+  isConflictClarificationTurnAlreadyApplied,
 } from "./conflict-clarification-turn";
 import { bindConflictClarificationToPlan } from "./conflict-clarification";
 import {
@@ -2726,13 +2727,129 @@ async function runAdaptiveQuestionTurnInner(
             : undefined,
         };
       }
-      return handleConflictClarificationAnswer({
+      // H5-R3-FU1: Conflict Clarification is an eligible Primary turn.
+      // Structural idempotent replay does not invoke Primary.
+      if (
+        isConflictClarificationTurnAlreadyApplied(
+          current,
+          input.source_turn_id,
+          clarifyTarget,
+        )
+      ) {
+        return applyConflictClarificationFromPrimary({
+          current,
+          original: failureSession,
+          statement,
+          source_turn_id: input.source_turn_id,
+          now: input.now,
+          target: clarifyTarget,
+          resolution: null,
+          buildUnderstanding,
+          planFromState,
+          withUnderstanding,
+          outcomeFromPlanResult,
+          errorText,
+          persistOverride: input.test_hooks?.conflictClarifyPersist,
+        });
+      }
+      current = refreshDecisionUnderstanding(current, { now: input.now });
+      const understandingPre = current.decision_understanding;
+      if (!understandingPre) {
+        return interpretationFailureResult(failureSession, {
+          ok: false,
+          reason: "call_failed",
+          detail: "understanding_missing_before_primary_qa_conflict",
+        });
+      }
+      const legalPre = buildLegalCandidatesForUnderstanding({
+        session: current,
+        plan: liveNonClarificationPlan(current),
+        intake_layer: understandingPre.current_intake_layer ?? null,
+        locale: input.locale,
+      });
+      markPrimaryInvoked(primaryScope);
+      kickPersonalFeatureAnalysisParallel({
+        session: current,
+        source_turn_id: input.source_turn_id,
+        user_statement: statement,
+        locale: input.locale,
+        signal: input.signal,
+        eligible: false,
+      });
+      const primary = await generatePrimaryQaTurn({
+        session: current,
+        understanding: understandingPre,
+        plan: liveNonClarificationPlan(current),
+        legal_candidate_ids: legalPre.map((c) => c.candidate_id),
+        legal_candidates: legalPre,
+        locale: input.locale,
+        init_only: false,
+        user_statement: statement,
+        source_turn_id: input.source_turn_id,
+        signal: input.signal,
+        testHook: input.test_hooks?.primaryQaModel,
+        testLunaCaller: input.test_hooks?.primaryQaLunaCaller,
+      });
+      if (!primary.ok) {
+        discardPrimaryOutput(primaryScope);
+        const mappedReason: Extract<
+          ModelInterpretationResult,
+          { ok: false }
+        >["reason"] = primary.reason.includes("invalid_json")
+          ? "invalid_json"
+          : primary.reason.includes("invalid") ||
+              primary.reason.includes("schema")
+            ? "invalid_schema"
+            : "call_failed";
+        const salvage =
+          primary.primary_partial.natural_response === "validated"
+            ? primary.salvage_response_text?.trim() || undefined
+            : undefined;
+        return interpretationFailureResult(
+          failureSession,
+          {
+            ok: false,
+            reason: mappedReason,
+            detail: `${primary.reason}${primary.detail ? `:${primary.detail}` : ""}`,
+          },
+          {
+            model_response_text: salvage,
+            primary_partial: primary.primary_partial,
+          },
+        );
+      }
+      const conflictProtection = commitIntakeProtectionFromPrimary({
+        session: current,
+        resolution: primary.output.intake_protection_resolution,
+        nowIso: input.now,
+        turnId: input.source_turn_id,
+        locale: protectionLocale,
+      });
+      if (conflictProtection.status === "rejected") {
+        discardPrimaryOutput(primaryScope);
+        return {
+          ...interpretationFailureResult(failureSession, {
+            ok: false,
+            reason: "call_failed",
+            detail: conflictProtection.reason,
+          }),
+          persist_error: conflictProtection.reason,
+        };
+      }
+      if (conflictProtection.status === "blocked") {
+        discardPrimaryOutput(primaryScope);
+        return conflictProtection.result;
+      }
+      current = conflictProtection.session;
+      discardPrimaryOutput(primaryScope);
+      return applyConflictClarificationFromPrimary({
         current,
         original: failureSession,
         statement,
         source_turn_id: input.source_turn_id,
         now: input.now,
         target: clarifyTarget,
+        resolution: primary.output.conflict_clarification_resolution,
         buildUnderstanding,
         planFromState,
         withUnderstanding,

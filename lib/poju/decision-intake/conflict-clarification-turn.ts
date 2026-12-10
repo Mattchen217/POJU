@@ -1,6 +1,7 @@
 /**
  * Production Adaptive Turn branch for formal Conflict Resolution.
- * Calls clarifyConflict() only after an explicit user choice; persists via C1.
+ * H5-R3-FU1: Primary owns conflict choice semantics; code validates + persists.
+ * Calls clarifyConflict() only after an authorized Primary selection.
  */
 
 import { clarifyConflict } from "@/lib/poju/decision-context/conflict-lifecycle";
@@ -14,9 +15,12 @@ import {
 } from "./blueprint";
 import {
   planForSameConflictClarification,
-  resolveConflictChoice,
   type ConflictClarificationTarget,
 } from "./conflict-clarification";
+import {
+  authorizeConflictClarificationResolution,
+  type ConflictClarificationResolution,
+} from "./conflict-clarification-primary";
 import { buildUnderstandingState } from "./understanding-state";
 import type {
   AdaptiveQuestionPlan,
@@ -52,7 +56,6 @@ export type ConflictClarificationTurnDeps = {
   errorText: (e: unknown) => string;
 };
 
-
 export function findClarifiedConflictForTurn(
   session: POJUSessionState,
   sourceTurnId: string,
@@ -71,16 +74,49 @@ export function findClarifiedConflictForTurn(
   return null;
 }
 
-export async function handleConflictClarificationAnswer(input: {
+export function conflictClarificationIdempotencyKey(
+  sessionId: string,
+  sourceTurnId: string,
+): string {
+  return `dc_conflict_clarify:${sessionId}:${sourceTurnId}`;
+}
+
+/** Structural idempotent replay — no Primary. */
+export function isConflictClarificationTurnAlreadyApplied(
+  session: POJUSessionState,
+  source_turn_id: string,
+  target: ConflictClarificationTarget,
+): boolean {
+  const key = conflictClarificationIdempotencyKey(session.session_id, source_turn_id);
+  if ((session.decision_context_idempotency_keys ?? []).includes(key)) return true;
+  const prior = session.decision_context?.conflicts.find(
+    (item) => item.conflict_id === target.conflict_id,
+  );
+  if (prior?.state === "clarified" && prior.resolution) {
+    try {
+      const parsed = JSON.parse(prior.resolution) as { source_turn_id?: string };
+      if (parsed.source_turn_id === source_turn_id) return true;
+    } catch {
+      // non-JSON resolution — key check above is authoritative
+    }
+  }
+  return false;
+}
+
+/**
+ * Apply a Primary-authorized conflict clarification after Intake Protection
+ * has already allowed the turn. Never calls resolveConflictChoice / regex.
+ */
+export async function applyConflictClarificationFromPrimary(input: {
   current: POJUSessionState;
   original: POJUSessionState;
   statement: string;
   source_turn_id: string;
   now: string;
   target: ConflictClarificationTarget;
+  resolution: ConflictClarificationResolution | null | undefined;
   /**
    * @internal Test-only. Substitutes persistDcLifecycleChange for C1 fault injection.
-   * Production callers must omit this so the official lifecycle persist is used.
    */
   persistOverride?: (
     previous: POJUSessionState,
@@ -100,7 +136,7 @@ export async function handleConflictClarificationAnswer(input: {
     errorText,
   } = input;
   let current = input.current;
-  const key = `dc_conflict_clarify:${current.session_id}:${source_turn_id}`;
+  const key = conflictClarificationIdempotencyKey(current.session_id, source_turn_id);
 
   const finishFromCurrent = async (
     session: POJUSessionState,
@@ -134,35 +170,32 @@ export async function handleConflictClarificationAnswer(input: {
     };
   };
 
-  // Same source_turn_id must not re-run the official lifecycle transition.
-  const prior = current.decision_context?.conflicts.find(
-    (item) => item.conflict_id === target.conflict_id,
-  );
-  if (prior?.state === "clarified" && prior.resolution) {
-    try {
-      const parsed = JSON.parse(prior.resolution) as { source_turn_id?: string };
-      if (parsed.source_turn_id === source_turn_id) {
-        return finishFromCurrent(current, "idempotent_replay", "idempotent_skip");
-      }
-    } catch {
-      // Resolution may be non-JSON; fall through to the persist-key check.
-    }
-  }
-  if ((current.decision_context_idempotency_keys ?? []).includes(key)) {
+  if (isConflictClarificationTurnAlreadyApplied(current, source_turn_id, target)) {
     return finishFromCurrent(current, "idempotent_replay", "idempotent_skip");
   }
 
-  const result = resolveConflictChoice({
-    statement,
+  const auth = authorizeConflictClarificationResolution(
+    input.resolution,
+    current,
     target,
-    session: current,
-  });
+  );
+  if (!auth.ok) {
+    // Schema / binding failure: recoverable, no conflict mutation, no key consume.
+    return {
+      session: input.original,
+      outcome: "answer_interpretation_failed",
+      answer_event: null,
+      understanding: input.original.decision_understanding ?? null,
+      plan: null,
+      authorized_question: null,
+      persist_error: auth.reason,
+    };
+  }
 
-  if (result.kind === "ambiguous") {
-    if (result.reason === "stale_conflict_target") {
+  if (auth.kind === "ambiguous") {
+    if (auth.reason === "stale_conflict_target") {
       return finishFromCurrent(current, "planned", "stale_conflict_target");
     }
-    // Keep the same open Conflict; do not write facts or treat the reply as confirmation.
     current = activateNextBlueprintPriorityBand(current, now);
     const understanding = buildUnderstanding({
       session: current,
@@ -190,6 +223,7 @@ export async function handleConflictClarificationAnswer(input: {
       understanding: u,
       plan: samePlan,
       authorized_question: samePlan.question_text,
+      persist_error: `conflict_clarification_${auth.reason}`,
     };
   }
 
@@ -207,7 +241,7 @@ export async function handleConflictClarificationAnswer(input: {
   const clarified = clarifyConflict(
     conflict,
     JSON.stringify({
-      selected_fact_id: result.fact_id,
+      selected_fact_id: auth.fact_id,
       source_turn_id,
       user_statement: statement.slice(0, 1000),
     }),
@@ -239,11 +273,7 @@ export async function handleConflictClarificationAnswer(input: {
 
   try {
     const persistFn = input.persistOverride ?? persistDcLifecycleChange;
-    const persisted = await persistFn(
-      input.original,
-      nextSession,
-      key,
-    );
+    const persisted = await persistFn(input.original, nextSession, key);
     if (persisted.error === "idempotent_skip") {
       current = {
         ...nextSession,
@@ -256,8 +286,7 @@ export async function handleConflictClarificationAnswer(input: {
         decision_context_idempotency_keys:
           persisted.session.decision_context_idempotency_keys ??
           current.decision_context_idempotency_keys,
-        control_plane:
-          persisted.session.control_plane ?? current.control_plane,
+        control_plane: persisted.session.control_plane ?? current.control_plane,
         decision_blueprint: current.decision_blueprint,
         messages: current.messages,
         agent_v2: current.agent_v2,
@@ -286,8 +315,7 @@ export async function handleConflictClarificationAnswer(input: {
       decision_context_idempotency_keys:
         persisted.session.decision_context_idempotency_keys ??
         nextSession.decision_context_idempotency_keys,
-      control_plane:
-        persisted.session.control_plane ?? nextSession.control_plane,
+      control_plane: persisted.session.control_plane ?? nextSession.control_plane,
       decision_blueprint: nextSession.decision_blueprint,
       messages: nextSession.messages,
       agent_v2: nextSession.agent_v2,
@@ -306,4 +334,14 @@ export async function handleConflictClarificationAnswer(input: {
       persist_error: errorText(e),
     };
   }
+}
+
+/**
+ * @deprecated H5-R3-FU1 — use applyConflictClarificationFromPrimary after the
+ * shared Primary call. Kept as a thin alias name for historical imports.
+ */
+export async function handleConflictClarificationAnswer(
+  input: Parameters<typeof applyConflictClarificationFromPrimary>[0],
+): Promise<AdaptiveTurnResult> {
+  return applyConflictClarificationFromPrimary(input);
 }

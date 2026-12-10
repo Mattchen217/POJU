@@ -328,6 +328,11 @@ function mergePolarity(parts: OptionPolarity[]): OptionPolarity {
  * and require independent affirmative evidence before selecting.
  * A bare mention of 第一条 / 第二条 is not a choice.
  */
+/**
+ * @deprecated H5-R3-FU1 — Conflict Clarification semantics belong to Primary
+ * `conflict_clarification_resolution`. Do not call from production turns.
+ * Retained for legacy tests only.
+ */
 export function parseExplicitChoice(statement: string): ExplicitChoice {
   const compact = compactChoiceText(statement);
   if (!compact) return CHOICE_AMBIGUOUS;
@@ -424,6 +429,11 @@ function restatementChoice(
   return { kind: "selected", index };
 }
 
+/**
+ * @deprecated H5-R3-FU1 — production Adaptive Turn must not use regex conflict
+ * choice. Primary supplies `conflict_clarification_resolution`; code validates
+ * structure only. Retained for legacy tests.
+ */
 export function resolveConflictChoice(input: {
   statement: string;
   target: ConflictClarificationTarget;

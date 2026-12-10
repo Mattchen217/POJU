@@ -16,7 +16,11 @@ import {
   type ValidatedTopicHypothesis,
 } from "./topic-hypothesis";
 
-export type TopicTag =
+/**
+ * @deprecated H5-R3-FU1 — legacy regex classifier tags only.
+ * Production Catalog topic codes are dynamic strings from Active Catalog.
+ */
+export type LegacyTopicTag =
   | "career"
   | "entrepreneurship"
   | "relationship"
@@ -26,8 +30,15 @@ export type TopicTag =
   | "strategic_choice"
   | "other";
 
+/** @deprecated Alias of LegacyTopicTag for historical imports. */
+export type TopicTag = LegacyTopicTag;
+
+/**
+ * Production topic-scope notes. Catalog codes are open strings validated
+ * against Active Catalog — not a closed static union.
+ */
 export type TopicClassifyResult = {
-  topic_tags: TopicTag[];
+  topic_tags: string[];
   page_07_emit: boolean;
   topic_dir_ids: string[];
   confidence: "high" | "low";
@@ -37,7 +48,7 @@ export type TopicClassifyResult = {
   used_uncertain_fallback: boolean;
 };
 
-const RULES: Array<{ tag: TopicTag; re: RegExp }> = [
+const RULES: Array<{ tag: LegacyTopicTag; re: RegExp }> = [
   {
     tag: "career",
     re: /离职|跳槽|工作机会|offer|入职|辞职|career|job\b|resign|employer|老板|升职|转岗|雇佣/i,
@@ -65,7 +76,7 @@ const RULES: Array<{ tag: TopicTag; re: RegExp }> = [
 ];
 
 function topicDirsFromRules(
-  tags: TopicTag[],
+  tags: string[],
   rules: readonly TopicApplicabilityRuleDefinition[],
 ): string[] {
   const out: string[] = [];
@@ -85,7 +96,7 @@ function topicDirsFromRules(
  */
 export function coreOnlyTopicClassifyResult(notes: string[]): TopicClassifyResult {
   return {
-    topic_tags: ["strategic_choice"],
+    topic_tags: [],
     page_07_emit: false,
     topic_dir_ids: [],
     confidence: "low",
@@ -145,7 +156,7 @@ export function topicScopeFromValidatedHypothesis(
     return coreOnlyTopicClassifyResult([`${prefix}:no_catalog_dirs`]);
   }
   return {
-    topic_tags: codes as TopicTag[],
+    topic_tags: [...codes],
     page_07_emit: true,
     topic_dir_ids,
     confidence: "high",

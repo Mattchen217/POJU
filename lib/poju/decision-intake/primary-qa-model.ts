@@ -38,6 +38,12 @@ import {
   sessionRequiresIntakeProtectionResolution,
   type IntakeProtectionResolution,
 } from "./intake-protection-primary";
+import {
+  buildConflictClarificationContextPayload,
+  parseConflictClarificationResolution,
+  resolveAwaitingConflictClarificationTarget,
+  type ConflictClarificationResolution,
+} from "./conflict-clarification-primary";
 import { buildTopicClassificationContextPayload } from "./topic-classify";
 import type {
   AdaptiveQuestionPlan,
@@ -123,6 +129,11 @@ export type PrimaryQaModelOutput = {
    * Null on init_only or when the session is structurally blocked.
    */
   intake_protection_resolution: IntakeProtectionResolution | null;
+  /**
+   * H5-R3-FU1: Conflict Clarification semantic judgment when an open conflict
+   * clarification is active; else null. Separate from H5-R1/R2 fields.
+   */
+  conflict_clarification_resolution: ConflictClarificationResolution | null;
 };
 
 export type PrimaryQaCallMeta = {
@@ -881,6 +892,41 @@ export function parsePrimaryQaModelOutput(
     intake_protection_resolution = protectionParsed.value;
   }
 
+  // H5-R3-FU1: conflict clarification resolution (structure only; authorize separately).
+  const awaitingConflict = resolveAwaitingConflictClarificationTarget(opts.session);
+  const rawConflictResolution = Object.prototype.hasOwnProperty.call(
+    root,
+    "conflict_clarification_resolution",
+  )
+    ? root.conflict_clarification_resolution
+    : null;
+  const conflictResolutionParsed = parseConflictClarificationResolution(
+    rawConflictResolution,
+  );
+  let conflict_clarification_resolution: ConflictClarificationResolution | null =
+    null;
+  if (!conflictResolutionParsed.ok) {
+    conflict_clarification_resolution = null;
+    preference_error =
+      preference_error ??
+      `conflict_clarification_resolution_${conflictResolutionParsed.reason}`;
+  } else if (conflictResolutionParsed.value) {
+    const value = conflictResolutionParsed.value;
+    if (awaitingConflict && value.conflict_id === awaitingConflict.conflict_id) {
+      conflict_clarification_resolution = value;
+    } else if (!awaitingConflict) {
+      conflict_clarification_resolution = null;
+    } else {
+      conflict_clarification_resolution = null;
+      preference_error =
+        preference_error ?? "conflict_clarification_resolution_binding_mismatch";
+    }
+  } else if (awaitingConflict && !opts.init_only) {
+    conflict_clarification_resolution = null;
+    preference_error =
+      preference_error ?? "conflict_clarification_resolution_required";
+  }
+
   return {
     ok: true,
     ...(preference_error ? { preference_error } : {}),
@@ -905,6 +951,7 @@ export function parsePrimaryQaModelOutput(
       pending_control_resolution,
       pending_answer_resolution,
       intake_protection_resolution,
+      conflict_clarification_resolution,
     },
   };
 }
@@ -1047,6 +1094,10 @@ function buildPrimaryUserPayload(input: {
   // H5-R3: intake protection streak/status and Catalog topic codes (read-only).
   parsed.intake_protection_context = buildIntakeProtectionContextPayload(input.session);
   parsed.topic_classification_context = buildTopicClassificationContextPayload();
+  // H5-R3-FU1: open conflict clarification options (never pre-classified).
+  parsed.conflict_clarification_context = buildConflictClarificationContextPayload(
+    input.session,
+  );
   return { text: JSON.stringify(parsed), audit: payload.audit };
 }
 

@@ -22,7 +22,6 @@ import {
   coreOnlyTopicClassifyResult,
   filterCatalogLegalIds,
   type TopicClassifyResult,
-  type TopicTag,
 } from "./topic-classify";
 import {
   topicPackDirUnion,
@@ -79,11 +78,10 @@ function resolveCatalogTopicCodeScope(
     };
   }
   const topic_dir_ids = topicPackDirUnion(validated, load.rules);
-  const topic_tags = validated as TopicTag[];
   return {
     ok: true,
     topic: {
-      topic_tags,
+      topic_tags: [...validated],
       page_07_emit: topic_dir_ids.length > 0,
       topic_dir_ids,
       confidence: "high",
@@ -95,9 +93,7 @@ function resolveCatalogTopicCodeScope(
 }
 
 function topicFromExistingBlueprint(existing: DecisionBlueprint): TopicClassifyResult {
-  const tags = (
-    existing.topic_tags?.length ? existing.topic_tags : ["strategic_choice"]
-  ) as TopicTag[];
+  const tags = existing.topic_tags?.length ? [...existing.topic_tags] : [];
   return {
     topic_tags: tags,
     page_07_emit: existing.page_07_emit ?? false,
@@ -712,9 +708,9 @@ export function ensureDecisionBlueprint(
         meta: {
           scope_source: existing.scope_source ?? "catalog",
           topic: {
-            topic_tags: (existing.topic_tags as TopicClassifyResult["topic_tags"]) ?? [
-              "strategic_choice",
-            ],
+            topic_tags: existing.topic_tags?.length
+              ? [...existing.topic_tags]
+              : [],
             page_07_emit: existing.page_07_emit ?? false,
             topic_dir_ids: [],
             confidence: "high",
