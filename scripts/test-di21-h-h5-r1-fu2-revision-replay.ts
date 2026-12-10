@@ -235,6 +235,7 @@ function sessionWithTopicPending(): POJUSessionState {
     session: s,
     now: NOW,
     source_turn_id: "t_queue_topic",
+    source_statement: "我想把调查重点改到搬家这件事上",
   });
 }
 
