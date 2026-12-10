@@ -1481,6 +1481,115 @@ async function main() {
     assert.equal(parseTopicReassessmentConfirmation("2"), "decline");
   });
 
+  // FU6: formal Blueprint mutation authorization — negative / non-acceptance
+  // Chinese constructions must never return confirm merely because they contain
+  // a positive accept substring. Bounded negation + strip; no unbounded 不.*接受.
+  await check("parse FU6: expanded Chinese negation never confirms", () => {
+    const negatives = [
+      "我不愿接受建议",
+      "我不肯接受建议",
+      "我不赞成接受建议",
+      "我不赞同接受建议",
+      "我不认可接受建议",
+      "我不支持接受建议",
+      "我不想接受建议",
+      "我不打算接受建议",
+      "我不准备接受建议",
+      "我不应该接受建议",
+      "我不应接受建议",
+      "我不该接受建议",
+      "我不可以接受建议",
+      "我不能够接受建议",
+      "我无需接受建议",
+      "我无须接受建议",
+      "我尚未同意调整主题范围",
+      "我还没确认主题范围",
+      "我未能同意调整主题范围",
+      "我不认为应该接受建议",
+      "我不要轻易接受建议",
+      "请别直接接受这个主题范围",
+      "我不想再接受建议",
+      "我不愿意去接受建议",
+    ];
+    for (const s of negatives) {
+      assert.notEqual(
+        parseTopicReassessmentConfirmation(s),
+        "confirm",
+        `must not confirm: ${s}`,
+      );
+    }
+  });
+
+  await check(
+    "parse FU6: Chinese negation + independent accept → uncertain",
+    () => {
+      assert.equal(
+        parseTopicReassessmentConfirmation(
+          "我不愿接受建议，但我接受另一个主题范围",
+        ),
+        "uncertain",
+      );
+      assert.equal(
+        parseTopicReassessmentConfirmation(
+          "我不赞成接受建议，不过我同意新的主题范围",
+        ),
+        "uncertain",
+      );
+      assert.equal(
+        parseTopicReassessmentConfirmation(
+          "我尚未同意调整主题范围，但我接受这个建议",
+        ),
+        "uncertain",
+      );
+      assert.equal(
+        parseTopicReassessmentConfirmation(
+          "我不打算接受建议；我同意调整主题范围",
+        ),
+        "uncertain",
+      );
+      assert.equal(
+        parseTopicReassessmentConfirmation(
+          "我不认为应该接受建议，但我同意调整主题范围",
+        ),
+        "uncertain",
+      );
+      // Multiple negative clauses, no independent positive → never confirm.
+      assert.notEqual(
+        parseTopicReassessmentConfirmation(
+          "我不愿接受建议，也不想同意调整主题范围",
+        ),
+        "confirm",
+      );
+      assert.equal(
+        parseTopicReassessmentConfirmation(
+          "我不愿接受建议，也不想同意调整主题范围",
+        ),
+        "decline",
+      );
+    },
+  );
+
+  await check("parse FU6: positive accept regressions hold", () => {
+    assert.equal(parseTopicReassessmentConfirmation("我接受建议"), "confirm");
+    assert.equal(
+      parseTopicReassessmentConfirmation("我接受这个主题范围"),
+      "confirm",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation("我同意调整主题范围"),
+      "confirm",
+    );
+    assert.equal(
+      parseTopicReassessmentConfirmation("我同意新的主题范围"),
+      "confirm",
+    );
+    assert.equal(parseTopicReassessmentConfirmation("1"), "confirm");
+    assert.equal(
+      parseTopicReassessmentConfirmation("1. 我接受建议"),
+      "confirm",
+    );
+  });
+
   // --- F notes (regressions run separately) ---
   await check("F marker: Primary still single-call (static)", () => {
     // Structural: applyConfirmedTopicReassessment has no LLM import/call.
