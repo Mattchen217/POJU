@@ -10,6 +10,7 @@
  */
 
 import type { POJUSessionState } from "@/lib/poju/types";
+import { sha256Hex } from "@/lib/sha256";
 import { LONG_ANSWER_ASPECT_TEXT } from "./answer-interpretation";
 import type {
   AdaptiveQuestionPlan,
@@ -17,6 +18,9 @@ import type {
   IntakeControlItem,
   PendingIntakeControl,
 } from "./types";
+
+/** Max length for IntakeControlItem.item_id (shared Goal / Topic). */
+export const INTAKE_CONTROL_ITEM_ID_MAX_LEN = 100;
 
 /** Uncertain follow-up replies allowed per control item before it closes. */
 export const CONTROL_ITEM_MAX_UNCERTAIN_ATTEMPTS = 2;
@@ -369,16 +373,65 @@ export function withControlSourceTurn(
   };
 }
 
-function mintRevisedItemId(item: IntakeControlItem, nextRevision: number): string {
-  const origin = (item.proposal_origin_item_id ?? item.item_id).replace(
-    /_r\d+$/u,
-    "",
-  );
-  return `${origin}_r${nextRevision}`.replace(/[^A-Za-z0-9_#:-]/g, "_").slice(0, 100);
+/**
+ * H5-R1-FU3: shared Goal/Topic revised proposal identity.
+ * Revision suffix is never truncated; long origins use a stable hash so lineages
+ * do not collide after prefix truncation.
+ */
+export function mintRevisedProposalItemId(input: {
+  proposal_origin_item_id: string;
+  proposal_revision: number;
+}): string {
+  const rev = Math.max(1, Math.floor(Number(input.proposal_revision) || 1));
+  const suffix = `_r${rev}`;
+  const maxBody = INTAKE_CONTROL_ITEM_ID_MAX_LEN - suffix.length;
+  const sanitized = String(input.proposal_origin_item_id ?? "")
+    .replace(/[^A-Za-z0-9_#:-]/g, "_")
+    .replace(/_r\d+$/u, "");
+  const origin = sanitized.length > 0 ? sanitized : "proposal";
+  if (origin.length <= maxBody) {
+    return `${origin}${suffix}`;
+  }
+  const digest = sha256Hex(new TextEncoder().encode(origin)).slice(0, 10);
+  const prefixBudget = maxBody - 1 - digest.length;
+  const prefix = origin.slice(0, Math.max(1, prefixBudget));
+  return `${prefix}_${digest}${suffix}`;
 }
 
 /**
- * H5-R1-FU2: revise in-flight goal proposal identity + provenance.
+ * Provenance of the proposal that would actually be Applied (latest target /
+ * revise when present; otherwise the original raw proposal).
+ */
+export function appliedProposalProvenance(item: IntakeControlItem): {
+  proposal_source_turn_id: string;
+  proposal_statement: string;
+} {
+  if (item.kind === "goal_change") {
+    const turn = item.target_source_turn_id?.trim();
+    const stmt = item.target_source_statement?.trim();
+    if (turn && stmt) {
+      return {
+        proposal_source_turn_id: turn,
+        proposal_statement: stmt.slice(0, 2000),
+      };
+    }
+  }
+  const reviseTurn = item.last_revise_turn_id?.trim();
+  const reviseStmt = item.last_revise_statement?.trim();
+  if (reviseTurn && reviseStmt) {
+    return {
+      proposal_source_turn_id: reviseTurn,
+      proposal_statement: reviseStmt.slice(0, 2000),
+    };
+  }
+  return {
+    proposal_source_turn_id: item.source_turn_id,
+    proposal_statement: (item.source_statement ?? item.text).slice(0, 2000),
+  };
+}
+
+/**
+ * H5-R1-FU2/FU3: revise in-flight goal proposal identity + provenance.
  * Never Applies Blueprint; mints a new item_id so prior accepts cannot authorize.
  */
 export function reviseGoalChangePending(input: {
@@ -392,15 +445,19 @@ export function reviseGoalChangePending(input: {
   const origin = input.item.proposal_origin_item_id ?? input.item.item_id;
   const updatedItem: IntakeControlItem = {
     ...input.item,
-    item_id: mintRevisedItemId(input.item, nextRevision),
+    item_id: mintRevisedProposalItemId({
+      proposal_origin_item_id: origin,
+      proposal_revision: nextRevision,
+    }),
     proposal_origin_item_id: origin,
     proposal_revision: nextRevision,
     last_revise_turn_id: input.revise_turn_id,
-    // Preserve original proposal turn; revise provenance is last_revise_turn_id.
+    last_revise_statement: input.revise_statement.slice(0, 2000),
+    // Preserve original proposal turn; revise provenance is last_revise_*.
     source_turn_id: input.item.source_turn_id,
     proposed_decision_target: input.proposed_decision_target,
     target_source_turn_id: input.revise_turn_id,
-    target_source_statement: input.revise_statement,
+    target_source_statement: input.revise_statement.slice(0, 2000),
     status: "pending",
     attempts: 0,
   };

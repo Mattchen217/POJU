@@ -29,8 +29,10 @@ import type {
   UnderstandingState,
 } from "./types";
 import {
+  appliedProposalProvenance,
   buildIntakeControlPlan,
   isActivePendingIntakeControl,
+  mintRevisedProposalItemId,
   originalDecisionTargetOf,
   updateControlItemStatus,
   withControlSourceTurn,
@@ -171,6 +173,8 @@ export function queueTopicReassessmentControl(input: {
   session: POJUSessionState;
   now: string;
   source_turn_id: string;
+  /** Raw user statement for this source turn — never a model evidence summary. */
+  source_statement?: string;
 }): POJUSessionState {
   if (isActivePendingIntakeControl(input.session.pending_intake_control)) {
     return input.session;
@@ -186,6 +190,7 @@ export function queueTopicReassessmentControl(input: {
     /[^A-Za-z0-9_#:-]/g,
     "_",
   ).slice(0, 100);
+  const rawStatement = (input.source_statement ?? "").trim().slice(0, 2000);
   const item: IntakeControlItem = {
     item_id: itemId,
     kind: "topic_reassessment",
@@ -195,7 +200,8 @@ export function queueTopicReassessmentControl(input: {
     authorized_role_codes: last?.fact_role_codes ? [...last.fact_role_codes] : [],
     authorized_dir_ids: last?.dir_ids ? [...last.dir_ids] : [...(input.session.decision_blueprint?.dir_ids ?? [])].slice(0, 4),
     status: "pending",
-    source_statement: hit.hypothesis.evidence_summary.slice(0, 2000),
+    // H5-R1-FU3: raw user provenance only; model evidence stays analytical.
+    source_statement: rawStatement,
     proposal_origin_item_id: itemId,
     proposal_revision: 1,
     topic_reassessment_binding: {
@@ -253,6 +259,8 @@ export function reviseTopicReassessmentPending(input: {
   confidence: TopicHypothesisConfidence | string;
   evidence_summary: string;
   revise_turn_id: string;
+  /** Raw user statement for this revise turn — never model evidence_summary. */
+  revise_statement: string;
 }):
   | { ok: true; control: PendingIntakeControl; item: IntakeControlItem }
   | { ok: false; reason: string } {
@@ -288,19 +296,21 @@ export function reviseTopicReassessmentPending(input: {
 
   const nextRevision = (input.item.proposal_revision ?? 1) + 1;
   const origin = input.item.proposal_origin_item_id ?? input.item.item_id;
-  const revisedId = `${origin.replace(/_r\d+$/u, "")}_r${nextRevision}`
-    .replace(/[^A-Za-z0-9_#:-]/g, "_")
-    .slice(0, 100);
+  const revisedId = mintRevisedProposalItemId({
+    proposal_origin_item_id: origin,
+    proposal_revision: nextRevision,
+  });
   const updatedItem: IntakeControlItem = {
     ...input.item,
     item_id: revisedId,
     proposal_origin_item_id: origin,
     proposal_revision: nextRevision,
     last_revise_turn_id: input.revise_turn_id,
-    // Keep original proposal turn; revise turn is last_revise_turn_id + source_turn_ids.
+    last_revise_statement: input.revise_statement.trim().slice(0, 2000),
+    // Keep original proposal turn + raw statement; model evidence is analytical only.
     source_turn_id: input.item.source_turn_id,
+    source_statement: input.item.source_statement,
     text: `建议调整正式调查主题：${proposal.validated_topic_codes.join("、")}`,
-    source_statement: hyp.evidence_summary.slice(0, 2000),
     status: "pending",
     attempts: 0,
     topic_reassessment_binding: {
@@ -310,7 +320,14 @@ export function reviseTopicReassessmentPending(input: {
       report_information_needs_version: RIN_VERSION,
       validated_topic_codes: [...proposal.validated_topic_codes],
       topic_proposal_dir_ids: [...proposal.topic_proposal_dir_ids],
-      proposal_reason: proposal.reason,
+      // Analytical: Catalog reason + model evidence (not raw user provenance).
+      proposal_reason: [
+        proposal.reason,
+        hyp.evidence_summary ? `evidence:${hyp.evidence_summary}` : "",
+      ]
+        .filter(Boolean)
+        .join(" | ")
+        .slice(0, 2000),
     },
   };
   const items = input.control.items.map((row) =>
@@ -525,6 +542,7 @@ export async function applyConfirmedTopicReassessment(input: {
   };
 
   const prevUnderstanding = session.decision_understanding ?? null;
+  const appliedProposal = appliedProposalProvenance(input.item);
   const change: BlueprintChangeRecord = {
     change_id: `bpt_${input.item.item_id}`.slice(0, 120),
     kind: "topic_reassessment",
@@ -532,11 +550,9 @@ export async function applyConfirmedTopicReassessment(input: {
     to_blueprint_version: blueprintFinal.blueprint_version,
     old_decision_target: oldBlueprint.decision_question,
     new_decision_target: blueprintFinal.decision_question ?? "",
-    proposal_statement: (input.item.source_statement ?? input.item.text).slice(
-      0,
-      2000,
-    ),
-    proposal_source_turn_id: input.item.source_turn_id,
+    // H5-R1-FU3: audit the revision that was accepted when present.
+    proposal_statement: appliedProposal.proposal_statement,
+    proposal_source_turn_id: appliedProposal.proposal_source_turn_id,
     control_item_id: input.item.item_id,
     confirmed_by_turn_id: input.confirm_turn_id,
     confirmation_statement: input.confirmation_statement.slice(0, 2000),

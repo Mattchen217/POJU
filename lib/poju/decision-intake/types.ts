@@ -299,6 +299,11 @@ export type IntakeControlItem = {
   /** H5-R1-FU2: latest successful revise source_turn_id (original remains `source_turn_id`). */
   last_revise_turn_id?: string;
   /**
+   * H5-R1-FU3: raw user statement of the latest successful revise turn.
+   * Never a model-generated evidence summary. Original remains `source_statement`.
+   */
+  last_revise_statement?: string;
+  /**
    * H4-R2 topic_reassessment: version-bound snapshot of the effective proposal
    * at queue time. Accept must rematch live session versions.
    */

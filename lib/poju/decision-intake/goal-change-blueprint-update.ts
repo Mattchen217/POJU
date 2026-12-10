@@ -20,7 +20,10 @@ import type { DIR, RealityFact } from "@/lib/poju/decision-context/types";
 import type { POJUSessionState } from "@/lib/poju/types";
 import { FACT_STATEMENT_MAX_CHARS } from "./answer-interpretation";
 import { ensureDecisionBlueprint } from "./blueprint";
-import { updateControlItemStatus } from "./pending-intake-control";
+import {
+  appliedProposalProvenance,
+  updateControlItemStatus,
+} from "./pending-intake-control";
 import type {
   BlueprintChangeRecord,
   IntakeControlItem,
@@ -223,6 +226,7 @@ export async function applyConfirmedGoalChange(input: {
 
   // 5) Budget: reopened DIRs get fresh depth; a new review cycle starts.
   const prevUnderstanding = session.decision_understanding ?? null;
+  const appliedProposal = appliedProposalProvenance(input.item);
   const change: BlueprintChangeRecord = {
     change_id: `bpc_${input.item.item_id}`.slice(0, 120),
     kind: "goal_change",
@@ -230,8 +234,10 @@ export async function applyConfirmedGoalChange(input: {
     to_blueprint_version: blueprintFinal.blueprint_version,
     old_decision_target: oldTarget,
     new_decision_target: target,
-    proposal_statement: (input.item.source_statement ?? input.item.text).slice(0, 2000),
-    proposal_source_turn_id: input.item.source_turn_id,
+    // H5-R1-FU3: audit the proposal that was actually applied (revised target
+    // when present); original source_* on the item remains untouched.
+    proposal_statement: appliedProposal.proposal_statement,
+    proposal_source_turn_id: appliedProposal.proposal_source_turn_id,
     control_item_id: input.item.item_id,
     confirmed_by_turn_id: input.confirm_turn_id,
     confirmation_statement: input.confirmation_statement.slice(0, 2000),

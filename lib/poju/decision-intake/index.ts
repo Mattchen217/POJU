@@ -218,6 +218,14 @@ export {
   type TopicReassessmentBinding,
 } from "./topic-reassessment-blueprint-update";
 export {
+  INTAKE_CONTROL_ITEM_ID_MAX_LEN,
+  appliedProposalProvenance,
+  mintRevisedProposalItemId,
+  reviseGoalChangePending,
+  withControlSourceTurn,
+  controlSourceTurnIds,
+} from "./pending-intake-control";
+export {
   generateQaPersonalFeatureAnalysis,
   parseQaPersonalFeatureModelOutput,
   validateQaPersonalFeatureModelOutput,

@@ -2189,12 +2189,23 @@ async function continueEnrichAfterPrimary(args: {
     askSnap,
   );
   // H4-R2: effective Topic Reassessment Proposal → pending confirm (Blueprint untouched).
-  nextSession = queueTopicReassessmentControl({
-    session: nextSession,
-    now: nowIso,
-    source_turn_id:
-      result.answer_event?.client_turn_id ?? `primary_${nowIso}`,
-  });
+  {
+    const topicSourceTurnId =
+      result.answer_event?.client_turn_id ?? `primary_${nowIso}`;
+    const topicRawStatement =
+      result.answer_event?.source_record?.raw_user_statement?.trim() ||
+      result.answer_event?.raw_text?.trim() ||
+      nextSession.intake_answer_sources?.find(
+        (row) => row.source_turn_id === topicSourceTurnId,
+      )?.raw_user_statement?.trim() ||
+      "";
+    nextSession = queueTopicReassessmentControl({
+      session: nextSession,
+      now: nowIso,
+      source_turn_id: topicSourceTurnId,
+      source_statement: topicRawStatement,
+    });
+  }
   const topicControl = nextSession.pending_intake_control;
   const topicItem = topicControl
     ? nextPendingControlItem(topicControl)
@@ -4948,6 +4959,7 @@ async function handlePendingIntakeControlTurn(input: {
         confidence: hyp?.confidence ?? "low",
         evidence_summary: hyp?.evidence_summary ?? "",
         revise_turn_id: input.source_turn_id,
+        revise_statement: input.statement,
       });
       if (!revised.ok) {
         return presentControl(
