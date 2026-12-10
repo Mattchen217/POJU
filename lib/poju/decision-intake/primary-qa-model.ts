@@ -26,6 +26,12 @@ import {
   resolveAwaitingConfirmationControl,
   type PendingControlResolution,
 } from "./pending-control-resolution";
+import {
+  buildPendingAnswerContextPayload,
+  parsePendingAnswerResolution,
+  resolveAwaitingPendingAnswerItem,
+  type PendingAnswerResolutionJudgment,
+} from "./pending-answer-resolution-primary";
 import type {
   AdaptiveQuestionPlan,
   IntakeLayerFocus,
@@ -103,6 +109,8 @@ export type PrimaryQaModelOutput = {
   };
   /** H5-R1: Primary semantic judgment for active goal/topic confirmation; else null. */
   pending_control_resolution: PendingControlResolution | null;
+  /** H5-R2: Primary semantic judgment for active Pending Answer clarification; else null. */
+  pending_answer_resolution: PendingAnswerResolutionJudgment | null;
 };
 
 export type PrimaryQaCallMeta = {
@@ -771,6 +779,39 @@ export function parsePrimaryQaModelOutput(
       preference_error ?? "pending_control_resolution_required";
   }
 
+  // H5-R2: pending answer semantic resolution (structure only; authorize separately).
+  const awaitingPendingAnswer = resolveAwaitingPendingAnswerItem(opts.session);
+  const rawAnswerResolution =
+    "pending_answer_resolution" in root ? root.pending_answer_resolution : null;
+  const answerResolutionParsed = parsePendingAnswerResolution(rawAnswerResolution);
+  let pending_answer_resolution: PendingAnswerResolutionJudgment | null = null;
+  if (!answerResolutionParsed.ok) {
+    pending_answer_resolution = null;
+    preference_error =
+      preference_error ??
+      `pending_answer_resolution_${answerResolutionParsed.reason}`;
+  } else if (answerResolutionParsed.value) {
+    const value = answerResolutionParsed.value;
+    if (
+      awaitingPendingAnswer &&
+      value.item_id === awaitingPendingAnswer.item_id &&
+      value.source_turn_id === awaitingPendingAnswer.source_turn_id
+    ) {
+      pending_answer_resolution = value;
+    } else if (!awaitingPendingAnswer) {
+      // Spurious resolution with no active Pending Answer — ignore.
+      pending_answer_resolution = null;
+    } else {
+      pending_answer_resolution = null;
+      preference_error =
+        preference_error ?? "pending_answer_resolution_binding_mismatch";
+    }
+  } else if (awaitingPendingAnswer) {
+    pending_answer_resolution = null;
+    preference_error =
+      preference_error ?? "pending_answer_resolution_required";
+  }
+
   return {
     ok: true,
     ...(preference_error ? { preference_error } : {}),
@@ -793,6 +834,7 @@ export function parsePrimaryQaModelOutput(
         suggested_replies: normalizedReplies.replies,
       },
       pending_control_resolution,
+      pending_answer_resolution,
     },
   };
 }
@@ -930,6 +972,8 @@ function buildPrimaryUserPayload(input: {
   };
   // H5-R1: full pending control context for semantic resolution (never pre-classified).
   parsed.pending_control_context = buildPendingControlContextPayload(input.session);
+  // H5-R2: pending answer clarification context (never pre-classified).
+  parsed.pending_answer_context = buildPendingAnswerContextPayload(input.session);
   return { text: JSON.stringify(parsed), audit: payload.audit };
 }
 

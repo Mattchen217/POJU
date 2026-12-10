@@ -126,20 +126,13 @@ import {
 import {
   answerEventFromPendingBind,
   asTerminalRejectedPending,
-  authorizedRoleOptions,
   buildClarificationPlan,
   continuableUnresolvedItems,
   isActivePendingAnswerResolution,
-  isCannotDetermineSelection,
   isPendingClarificationPlan,
-  isRoleBindingReason,
   mergePendingResolution,
   nextResolvingItem,
   normalizePendingItems,
-  parseCertaintyChoice,
-  parseClarificationRoleChoice,
-  parseConstraintConfirmChoice,
-  parseDefinitionPatchChoice,
   pendingFromAnswerEvent,
   pendingSourceTurnIds,
   pendingWithRemainingItems,
@@ -147,8 +140,8 @@ import {
   recordUnclearPendingAttempt,
   rejectPendingItem,
   withPendingAnswerResolution,
-  type PendingBindChoice,
 } from "./pending-answer-resolution";
+import { authorizePendingAnswerResolution } from "./pending-answer-resolution-primary";
 import {
   attachIntakeControlFromEvent,
   controlSourceTurnIds,
@@ -2645,10 +2638,13 @@ async function runAdaptiveQuestionTurnInner(
         statement,
         source_turn_id: input.source_turn_id,
         now: input.now,
+        locale: input.locale,
+        signal: input.signal,
         buildUnderstanding,
         planFromState,
         persist_error: undefined,
         test_hooks: input.test_hooks,
+        primaryScope,
       });
     }
     if (
@@ -3793,18 +3789,63 @@ function finishPendingFromEvent(
   return withPendingAnswerResolution(session, pending);
 }
 
+function pendingAnswerClarificationTurnKey(
+  sessionId: string,
+  clarificationTurnId: string,
+): string {
+  return `pending_answer_clarif:${sessionId}:${clarificationTurnId}`;
+}
+
+function clarificationTurnAlreadyHandled(
+  session: POJUSessionState,
+  clarificationTurnId: string,
+  pending: PendingAnswerResolution,
+): boolean {
+  const turnId = clarificationTurnId.trim();
+  if (!turnId) return false;
+  if (
+    (pending.rejected_items ?? []).some(
+      (row) => row.rejected_at_turn_id === turnId,
+    )
+  ) {
+    return true;
+  }
+  return (session.decision_context_idempotency_keys ?? []).includes(
+    pendingAnswerClarificationTurnKey(session.session_id, turnId),
+  );
+}
+
+function withClarificationTurnMarked(
+  session: POJUSessionState,
+  clarificationTurnId: string,
+): POJUSessionState {
+  const key = pendingAnswerClarificationTurnKey(
+    session.session_id,
+    clarificationTurnId,
+  );
+  const keys = session.decision_context_idempotency_keys ?? [];
+  if (keys.includes(key)) return session;
+  return {
+    ...session,
+    decision_context_idempotency_keys: [...keys, key],
+  };
+}
+
 async function handlePendingAnswerResolutionTurn(input: {
   current: POJUSessionState;
   original: POJUSessionState;
   statement: string;
   source_turn_id: string;
   now: string;
+  locale?: string;
+  signal?: AbortSignal;
   buildUnderstanding: (
     args: Parameters<typeof buildUnderstandingState>[0],
   ) => UnderstandingState;
   planFromState: typeof planFromState;
   persist_error?: string;
   test_hooks?: AdaptiveTurnTestHooks;
+  primaryScope: Di21PrimaryRequestScope;
 }): Promise<AdaptiveTurnResult> {
   let current = input.current;
   const pendingRaw = current.pending_answer_resolution;
@@ -3831,6 +3872,17 @@ async function handlePendingAnswerResolutionTurn(input: {
   // Replay of an extracted-answer source turn: restore the already-sent
   // clarification question. Do not regenerate, recount budget, or rewrite DC.
   if (pendingSourceTurnIds(pending).includes(input.source_turn_id)) {
+    return pendingOrchestrationResult({
+      session: current,
+      pending,
+      answer_event: null,
+      persist_error: "pending_answer_resolution_replay",
+      outcome: "idempotent_replay",
+    });
+  }
+
+  // Duplicate clarification turn: no second Primary call, no extra attempts.
+  if (clarificationTurnAlreadyHandled(current, input.source_turn_id, pending)) {
     return pendingOrchestrationResult({
       session: current,
       pending,
@@ -3868,48 +3920,11 @@ async function handlePendingAnswerResolutionTurn(input: {
     };
   }
 
-  const parseChoice = ():
-    | { ok: true; choice: PendingBindChoice }
-    | { ok: false; reason: "unclear" | "refused" | "unauthorized" } => {
-    if (isRoleBindingReason(resolving.reason)) {
-      const options = authorizedRoleOptions(
-        current,
-        resolving.authorized_role_codes,
-      );
-      const parsed = parseClarificationRoleChoice(input.statement, options);
-      if (!parsed.ok) return parsed;
-      return { ok: true, choice: { type: "role", role_code: parsed.role_code } };
-    }
-    if (resolving.reason === "unclear_certainty") {
-      if (isCannotDetermineSelection(input.statement)) {
-        return { ok: true, choice: { type: "cannot_determine" } };
-      }
-      const parsed = parseCertaintyChoice(input.statement);
-      if (!parsed.ok) return parsed;
-      return { ok: true, choice: { type: "certainty", certainty: parsed.certainty } };
-    }
-    if (resolving.reason === "estimated_constraint_not_persistable") {
-      const parsed = parseConstraintConfirmChoice(input.statement);
-      if (!parsed.ok) return parsed;
-      return {
-        ok: true,
-        choice: {
-          type: "constraint_confirm",
-          confirmed: parsed.confirmed,
-          still_uncertain: parsed.still_uncertain,
-        },
-      };
-    }
-    if (resolving.reason === "definition_patch_not_persistable") {
-      const parsed = parseDefinitionPatchChoice(input.statement);
-      if (!parsed.ok) return parsed;
-      return { ok: true, choice: { type: "definition_as_fact" } };
-    }
-    return { ok: false, reason: "unclear" };
-  };
-
   const closeOrContinue = (nextPending: PendingAnswerResolution, persist_error: string) => {
-    current = withPendingAnswerResolution(current, nextPending);
+    current = withClarificationTurnMarked(
+      withPendingAnswerResolution(current, nextPending),
+      input.source_turn_id,
+    );
     if (!isActivePendingAnswerResolution(nextPending)) {
       return continueInvestigationAfterTerminalRefusal({
         current,
@@ -3931,7 +3946,7 @@ async function handlePendingAnswerResolutionTurn(input: {
     );
   };
 
-  // Unparseable clarification replies are bounded: after the retry limit the
+  // Unclear clarification replies are bounded: after the retry limit the
   // item closes as unclear (auditable, never written as fact, never re-asked).
   const recordUnclearAttempt = () => {
     const attempt = recordUnclearPendingAttempt({
@@ -3950,9 +3965,71 @@ async function handlePendingAnswerResolutionTurn(input: {
     );
   };
 
-  const parsed = parseChoice();
-  if (!parsed.ok) {
-    if (parsed.reason === "refused") {
+  /**
+   * H5-R2: one Primary Q&A call owns Pending Answer semantics.
+   * Code only authorizes + maps to PendingBindChoice / refuse / unclear / unrelated.
+   * Never fall back to deterministic NL parsers.
+   */
+  current = refreshDecisionUnderstanding(current, { now: input.now });
+  const understandingPre = current.decision_understanding;
+  if (!understandingPre) {
+    return pendingOrchestrationResult({
+      session: current,
+      pending,
+      answer_event: null,
+      persist_error: "pending_answer_resolution_primary_failed",
+      outcome: "planned",
+    });
+  }
+  const legalPre = buildLegalCandidatesForUnderstanding({
+    session: current,
+    plan: liveNonClarificationPlan(current),
+    intake_layer: understandingPre.current_intake_layer ?? null,
+    locale: input.locale,
+  });
+  markPrimaryInvoked(input.primaryScope);
+  kickPersonalFeatureAnalysisParallel({
+    session: current,
+    source_turn_id: input.source_turn_id,
+    user_statement: input.statement,
+    locale: input.locale,
+    signal: input.signal,
+    eligible: false,
+  });
+  const primary = await generatePrimaryQaTurn({
+    session: current,
+    understanding: understandingPre,
+    plan: liveNonClarificationPlan(current),
+    legal_candidate_ids: legalPre.map((c) => c.candidate_id),
+    legal_candidates: legalPre,
+    locale: input.locale,
+    init_only: false,
+    user_statement: input.statement,
+    source_turn_id: input.source_turn_id,
+    signal: input.signal,
+    testHook: input.test_hooks?.primaryQaModel,
+    testLunaCaller: input.test_hooks?.primaryQaLunaCaller,
+  });
+  if (!primary.ok) {
+    // Fail-closed: preserve pending; do not bump unclear attempts; no regex fallback.
+    discardPrimaryOutput(input.primaryScope);
+    return pendingOrchestrationResult({
+      session: current,
+      pending,
+      answer_event: null,
+      persist_error: `pending_answer_resolution_primary_failed:${primary.reason}`,
+      outcome: "planned",
+    });
+  }
+  // Stay on pending clarification surface — do not apply Primary enrich / extracted facts.
+  discardPrimaryOutput(input.primaryScope);
+
+  const auth = authorizePendingAnswerResolution(
+    primary.output.pending_answer_resolution,
+    resolving,
+  );
+  if (!auth.ok) {
+    if (auth.reason === "refused") {
       const nextPending = rejectPendingItem({
         session: current,
         pending,
@@ -3961,7 +4038,10 @@ async function handlePendingAnswerResolutionTurn(input: {
         rejected_statement: input.statement,
         now: input.now,
       });
-      current = withPendingAnswerResolution(current, nextPending);
+      current = withClarificationTurnMarked(
+        withPendingAnswerResolution(current, nextPending),
+        input.source_turn_id,
+      );
       if (!isActivePendingAnswerResolution(nextPending)) {
         return continueInvestigationAfterTerminalRefusal({
           current,
@@ -3980,8 +4060,32 @@ async function handlePendingAnswerResolutionTurn(input: {
         outcome: "planned",
       });
     }
-    return recordUnclearAttempt();
+    if (auth.reason === "unrelated") {
+      current = withClarificationTurnMarked(current, input.source_turn_id);
+      return pendingOrchestrationResult({
+        session: current,
+        pending,
+        answer_event: null,
+        persist_error: "pending_answer_resolution_unrelated",
+        outcome: "planned",
+      });
+    }
+    if (auth.reason === "unclear") {
+      return recordUnclearAttempt();
+    }
+    // primary_missing / binding_mismatch / invalid_combination / unauthorized → fail-closed.
+    return pendingOrchestrationResult({
+      session: current,
+      pending,
+      answer_event: null,
+      persist_error: `pending_answer_resolution_${auth.reason}`,
+      outcome: "planned",
+    });
   }
+
+  const parsed = auth;
+  // Semantic outcome accepted — mark clarification turn for idempotent replay.
+  current = withClarificationTurnMarked(current, input.source_turn_id);
 
   if (parsed.choice.type === "role") {
     const authorized = resolving.authorized_role_codes;

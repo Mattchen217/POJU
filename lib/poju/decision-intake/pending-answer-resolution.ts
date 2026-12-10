@@ -178,6 +178,11 @@ export function authorizedRoleOptions(
   return out;
 }
 
+/**
+ * @deprecated H5-R2 — production Pending Answer semantics are Primary-owned.
+ * Kept only for historical test / export compatibility. Do not call from
+ * production clarification paths.
+ */
 export function isClarificationRefusal(statement: string): boolean {
   const t = statement.trim();
   if (!t) return false;
@@ -290,6 +295,10 @@ function optionMentioned(fragment: string, option: AuthorizedRoleOption): boolea
   return option.aliases.some((alias) => alias.length > 0 && fragment.includes(alias));
 }
 
+/**
+ * @deprecated H5-R2 — production Pending Answer semantics are Primary-owned.
+ * Kept only for historical test / export compatibility.
+ */
 export function parseClarificationRoleChoice(
   statement: string,
   options: AuthorizedRoleOption[],
@@ -344,6 +353,10 @@ export function parseClarificationRoleChoice(
   return { ok: false, reason: "unclear" };
 }
 
+/**
+ * @deprecated H5-R2 — production Pending Answer semantics are Primary-owned.
+ * Kept only for historical test / export compatibility.
+ */
 export function parseCertaintyChoice(statement: string): CertaintyChoiceParse {
   const t = statement.trim();
   if (!t) return { ok: false, reason: "unclear" };
@@ -366,6 +379,10 @@ export function parseCertaintyChoice(statement: string): CertaintyChoiceParse {
   return { ok: false, reason: "unclear" };
 }
 
+/**
+ * @deprecated H5-R2 — production Pending Answer semantics are Primary-owned.
+ * Kept only for historical test / export compatibility.
+ */
 export function parseConstraintConfirmChoice(
   statement: string,
 ): ConstraintConfirmParse {
@@ -401,6 +418,10 @@ function hasDefinitionPatchAffirmativeAction(t: string): boolean {
   return /(作为明确事实|改为事实|当作事实|记录为事实|作为事实)/i.test(t);
 }
 
+/**
+ * @deprecated H5-R2 — production Pending Answer semantics are Primary-owned.
+ * Kept only for historical test / export compatibility.
+ */
 export function parseDefinitionPatchChoice(
   statement: string,
 ): DefinitionPatchChoiceParse {
@@ -466,6 +487,8 @@ export function buildRoleClarificationQuestionText(
 const CANNOT_DETERMINE_OPTION = "目前无法确定";
 
 /**
+ * @deprecated H5-R2 — production Pending Answer semantics are Primary-owned.
+ * Kept only for historical test / export compatibility.
  * The user picked option 3 of the certainty clarification ("cannot determine").
  * Only the option itself counts; free-form hedges stay unclear and are retried.
  */
