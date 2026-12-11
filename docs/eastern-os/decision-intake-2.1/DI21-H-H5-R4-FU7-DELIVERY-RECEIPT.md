@@ -5,8 +5,8 @@
 | **Start HEAD** | `32377ba66223878e287f69cd74d896ba060b1d99` |
 | **Production HEAD** | none (no production code change) |
 | **Tests HEAD** | `9fa016a2dd19ac6067dcfa7779aab1567285e920` |
-| **Docs content HEAD** | _(filled after docs content commit)_ |
-| **Final HEAD (SHA-stamp tip)** | _(filled after SHA-stamp; distinguish from Docs content HEAD)_ |
+| **Docs content HEAD** | `d61b5e3ee3200ced5118a4a080bc4fbfce126544` |
+| **Final HEAD (SHA-stamp tip)** | `d61b5e3ee3200ced5118a4a080bc4fbfce126544` |
 | **Branch** | `main` |
 | **main = origin/main** | true after push |
 | **Verdict** | **H5-R4 still NOT PASS** — offline evidence-pipeline / write-state closure only; Live multilingual semantics still unverified |
