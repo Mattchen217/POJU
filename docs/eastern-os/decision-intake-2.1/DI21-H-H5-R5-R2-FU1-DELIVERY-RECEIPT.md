@@ -7,7 +7,7 @@
 | **Docs content HEAD** | `a3653221f89f38c2c521dc097f72fb44a0002270` |
 | **Final HEAD (SHA-stamp tip)** | `4ffdde5342c0fd40d85cae2e7e15c0cbecb84149` |
 | **origin/main tip (field)** | `4ffdde5342c0fd40d85cae2e7e15c0cbecb84149` |
-| **origin/main tip (actual)** | `4ffdde5342c0fd40d85cae2e7e15c0cbecb84149` |
+| **origin/main tip (actual)** | `0655ab734c2a990d8c2bbca493ade49310397e87` |
 | **Branch** | `main` |
 | **H5-R5-R1 / FU1** | independently reviewed PASS; **not reopened** |
 | **H5-R5-R2** | **awaiting independent review after FU1** (was NOT PASS for audit gap) |
