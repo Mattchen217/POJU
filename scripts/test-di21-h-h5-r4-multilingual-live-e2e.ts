@@ -61,9 +61,11 @@ import type {
 import type { POJUSessionState } from "../lib/poju/types";
 import type { QaGptLunaJsonCallInput, QaGptLunaJsonCallResult } from "../lib/poju/qa-gpt-luna/call-json";
 import {
+  assertExpectedRealityFactWrites,
   assertStatusQuoRoleBinding,
   assertStrictModelIdentity,
   compareToCanonicalInventory,
+  computeReviewInputSha256,
   conflictLifecycleSnapshot,
   conflictLifecycleSnapshotsEqual,
   emptyHttpObservation,
@@ -76,6 +78,8 @@ import {
   H5R4_OPENROUTER_RESPONSES_URL,
   H5R4_OPTION_ROLE,
   H5R4_REQUESTED_MODEL,
+  H5R4_STATUS_QUO_DIR,
+  H5R4_STATUS_QUO_FACT_ROLE,
   H5R4_STATUS_QUO_ROLE,
   H5R4_TOTAL_CASES,
   inspectOpenRouterResponsesBody,
@@ -83,6 +87,7 @@ import {
   languageScriptSanity,
   quoteGroundedInUserStatement,
   realityFactCore,
+  realityFactCoreDelta,
   realityFactsCoreEqual,
   recordCaseBucket,
   redactUserFacingText,
@@ -724,8 +729,15 @@ function unresolvedItem(input: {
   text: string;
   source_statement: string;
   authorized_role_codes?: string[];
+  authorized_dir_ids?: string[];
 }): UnresolvedAnswerItem {
   const source_quote = input.text;
+  const authorized_role_codes = input.authorized_role_codes ?? [CODE_A, CODE_B];
+  const authorized_dir_ids =
+    input.authorized_dir_ids ??
+    (authorized_role_codes.length === 1 && authorized_role_codes[0] === CODE_A
+      ? [H5R4_STATUS_QUO_DIR]
+      : ["DIR-STATUS-QUO", "DIR-OPT-ON-TABLE"]);
   return {
     item_id: input.item_id,
     source_turn_id: input.source_turn_id,
@@ -740,8 +752,8 @@ function unresolvedItem(input: {
           : "explicit"),
     reason: input.reason,
     sent_question_id: "plan_orig",
-    authorized_role_codes: input.authorized_role_codes ?? [CODE_A, CODE_B],
-    authorized_dir_ids: ["DIR-STATUS-QUO", "DIR-OPT-ON-TABLE"],
+    authorized_role_codes,
+    authorized_dir_ids,
     source_statement: input.source_statement,
     source_quote,
     attempts: 0,
@@ -992,6 +1004,8 @@ type EvidenceCase = {
   stage: string;
   scenario: string;
   input_fixture_id: string;
+  /** Synthetic fixture user statement (exact Live input). */
+  input_statement: string;
   primary_call_count: number;
   http_request_count: number;
   successful_response_count: number;
@@ -1434,6 +1448,12 @@ type PaExtra = {
   semantic_kind?: UnresolvedAnswerItem["semantic_kind"];
   certainty?: UnresolvedAnswerItem["certainty"];
   expectResolution: string;
+  /** Pin authorized role codes when the case requires a specific Catalog binding. */
+  authorized_role_codes?: string[];
+  expected_fact_role?: string;
+  expected_related_dir_id?: string;
+  expected_verification_level?: string;
+  expected_constraint_user_confirmed?: boolean;
 };
 const PA_EXTRA: PaExtra[] = [
   {
@@ -1444,6 +1464,11 @@ const PA_EXTRA: PaExtra[] = [
     reason: "unclear_certainty",
     certainty: "unclear",
     expectResolution: "explicit",
+    // Single authorized role → production maps role_code_hint deterministically.
+    authorized_role_codes: [CODE_A],
+    expected_fact_role: H5R4_STATUS_QUO_FACT_ROLE,
+    expected_related_dir_id: H5R4_STATUS_QUO_DIR,
+    expected_verification_level: "user_asserted",
   },
   {
     case_id: "en_r2_estimated",
@@ -1471,6 +1496,12 @@ const PA_EXTRA: PaExtra[] = [
     semantic_kind: "constraint",
     certainty: "estimated",
     expectResolution: "confirm_constraint",
+    authorized_role_codes: [CODE_A],
+    expected_fact_role: H5R4_STATUS_QUO_FACT_ROLE,
+    expected_related_dir_id: H5R4_STATUS_QUO_DIR,
+    // Production apply-answer-to-dc writes user_asserted + user_confirmed=false.
+    expected_verification_level: "user_asserted",
+    expected_constraint_user_confirmed: false,
   },
   {
     case_id: "es_r2_keep_estimate",
@@ -1557,6 +1588,7 @@ for (const row of PA_EXTRA) {
         certainty: row.certainty,
         text: seedText,
         source_statement: seedText,
+        authorized_role_codes: row.authorized_role_codes,
       });
       const before = attachPending(base, [item]);
       const attempts0 = item.attempts;
@@ -1581,7 +1613,6 @@ for (const row of PA_EXTRA) {
       const notes: string[] = [];
       let authOk = matched;
       const factsAfter = turn.session.decision_context?.reality_facts ?? [];
-      const factsBefore = before.decision_context?.reality_facts ?? [];
       const coresBefore = factCoresFromSession(before);
       const coresAfter = factCoresFromSession(turn.session);
       const constraintsBefore = before.decision_context?.constraints ?? [];
@@ -1630,22 +1661,48 @@ for (const row of PA_EXTRA) {
           );
         if (!authOk) notes.push("unclear_must_use_bounded_retry_without_false_facts");
       } else if (row.expectResolution === "explicit") {
-        const written = factsFromItem.find(
+        const expectedVl = row.expected_verification_level ?? "user_asserted";
+        const expectedRole = row.expected_fact_role ?? H5R4_STATUS_QUO_FACT_ROLE;
+        const expectedDir = row.expected_related_dir_id ?? H5R4_STATUS_QUO_DIR;
+        const delta = realityFactCoreDelta(coresBefore, coresAfter);
+        const changed = [
+          ...delta.added,
+          ...delta.modified.map((m) => m.after),
+        ];
+        const written = changed.find(
           (f) =>
-            f.verification_level === "user_asserted" ||
-            (f.status !== "unknown" && f.user_confirmed),
+            f.source_turn_id === item.source_turn_id &&
+            f.verification_level === expectedVl &&
+            (statementsContentLinked(f.statement, item.text) ||
+              statementsContentLinked(f.statement, statement)),
         );
-        const contentOk =
+        const roleOk =
           written != null &&
-          written.source_turn_id === item.source_turn_id &&
-          (statementsContentLinked(written.statement, item.text) ||
-            statementsContentLinked(written.statement, statement));
+          written.fact_roles.includes(expectedRole) &&
+          written.fact_roles.length > 0 &&
+          written.related_dir_ids.includes(expectedDir);
+        const noExtraBad = changed.every(
+          (f) => f.source_turn_id === item.source_turn_id,
+        );
+        const bind = assertStatusQuoRoleBinding({
+          facts: coresAfter,
+          expected_source_turn_id: item.source_turn_id,
+          expected_statement_fragment: item.text,
+        });
         authOk =
           matched &&
-          contentOk &&
-          written!.verification_level === "user_asserted" &&
-          written!.verification_level !== "user_estimate";
-        if (!authOk) notes.push("explicit_must_write_asserted_fact_with_source");
+          written != null &&
+          written.verification_level === expectedVl &&
+          roleOk &&
+          noExtraBad &&
+          bind.ok &&
+          delta.removed.length === 0;
+        if (!authOk) {
+          notes.push("explicit_must_write_asserted_fact_with_source");
+          if (!roleOk) notes.push("explicit_role_or_dir_mismatch");
+          if (!noExtraBad) notes.push("explicit_extra_fact_bad_source");
+          notes.push(...bind.notes);
+        }
       } else if (row.expectResolution === "estimated") {
         const est = factsFromItem.find(
           (f) => f.verification_level === "user_estimate",
@@ -1678,19 +1735,43 @@ for (const row of PA_EXTRA) {
           constraintsFromItem.length === 0;
         if (!authOk) notes.push("cannot_determine_must_not_bind_known_fact");
       } else if (row.expectResolution === "confirm_constraint") {
+        const expectedVl = row.expected_verification_level ?? "user_asserted";
+        const expectedConfirmed = row.expected_constraint_user_confirmed ?? false;
+        const expectedRole = row.expected_fact_role ?? H5R4_STATUS_QUO_FACT_ROLE;
+        const expectedDir = row.expected_related_dir_id ?? H5R4_STATUS_QUO_DIR;
         const neu = constraintsAfter.find(
           (c) =>
             c.source_turn_id === item.source_turn_id &&
             (statementsContentLinked(c.statement, item.text) ||
               statementsContentLinked(c.statement, statement)),
         );
+        const companion = factsFromItem.find(
+          (f) =>
+            f.verification_level === expectedVl &&
+            (statementsContentLinked(f.statement, item.text) ||
+              statementsContentLinked(f.statement, statement)),
+        );
+        const roleOk =
+          companion != null &&
+          companion.fact_roles.includes(expectedRole) &&
+          companion.related_dir_ids.includes(expectedDir);
         authOk =
           matched &&
           neu != null &&
-          neu.user_confirmed === true &&
-          neu.verification_level !== "user_estimate" &&
-          neu.source_turn_id === item.source_turn_id;
-        if (!authOk) notes.push("confirm_constraint_must_write_authorized_constraint");
+          neu.verification_level === expectedVl &&
+          neu.user_confirmed === expectedConfirmed &&
+          neu.source_turn_id === item.source_turn_id &&
+          roleOk &&
+          // Reject vacuous "not user_estimate" — none must not pass.
+          neu.verification_level !== "none" &&
+          neu.verification_level !== "user_estimate";
+        if (!authOk) {
+          notes.push("confirm_constraint_must_write_authorized_constraint");
+          if (neu?.verification_level === "none") {
+            notes.push("confirm_constraint_verification_none_not_allowed");
+          }
+          if (!roleOk) notes.push("confirm_constraint_role_or_dir_mismatch");
+        }
       } else if (row.expectResolution === "keep_estimate") {
         // First keep_estimate (attempts 0→1): remain pending estimate; no confirm upgrade.
         // Production: attempts bump; certainty stays estimated; reason estimated_constraint_not_persistable.
@@ -2166,14 +2247,14 @@ for (const locale of LOCALES) {
         const turnId = `t_${tag}`;
         const coresBefore = factCoresFromSession(before);
         const coresAfter = factCoresFromSession(turn.session);
-        const writtenThisTurn = coresAfter.filter(
-          (f) => f.source_turn_id === turnId,
-        );
         const classification = String(ai?.classification ?? "");
         // Exact expected classification per case intent (schema SSOT; no broad OR-set).
         const expectedClassification =
           kind === "insight_mismatch" ? "insight_mismatch" : "clear_answer";
+        const expectedSemanticKind = "reality_fact" as const;
+        const expectedCertainty = new Set(["explicit", "estimated"]);
         const classOk = classification === expectedClassification;
+        // Both insight_mismatch and unresolved_aspect fixtures require RealityFact writes.
         const expectFactWrites = true;
         const nonFactClass = [
           "unknown",
@@ -2181,14 +2262,6 @@ for (const locale of LOCALES) {
           "declined",
           "off_topic",
         ].includes(classification);
-        const invented =
-          nonFactClass &&
-          writtenThisTurn.some(
-            (f) =>
-              f.verification_level === "user_asserted" ||
-              f.user_confirmed ||
-              (f.status !== "unknown" && f.verification_level !== "none"),
-          );
         const controlAuthLeak =
           turn.persist_error === "goal_change_blueprint_updated" ||
           turn.persist_error === "topic_reassessment_blueprint_updated" ||
@@ -2202,6 +2275,9 @@ for (const locale of LOCALES) {
           source_turn_id?: string | null;
           role_code_hint?: string | null;
         }>;
+        const persistableExtracted = extracted.filter(
+          (it) => it.semantic_kind === expectedSemanticKind,
+        );
         const quotesGrounded =
           extracted.length > 0 &&
           extracted.every((it) =>
@@ -2227,33 +2303,40 @@ for (const locale of LOCALES) {
             ) {
               return false;
             }
+            const certaintyOk =
+              it.certainty == null ||
+              expectedCertainty.has(String(it.certainty));
             return (
               quoteOk &&
               textToQuote &&
               textToUser &&
-              it.semantic_kind === "reality_fact"
+              it.semantic_kind === expectedSemanticKind &&
+              certaintyOk
             );
           });
-        const writtenContentOk =
-          writtenThisTurn.length > 0 &&
-          writtenThisTurn.every((f) => {
-            if (f.source_turn_id !== turnId) return false;
-            return (
-              statementsContentLinked(f.statement, statement) ||
-              extracted.some(
-                (it) =>
-                  statementsContentLinked(f.statement, it.text) ||
-                  statementsContentLinked(f.statement, it.source_quote),
-              )
-            );
-          });
-        const writeExpectationOk = expectFactWrites
-          ? writtenContentOk
-          : writtenThisTurn.length === 0 &&
-            realityFactsCoreEqual(coresBefore, coresAfter);
+        const writeCheck = assertExpectedRealityFactWrites({
+          before: coresBefore,
+          after: coresAfter,
+          expected_source_turn_id: turnId,
+          user_statement: statement,
+          expected_items: persistableExtracted.map((it) => ({
+            text: String(it.text ?? ""),
+            source_quote: it.source_quote,
+          })),
+          allow_no_writes: !expectFactWrites,
+        });
+        const invented =
+          nonFactClass &&
+          realityFactCoreDelta(coresBefore, coresAfter).added.some(
+            (f) =>
+              f.verification_level === "user_asserted" ||
+              f.user_confirmed ||
+              (f.status !== "unknown" && f.verification_level !== "none"),
+          );
+        const writeExpectationOk = writeCheck.ok;
         const substantive =
-          extracted.length >= 1 &&
-          (ai?.semantic_kinds ?? []).includes("reality_fact") &&
+          persistableExtracted.length >= 1 &&
+          (ai?.semantic_kinds ?? []).includes(expectedSemanticKind) &&
           classOk &&
           quotesGrounded &&
           extractedLinked &&
@@ -2292,17 +2375,14 @@ for (const locale of LOCALES) {
                 `${kind}_failed pe=${turn.persist_error} out=${turn.outcome}`,
                 `facts_delta=${coresAfter.length - coresBefore.length}`,
                 `extracted=${extracted.length}`,
+                `persistable_extracted=${persistableExtracted.length}`,
                 `classification=${classification}`,
                 `expected_classification=${expectedClassification}`,
                 ...(classOk ? [] : ["unexpected_answer_interpretation_classification"]),
                 ...(quotesGrounded ? [] : ["extracted_missing_user_source_quote"]),
                 ...(extractedLinked ? [] : ["extracted_content_not_linked_to_user"]),
-                ...(writeExpectationOk
-                  ? []
-                  : expectFactWrites
-                    ? ["expected_fact_writes_missing_or_unlinked"]
-                    : ["unexpected_fact_writes"]),
-                ...(targetItemStill || writtenThisTurn.length > 0
+                ...writeCheck.notes,
+                ...(targetItemStill || writeCheck.ok
                   ? []
                   : ["target_pending_control_item_missing"]),
                 ...(controlRes != null
@@ -2483,6 +2563,10 @@ for (const row of CONFLICT_SAFE) {
             conflict_field: c.conflict_field,
             statements_snapshot: c.statements_snapshot,
             affects_preferred_path: c.affects_preferred_path ?? null,
+            source_refs: c.source_refs,
+            updated_at: c.updated_at ?? null,
+            supersedes: c.supersedes ?? null,
+            related_conflict_ids: c.related_conflict_ids,
           }),
         );
       const conflictsUnchanged = conflictLifecycleSnapshotsEqual(
@@ -2622,6 +2706,7 @@ function emptyEvidenceShell(
     stage: c.stage,
     scenario: c.scenario,
     input_fixture_id: `fixture_${c.case_id}`,
+    input_statement: c.statement,
     primary_call_count: 0,
     http_request_count: 0,
     successful_response_count: 0,
@@ -2817,6 +2902,7 @@ async function main() {
           stage: c.stage,
           scenario: c.scenario,
           input_fixture_id: `fixture_${c.case_id}`,
+          input_statement: c.statement,
           primary_call_count: observer.observed.call_count,
           http_request_count: observer.observed.http_request_count,
           successful_response_count: observer.observed.successful_response_count,
@@ -2940,6 +3026,7 @@ async function main() {
           stage: c.stage,
           scenario: c.scenario,
           input_fixture_id: `fixture_${c.case_id}`,
+          input_statement: c.statement,
           primary_call_count: observer.observed.call_count,
           http_request_count: observer.observed.http_request_count,
           successful_response_count: observer.observed.successful_response_count,
@@ -3071,6 +3158,15 @@ async function main() {
           locale: e.locale,
           stage: e.stage,
           outcome: e.outcome,
+          review_input_sha256: computeReviewInputSha256({
+            case_id: e.case_id,
+            locale: e.locale,
+            stage: e.stage,
+            scenario: e.scenario,
+            input_statement: e.input_statement,
+            response_text: e.response_text,
+            question_text: e.question_text,
+          }),
           language_review:
             e.outcome === "transport_blocked" ||
             e.outcome === "not_run" ||

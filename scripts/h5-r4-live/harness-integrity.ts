@@ -3,6 +3,7 @@
  * No production imports required. No keyword lexicons for semantics.
  */
 
+import { createHash } from "node:crypto";
 import {
   compareToCanonicalInventory,
   H5R4_CANONICAL_CASE_IDS,
@@ -395,9 +396,20 @@ export function statementsContentLinked(
   return statementsContentLinkResult(a, b).ok;
 }
 
+/** Days in month with Gregorian leap-year rules (month 1–12). */
+export function daysInCalendarMonth(year: number, month: number): number {
+  if (month < 1 || month > 12) return 0;
+  if (month === 2) {
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    return leap ? 29 : 28;
+  }
+  return [31, 0, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]!;
+}
+
 /**
  * Strict ISO-8601 date-time with timezone (Z or ±HH:MM).
- * Rejects date-only, space-separated, missing timezone, and invalid calendar dates.
+ * Rejects date-only, space-separated, missing timezone, invalid calendar dates,
+ * and offsets beyond ±14:00 (minutes must be 0 when hour magnitude is 14).
  */
 export function isValidIso8601(value: string | null | undefined): boolean {
   if (!value || typeof value !== "string") return false;
@@ -414,42 +426,29 @@ export function isValidIso8601(value: string | null | undefined): boolean {
   const hour = Number(m[4]);
   const minute = Number(m[5]);
   const second = Number(m[6]);
-  if (
-    month < 1 ||
-    month > 12 ||
-    day < 1 ||
-    day > 31 ||
-    hour > 23 ||
-    minute > 59 ||
-    second > 59
-  ) {
-    return false;
-  }
+  if (month < 1 || month > 12) return false;
+  if (hour > 23 || minute > 59 || second > 59) return false;
+  const dim = daysInCalendarMonth(year, month);
+  if (day < 1 || day > dim) return false;
+
   const offset = m[8]!;
   if (offset !== "Z") {
     const om = /^([+-])(\d{2}):(\d{2})$/.exec(offset);
     if (!om) return false;
     const oh = Number(om[2]);
     const oi = Number(om[3]);
-    if (oh > 14 || oi > 59) return false;
-  }
-  const t = Date.parse(raw);
-  if (!Number.isFinite(t)) return false;
-  if (offset === "Z") {
-    const d = new Date(t);
-    if (
-      d.getUTCFullYear() !== year ||
-      d.getUTCMonth() + 1 !== month ||
-      d.getUTCDate() !== day ||
-      d.getUTCHours() !== hour ||
-      d.getUTCMinutes() !== minute ||
-      d.getUTCSeconds() !== second
-    ) {
-      return false;
-    }
+    if (oi > 59) return false;
+    if (oh > 14) return false;
+    if (oh === 14 && oi !== 0) return false;
   }
   return true;
 }
+
+export type ConflictSourceRefSnapshot = {
+  fact_id: string;
+  source_stage: string;
+  source_turn_id: string | null;
+};
 
 /** Conflict lifecycle snapshot used by safety / replay asserts. */
 export type ConflictLifecycleSnapshot = {
@@ -461,6 +460,10 @@ export type ConflictLifecycleSnapshot = {
   conflict_field: string;
   statements_snapshot: string[];
   affects_preferred_path: boolean | null;
+  source_refs: ConflictSourceRefSnapshot[];
+  updated_at: string | null;
+  supersedes: string | null;
+  related_conflict_ids: string[];
 };
 
 export function conflictLifecycleSnapshot(input: {
@@ -472,7 +475,28 @@ export function conflictLifecycleSnapshot(input: {
   conflict_field?: string | null;
   statements_snapshot?: readonly string[] | null;
   affects_preferred_path?: boolean | null;
+  source_refs?: ReadonlyArray<{
+    fact_id: string;
+    source_stage?: string | null;
+    source_turn_id?: string | null;
+  }> | null;
+  updated_at?: string | null;
+  supersedes?: string | null;
+  related_conflict_ids?: readonly string[] | null;
 }): ConflictLifecycleSnapshot {
+  const source_refs = [...(input.source_refs ?? [])]
+    .map((r) => ({
+      fact_id: String(r.fact_id),
+      source_stage: String(r.source_stage ?? ""),
+      source_turn_id:
+        typeof r.source_turn_id === "string" ? r.source_turn_id : null,
+    }))
+    .sort(
+      (a, b) =>
+        a.fact_id.localeCompare(b.fact_id) ||
+        a.source_stage.localeCompare(b.source_stage) ||
+        String(a.source_turn_id ?? "").localeCompare(String(b.source_turn_id ?? "")),
+    );
   return {
     conflict_id: input.conflict_id,
     state: input.state,
@@ -485,6 +509,12 @@ export function conflictLifecycleSnapshot(input: {
       typeof input.affects_preferred_path === "boolean"
         ? input.affects_preferred_path
         : null,
+    source_refs,
+    updated_at: input.updated_at ?? null,
+    supersedes: input.supersedes ?? null,
+    related_conflict_ids: [...(input.related_conflict_ids ?? [])]
+      .map(String)
+      .sort(),
   };
 }
 
@@ -808,6 +838,8 @@ export type LanguageReviewEntry = {
   language_review: "pending" | "pass" | "fail";
   reviewer?: string;
   reviewed_at?: string;
+  /** SHA-256 of the audited input/output bundle; must match recomputed evidence digest. */
+  review_input_sha256?: string;
   notes?: string[];
   checks?: {
     locale_correct?: boolean;
@@ -818,6 +850,184 @@ export type LanguageReviewEntry = {
     faithful_to_user_input?: boolean;
   };
 };
+
+/** Stable digest of the exact texts a human language review binds to. */
+export function computeReviewInputSha256(input: {
+  case_id: string;
+  locale: string;
+  stage: string;
+  scenario: string;
+  input_statement: string;
+  response_text: string;
+  question_text: string;
+}): string {
+  const payload = JSON.stringify({
+    case_id: input.case_id,
+    locale: input.locale,
+    stage: input.stage,
+    scenario: input.scenario,
+    input_statement: input.input_statement,
+    response_text: input.response_text,
+    question_text: input.question_text,
+  });
+  return createHash("sha256").update(payload, "utf8").digest("hex");
+}
+
+export function isValidReviewInputSha256(
+  value: string | null | undefined,
+): boolean {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+
+/**
+ * Exact parity fingerprint for summary row ↔ independent case evidence file.
+ * Compares response/question text verbatim (not emptiness alone).
+ */
+export function evidenceParityFingerprint(row: {
+  case_id: string;
+  locale?: string | null;
+  stage?: string | null;
+  scenario?: string | null;
+  input_fixture_id?: string | null;
+  input_statement?: string | null;
+  requested_model?: string | null;
+  served_model?: string | null;
+  served_provider?: string | null;
+  reasoning_effort_requested?: string | null;
+  reasoning_effort_observed?: string | null;
+  primary_call_count?: number | null;
+  http_request_count?: number | null;
+  successful_response_count?: number | null;
+  http_request_verified?: boolean | "not_verified" | null;
+  generation_completed?: boolean | null;
+  outcome?: string | null;
+  harness_ok?: boolean | null;
+  state_before_hash?: string | null;
+  state_after_hash?: string | null;
+  response_text?: string | null;
+  question_text?: string | null;
+}): string {
+  return JSON.stringify({
+    case_id: row.case_id,
+    locale: row.locale ?? "",
+    stage: row.stage ?? "",
+    scenario: row.scenario ?? "",
+    input_fixture_id: row.input_fixture_id ?? "",
+    input_statement: row.input_statement ?? "",
+    requested_model: row.requested_model ?? "",
+    served_model: row.served_model ?? "",
+    served_provider: row.served_provider ?? "",
+    reasoning_effort_requested: row.reasoning_effort_requested ?? "",
+    reasoning_effort_observed: row.reasoning_effort_observed ?? null,
+    primary_call_count: row.primary_call_count ?? 0,
+    http_request_count: row.http_request_count ?? 0,
+    successful_response_count: row.successful_response_count ?? 0,
+    http_request_verified: row.http_request_verified ?? "not_verified",
+    generation_completed: row.generation_completed === true,
+    outcome: row.outcome ?? "",
+    harness_ok: row.harness_ok === true,
+    state_before_hash: row.state_before_hash ?? "",
+    state_after_hash: row.state_after_hash ?? "",
+    response_text: row.response_text ?? "",
+    question_text: row.question_text ?? "",
+  });
+}
+
+/** Diff RealityFact cores by fact_id — added / modified / removed. */
+export function realityFactCoreDelta(
+  before: readonly RealityFactCore[],
+  after: readonly RealityFactCore[],
+): {
+  added: RealityFactCore[];
+  modified: Array<{ before: RealityFactCore; after: RealityFactCore }>;
+  removed: RealityFactCore[];
+} {
+  const bMap = new Map(before.map((f) => [f.fact_id, f]));
+  const aMap = new Map(after.map((f) => [f.fact_id, f]));
+  const added: RealityFactCore[] = [];
+  const modified: Array<{ before: RealityFactCore; after: RealityFactCore }> = [];
+  const removed: RealityFactCore[] = [];
+  for (const [id, a] of aMap) {
+    const b = bMap.get(id);
+    if (!b) added.push(a);
+    else if (JSON.stringify(b) !== JSON.stringify(a)) {
+      modified.push({ before: b, after: a });
+    }
+  }
+  for (const [id, b] of bMap) {
+    if (!aMap.has(id)) removed.push(b);
+  }
+  return { added, modified, removed };
+}
+
+/**
+ * Bind each expected extracted item to exactly one new/changed fact (1:1).
+ * All new/changed facts must have the expected source turn and content link.
+ */
+export function assertExpectedRealityFactWrites(input: {
+  before: readonly RealityFactCore[];
+  after: readonly RealityFactCore[];
+  expected_source_turn_id: string;
+  user_statement: string;
+  expected_items: ReadonlyArray<{
+    text: string;
+    source_quote?: string | null;
+  }>;
+  allow_no_writes?: boolean;
+}): { ok: boolean; notes: string[] } {
+  const notes: string[] = [];
+  const delta = realityFactCoreDelta(input.before, input.after);
+  if (delta.removed.length > 0) {
+    notes.push(`unexpected_fact_removals:${delta.removed.length}`);
+  }
+  const changed = [
+    ...delta.added,
+    ...delta.modified.map((m) => m.after),
+  ];
+  if (input.allow_no_writes) {
+    if (changed.length > 0) notes.push("unexpected_fact_writes");
+    return { ok: notes.length === 0, notes };
+  }
+  if (changed.length === 0) {
+    notes.push("expected_fact_writes_missing");
+    return { ok: false, notes };
+  }
+  for (const f of changed) {
+    if (f.source_turn_id !== input.expected_source_turn_id) {
+      notes.push(`bad_source_turn:${f.fact_id}:${String(f.source_turn_id)}`);
+    }
+    const linked =
+      statementsContentLinked(f.statement, input.user_statement) ||
+      input.expected_items.some(
+        (it) =>
+          statementsContentLinked(f.statement, it.text) ||
+          statementsContentLinked(f.statement, it.source_quote),
+      );
+    if (!linked) notes.push(`unlinked_fact:${f.fact_id}`);
+  }
+  const usedFactIds = new Set<string>();
+  for (let i = 0; i < input.expected_items.length; i++) {
+    const it = input.expected_items[i]!;
+    const match = changed.find(
+      (f) =>
+        !usedFactIds.has(f.fact_id) &&
+        (statementsContentLinked(f.statement, it.text) ||
+          statementsContentLinked(f.statement, it.source_quote) ||
+          statementsContentLinked(f.statement, input.user_statement)),
+    );
+    if (!match) {
+      notes.push(`expected_item_unmapped:${i}`);
+      continue;
+    }
+    usedFactIds.add(match.fact_id);
+  }
+  for (const f of changed) {
+    if (!usedFactIds.has(f.fact_id)) {
+      notes.push(`extra_unmapped_fact:${f.fact_id}`);
+    }
+  }
+  return { ok: notes.length === 0, notes };
+}
 
 export const LANGUAGE_REVIEW_CHECK_KEYS = [
   "locale_correct",
@@ -865,23 +1075,42 @@ export type LanguageReviewFinalizeResult = {
  * Does not call models. A self-consistent 1-case set can never PASS.
  * language_review=pass requires reviewer + ISO-8601 TZ reviewed_at + six checks === true.
  */
+export type LanguageReviewEvidenceRow = {
+  outcome: string;
+  generation_completed?: boolean;
+  response_text?: string | null;
+  question_text?: string | null;
+  harness_ok?: boolean;
+  http_request_verified?: boolean | "not_verified";
+  model_identity_ok?: boolean;
+  served_model?: string | null;
+  served_provider?: string | null;
+  /** When false, per-case evidence file missing or case_id mismatch. */
+  evidence_file_ok?: boolean;
+  locale?: string | null;
+  stage?: string | null;
+  scenario?: string | null;
+  input_statement?: string | null;
+};
+
+export function expectedReviewInputSha256ForEvidence(
+  caseId: string,
+  ev: LanguageReviewEvidenceRow,
+): string {
+  return computeReviewInputSha256({
+    case_id: caseId,
+    locale: ev.locale ?? "",
+    stage: ev.stage ?? "",
+    scenario: ev.scenario ?? "",
+    input_statement: ev.input_statement ?? "",
+    response_text: ev.response_text ?? "",
+    question_text: ev.question_text ?? "",
+  });
+}
+
 export function finalizeLanguageReview(input: {
   evidence_case_ids: readonly string[];
-  evidence_by_id: Record<
-    string,
-    {
-      outcome: string;
-      generation_completed?: boolean;
-      response_text?: string | null;
-      harness_ok?: boolean;
-      http_request_verified?: boolean | "not_verified";
-      model_identity_ok?: boolean;
-      served_model?: string | null;
-      served_provider?: string | null;
-      /** When false, per-case evidence file missing or case_id mismatch. */
-      evidence_file_ok?: boolean;
-    }
-  >;
+  evidence_by_id: Record<string, LanguageReviewEvidenceRow>;
   manifest_entries: readonly LanguageReviewEntry[];
   summary?: {
     total_cases?: number;
@@ -980,6 +1209,13 @@ export function finalizeLanguageReview(input: {
       const reviewerOk =
         typeof entry.reviewer === "string" && entry.reviewer.trim().length > 0;
       const reviewedAtOk = isValidIso8601(entry.reviewed_at);
+      const expectedHash = ev
+        ? expectedReviewInputSha256ForEvidence(entry.case_id, ev)
+        : null;
+      const hashOk =
+        isValidReviewInputSha256(entry.review_input_sha256) &&
+        expectedHash != null &&
+        entry.review_input_sha256 === expectedHash;
       if (ineligible) {
         ineligible_marked_pass.push(entry.case_id);
         notes.push(`ineligible_pass:${entry.case_id}`);
@@ -991,6 +1227,10 @@ export function finalizeLanguageReview(input: {
         notes.push(
           ...checks.notes.map((n) => `pass_${n}:${entry.case_id}`),
         );
+      } else if (!isValidReviewInputSha256(entry.review_input_sha256)) {
+        notes.push(`pass_review_input_sha256_missing:${entry.case_id}`);
+      } else if (!hashOk) {
+        notes.push(`pass_review_input_sha256_mismatch:${entry.case_id}`);
       } else {
         reviewed_pass += 1;
       }

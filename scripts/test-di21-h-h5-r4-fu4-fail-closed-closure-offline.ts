@@ -11,6 +11,7 @@ import {
   conflictLifecycleSnapshot,
   conflictLifecycleSnapshotsEqual,
   CONTENT_LINK_MIN_SUBSTRING,
+  expectedReviewInputSha256ForEvidence,
   finalizeLanguageReview,
   H5R4_CANONICAL_CASE_IDS,
   H5R4_REQUESTED_MODEL,
@@ -49,6 +50,11 @@ function eligible(id: string) {
     outcome: "verified" as const,
     generation_completed: true,
     response_text: `Response for ${id}`,
+    question_text: `Question for ${id}`,
+    input_statement: `Input statement for ${id}`,
+    locale: "en",
+    stage: "H5-R4",
+    scenario: `scenario_${id}`,
     harness_ok: true,
     http_request_verified: true as const,
     served_model: H5R4_REQUESTED_MODEL,
@@ -57,12 +63,13 @@ function eligible(id: string) {
   };
 }
 
-function passEntry(id: string) {
+function passEntry(id: string, ev = eligible(id)) {
   return {
     case_id: id,
     language_review: "pass" as const,
     reviewer: "reviewer_one",
     reviewed_at: "2026-12-10T20:00:00.000Z",
+    review_input_sha256: expectedReviewInputSha256ForEvidence(id, ev),
     checks: { ...SIX_TRUE },
   };
 }
@@ -105,7 +112,7 @@ function fullInventoryFinalize(opts?: {
         if (patched === null) return null;
         return patched;
       }
-      return passEntry(id);
+      return passEntry(id, evidence_by_id[id] ?? eligible(id));
     })
     .filter(Boolean) as ReturnType<typeof passEntry>[];
 
@@ -162,11 +169,14 @@ async function main() {
     assert.equal(isValidIso8601("2026-12-10T20:00:00.000Z"), true);
     assert.equal(isValidIso8601("2026-12-10T20:00:00+00:00"), true);
     assert.equal(isValidIso8601("2026-12-10T12:00:00-06:00"), true);
+    assert.equal(isValidIso8601("2026-12-10T12:00:00+14:00"), true);
     assert.equal(isValidIso8601("2026-12-10"), false);
     assert.equal(isValidIso8601("2026-12-10 20:00:00Z"), false);
     assert.equal(isValidIso8601("2026-12-10T20:00:00"), false);
     assert.equal(isValidIso8601("2026-02-30T00:00:00.000Z"), false);
+    assert.equal(isValidIso8601("2026-02-30T00:00:00+00:00"), false);
     assert.equal(isValidIso8601("2026-12-10T20:00:00+99:00"), false);
+    assert.equal(isValidIso8601("2026-12-10T12:00:00+14:59"), false);
     assert.equal(isValidIso8601(" yesterday "), false);
   });
 

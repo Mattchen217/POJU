@@ -10,6 +10,8 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  compareToCanonicalInventory,
+  evidenceParityFingerprint,
   finalizeLanguageReview,
   H5R4_CANONICAL_CASE_IDS,
   H5R4_TOTAL_CASES,
@@ -26,25 +28,26 @@ type EvidenceRow = {
   outcome: string;
   generation_completed?: boolean;
   response_text?: string | null;
+  question_text?: string | null;
   harness_ok?: boolean;
   http_request_verified?: boolean | "not_verified";
   served_model?: string | null;
   served_provider?: string | null;
   evidence_file_ok?: boolean;
+  locale?: string | null;
+  stage?: string | null;
+  scenario?: string | null;
+  input_fixture_id?: string | null;
+  input_statement?: string | null;
+  requested_model?: string | null;
+  reasoning_effort_requested?: string | null;
+  reasoning_effort_observed?: string | null;
+  primary_call_count?: number | null;
+  http_request_count?: number | null;
+  successful_response_count?: number | null;
+  state_before_hash?: string | null;
+  state_after_hash?: string | null;
 };
-
-function coreFields(row: EvidenceRow): string {
-  return JSON.stringify({
-    case_id: row.case_id,
-    outcome: row.outcome,
-    generation_completed: row.generation_completed === true,
-    harness_ok: row.harness_ok === true,
-    http_request_verified: row.http_request_verified === true,
-    served_model: row.served_model ?? null,
-    served_provider: row.served_provider ?? null,
-    response_nonempty: Boolean((row.response_text ?? "").trim()),
-  });
-}
 
 function main() {
   const summaryPath = join(EVIDENCE_DIR, "summary.json");
@@ -75,13 +78,46 @@ function main() {
   };
 
   const summaryCases = summary.cases ?? [];
-  const summaryById = new Map(summaryCases.map((c) => [c.case_id, c]));
+
+  // Uniqueness BEFORE any Map — Map would silently collapse duplicate IDs.
+  if (summaryCases.length !== H5R4_TOTAL_CASES) {
+    preNotes.push(
+      `summary_cases_length_mismatch:got=${summaryCases.length}:expected=${H5R4_TOTAL_CASES}`,
+    );
+  }
+  if ((summary.total_cases ?? -1) !== summaryCases.length) {
+    preNotes.push(
+      `summary_total_cases_vs_rows_mismatch:total=${String(summary.total_cases)}:rows=${summaryCases.length}`,
+    );
+  }
+  const summaryIds = summaryCases.map((c) => c.case_id);
+  const summaryInventory = compareToCanonicalInventory(summaryIds);
+  if (!summaryInventory.ok) {
+    preNotes.push(...summaryInventory.notes.map((n) => `summary_${n}`));
+  }
+
   const evidence_case_ids: string[] = [];
   const evidence_by_id: Record<string, EvidenceRow> = {};
 
   for (const id of H5R4_CANONICAL_CASE_IDS) {
     evidence_case_ids.push(id);
     const casePath = join(EVIDENCE_DIR, `${id}.json`);
+    const summaryMatches = summaryCases.filter((c) => c.case_id === id);
+    if (summaryMatches.length !== 1) {
+      preNotes.push(
+        summaryMatches.length === 0
+          ? `summary_missing_case:${id}`
+          : `summary_duplicate_case_id:${id}:count=${summaryMatches.length}`,
+      );
+      evidence_by_id[id] = {
+        case_id: id,
+        outcome: "not_run",
+        evidence_file_ok: false,
+      };
+      continue;
+    }
+    const summaryRow = summaryMatches[0]!;
+
     if (!existsSync(casePath)) {
       preNotes.push(`missing_case_file:${id}`);
       evidence_by_id[id] = {
@@ -97,24 +133,12 @@ function main() {
       evidence_by_id[id] = { ...full, case_id: id, evidence_file_ok: false };
       continue;
     }
-    const summaryRow = summaryById.get(id);
-    if (!summaryRow) {
-      preNotes.push(`summary_missing_case:${id}`);
-      evidence_by_id[id] = { ...full, evidence_file_ok: false };
-      continue;
-    }
-    if (coreFields(summaryRow) !== coreFields(full)) {
+    if (evidenceParityFingerprint(summaryRow) !== evidenceParityFingerprint(full)) {
       preNotes.push(`summary_case_file_mismatch:${id}`);
       evidence_by_id[id] = { ...full, evidence_file_ok: false };
       continue;
     }
     evidence_by_id[id] = { ...full, evidence_file_ok: true };
-  }
-
-  for (const c of summaryCases) {
-    if (!(H5R4_CANONICAL_CASE_IDS as readonly string[]).includes(c.case_id)) {
-      preNotes.push(`summary_extra_case:${c.case_id}`);
-    }
   }
 
   const allManifest = (manifest.entries ?? []) as Array<
@@ -138,6 +162,7 @@ function main() {
           : "pending",
       reviewer: e.reviewer,
       reviewed_at: e.reviewed_at,
+      review_input_sha256: e.review_input_sha256,
       notes: e.notes,
       checks: e.checks,
     })),
@@ -165,8 +190,8 @@ function main() {
     failure_notes: mergedNotes,
     note:
       verdict === "PASS"
-        ? "All 57 harness + language reviews passed against canonical inventory."
-        : "H5-R4 remains NOT PASS until Live completes the canonical 57 cases with harness_ok + language_review=pass (reviewer, ISO-8601 TZ reviewed_at, six checks).",
+        ? "All 57 harness + language reviews passed against canonical inventory with review_input_sha256 binding."
+        : "H5-R4 remains NOT PASS until Live completes the canonical 57 cases with harness_ok + language_review=pass (reviewer, ISO-8601 TZ reviewed_at, six checks, review_input_sha256).",
   };
 
   writeFileSync(
