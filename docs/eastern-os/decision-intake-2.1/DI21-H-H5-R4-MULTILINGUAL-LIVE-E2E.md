@@ -8,11 +8,12 @@
 | **H5-R4-FU2 Start HEAD** | `7ad890fe0341b7416cd3b7a4d98288b70f223ba6` |
 | **H5-R4-FU3 Start HEAD** | `64e1e93912027d639a0a8473963eeb4de629d11f` |
 | **H5-R4-FU4 Start HEAD** | `45cf0e9448b6506ad776b814c27c773880debd86` |
-| **Production HEAD** | none (no production code change in R4 / FU1–FU4) |
+| **H5-R4-FU5 Start HEAD** | `07fafe76a2082a3552e4dabc418e96adb95bcf66` |
+| **Production HEAD** | none (no production code change in R4 / FU1–FU5) |
 | **Branch** | `main` |
-| **Verdict** | **NOT PASS** — geo-blocked Live; FU1–FU4 repaired harness / evidence integrity only |
+| **Verdict** | **NOT PASS** — geo-blocked Live; FU1–FU5 repaired harness / evidence integrity only |
 | **Live API (original R4)** | attempted; OpenRouter 403 geo restriction |
-| **Live API (FU1–FU4)** | not intentionally re-executed on this geo host |
+| **Live API (FU1–FU5)** | not intentionally re-executed on this geo host |
 | **Actual model requested** | `openai/gpt-6-luna-pro` |
 | **Actual providers ordered** | Azure → OpenAI (`allow_fallbacks=false`) |
 | **Reasoning effort** | `high` |
@@ -27,7 +28,18 @@
 | FU1 | [`DI21-H-H5-R4-FU1-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU1-DELIVERY-RECEIPT.md) | Independent review: harness gaps remain → **not sufficient** |
 | FU2 | [`DI21-H-H5-R4-FU2-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU2-DELIVERY-RECEIPT.md) | Harness verification completion — independent review: evidence gaps remain → **not sufficient** |
 | FU3 | [`DI21-H-H5-R4-FU3-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU3-DELIVERY-RECEIPT.md) | Evidence integrity closure — independent review: inventory/content gaps remain → **not sufficient** |
-| FU4 | [`DI21-H-H5-R4-FU4-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU4-DELIVERY-RECEIPT.md) | Final harness fail-closed closure (canonical 57 inventory, min-8 link, R3 writes, conflict snapshots) — **H5-R4 still NOT PASS** |
+| FU4 | [`DI21-H-H5-R4-FU4-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU4-DELIVERY-RECEIPT.md) | Final harness fail-closed closure (canonical 57 inventory, min-8 link, R3 writes, conflict snapshots) — independent review: evidence binding gaps remain → **not sufficient** |
+| FU5 | [`DI21-H-H5-R4-FU5-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU5-DELIVERY-RECEIPT.md) | Evidence-to-review binding + state assertion closure — **H5-R4 still NOT PASS** |
+
+### FU4 review residue (addressed in FU5)
+
+- Summary Map silently collapsed duplicate case IDs → uniqueness + length=57 before Map
+- Finalize `coreFields` only checked response non-empty → full parity fingerprint incl. verbatim texts + `input_statement`
+- Language review bound only by case_id → `review_input_sha256` over input/output bundle
+- R3 filtered only correct `source_turn_id` facts → full RealityFact delta + 1:1 extracted↔fact mapping
+- R2 explicit missing role/DIR; confirm_constraint `!== user_estimate` allowed `none` → exact VL + Catalog role/DIR; constraint `user_confirmed=false`
+- Conflict snapshot missing lifecycle fields → `source_refs` / `updated_at` / `supersedes` / `related_conflict_ids`
+- ISO offset/calendar gaps → leap/month days + ±14:00 hard cap
 
 ### FU3 review residue (addressed in FU4)
 
