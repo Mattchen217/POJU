@@ -5,8 +5,8 @@
 | **Start HEAD** | `84bda510c72e5923dbbbff3141aaa12aa2fb4b7a` |
 | **Production HEAD** | none (no production code change) |
 | **Tests HEAD** | `48072cdac286b0452b067ffa4f97caea6243d363` |
-| **Docs content HEAD** | _(filled after docs commit)_ |
-| **Final HEAD (SHA-stamp tip)** | _(filled after stamp)_ |
+| **Docs content HEAD** | `d773d7385c2ba80a6a78573e57537a4f446a881b` |
+| **Final HEAD (SHA-stamp tip)** | `d773d7385c2ba80a6a78573e57537a4f446a881b` |
 | **Branch** | `main` |
 | **main = origin/main** | true after push |
 | **Verdict** | **H5-R4 still NOT PASS** — offline assertion alignment only; Live multilingual semantics still unverified |
