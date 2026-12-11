@@ -60,6 +60,14 @@ function eligible(id: string) {
     served_model: H5R4_REQUESTED_MODEL,
     served_provider: "Azure",
     evidence_file_ok: true,
+    script_sanity: "pass" as const,
+    require_response: true,
+    require_question: true,
+    primary_call_count: 1,
+    http_request_count: 1,
+    successful_response_count: 1,
+    reasoning_effort_observed: "high" as const,
+    reasoning_effort_requested: "high" as const,
   };
 }
 

@@ -47,6 +47,9 @@ type EvidenceRow = {
   successful_response_count?: number | null;
   state_before_hash?: string | null;
   state_after_hash?: string | null;
+  script_sanity?: string | null;
+  require_response?: boolean | null;
+  require_question?: boolean | null;
 };
 
 function main() {

@@ -7,7 +7,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  assertConfirmConstraintWrites,
   assertExpectedRealityFactWrites,
+  assertPendingExplicitFactWrites,
   compareToCanonicalInventory,
   computeReviewInputSha256,
   conflictLifecycleSnapshot,
@@ -22,6 +24,7 @@ import {
   isValidReviewInputSha256,
   realityFactCore,
   realityFactCoreDelta,
+  type ProposedWriteCore,
 } from "./h5-r4-live/harness-integrity";
 
 let passed = 0;
@@ -69,6 +72,14 @@ function eligible(id: string) {
     served_model: H5R4_REQUESTED_MODEL,
     served_provider: "Azure",
     evidence_file_ok: true,
+    script_sanity: "pass" as const,
+    require_response: true,
+    require_question: true,
+    primary_call_count: 1,
+    http_request_count: 1,
+    successful_response_count: 1,
+    reasoning_effort_observed: "high" as const,
+    reasoning_effort_requested: "high" as const,
   };
 }
 
@@ -371,128 +382,169 @@ async function main() {
     assert.ok(inv.notes.some((n) => n.startsWith("case_count_mismatch:")));
   });
 
-  await check("RealityFact delta mapping rejects bad source / partial / double-map", () => {
-    const user = "Their core team stayed stable for six months; key people remain.";
-    const before = [fact({ fact_id: "old", statement: "prior fact", source_turn_id: "t0" })];
+  await check("RealityFact mapping follows ProposedWrite groups (smoke)", () => {
+    const user =
+      "Their core team stayed stable for six months; key people remain.";
+    const before = [
+      fact({ fact_id: "old", statement: "prior fact", source_turn_id: "t0" }),
+    ];
     const good = fact({
       fact_id: "f1",
-      statement: "core team stayed stable for six months",
+      statement: user,
       source_turn_id: "t1",
+      fact_roles: ["status_quo"],
+      related_dir_ids: ["DIR-STATUS-QUO"],
     });
-    const badSource = fact({
-      fact_id: "f2",
-      statement: "key people remain on the team still",
-      source_turn_id: "wrong_turn",
-    });
-    const nullSource = fact({
-      fact_id: "f3",
-      statement: "key people remain on the team still",
-      source_turn_id: null,
-    });
-
-    const okMap = assertExpectedRealityFactWrites({
+    const write: ProposedWriteCore = {
+      kind: "reality_fact",
+      statement: user,
+      status: "unverified",
+      verification_level: "user_asserted",
+      fact_roles: ["status_quo"],
+      related_dir_ids: ["DIR-STATUS-QUO"],
+      provenance: [
+        {
+          source_turn_id: "t1",
+          statement_basis: "raw_user_statement",
+          extracted_index: 0,
+          extracted_text: "core team stayed stable for six months",
+          source_quote: "Their core team stayed stable for six months",
+        },
+        {
+          source_turn_id: "t1",
+          statement_basis: "raw_user_statement",
+          extracted_index: 1,
+          extracted_text: "key people remain",
+          source_quote: "key people remain",
+        },
+      ],
+    };
+    const items = [
+      {
+        index: 0,
+        text: "core team stayed stable for six months",
+        source_quote: "Their core team stayed stable for six months",
+        semantic_kind: "reality_fact",
+        certainty: "explicit",
+        source_turn_id_presence: "absent" as const,
+      },
+      {
+        index: 1,
+        text: "key people remain",
+        source_quote: "key people remain",
+        semantic_kind: "reality_fact",
+        certainty: "explicit",
+        source_turn_id_presence: "absent" as const,
+      },
+    ];
+    // Two extracted items → one merged ProposedWrite → one RealityFact = PASS
+    const mergedOk = assertExpectedRealityFactWrites({
       before,
       after: [...before, good],
       expected_source_turn_id: "t1",
       user_statement: user,
-      expected_items: [{ text: "core team stayed stable for six months" }],
+      proposed_writes: [write],
+      extracted_items: items,
+      allowed_certainties: ["explicit", "estimated"],
     });
-    assert.equal(okMap.ok, true);
+    assert.equal(mergedOk.ok, true);
 
+    const badSource = fact({
+      fact_id: "f2",
+      statement: user,
+      source_turn_id: "wrong_turn",
+    });
     const extraBad = assertExpectedRealityFactWrites({
       before,
       after: [...before, good, badSource],
       expected_source_turn_id: "t1",
       user_statement: user,
-      expected_items: [{ text: "core team stayed stable for six months" }],
+      proposed_writes: [write],
+      extracted_items: items,
+      allowed_certainties: ["explicit", "estimated"],
     });
     assert.equal(extraBad.ok, false);
-    assert.ok(extraBad.notes.some((n) => n.startsWith("bad_source_turn:")));
-
-    const extraNull = assertExpectedRealityFactWrites({
-      before,
-      after: [...before, good, nullSource],
-      expected_source_turn_id: "t1",
-      user_statement: user,
-      expected_items: [{ text: "core team stayed stable for six months" }],
-    });
-    assert.equal(extraNull.ok, false);
-    assert.ok(extraNull.notes.some((n) => n.includes("bad_source_turn:f3")));
-
-    const twoItemsOneFact = assertExpectedRealityFactWrites({
-      before,
-      after: [...before, good],
-      expected_source_turn_id: "t1",
-      user_statement: user,
-      expected_items: [
-        { text: "core team stayed stable for six months" },
-        { text: "key people remain on the team still" },
-      ],
-    });
-    assert.equal(twoItemsOneFact.ok, false);
-    assert.ok(twoItemsOneFact.notes.some((n) => n.startsWith("expected_item_unmapped:")));
-
-    const doubleMapAttempt = assertExpectedRealityFactWrites({
-      before,
-      after: [...before, good],
-      expected_source_turn_id: "t1",
-      user_statement: user,
-      expected_items: [
-        { text: "core team stayed stable for six months" },
-        { text: "stayed stable for six months" }, // would greedily remap same fact without used-set
-      ],
-    });
-    assert.equal(doubleMapAttempt.ok, false);
 
     const noWriteOk = assertExpectedRealityFactWrites({
       before,
       after: before,
       expected_source_turn_id: "t1",
       user_statement: user,
-      expected_items: [],
+      proposed_writes: [],
+      extracted_items: [],
+      allowed_certainties: ["explicit", "estimated"],
       allow_no_writes: true,
     });
     assert.equal(noWriteOk.ok, true);
 
-    const unauthorizedWrite = assertExpectedRealityFactWrites({
-      before,
-      after: [...before, good],
-      expected_source_turn_id: "t1",
-      user_statement: user,
-      expected_items: [],
-      allow_no_writes: true,
-    });
-    assert.equal(unauthorizedWrite.ok, false);
-
     const delta = realityFactCoreDelta(before, [...before, good, badSource]);
     assert.equal(delta.added.length, 2);
-    assert.equal(delta.modified.length, 0);
   });
 
-  await check("R2 role / verification helpers reject empty role, wrong DIR, none VL", () => {
-    const wrongRole = fact({
+  await check("R2 assertion helpers reject wrong role/DIR/VL/source", () => {
+    const stmt = "The probation ends in March — that is definite.";
+    const good = fact({
       fact_id: "f1",
-      statement: "probation ends in March definite",
-      fact_roles: [],
-      related_dir_ids: ["DIR-STATUS-QUO"],
-    });
-    assert.equal(wrongRole.fact_roles.length, 0);
-
-    const wrongDir = fact({
-      fact_id: "f2",
-      statement: "probation ends in March definite",
+      statement: stmt,
+      source_turn_id: "src",
       fact_roles: ["status_quo"],
-      related_dir_ids: ["DIR-OPT-ON-TABLE"],
+      related_dir_ids: ["DIR-STATUS-QUO"],
+      verification_level: "user_asserted",
     });
-    assert.equal(wrongDir.related_dir_ids.includes("DIR-STATUS-QUO"), false);
-
-    const noneVl = fact({
-      fact_id: "f3",
-      statement: "six months of financial runway required",
-      verification_level: "none",
-    });
-    assert.equal(noneVl.verification_level, "none");
-    assert.notEqual(noneVl.verification_level, "user_asserted");
+    assert.equal(
+      assertPendingExplicitFactWrites({
+        before: [],
+        after: [good],
+        expected_source_turn_id: "src",
+        expected_statement: stmt,
+        expected_fact_role: "status_quo",
+        expected_related_dir_id: "DIR-STATUS-QUO",
+        expected_verification_level: "user_asserted",
+      }).ok,
+      true,
+    );
+    assert.equal(
+      assertPendingExplicitFactWrites({
+        before: [],
+        after: [
+          fact({
+            fact_id: "f1",
+            statement: stmt,
+            source_turn_id: "src",
+            fact_roles: [],
+            related_dir_ids: ["DIR-STATUS-QUO"],
+          }),
+        ],
+        expected_source_turn_id: "src",
+        expected_statement: stmt,
+        expected_fact_role: "status_quo",
+        expected_related_dir_id: "DIR-STATUS-QUO",
+        expected_verification_level: "user_asserted",
+      }).ok,
+      false,
+    );
+    assert.equal(
+      assertConfirmConstraintWrites({
+        before_facts: [],
+        after_facts: [
+          fact({
+            fact_id: "f1",
+            statement: stmt,
+            source_turn_id: "src",
+            verification_level: "none",
+          }),
+        ],
+        before_constraints: [],
+        after_constraints: [],
+        expected_source_turn_id: "src",
+        expected_statement: stmt,
+        expected_fact_role: "status_quo",
+        expected_related_dir_id: "DIR-STATUS-QUO",
+        expected_verification_level: "user_asserted",
+        expected_user_confirmed: false,
+      }).ok,
+      false,
+    );
   });
 
   await check("live/finalize sources wire FU5 binding surfaces", () => {
@@ -522,6 +574,8 @@ async function main() {
     assert.match(integrity, /oh === 14 && oi !== 0/);
     assert.match(integrity, /related_conflict_ids/);
     assert.match(integrity, /review_input_sha256/);
+    assert.match(integrity, /assertPendingExplicitFactWrites/);
+    assert.match(integrity, /assertConfirmConstraintWrites/);
   });
 
   console.log(

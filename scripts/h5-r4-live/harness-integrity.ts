@@ -906,6 +906,9 @@ export function evidenceParityFingerprint(row: {
   state_after_hash?: string | null;
   response_text?: string | null;
   question_text?: string | null;
+  script_sanity?: string | null;
+  require_response?: boolean | null;
+  require_question?: boolean | null;
 }): string {
   return JSON.stringify({
     case_id: row.case_id,
@@ -930,6 +933,9 @@ export function evidenceParityFingerprint(row: {
     state_after_hash: row.state_after_hash ?? "",
     response_text: row.response_text ?? "",
     question_text: row.question_text ?? "",
+    script_sanity: row.script_sanity ?? "",
+    require_response: row.require_response === true,
+    require_question: row.require_question === true,
   });
 }
 
@@ -960,22 +966,299 @@ export function realityFactCoreDelta(
   return { added, modified, removed };
 }
 
+export type ProvenanceLocatorCore = {
+  source_turn_id: string;
+  statement_basis: string;
+  extracted_index: number | null;
+  extracted_text: string | null;
+  source_quote: string | null;
+};
+
+export type ProposedWriteCore = {
+  kind: string;
+  statement: string;
+  status: string;
+  verification_level: string;
+  fact_roles: string[];
+  related_dir_ids: string[];
+  provenance: ProvenanceLocatorCore[];
+};
+
+export type InterpretationWriteCore = {
+  kind: string;
+  status: string;
+  verification_level: string;
+  fact_role: string;
+  dir_id: string;
+  locators: ProvenanceLocatorCore[];
+};
+
+export type ExtractedItemAssertInput = {
+  /** Index in the Primary extracted_items array. */
+  index: number;
+  text: string;
+  source_quote?: string | null;
+  semantic_kind?: string | null;
+  /** Required for persistable items — missing/null fails. */
+  certainty?: string | null;
+  /**
+   * Distinguish model omission from explicit null.
+   * absent = field not present on model output; present = key existed.
+   */
+  source_turn_id_presence: "absent" | "present";
+  source_turn_id?: string | null;
+};
+
+export type ConstraintCore = {
+  constraint_id: string;
+  statement: string;
+  status: string;
+  verification_level: string;
+  source_turn_id: string | null;
+  user_confirmed: boolean;
+  related_dir_ids: string[];
+};
+
+export function constraintCore(input: {
+  constraint_id: string;
+  statement: string;
+  status: string;
+  verification_level: string;
+  source_turn_id?: string | null;
+  user_confirmed?: boolean;
+  related_dir_ids?: readonly string[] | null;
+}): ConstraintCore {
+  return {
+    constraint_id: input.constraint_id,
+    statement: input.statement,
+    status: input.status,
+    verification_level: input.verification_level,
+    source_turn_id: input.source_turn_id ?? null,
+    user_confirmed: Boolean(input.user_confirmed),
+    related_dir_ids: [...(input.related_dir_ids ?? [])].map(String).sort(),
+  };
+}
+
+export function constraintCoreDelta(
+  before: readonly ConstraintCore[],
+  after: readonly ConstraintCore[],
+): {
+  added: ConstraintCore[];
+  modified: Array<{ before: ConstraintCore; after: ConstraintCore }>;
+  removed: ConstraintCore[];
+} {
+  const bMap = new Map(before.map((c) => [c.constraint_id, c]));
+  const aMap = new Map(after.map((c) => [c.constraint_id, c]));
+  const added: ConstraintCore[] = [];
+  const modified: Array<{ before: ConstraintCore; after: ConstraintCore }> = [];
+  const removed: ConstraintCore[] = [];
+  for (const [id, a] of aMap) {
+    const b = bMap.get(id);
+    if (!b) added.push(a);
+    else if (JSON.stringify(b) !== JSON.stringify(a)) {
+      modified.push({ before: b, after: a });
+    }
+  }
+  for (const [id, b] of bMap) {
+    if (!aMap.has(id)) removed.push(b);
+  }
+  return { added, modified, removed };
+}
+
+function writeGroupKey(kind: string, dir: string, role: string): string {
+  return `${kind}|${dir}|${role}`;
+}
+
+function proposedWriteGroupKey(w: ProposedWriteCore): string {
+  return writeGroupKey(
+    w.kind,
+    String(w.related_dir_ids[0] ?? ""),
+    String(w.fact_roles[0] ?? ""),
+  );
+}
+
+function arraysExactSorted(
+  a: readonly string[],
+  b: readonly string[],
+): boolean {
+  const sa = [...a].map(String).sort();
+  const sb = [...b].map(String).sort();
+  return JSON.stringify(sa) === JSON.stringify(sb);
+}
+
+function statementMatchesRaw(
+  factStatement: string,
+  rawUserStatement: string,
+): boolean {
+  const a = factStatement.trim();
+  const b = rawUserStatement.trim().slice(0, 500);
+  return a === b || a === rawUserStatement.trim();
+}
+
 /**
- * Bind each expected extracted item to exactly one new/changed fact (1:1).
- * All new/changed facts must have the expected source turn and content link.
+ * Production-aligned R3 write assertion.
+ *
+ * Extracted items ↔ ProposedWrite provenance locators (N:1 merge by kind+DIR+role).
+ * ProposedWrite groups ↔ RealityFacts (1:1). Never force 1 extracted item = 1 fact.
  */
 export function assertExpectedRealityFactWrites(input: {
   before: readonly RealityFactCore[];
   after: readonly RealityFactCore[];
   expected_source_turn_id: string;
   user_statement: string;
-  expected_items: ReadonlyArray<{
-    text: string;
-    source_quote?: string | null;
-  }>;
+  proposed_writes: readonly ProposedWriteCore[];
+  interpretation_writes?: readonly InterpretationWriteCore[] | null;
+  extracted_items: readonly ExtractedItemAssertInput[];
+  expected_semantic_kind?: string;
+  allowed_certainties: readonly string[];
+  authorized_fact_roles?: readonly string[];
+  authorized_dir_ids?: readonly string[];
   allow_no_writes?: boolean;
 }): { ok: boolean; notes: string[] } {
   const notes: string[] = [];
+  const expectedKind = input.expected_semantic_kind ?? "reality_fact";
+  const allowedCertainty = new Set(input.allowed_certainties);
+  const persistable = input.extracted_items.filter(
+    (it) => it.semantic_kind === expectedKind,
+  );
+
+  for (const it of persistable) {
+    if (it.certainty == null || !allowedCertainty.has(String(it.certainty))) {
+      notes.push(
+        `extracted_certainty_invalid:${it.index}:${String(it.certainty)}`,
+      );
+    }
+    if (!quoteGroundedInUserStatement(it.source_quote, input.user_statement)) {
+      notes.push(`extracted_quote_ungrounded:${it.index}`);
+    }
+    if (it.source_turn_id_presence === "present") {
+      if (it.source_turn_id !== input.expected_source_turn_id) {
+        notes.push(
+          `extracted_source_turn_mismatch:${it.index}:${String(it.source_turn_id)}`,
+        );
+      }
+    }
+  }
+
+  const realityWrites = input.proposed_writes.filter(
+    (w) => w.kind === "reality_fact",
+  );
+  const allLocators: Array<{
+    writeKey: string;
+    locator: ProvenanceLocatorCore;
+    write: ProposedWriteCore;
+  }> = [];
+  for (const w of realityWrites) {
+    if (
+      input.authorized_fact_roles &&
+      input.authorized_fact_roles.length > 0 &&
+      !w.fact_roles.every((r) => input.authorized_fact_roles!.includes(r))
+    ) {
+      notes.push(`proposed_write_unauthorized_role:${proposedWriteGroupKey(w)}`);
+    }
+    if (
+      input.authorized_dir_ids &&
+      input.authorized_dir_ids.length > 0 &&
+      !w.related_dir_ids.every((d) => input.authorized_dir_ids!.includes(d))
+    ) {
+      notes.push(`proposed_write_unauthorized_dir:${proposedWriteGroupKey(w)}`);
+    }
+    if (!statementMatchesRaw(w.statement, input.user_statement)) {
+      notes.push(`proposed_write_statement_not_raw:${proposedWriteGroupKey(w)}`);
+    }
+    for (const loc of w.provenance) {
+      allLocators.push({
+        writeKey: proposedWriteGroupKey(w),
+        locator: loc,
+        write: w,
+      });
+      if (loc.statement_basis !== "raw_user_statement") {
+        notes.push(`locator_bad_statement_basis:${loc.extracted_index}`);
+      }
+      if (loc.source_turn_id !== input.expected_source_turn_id) {
+        notes.push(
+          `locator_bad_source_turn:${loc.extracted_index}:${loc.source_turn_id}`,
+        );
+      }
+      if (!quoteGroundedInUserStatement(loc.source_quote, input.user_statement)) {
+        notes.push(`locator_quote_ungrounded:${loc.extracted_index}`);
+      }
+    }
+  }
+
+  // Duplicate locator extracted_index across all reality_fact writes.
+  const seenIndexes = new Set<number>();
+  for (const { locator } of allLocators) {
+    if (locator.extracted_index == null) continue;
+    if (seenIndexes.has(locator.extracted_index)) {
+      notes.push(`locator_duplicated_index:${locator.extracted_index}`);
+    }
+    seenIndexes.add(locator.extracted_index);
+  }
+
+  const usedLocatorKeys = new Set<string>();
+  for (const it of persistable) {
+    const match = allLocators.find(({ locator }) => {
+      const key = `${locator.extracted_index}:${locator.extracted_text ?? ""}`;
+      if (usedLocatorKeys.has(key)) return false;
+      if (locator.extracted_index !== it.index) return false;
+      const textOk =
+        locator.extracted_text != null &&
+        (locator.extracted_text === it.text ||
+          statementsContentLinked(locator.extracted_text, it.text));
+      const quoteOk =
+        locator.source_quote != null &&
+        (locator.source_quote === it.source_quote ||
+          statementsContentLinked(locator.source_quote, it.source_quote));
+      return Boolean(textOk && quoteOk);
+    });
+    if (!match) {
+      notes.push(`extracted_item_missing_locator:${it.index}`);
+      continue;
+    }
+    usedLocatorKeys.add(
+      `${match.locator.extracted_index}:${match.locator.extracted_text ?? ""}`,
+    );
+  }
+  for (const { locator } of allLocators) {
+    if (locator.extracted_index == null) continue;
+    const key = `${locator.extracted_index}:${locator.extracted_text ?? ""}`;
+    if (!usedLocatorKeys.has(key)) {
+      // Locators without a matching expected persistable item are unexpected.
+      const covered = persistable.some((it) => it.index === locator.extracted_index);
+      if (!covered) {
+        notes.push(`locator_without_extracted_item:${locator.extracted_index}`);
+      }
+    }
+  }
+
+  if (input.interpretation_writes) {
+    const auditReality = input.interpretation_writes.filter(
+      (w) => w.kind === "reality_fact",
+    );
+    if (auditReality.length !== realityWrites.length) {
+      notes.push(
+        `interpretation_writes_count_mismatch:got=${auditReality.length}:expected=${realityWrites.length}`,
+      );
+    }
+    for (const w of realityWrites) {
+      const audit = auditReality.find(
+        (a) =>
+          a.fact_role === (w.fact_roles[0] ?? "") &&
+          a.dir_id === (w.related_dir_ids[0] ?? ""),
+      );
+      if (!audit) {
+        notes.push(`interpretation_write_missing_group:${proposedWriteGroupKey(w)}`);
+        continue;
+      }
+      if (audit.locators.length !== w.provenance.length) {
+        notes.push(
+          `interpretation_locator_count_mismatch:${proposedWriteGroupKey(w)}`,
+        );
+      }
+    }
+  }
+
   const delta = realityFactCoreDelta(input.before, input.after);
   if (delta.removed.length > 0) {
     notes.push(`unexpected_fact_removals:${delta.removed.length}`);
@@ -984,46 +1267,213 @@ export function assertExpectedRealityFactWrites(input: {
     ...delta.added,
     ...delta.modified.map((m) => m.after),
   ];
+
   if (input.allow_no_writes) {
-    if (changed.length > 0) notes.push("unexpected_fact_writes");
+    if (changed.length > 0 || realityWrites.length > 0) {
+      notes.push("unexpected_fact_writes");
+    }
     return { ok: notes.length === 0, notes };
+  }
+
+  if (realityWrites.length === 0) {
+    notes.push("expected_proposed_writes_missing");
   }
   if (changed.length === 0) {
     notes.push("expected_fact_writes_missing");
-    return { ok: false, notes };
   }
-  for (const f of changed) {
-    if (f.source_turn_id !== input.expected_source_turn_id) {
-      notes.push(`bad_source_turn:${f.fact_id}:${String(f.source_turn_id)}`);
-    }
-    const linked =
-      statementsContentLinked(f.statement, input.user_statement) ||
-      input.expected_items.some(
-        (it) =>
-          statementsContentLinked(f.statement, it.text) ||
-          statementsContentLinked(f.statement, it.source_quote),
-      );
-    if (!linked) notes.push(`unlinked_fact:${f.fact_id}`);
-  }
+
   const usedFactIds = new Set<string>();
-  for (let i = 0; i < input.expected_items.length; i++) {
-    const it = input.expected_items[i]!;
+  for (const w of realityWrites) {
     const match = changed.find(
       (f) =>
         !usedFactIds.has(f.fact_id) &&
-        (statementsContentLinked(f.statement, it.text) ||
-          statementsContentLinked(f.statement, it.source_quote) ||
-          statementsContentLinked(f.statement, input.user_statement)),
+        f.source_turn_id === input.expected_source_turn_id &&
+        statementMatchesRaw(f.statement, input.user_statement) &&
+        arraysExactSorted(f.fact_roles, w.fact_roles) &&
+        arraysExactSorted(f.related_dir_ids, w.related_dir_ids) &&
+        f.verification_level === w.verification_level,
     );
     if (!match) {
-      notes.push(`expected_item_unmapped:${i}`);
+      notes.push(`proposed_write_unmapped_fact:${proposedWriteGroupKey(w)}`);
       continue;
     }
     usedFactIds.add(match.fact_id);
   }
   for (const f of changed) {
+    if (f.source_turn_id !== input.expected_source_turn_id) {
+      notes.push(`bad_source_turn:${f.fact_id}:${String(f.source_turn_id)}`);
+    }
     if (!usedFactIds.has(f.fact_id)) {
       notes.push(`extra_unmapped_fact:${f.fact_id}`);
+    }
+  }
+  if (realityWrites.length > 0 && changed.length !== realityWrites.length) {
+    notes.push(
+      `fact_vs_proposed_write_count:facts=${changed.length}:writes=${realityWrites.length}`,
+    );
+  }
+
+  return { ok: notes.length === 0, notes };
+}
+
+/**
+ * R2 explicit: every new/changed RealityFact must match expected role/DIR/VL/source.
+ * Shared by Live runner and offline negative tests.
+ */
+export function assertPendingExplicitFactWrites(input: {
+  before: readonly RealityFactCore[];
+  after: readonly RealityFactCore[];
+  expected_source_turn_id: string;
+  expected_statement: string;
+  expected_fact_role: string;
+  expected_related_dir_id: string;
+  expected_verification_level: string;
+  expected_fact_count?: number;
+}): { ok: boolean; notes: string[] } {
+  const notes: string[] = [];
+  const expectedCount = input.expected_fact_count ?? 1;
+  const delta = realityFactCoreDelta(input.before, input.after);
+  if (delta.removed.length > 0) {
+    notes.push(`unexpected_fact_removals:${delta.removed.length}`);
+  }
+  const changed = [
+    ...delta.added,
+    ...delta.modified.map((m) => m.after),
+  ];
+  if (changed.length !== expectedCount) {
+    notes.push(
+      `explicit_fact_count:got=${changed.length}:expected=${expectedCount}`,
+    );
+  }
+  for (const f of changed) {
+    if (f.source_turn_id !== input.expected_source_turn_id) {
+      notes.push(`explicit_bad_source_turn:${f.fact_id}`);
+    }
+    if (f.verification_level !== input.expected_verification_level) {
+      notes.push(
+        `explicit_bad_verification:${f.fact_id}:${f.verification_level}`,
+      );
+    }
+    if (
+      !arraysExactSorted(f.fact_roles, [input.expected_fact_role]) ||
+      f.fact_roles.length === 0
+    ) {
+      notes.push(`explicit_bad_roles:${f.fact_id}:${f.fact_roles.join(",")}`);
+    }
+    if (
+      !arraysExactSorted(f.related_dir_ids, [input.expected_related_dir_id])
+    ) {
+      notes.push(`explicit_bad_dirs:${f.fact_id}:${f.related_dir_ids.join(",")}`);
+    }
+    if (
+      !statementsContentLinked(f.statement, input.expected_statement) &&
+      f.statement.trim() !== input.expected_statement.trim()
+    ) {
+      notes.push(`explicit_statement_unlinked:${f.fact_id}`);
+    }
+  }
+  return { ok: notes.length === 0, notes };
+}
+
+/**
+ * R2 confirm_constraint: exact Constraint + companion RealityFact deltas.
+ */
+export function assertConfirmConstraintWrites(input: {
+  before_facts: readonly RealityFactCore[];
+  after_facts: readonly RealityFactCore[];
+  before_constraints: readonly ConstraintCore[];
+  after_constraints: readonly ConstraintCore[];
+  expected_source_turn_id: string;
+  expected_statement: string;
+  expected_fact_role: string;
+  expected_related_dir_id: string;
+  expected_verification_level: string;
+  expected_user_confirmed: boolean;
+  expected_constraint_count?: number;
+  expected_companion_fact_count?: number;
+}): { ok: boolean; notes: string[] } {
+  const notes: string[] = [];
+  const expectedCst = input.expected_constraint_count ?? 1;
+  const expectedFacts = input.expected_companion_fact_count ?? 1;
+  const cDelta = constraintCoreDelta(
+    input.before_constraints,
+    input.after_constraints,
+  );
+  const fDelta = realityFactCoreDelta(input.before_facts, input.after_facts);
+  if (cDelta.removed.length > 0) {
+    notes.push(`unexpected_constraint_removals:${cDelta.removed.length}`);
+  }
+  if (fDelta.removed.length > 0) {
+    notes.push(`unexpected_fact_removals:${fDelta.removed.length}`);
+  }
+  const constraints = [
+    ...cDelta.added,
+    ...cDelta.modified.map((m) => m.after),
+  ];
+  const facts = [
+    ...fDelta.added,
+    ...fDelta.modified.map((m) => m.after),
+  ];
+  if (constraints.length !== expectedCst) {
+    notes.push(
+      `confirm_constraint_count:got=${constraints.length}:expected=${expectedCst}`,
+    );
+  }
+  if (facts.length !== expectedFacts) {
+    notes.push(
+      `confirm_companion_fact_count:got=${facts.length}:expected=${expectedFacts}`,
+    );
+  }
+  for (const c of constraints) {
+    if (c.source_turn_id !== input.expected_source_turn_id) {
+      notes.push(`confirm_constraint_bad_source:${c.constraint_id}`);
+    }
+    if (c.verification_level !== input.expected_verification_level) {
+      notes.push(
+        `confirm_constraint_bad_vl:${c.constraint_id}:${c.verification_level}`,
+      );
+    }
+    if (c.verification_level === "none" || c.verification_level === "user_estimate") {
+      notes.push(`confirm_constraint_forbidden_vl:${c.verification_level}`);
+    }
+    if (c.user_confirmed !== input.expected_user_confirmed) {
+      notes.push(
+        `confirm_constraint_bad_user_confirmed:${String(c.user_confirmed)}`,
+      );
+    }
+    if (
+      !statementsContentLinked(c.statement, input.expected_statement) &&
+      c.statement.trim() !== input.expected_statement.trim()
+    ) {
+      notes.push(`confirm_constraint_statement_unlinked:${c.constraint_id}`);
+    }
+    if (
+      input.expected_related_dir_id &&
+      !c.related_dir_ids.includes(input.expected_related_dir_id)
+    ) {
+      notes.push(`confirm_constraint_bad_dir:${c.constraint_id}`);
+    }
+  }
+  for (const f of facts) {
+    if (f.source_turn_id !== input.expected_source_turn_id) {
+      notes.push(`confirm_companion_bad_source:${f.fact_id}`);
+    }
+    if (f.verification_level !== input.expected_verification_level) {
+      notes.push(
+        `confirm_companion_bad_vl:${f.fact_id}:${f.verification_level}`,
+      );
+    }
+    if (!arraysExactSorted(f.fact_roles, [input.expected_fact_role])) {
+      notes.push(`confirm_companion_bad_roles:${f.fact_id}`);
+    }
+    if (!arraysExactSorted(f.related_dir_ids, [input.expected_related_dir_id])) {
+      notes.push(`confirm_companion_bad_dirs:${f.fact_id}`);
+    }
+    if (
+      !statementsContentLinked(f.statement, input.expected_statement) &&
+      f.statement.trim() !== input.expected_statement.trim()
+    ) {
+      notes.push(`confirm_companion_statement_unlinked:${f.fact_id}`);
     }
   }
   return { ok: notes.length === 0, notes };
@@ -1091,7 +1541,64 @@ export type LanguageReviewEvidenceRow = {
   stage?: string | null;
   scenario?: string | null;
   input_statement?: string | null;
+  script_sanity?: string | null;
+  require_response?: boolean | null;
+  require_question?: boolean | null;
+  primary_call_count?: number | null;
+  http_request_count?: number | null;
+  successful_response_count?: number | null;
+  reasoning_effort_observed?: string | null;
+  reasoning_effort_requested?: string | null;
 };
+
+/** Single Primary invoke → one OpenRouter Responses request for H5-R4 Live. */
+export const H5R4_EXPECTED_PRIMARY_CALL_COUNT = 1 as const;
+export const H5R4_EXPECTED_HTTP_REQUEST_COUNT = 1 as const;
+export const H5R4_EXPECTED_SUCCESSFUL_RESPONSE_COUNT = 1 as const;
+export const H5R4_EXPECTED_REASONING_EFFORT = "high" as const;
+
+export function evaluateEvidenceInvocationIntegrity(
+  ev: LanguageReviewEvidenceRow,
+): { ok: boolean; notes: string[] } {
+  const notes: string[] = [];
+  if (ev.primary_call_count !== H5R4_EXPECTED_PRIMARY_CALL_COUNT) {
+    notes.push(`primary_call_count=${String(ev.primary_call_count)}`);
+  }
+  if (ev.http_request_count !== H5R4_EXPECTED_HTTP_REQUEST_COUNT) {
+    notes.push(`http_request_count=${String(ev.http_request_count)}`);
+  }
+  if (
+    ev.successful_response_count !== H5R4_EXPECTED_SUCCESSFUL_RESPONSE_COUNT
+  ) {
+    notes.push(
+      `successful_response_count=${String(ev.successful_response_count)}`,
+    );
+  }
+  if (ev.reasoning_effort_observed !== H5R4_EXPECTED_REASONING_EFFORT) {
+    notes.push(
+      `reasoning_effort_observed=${String(ev.reasoning_effort_observed)}`,
+    );
+  }
+  if (typeof ev.require_response !== "boolean") {
+    notes.push("require_response_not_boolean");
+  }
+  if (typeof ev.require_question !== "boolean") {
+    notes.push("require_question_not_boolean");
+  }
+  if (!(ev.input_statement ?? "").trim()) {
+    notes.push("input_statement_empty");
+  }
+  if (ev.require_response === true && !(ev.response_text ?? "").trim()) {
+    notes.push("response_text_empty_required");
+  }
+  if (ev.require_question === true && !(ev.question_text ?? "").trim()) {
+    notes.push("question_text_empty_required");
+  }
+  if (ev.script_sanity !== "pass") {
+    notes.push(`script_sanity_${String(ev.script_sanity ?? "missing")}`);
+  }
+  return { ok: notes.length === 0, notes };
+}
 
 export function expectedReviewInputSha256ForEvidence(
   caseId: string,
@@ -1169,6 +1676,7 @@ export function finalizeLanguageReview(input: {
       served_provider: ev.served_provider,
     });
     const httpOk = ev.http_request_verified === true;
+    const invocation = evaluateEvidenceInvocationIntegrity(ev);
     const caseEligible =
       ev.outcome === "verified" &&
       ev.generation_completed === true &&
@@ -1177,9 +1685,11 @@ export function finalizeLanguageReview(input: {
       httpOk &&
       identity.ok === true &&
       ev.served_model === H5R4_REQUESTED_MODEL &&
-      ev.evidence_file_ok !== false;
+      ev.evidence_file_ok !== false &&
+      invocation.ok;
     if (!caseEligible) {
       notes.push(`case_evidence_ineligible:${id}`);
+      notes.push(...invocation.notes.map((n) => `${n}:${id}`));
     }
   }
 
@@ -1193,6 +1703,9 @@ export function finalizeLanguageReview(input: {
             served_provider: ev.served_provider,
           });
     const httpOk = ev?.http_request_verified === true;
+    const invocation = ev
+      ? evaluateEvidenceInvocationIntegrity(ev)
+      : { ok: false, notes: ["evidence_missing"] };
     const ineligible =
       !ev ||
       ev.evidence_file_ok === false ||
@@ -1202,7 +1715,8 @@ export function finalizeLanguageReview(input: {
       ev.harness_ok !== true ||
       !httpOk ||
       identity.ok !== true ||
-      ev.served_model !== H5R4_REQUESTED_MODEL;
+      ev.served_model !== H5R4_REQUESTED_MODEL ||
+      !invocation.ok;
 
     if (entry.language_review === "pass") {
       const checks = languageReviewChecksComplete(entry.checks);
@@ -1219,6 +1733,9 @@ export function finalizeLanguageReview(input: {
       if (ineligible) {
         ineligible_marked_pass.push(entry.case_id);
         notes.push(`ineligible_pass:${entry.case_id}`);
+        notes.push(
+          ...invocation.notes.map((n) => `pass_${n}:${entry.case_id}`),
+        );
       } else if (!reviewerOk) {
         notes.push(`pass_missing_reviewer:${entry.case_id}`);
       } else if (!reviewedAtOk) {
@@ -1266,7 +1783,9 @@ export function summarizeExtractedItem(raw: unknown): {
   source_quote: string | null;
   text_preview: string | null;
   role_code_hint: string | null;
-  source_turn_id: string | null;
+  /** Only when model provided the key — never invent. */
+  source_turn_id?: string | null;
+  source_turn_id_presence: "absent" | "present";
 } | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const it = raw as Record<string, unknown>;
@@ -1276,6 +1795,10 @@ export function summarizeExtractedItem(raw: unknown): {
       : null;
   const text =
     typeof it.text === "string" ? redactUserFacingText(it.text, 400) : null;
+  const hasSourceTurn = Object.prototype.hasOwnProperty.call(
+    it,
+    "source_turn_id",
+  );
   return {
     semantic_kind:
       typeof it.semantic_kind === "string" ? it.semantic_kind : null,
@@ -1284,8 +1807,16 @@ export function summarizeExtractedItem(raw: unknown): {
     text_preview: text,
     role_code_hint:
       typeof it.role_code_hint === "string" ? it.role_code_hint : null,
-    // Only when model/schema actually provided it — never invent.
-    source_turn_id:
-      typeof it.source_turn_id === "string" ? it.source_turn_id : null,
+    source_turn_id_presence: hasSourceTurn ? "present" : "absent",
+    ...(hasSourceTurn
+      ? {
+          source_turn_id:
+            typeof it.source_turn_id === "string"
+              ? it.source_turn_id
+              : it.source_turn_id === null
+                ? null
+                : null,
+        }
+      : {}),
   };
 }
