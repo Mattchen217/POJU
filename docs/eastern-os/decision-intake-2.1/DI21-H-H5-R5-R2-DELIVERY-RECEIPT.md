@@ -4,7 +4,7 @@
 |-------|-------|
 | **Start HEAD** | `0ce4a5192e378a3a4da94bc04ddc836f66f18172` |
 | **Production / Tests HEAD** | `738fe6ac8dd4246ee8ffb07b57f532d471dae4fa` |
-| **Docs content HEAD** | _(filled after docs commit)_ |
+| **Docs content HEAD** | `8a9ff4e2bde5a4d650dc4e24bbbef571e1fef05c` |
 | **Final HEAD (SHA-stamp tip)** | _(filled after stamp commit)_ |
 | **origin/main tip (field)** | _(receipt field at stamp time)_ |
 | **origin/main tip (actual)** | _(verify after push; may differ from field)_ |
