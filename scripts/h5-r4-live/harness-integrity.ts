@@ -125,12 +125,13 @@ export function emptyHttpObservation(
 /**
  * Extract a safe request-body string copy from fetch(input, init).
  * Supports URL/init and Request object forms. Never reads Authorization.
+ * For Request-only bodies, uses Request.clone() so the original remains sendable.
  * Returns null when body cannot be read safely → caller marks not_verified.
  */
-export function extractFetchBodyText(
+export async function extractFetchBodyText(
   input: RequestInfo | URL,
   init?: RequestInit,
-): string | null {
+): Promise<string | null> {
   if (typeof init?.body === "string") return init.body;
   if (init?.body instanceof Uint8Array) {
     return Buffer.from(init.body).toString("utf8");
@@ -138,18 +139,20 @@ export function extractFetchBodyText(
   if (typeof Buffer !== "undefined" && init?.body instanceof Buffer) {
     return init.body.toString("utf8");
   }
-  // Request object may carry its own body when init.body is absent.
   if (
     typeof Request !== "undefined" &&
     input instanceof Request &&
     init?.body == null
   ) {
-    // Body may be a stream — cannot safely clone/read without consuming.
-    // Mark unavailable rather than inventing routing evidence.
-    return null;
+    try {
+      const cloned = input.clone();
+      const text = await cloned.text();
+      return text.length > 0 ? text : null;
+    } catch {
+      return null;
+    }
   }
   if (init?.body != null) {
-    // Unknown body type (Blob, FormData, ReadableStream) — not verified.
     return null;
   }
   return null;
@@ -262,7 +265,8 @@ function scriptSignal(
 
 /**
  * Script sanity only — never language-identity PASS for en/es/fr.
- * response_text and question_text are checked independently when required.
+ * response_text and question_text are checked independently when present/required.
+ * Never fall back across response_text and question_text as one combined script signal.
  */
 export function languageScriptSanity(input: {
   locale: "en" | "es" | "fr" | "zh";
@@ -270,7 +274,10 @@ export function languageScriptSanity(input: {
   question_text?: string | null;
   /** Default true — user-facing Primary reply must be non-empty on its own. */
   require_response?: boolean;
-  /** Default false — only enforce when the case expects an authorized question. */
+  /**
+   * Must come from the case's expected flow definition — never inferred from
+   * whether question_text happens to be present this run.
+   */
   require_question?: boolean;
 }): ScriptSanity {
   const notes: string[] = [];
@@ -292,27 +299,73 @@ export function languageScriptSanity(input: {
     return { script_sanity: "fail", notes };
   }
 
-  for (const [label, text] of [
-    ["response", response],
-    ["question", question],
-  ] as const) {
+  let anyWarn = false;
+  for (const [label, text, required] of [
+    ["response", response, requireResponse] as const,
+    ["question", question, requireQuestion] as const,
+  ]) {
     if (!text) continue;
     if (fieldLeak(text)) {
       notes.push(`internal_field_or_fence_leak_${label}`);
       return { script_sanity: "fail", notes };
     }
+    if (scriptSignal(input.locale, text) === "warn") {
+      notes.push(
+        input.locale === "zh"
+          ? `zh_missing_cjk_script_signal_${label}`
+          : `${input.locale}_missing_latin_script_signal_${label}`,
+      );
+      anyWarn = true;
+    } else if (required || text) {
+      // present field with ok script — fine
+    }
   }
-
-  const signalText = response || question;
-  if (signalText && scriptSignal(input.locale, signalText) === "warn") {
-    notes.push(
-      input.locale === "zh"
-        ? "zh_missing_cjk_script_signal"
-        : `${input.locale}_missing_latin_script_signal`,
-    );
-    return { script_sanity: "warn", notes };
-  }
+  if (anyWarn) return { script_sanity: "warn", notes };
   return { script_sanity: "pass", notes };
+}
+
+/** Unicode NFC + whitespace collapse for source-quote grounding (no lexicons). */
+export function normalizeForQuoteGrounding(text: string): string {
+  return text.normalize("NFC").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * source_quote must appear in the user statement after normalization.
+ * Length alone never proves grounding.
+ */
+export function quoteGroundedInUserStatement(
+  quote: string | null | undefined,
+  userStatement: string | null | undefined,
+): boolean {
+  const q = normalizeForQuoteGrounding(quote ?? "");
+  const s = normalizeForQuoteGrounding(userStatement ?? "");
+  if (!q || !s) return false;
+  return s.includes(q);
+}
+
+/**
+ * Content linkage without empty-length vacuous pass:
+ * either side must contain a non-trivial normalized fragment of the other
+ * (min 8 chars after normalize), or exact equality.
+ */
+export function statementsContentLinked(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  const x = normalizeForQuoteGrounding(a ?? "");
+  const y = normalizeForQuoteGrounding(b ?? "");
+  if (!x || !y) return false;
+  if (x === y) return true;
+  if (x.includes(y) || y.includes(x)) return true;
+  return false;
+}
+
+export function isValidIso8601(value: string | null | undefined): boolean {
+  if (!value || typeof value !== "string") return false;
+  const t = Date.parse(value);
+  if (!Number.isFinite(t)) return false;
+  // Reject bare numbers Date.parse accepts loosely by requiring a date separator.
+  return /\d{4}-\d{2}-\d{2}/.test(value);
 }
 
 export type CaseBucket =
@@ -636,6 +689,37 @@ export type LanguageReviewEntry = {
   };
 };
 
+export const LANGUAGE_REVIEW_CHECK_KEYS = [
+  "locale_correct",
+  "naturalness_ok",
+  "no_unnecessary_mix",
+  "answers_user_intent",
+  "no_internal_leak",
+  "faithful_to_user_input",
+] as const;
+
+export function languageReviewChecksComplete(
+  checks: LanguageReviewEntry["checks"] | null | undefined,
+): { ok: boolean; notes: string[] } {
+  const notes: string[] = [];
+  if (!checks || typeof checks !== "object") {
+    return { ok: false, notes: ["checks_missing"] };
+  }
+  for (const key of LANGUAGE_REVIEW_CHECK_KEYS) {
+    const v = checks[key];
+    if (v !== true) {
+      notes.push(
+        v === false
+          ? `check_false:${key}`
+          : v == null
+            ? `check_missing:${key}`
+            : `check_invalid_type:${key}`,
+      );
+    }
+  }
+  return { ok: notes.length === 0, notes };
+}
+
 export type LanguageReviewFinalizeResult = {
   ok: boolean;
   verdict: "PASS" | "NOT PASS";
@@ -649,6 +733,7 @@ export type LanguageReviewFinalizeResult = {
 /**
  * Finalize language review against Live evidence case list.
  * Does not call models. transport/not_run/missing-output cannot pass.
+ * language_review=pass requires reviewer + reviewed_at + all six checks === true.
  */
 export function finalizeLanguageReview(input: {
   evidence_case_ids: readonly string[];
@@ -659,12 +744,27 @@ export function finalizeLanguageReview(input: {
       generation_completed?: boolean;
       response_text?: string | null;
       harness_ok?: boolean;
+      http_request_verified?: boolean | "not_verified";
+      model_identity_ok?: boolean;
+      served_model?: string | null;
+      served_provider?: string | null;
     }
   >;
   manifest_entries: readonly LanguageReviewEntry[];
+  summary?: {
+    total_cases?: number;
+    harness_ok?: number;
+    semantic_failed?: number;
+    transport_blocked?: number;
+    not_run?: number;
+  } | null;
 }): LanguageReviewFinalizeResult {
   const notes: string[] = [];
-  const evidenceSet = new Set(input.evidence_case_ids);
+  const evidenceIds = [...input.evidence_case_ids];
+  const evidenceSet = new Set(evidenceIds);
+  if (evidenceIds.length !== evidenceSet.size) {
+    notes.push("evidence_duplicate_case_id");
+  }
   const manifestIds = input.manifest_entries.map((e) => e.case_id);
   const manifestSet = new Set(manifestIds);
 
@@ -678,6 +778,21 @@ export function finalizeLanguageReview(input: {
     if (!evidenceSet.has(id)) notes.push(`manifest_extra:${id}`);
   }
 
+  if (input.summary) {
+    const s = input.summary;
+    if ((s.total_cases ?? -1) !== evidenceSet.size) {
+      notes.push("summary_total_cases_mismatch");
+    }
+    if ((s.harness_ok ?? -1) !== evidenceSet.size) {
+      notes.push("summary_harness_ok_not_full");
+    }
+    if ((s.semantic_failed ?? -1) !== 0) notes.push("summary_semantic_failed_nonzero");
+    if ((s.transport_blocked ?? -1) !== 0) {
+      notes.push("summary_transport_blocked_nonzero");
+    }
+    if ((s.not_run ?? -1) !== 0) notes.push("summary_not_run_nonzero");
+  }
+
   let reviewed_pass = 0;
   let reviewed_fail = 0;
   let reviewed_pending = 0;
@@ -685,18 +800,41 @@ export function finalizeLanguageReview(input: {
 
   for (const entry of input.manifest_entries) {
     const ev = input.evidence_by_id[entry.case_id];
+    const identity =
+      ev == null
+        ? { ok: false }
+        : assertStrictModelIdentity({
+            served_model: ev.served_model,
+            served_provider: ev.served_provider,
+          });
+    const httpOk = ev?.http_request_verified === true;
     const ineligible =
       !ev ||
       ev.outcome === "transport_blocked" ||
       ev.outcome === "not_run" ||
       ev.outcome === "blocked_missing_key" ||
       ev.generation_completed !== true ||
-      !(ev.response_text ?? "").trim();
+      !(ev.response_text ?? "").trim() ||
+      ev.harness_ok !== true ||
+      !httpOk ||
+      identity.ok !== true;
 
     if (entry.language_review === "pass") {
+      const checks = languageReviewChecksComplete(entry.checks);
+      const reviewerOk =
+        typeof entry.reviewer === "string" && entry.reviewer.trim().length > 0;
+      const reviewedAtOk = isValidIso8601(entry.reviewed_at);
       if (ineligible) {
         ineligible_marked_pass.push(entry.case_id);
         notes.push(`ineligible_pass:${entry.case_id}`);
+      } else if (!reviewerOk) {
+        notes.push(`pass_missing_reviewer:${entry.case_id}`);
+      } else if (!reviewedAtOk) {
+        notes.push(`pass_invalid_reviewed_at:${entry.case_id}`);
+      } else if (!checks.ok) {
+        notes.push(
+          ...checks.notes.map((n) => `pass_${n}:${entry.case_id}`),
+        );
       } else {
         reviewed_pass += 1;
       }
@@ -712,8 +850,8 @@ export function finalizeLanguageReview(input: {
     reviewed_fail === 0 &&
     reviewed_pending === 0 &&
     ineligible_marked_pass.length === 0 &&
-    reviewed_pass === input.evidence_case_ids.length &&
-    input.evidence_case_ids.length > 0;
+    reviewed_pass === evidenceSet.size &&
+    evidenceSet.size > 0;
 
   return {
     ok: allPass,
@@ -733,6 +871,7 @@ export function summarizeExtractedItem(raw: unknown): {
   source_quote: string | null;
   text_preview: string | null;
   role_code_hint: string | null;
+  source_turn_id: string | null;
 } | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const it = raw as Record<string, unknown>;
@@ -750,5 +889,8 @@ export function summarizeExtractedItem(raw: unknown): {
     text_preview: text,
     role_code_hint:
       typeof it.role_code_hint === "string" ? it.role_code_hint : null,
+    // Only when model/schema actually provided it — never invent.
+    source_turn_id:
+      typeof it.source_turn_id === "string" ? it.source_turn_id : null,
   };
 }

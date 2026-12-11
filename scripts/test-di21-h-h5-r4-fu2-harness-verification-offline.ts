@@ -97,20 +97,22 @@ await check("strict provider allowlist rejects fuzzy / unknown labels", () => {
   );
 });
 
-await check("fetch body extract supports string init and marks Request-only unreadble", () => {
+await check("fetch body extract supports string init and Request.clone()", async () => {
   const endpoint = resolveFetchEndpoint(H5R4_OPENROUTER_RESPONSES_URL);
   assert.equal(endpoint, H5R4_OPENROUTER_RESPONSES_URL);
-  const body = extractFetchBodyText(H5R4_OPENROUTER_RESPONSES_URL, {
+  const body = await extractFetchBodyText(H5R4_OPENROUTER_RESPONSES_URL, {
     method: "POST",
     body: JSON.stringify({ model: H5R4_REQUESTED_MODEL }),
   });
   assert.ok(body && body.includes(H5R4_REQUESTED_MODEL));
+  const payload = JSON.stringify({ model: H5R4_REQUESTED_MODEL });
   const req = new Request(H5R4_OPENROUTER_RESPONSES_URL, {
     method: "POST",
-    body: JSON.stringify({ model: H5R4_REQUESTED_MODEL }),
+    body: payload,
   });
-  // Request body stream is not safely readable here → null ⇒ not_verified.
-  assert.equal(extractFetchBodyText(req), null);
+  // FU3: Request.clone() may read a copy; unreadble forms stay null → not_verified.
+  const fromReq = await extractFetchBodyText(req);
+  assert.ok(fromReq && fromReq.includes(H5R4_REQUESTED_MODEL));
   const inspected = inspectOpenRouterResponsesBody(
     H5R4_OPENROUTER_RESPONSES_URL,
     JSON.stringify({
@@ -234,11 +236,17 @@ await check("language finalize rejects pending/ineligible pass and set mismatch"
         outcome: "verified",
         generation_completed: true,
         response_text: "Hello",
+        harness_ok: true,
+        http_request_verified: true,
+        served_model: H5R4_REQUESTED_MODEL,
+        served_provider: "Azure",
       },
       b: {
         outcome: "transport_blocked",
         generation_completed: false,
         response_text: "",
+        harness_ok: false,
+        http_request_verified: false,
       },
     },
     manifest_entries: [
@@ -249,6 +257,39 @@ await check("language finalize rejects pending/ineligible pass and set mismatch"
   assert.equal(bad.verdict, "NOT PASS");
   assert.ok(bad.ineligible_marked_pass.includes("b"));
 
+  // Bare language_review=pass without checks/reviewer must NOT PASS (FU3).
+  const barePass = finalizeLanguageReview({
+    evidence_case_ids: ["a"],
+    evidence_by_id: {
+      a: {
+        outcome: "verified",
+        generation_completed: true,
+        response_text: "Hola",
+        harness_ok: true,
+        http_request_verified: true,
+        served_model: H5R4_REQUESTED_MODEL,
+        served_provider: "Azure",
+      },
+    },
+    summary: {
+      total_cases: 1,
+      harness_ok: 1,
+      semantic_failed: 0,
+      transport_blocked: 0,
+      not_run: 0,
+    },
+    manifest_entries: [{ case_id: "a", language_review: "pass" }],
+  });
+  assert.equal(barePass.verdict, "NOT PASS");
+
+  const sixTrue = {
+    locale_correct: true,
+    naturalness_ok: true,
+    no_unnecessary_mix: true,
+    answers_user_intent: true,
+    no_internal_leak: true,
+    faithful_to_user_input: true,
+  } as const;
   const good = finalizeLanguageReview({
     evidence_case_ids: ["a"],
     evidence_by_id: {
@@ -256,9 +297,28 @@ await check("language finalize rejects pending/ineligible pass and set mismatch"
         outcome: "verified",
         generation_completed: true,
         response_text: "Hola",
+        harness_ok: true,
+        http_request_verified: true,
+        served_model: H5R4_REQUESTED_MODEL,
+        served_provider: "Azure",
       },
     },
-    manifest_entries: [{ case_id: "a", language_review: "pass" }],
+    summary: {
+      total_cases: 1,
+      harness_ok: 1,
+      semantic_failed: 0,
+      transport_blocked: 0,
+      not_run: 0,
+    },
+    manifest_entries: [
+      {
+        case_id: "a",
+        language_review: "pass",
+        reviewer: "human_reviewer",
+        reviewed_at: "2026-12-10T18:00:00.000Z",
+        checks: { ...sixTrue },
+      },
+    ],
   });
   assert.equal(good.verdict, "PASS");
 });
@@ -273,11 +333,14 @@ await check("live runner source uses harness_ok and strict provider helpers", ()
   assert.match(src, /assertStatusQuoRoleBinding/);
   assert.match(src, /realityFactsCoreEqual/);
   assert.match(src, /extractFetchBodyText/);
-  assert.match(src, /require_response:\s*true/);
+  assert.match(src, /caseRequireResponse|require_response/);
+  assert.match(src, /caseRequireQuestion|require_question/);
   assert.match(src, /language-review-manifest\.json/);
   assert.equal(src.includes('language_review = "pass"'), false);
   assert.equal(src.includes("meta.model.includes"), false);
   assert.equal(src.includes("locales[c.locale]!.passed"), false);
+  assert.equal(src.includes("q.length >= 4"), false);
+  assert.equal(src.includes("noWrongSelect"), false);
 });
 
 await check("Primary throw does not bump intake invalid_streak", async () => {

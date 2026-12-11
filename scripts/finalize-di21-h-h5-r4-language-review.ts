@@ -39,6 +39,10 @@ function main() {
       generation_completed?: boolean;
       response_text?: string | null;
       harness_ok?: boolean;
+      http_request_verified?: boolean | "not_verified";
+      model_identity_ok?: boolean;
+      served_model?: string | null;
+      served_provider?: string | null;
       language_review?: string;
     }>;
     total_cases?: number;
@@ -48,7 +52,7 @@ function main() {
     not_run?: number;
   };
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
-    entries?: LanguageReviewEntry[];
+    entries?: Array<LanguageReviewEntry & { language_review: string }>;
   };
 
   const cases = summary.cases ?? [];
@@ -60,59 +64,78 @@ function main() {
       generation_completed?: boolean;
       response_text?: string | null;
       harness_ok?: boolean;
+      http_request_verified?: boolean | "not_verified";
+      model_identity_ok?: boolean;
+      served_model?: string | null;
+      served_provider?: string | null;
     }
   > = {};
-  for (const c of cases) evidence_by_id[c.case_id] = c;
+  for (const c of cases) {
+    // Prefer per-case evidence file when present (full HTTP / model fields).
+    const casePath = join(EVIDENCE_DIR, `${c.case_id}.json`);
+    if (existsSync(casePath)) {
+      const full = JSON.parse(readFileSync(casePath, "utf8")) as typeof c & {
+        http_request_verified?: boolean | "not_verified";
+        served_model?: string | null;
+        served_provider?: string | null;
+        harness_ok?: boolean;
+      };
+      evidence_by_id[c.case_id] = {
+        outcome: full.outcome,
+        generation_completed: full.generation_completed,
+        response_text: full.response_text,
+        harness_ok: full.harness_ok,
+        http_request_verified: full.http_request_verified,
+        served_model: full.served_model,
+        served_provider: full.served_provider,
+      };
+    } else {
+      evidence_by_id[c.case_id] = c;
+    }
+  }
 
-  const entries = (manifest.entries ?? []).filter(
-    (e) => e.language_review === "pending" || e.language_review === "pass" || e.language_review === "fail",
-  ) as LanguageReviewEntry[];
-
-  // Manifest may include n/a rows for transport/not_run — exclude from pass set,
-  // but finalize still requires manifest coverage of every evidence case_id.
   const allManifest = (manifest.entries ?? []) as Array<
     LanguageReviewEntry & { language_review: string }
   >;
   const result = finalizeLanguageReview({
     evidence_case_ids,
     evidence_by_id,
+    summary: {
+      total_cases: summary.total_cases,
+      harness_ok: summary.harness_ok,
+      semantic_failed: summary.semantic_failed,
+      transport_blocked: summary.transport_blocked,
+      not_run: summary.not_run,
+    },
     manifest_entries: allManifest.map((e) => ({
       case_id: e.case_id,
       language_review:
         e.language_review === "pass" || e.language_review === "fail"
           ? e.language_review
           : "pending",
+      reviewer: e.reviewer,
+      reviewed_at: e.reviewed_at,
       notes: e.notes,
       checks: e.checks,
     })),
   });
 
-  // transport / not_run must not be counted as language pass eligibility.
   const executable = cases.filter(
     (c) =>
       c.outcome !== "transport_blocked" &&
       c.outcome !== "not_run" &&
       c.outcome !== "blocked_missing_key",
   );
-  const executablePass = entries.filter(
-    (e) =>
-      e.language_review === "pass" &&
-      executable.some((c) => c.case_id === e.case_id),
-  ).length;
 
   const harnessComplete =
     (summary.harness_ok ?? 0) === (summary.total_cases ?? -1) &&
     (summary.semantic_failed ?? 1) === 0 &&
     (summary.transport_blocked ?? 1) === 0 &&
-    (summary.not_run ?? 1) === 0;
+    (summary.not_run ?? 1) === 0 &&
+    (summary.total_cases ?? 0) === evidence_case_ids.length;
 
   const verdict =
-    result.verdict === "PASS" &&
-    harnessComplete &&
-    executablePass === executable.length &&
-    executable.length === (summary.total_cases ?? 0)
-      ? "PASS"
-      : "NOT PASS";
+    result.verdict === "PASS" && harnessComplete ? "PASS" : "NOT PASS";
 
   const out = {
     schema: "di21-h-h5-r4-language-review-verdict/v1",
@@ -121,11 +144,15 @@ function main() {
     harness_complete: harnessComplete,
     language_finalize: result,
     executable_cases: executable.length,
-    executable_language_pass: executablePass,
+    reviewed_pass: result.reviewed_pass,
+    reviewed_fail: result.reviewed_fail,
+    reviewed_pending: result.reviewed_pending,
+    ineligible_marked_pass: result.ineligible_marked_pass,
+    failure_notes: result.notes,
     note:
       verdict === "PASS"
         ? "All 57 harness + language reviews passed."
-        : "H5-R4 remains NOT PASS until Live completes and every executable case has language_review=pass.",
+        : "H5-R4 remains NOT PASS until Live completes and every executable case has language_review=pass with reviewer, reviewed_at, and all six checks true.",
   };
 
   writeFileSync(
