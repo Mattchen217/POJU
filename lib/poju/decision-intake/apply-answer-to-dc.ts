@@ -290,23 +290,20 @@ export async function applyAnswerEventToSessionDc(
     };
   }
 
-  // H5-R5-R1: validate every Constraint write before mutating DC. Illegal
-  // metadata is dropped (no responsibility/hard default); RealityFacts keep.
-  const writesForApply: ProposedWrite[] = [];
+  // H5-R5-R1-FU1: atomic writer-boundary rejection. Any Constraint ProposedWrite
+  // with missing/illegal category or rigidity fails the entire event before
+  // mutation — do not filter the Constraint and keep RealityFacts from the
+  // same event (including companion facts).
   for (const w of event.proposed_writes) {
-    if (w.kind === "constraint") {
-      if (!constraintWriteMetadata(w).ok) continue;
+    if (w.kind === "constraint" && !constraintWriteMetadata(w).ok) {
+      return {
+        session,
+        applied: false,
+        skipped_reason: "invalid_constraint_metadata",
+        fact_ids_written: [],
+        constraint_ids_written: [],
+      };
     }
-    writesForApply.push(w);
-  }
-  if (writesForApply.length === 0) {
-    return {
-      session,
-      applied: false,
-      skipped_reason: "invalid_constraint_metadata",
-      fact_ids_written: [],
-      constraint_ids_written: [],
-    };
   }
 
   const now = opts?.now ?? new Date().toISOString();
@@ -320,8 +317,8 @@ export async function applyAnswerEventToSessionDc(
   const existingFactIds = new Set(reality_facts.map((f) => f.fact_id));
   const existingConstraintIds = new Set(constraints.map((c) => c.constraint_id));
 
-  for (let i = 0; i < writesForApply.length; i++) {
-    const w = writesForApply[i]!;
+  for (let i = 0; i < event.proposed_writes.length; i++) {
+    const w = event.proposed_writes[i]!;
     if (w.kind === "reality_fact" || w.kind === "constraint") {
       if (
         writeAlreadyPresent(

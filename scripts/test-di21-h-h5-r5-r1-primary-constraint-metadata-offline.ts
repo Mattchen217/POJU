@@ -502,10 +502,10 @@ async function main() {
     );
   });
 
-  await check("writer: rejects missing/illegal metadata; no responsibility/hard defaults", async () => {
-    const session = sessionWithAuth("t_writer");
+  await check("writer A: invalid Constraint alone → atomic reject, DC unchanged", async () => {
+    const session = sessionWithAuth("t_writer_a");
     const stmt = "A hard responsibility boundary.";
-    const legal = eventFrom(
+    const base = eventFrom(
       session,
       stmt,
       [
@@ -515,17 +515,113 @@ async function main() {
           rigidity: "hard",
         }),
       ],
-      "t_writer_ok",
+      "t_writer_a_seed",
     );
-    const okApply = await applyAnswerEventToSessionDc(session, legal, { now: NOW });
-    assert.equal(okApply.applied, true);
-    assert.equal(okApply.session.decision_context!.constraints[0]!.category, "responsibility");
-    assert.equal(okApply.session.decision_context!.constraints[0]!.rigidity, "hard");
+    const dcSnap = (s: POJUSessionState) =>
+      JSON.stringify({
+        version: s.decision_context!.version,
+        facts: s.decision_context!.reality_facts,
+        constraints: s.decision_context!.constraints,
+        conflicts: s.decision_context!.conflicts,
+        dirs: s.decision_context!.dirs,
+      });
 
+    const cases: Array<{
+      label: string;
+      write: {
+        kind: "constraint";
+        statement: string;
+        status: "unverified";
+        verification_level: "user_asserted";
+        fact_roles: string[];
+        related_dir_ids: string[];
+        constraint_category?: string;
+        rigidity?: string;
+      };
+    }> = [
+      {
+        label: "missing_category",
+        write: {
+          kind: "constraint",
+          statement: stmt,
+          status: "unverified",
+          verification_level: "user_asserted",
+          fact_roles: ["status_quo"],
+          related_dir_ids: [DIR],
+          rigidity: "hard",
+        },
+      },
+      {
+        label: "missing_rigidity",
+        write: {
+          kind: "constraint",
+          statement: stmt,
+          status: "unverified",
+          verification_level: "user_asserted",
+          fact_roles: ["status_quo"],
+          related_dir_ids: [DIR],
+          constraint_category: "financial",
+        },
+      },
+      {
+        label: "invalid_category",
+        write: {
+          kind: "constraint",
+          statement: stmt,
+          status: "unverified",
+          verification_level: "user_asserted",
+          fact_roles: ["status_quo"],
+          related_dir_ids: [DIR],
+          constraint_category: "not_a_real_category",
+          rigidity: "hard",
+        },
+      },
+      {
+        label: "invalid_rigidity",
+        write: {
+          kind: "constraint",
+          statement: stmt,
+          status: "unverified",
+          verification_level: "user_asserted",
+          fact_roles: ["status_quo"],
+          related_dir_ids: [DIR],
+          constraint_category: "financial",
+          rigidity: "maybe",
+        },
+      },
+    ];
+
+    for (const c of cases) {
+      const before = dcSnap(session);
+      const bad = {
+        ...base,
+        event_id: `ae_${c.label}`,
+        client_turn_id: `t_${c.label}`,
+        proposed_writes: [c.write as (typeof base.proposed_writes)[number]],
+      };
+      const result = await applyAnswerEventToSessionDc(session, bad, { now: NOW });
+      assert.equal(result.applied, false, c.label);
+      assert.equal(result.skipped_reason, "invalid_constraint_metadata", c.label);
+      assert.deepEqual(result.fact_ids_written, []);
+      assert.deepEqual(result.constraint_ids_written, []);
+      assert.equal(dcSnap(result.session), before, c.label);
+      assert.equal(result.session, session, `${c.label}: exact original session`);
+    }
+  });
+
+  await check("writer B: invalid Constraint + companion RealityFact → no partial mutation", async () => {
+    const session = sessionWithAuth("t_writer_b");
+    const stmt = "Budget cost traps me if I leave.";
+    const shell = eventFrom(
+      session,
+      stmt,
+      [draftItem({ text: stmt, constraint_category: "financial", rigidity: "hard" })],
+      "t_writer_b_shell",
+    );
     const badEvent = {
-      ...legal,
-      event_id: "ae_writer_bad",
-      client_turn_id: "t_writer_bad",
+      ...shell,
+      event_id: "ae_writer_b",
+      client_turn_id: "t_writer_b",
       proposed_writes: [
         {
           kind: "constraint" as const,
@@ -534,19 +630,142 @@ async function main() {
           verification_level: "user_asserted" as const,
           fact_roles: ["status_quo"],
           related_dir_ids: [DIR],
-          // Intentionally missing category/rigidity — writer must refuse.
+          // Missing category/rigidity — illegal at writer boundary.
+        },
+        {
+          kind: "reality_fact" as const,
+          statement: stmt,
+          status: "unverified" as const,
+          verification_level: "user_asserted" as const,
+          fact_roles: ["status_quo"],
+          related_dir_ids: [DIR],
         },
       ],
     };
-    const beforeFacts = okApply.session.decision_context!.reality_facts.length;
-    const beforeCst = okApply.session.decision_context!.constraints.length;
-    const badApply = await applyAnswerEventToSessionDc(okApply.session, badEvent, {
-      now: NOW,
-    });
-    assert.equal(badApply.applied, false);
-    assert.equal(badApply.skipped_reason, "invalid_constraint_metadata");
-    assert.equal(badApply.session.decision_context!.reality_facts.length, beforeFacts);
-    assert.equal(badApply.session.decision_context!.constraints.length, beforeCst);
+    const before = JSON.stringify(session.decision_context);
+    const result = await applyAnswerEventToSessionDc(session, badEvent, { now: NOW });
+    assert.equal(result.applied, false);
+    assert.equal(result.skipped_reason, "invalid_constraint_metadata");
+    assert.deepEqual(result.fact_ids_written, []);
+    assert.deepEqual(result.constraint_ids_written, []);
+    assert.equal(JSON.stringify(result.session.decision_context), before);
+    assert.equal(result.session.decision_context!.reality_facts.length, 0);
+    assert.equal(result.session.decision_context!.constraints.length, 0);
+    assert.equal(result.session, session);
+  });
+
+  await check("writer C: invalid Constraint + independent RealityFact → entire event rejected", async () => {
+    const session = sessionWithAuth("t_writer_c");
+    const cstStmt = "Budget cost traps me if I leave.";
+    const factStmt = "I am still employed full time.";
+    const shell = eventFrom(
+      session,
+      `${cstStmt} ${factStmt}`,
+      [
+        draftItem({ text: cstStmt, constraint_category: "financial", rigidity: "hard" }),
+        draftItem({
+          text: factStmt,
+          semantic_kind: "reality_fact",
+          constraint_category: null,
+          rigidity: null,
+        }),
+      ],
+      "t_writer_c_shell",
+    );
+    const badEvent = {
+      ...shell,
+      event_id: "ae_writer_c",
+      client_turn_id: "t_writer_c",
+      proposed_writes: [
+        {
+          kind: "constraint" as const,
+          statement: cstStmt,
+          status: "unverified" as const,
+          verification_level: "user_asserted" as const,
+          fact_roles: ["status_quo"],
+          related_dir_ids: [DIR],
+          constraint_category: "bogus" as never,
+          rigidity: "hard" as const,
+        },
+        {
+          kind: "reality_fact" as const,
+          statement: `${cstStmt} ${factStmt}`,
+          status: "unverified" as const,
+          verification_level: "user_asserted" as const,
+          fact_roles: ["status_quo"],
+          related_dir_ids: [DIR],
+        },
+      ],
+    };
+    const before = JSON.stringify(session.decision_context);
+    const result = await applyAnswerEventToSessionDc(session, badEvent, { now: NOW });
+    assert.equal(result.applied, false);
+    assert.equal(result.skipped_reason, "invalid_constraint_metadata");
+    assert.equal(JSON.stringify(result.session.decision_context), before);
+    assert.deepEqual(result.fact_ids_written, []);
+    assert.deepEqual(result.constraint_ids_written, []);
+  });
+
+  await check("writer D: upstream independent-item isolation still applies valid RealityFact", async () => {
+    const session = sessionWithAuth("t_writer_d");
+    const cstQuote = "Budget cost is high.";
+    const factQuote = "I am still employed full time.";
+    const stmt = `${cstQuote} ${factQuote}`;
+    const ev = eventFrom(
+      session,
+      stmt,
+      [
+        draftItem({
+          text: cstQuote,
+          constraint_category: null,
+          rigidity: null,
+          constraint_metadata_issue: "missing_category",
+        }),
+        draftItem({
+          text: factQuote,
+          semantic_kind: "reality_fact",
+          constraint_category: null,
+          rigidity: null,
+        }),
+      ],
+      "t_writer_d",
+    );
+    assert.ok(
+      ev.unresolved_items.some((u) => u.reason === "invalid_constraint_metadata"),
+    );
+    assert.equal(ev.proposed_writes.filter((w) => w.kind === "constraint").length, 0);
+    assert.equal(ev.proposed_writes.filter((w) => w.kind === "reality_fact").length, 1);
+
+    const applied = await applyAnswerEventToSessionDc(session, ev, { now: NOW });
+    assert.equal(applied.applied, true);
+    assert.equal(applied.session.decision_context!.constraints.length, 0);
+    assert.equal(applied.session.decision_context!.reality_facts.length, 1);
+    assert.equal(applied.session.decision_context!.reality_facts[0]!.statement, stmt);
+  });
+
+  await check("writer E: valid Constraint + companion RealityFact preserves Primary metadata", async () => {
+    const session = sessionWithAuth("t_writer_e");
+    const stmt = "Leaving would create an irreversible exit cost.";
+    const legal = eventFrom(
+      session,
+      stmt,
+      [
+        draftItem({
+          text: stmt,
+          constraint_category: "exit_cost",
+          rigidity: "soft",
+        }),
+      ],
+      "t_writer_e",
+    );
+    assert.equal(legal.proposed_writes.filter((w) => w.kind === "constraint").length, 1);
+    assert.equal(legal.proposed_writes.filter((w) => w.kind === "reality_fact").length, 1);
+    const applied = await applyAnswerEventToSessionDc(session, legal, { now: NOW });
+    assert.equal(applied.applied, true);
+    assert.equal(applied.session.decision_context!.constraints.length, 1);
+    assert.equal(applied.session.decision_context!.reality_facts.length, 1);
+    assert.equal(applied.session.decision_context!.constraints[0]!.category, "exit_cost");
+    assert.equal(applied.session.decision_context!.constraints[0]!.rigidity, "soft");
   });
 
   await check("production source: answerEventFromModelDraft has no constraintCategoryFor call", () => {
@@ -574,6 +793,8 @@ async function main() {
     );
     assert.equal(applySrc.includes('?? "responsibility"'), false);
     assert.equal(applySrc.includes('?? "hard"'), false);
+    assert.equal(applySrc.includes("writesForApply"), false);
+    assert.match(applySrc, /atomic writer-boundary rejection/);
 
     const prompt = readFileSync(
       join(process.cwd(), "lib/poju/decision-intake/primary-qa-developer-prompt.ts"),
