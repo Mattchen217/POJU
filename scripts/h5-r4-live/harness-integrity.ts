@@ -1,5 +1,5 @@
 /**
- * DI21-H H5-R4-FU1 — Live E2E harness integrity helpers (offline-testable).
+ * DI21-H H5-R4-FU2 — Live E2E harness integrity helpers (offline-testable).
  * No production imports required. No keyword lexicons for semantics.
  */
 
@@ -11,42 +11,84 @@ export const H5R4_STATUS_QUO_ROLE =
   "v1/dir/DIR-STATUS-QUO/role/status_quo" as const;
 export const H5R4_OPTION_ROLE =
   "v1/dir/DIR-OPT-ON-TABLE/role/option" as const;
+export const H5R4_STATUS_QUO_DIR = "DIR-STATUS-QUO" as const;
+export const H5R4_STATUS_QUO_FACT_ROLE = "status_quo" as const;
+
+/**
+ * Exact served-provider labels (case-insensitive) → canonical slug.
+ * No substring / includes matching — unknown labels fail closed.
+ */
+const SERVED_PROVIDER_EXACT: Readonly<Record<string, "azure" | "openai">> = {
+  azure: "azure",
+  openai: "openai",
+};
 
 export type StrictModelCheck = {
   ok: boolean;
   reason: string;
+  canonical_provider: "azure" | "openai" | null;
 };
 
-/** Metadata missing ⇒ fail. Exact model match only. Provider must be azure|openai. */
+/** Normalize served provider via exact allowlist only. */
+export function normalizeServedProviderStrict(
+  served_provider: string | null | undefined,
+): { ok: true; provider: "azure" | "openai" } | { ok: false; reason: string } {
+  if (served_provider == null) {
+    return { ok: false, reason: "served_provider_null" };
+  }
+  if (typeof served_provider !== "string") {
+    return { ok: false, reason: "served_provider_not_string" };
+  }
+  const raw = served_provider.trim();
+  if (!raw) {
+    return { ok: false, reason: "served_provider_empty" };
+  }
+  const key = raw.toLowerCase();
+  const mapped = SERVED_PROVIDER_EXACT[key];
+  if (!mapped) {
+    return { ok: false, reason: `served_provider_unrecognized:${raw}` };
+  }
+  return { ok: true, provider: mapped };
+}
+
+/** Metadata missing ⇒ fail. Exact model match only. Provider exact allowlist. */
 export function assertStrictModelIdentity(input: {
   served_model: string | null | undefined;
   served_provider: string | null | undefined;
   requested_model?: string;
-  allowed_providers?: readonly string[];
 }): StrictModelCheck {
   const requested = input.requested_model ?? H5R4_REQUESTED_MODEL;
-  const allowed = input.allowed_providers ?? H5R4_ALLOWED_PROVIDERS;
-  const model = (input.served_model ?? "").trim();
-  const providerRaw = (input.served_provider ?? "").trim().toLowerCase();
+  if (input.served_model == null) {
+    return {
+      ok: false,
+      reason: "served_model_null",
+      canonical_provider: null,
+    };
+  }
+  const model = String(input.served_model).trim();
   if (!model) {
-    return { ok: false, reason: "served_model_missing" };
+    return {
+      ok: false,
+      reason: "served_model_missing",
+      canonical_provider: null,
+    };
   }
   if (model !== requested) {
-    return { ok: false, reason: `served_model_mismatch:${model}` };
+    return {
+      ok: false,
+      reason: `served_model_mismatch:${model}`,
+      canonical_provider: null,
+    };
   }
-  if (!providerRaw) {
-    return { ok: false, reason: "served_provider_missing" };
+  const provider = normalizeServedProviderStrict(input.served_provider);
+  if (!provider.ok) {
+    return {
+      ok: false,
+      reason: provider.reason,
+      canonical_provider: null,
+    };
   }
-  const provider =
-    providerRaw.includes("azure")
-      ? "azure"
-      : providerRaw.includes("openai")
-        ? "openai"
-        : providerRaw;
-  if (!allowed.includes(provider)) {
-    return { ok: false, reason: `served_provider_not_allowed:${providerRaw}` };
-  }
-  return { ok: true, reason: "ok" };
+  return { ok: true, reason: "ok", canonical_provider: provider.provider };
 }
 
 export type HttpRequestObservation = {
@@ -62,6 +104,67 @@ export type HttpRequestObservation = {
   missing_fields: string[];
 };
 
+export function emptyHttpObservation(
+  endpoint: string,
+  missing: string[],
+): HttpRequestObservation {
+  return {
+    endpoint,
+    model: null,
+    provider_order: null,
+    provider_only: null,
+    allow_fallbacks: null,
+    reasoning_effort: null,
+    store: null,
+    stream: null,
+    verified: false,
+    missing_fields: missing,
+  };
+}
+
+/**
+ * Extract a safe request-body string copy from fetch(input, init).
+ * Supports URL/init and Request object forms. Never reads Authorization.
+ * Returns null when body cannot be read safely → caller marks not_verified.
+ */
+export function extractFetchBodyText(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+): string | null {
+  if (typeof init?.body === "string") return init.body;
+  if (init?.body instanceof Uint8Array) {
+    return Buffer.from(init.body).toString("utf8");
+  }
+  if (typeof Buffer !== "undefined" && init?.body instanceof Buffer) {
+    return init.body.toString("utf8");
+  }
+  // Request object may carry its own body when init.body is absent.
+  if (
+    typeof Request !== "undefined" &&
+    input instanceof Request &&
+    init?.body == null
+  ) {
+    // Body may be a stream — cannot safely clone/read without consuming.
+    // Mark unavailable rather than inventing routing evidence.
+    return null;
+  }
+  if (init?.body != null) {
+    // Unknown body type (Blob, FormData, ReadableStream) — not verified.
+    return null;
+  }
+  return null;
+}
+
+export function resolveFetchEndpoint(input: RequestInfo | URL): string {
+  const url =
+    typeof input === "string"
+      ? input
+      : input instanceof URL
+        ? input.href
+        : input.url;
+  return url.split("?")[0] ?? url;
+}
+
 export function inspectOpenRouterResponsesBody(
   endpoint: string,
   bodyText: string,
@@ -71,18 +174,7 @@ export function inspectOpenRouterResponsesBody(
   try {
     parsed = JSON.parse(bodyText) as Record<string, unknown>;
   } catch {
-    return {
-      endpoint,
-      model: null,
-      provider_order: null,
-      provider_only: null,
-      allow_fallbacks: null,
-      reasoning_effort: null,
-      store: null,
-      stream: null,
-      verified: false,
-      missing_fields: ["body_json"],
-    };
+    return emptyHttpObservation(endpoint, ["body_json"]);
   }
   const model = typeof parsed.model === "string" ? parsed.model : null;
   const provider =
@@ -150,45 +242,87 @@ export type ScriptSanity = {
   notes: string[];
 };
 
-/** Script sanity only — never language-identity PASS for en/es/fr. */
+function fieldLeak(text: string): boolean {
+  return (
+    /\b(pending_control_resolution|intake_protection_resolution|conflict_clarification_resolution|primary_topic_code|pending_answer_resolution)\b/.test(
+      text,
+    ) || /```/.test(text)
+  );
+}
+
+function scriptSignal(
+  locale: "en" | "es" | "fr" | "zh",
+  text: string,
+): "ok" | "warn" {
+  const cjk = /[\u4e00-\u9fff]/.test(text);
+  const latin = /[A-Za-zÀ-ÿ]/.test(text);
+  if (locale === "zh") return cjk ? "ok" : "warn";
+  return latin ? "ok" : "warn";
+}
+
+/**
+ * Script sanity only — never language-identity PASS for en/es/fr.
+ * response_text and question_text are checked independently when required.
+ */
 export function languageScriptSanity(input: {
   locale: "en" | "es" | "fr" | "zh";
   response_text?: string | null;
   question_text?: string | null;
+  /** Default true — user-facing Primary reply must be non-empty on its own. */
+  require_response?: boolean;
+  /** Default false — only enforce when the case expects an authorized question. */
+  require_question?: boolean;
 }): ScriptSanity {
   const notes: string[] = [];
-  const body = `${input.response_text ?? ""} ${input.question_text ?? ""}`.trim();
-  if (!body) {
+  const requireResponse = input.require_response !== false;
+  const requireQuestion = input.require_question === true;
+  const response = (input.response_text ?? "").trim();
+  const question = (input.question_text ?? "").trim();
+
+  if (requireResponse && !response) {
+    notes.push("empty_response_text");
+    return { script_sanity: "fail", notes };
+  }
+  if (requireQuestion && !question) {
+    notes.push("empty_question_text");
+    return { script_sanity: "fail", notes };
+  }
+  if (!requireResponse && !requireQuestion && !response && !question) {
     notes.push("empty_user_facing_text");
     return { script_sanity: "fail", notes };
   }
-  const leak =
-    /\b(pending_control_resolution|intake_protection_resolution|conflict_clarification_resolution|primary_topic_code|pending_answer_resolution)\b/.test(
-      body,
-    ) || /```/.test(body);
-  if (leak) {
-    notes.push("internal_field_or_fence_leak");
-    return { script_sanity: "fail", notes };
-  }
-  const cjk = /[\u4e00-\u9fff]/.test(body);
-  const latin = /[A-Za-zÀ-ÿ]/.test(body);
-  if (input.locale === "zh") {
-    if (!cjk) {
-      notes.push("zh_missing_cjk_script_signal");
-      return { script_sanity: "warn", notes };
+
+  for (const [label, text] of [
+    ["response", response],
+    ["question", question],
+  ] as const) {
+    if (!text) continue;
+    if (fieldLeak(text)) {
+      notes.push(`internal_field_or_fence_leak_${label}`);
+      return { script_sanity: "fail", notes };
     }
-  } else if (!latin) {
-    notes.push(`${input.locale}_missing_latin_script_signal`);
+  }
+
+  const signalText = response || question;
+  if (signalText && scriptSignal(input.locale, signalText) === "warn") {
+    notes.push(
+      input.locale === "zh"
+        ? "zh_missing_cjk_script_signal"
+        : `${input.locale}_missing_latin_script_signal`,
+    );
     return { script_sanity: "warn", notes };
   }
   return { script_sanity: "pass", notes };
 }
 
 export type CaseBucket =
-  | "completed"
+  | "harness_ok"
   | "semantic_failed"
   | "transport_blocked"
   | "not_run";
+
+/** @deprecated Use harness_ok — kept as alias for callers mid-migration. */
+export type CaseBucketLegacy = CaseBucket | "completed";
 
 export function isTransportBlockError(message: string): boolean {
   return /not available in your region|openrouter_http_403|Geo Restrictions/i.test(
@@ -214,7 +348,6 @@ export function evaluateAutomatedHarnessOk(input: {
     notes.push(`primary_call_count=${input.primary_call_count}`);
   }
   if (input.script_sanity === "fail") notes.push("script_sanity_fail");
-  // warn stays warning — does not auto-fail harness completion, does not make PASS.
   if (input.script_sanity === "warn") notes.push("script_sanity_warn");
   const hard = notes.filter((n) => n !== "script_sanity_warn");
   return { ok: hard.length === 0, notes };
@@ -233,7 +366,6 @@ export function evaluateLiveCasePass(input: {
   const auto = evaluateAutomatedHarnessOk(input);
   const notes = [...auto.notes];
   if (input.script_sanity === "warn") {
-    // warn never counts as final PASS.
     if (!notes.includes("script_sanity_warn")) notes.push("script_sanity_warn");
   }
   if (input.language_review !== "pass") {
@@ -293,7 +425,6 @@ export function evaluateTopicHypothesisResult(input: {
     }
   } else {
     if (primary != null && input.confidence === "high") {
-      // low/core-only fixture must not claim high catalog classification unless expected.
       notes.push("core_only_fixture_claimed_high_primary");
     }
     if (
@@ -317,8 +448,100 @@ export function redactUserFacingText(
   return t.length > max ? `${t.slice(0, max)}…` : t;
 }
 
+/** Minimal RealityFact core for equality / evidence (no secrets). */
+export type RealityFactCore = {
+  fact_id: string;
+  statement: string;
+  status: string;
+  verification_level: string;
+  source_turn_id: string | null;
+  source_stage: string;
+  user_confirmed: boolean;
+  fact_roles: string[];
+  related_dir_ids: string[];
+  corrects_fact_ids: string[];
+};
+
+export function realityFactCore(input: {
+  fact_id: string;
+  statement: string;
+  status: string;
+  verification_level: string;
+  source_turn_id?: string | null;
+  source_stage?: string;
+  user_confirmed?: boolean;
+  fact_roles?: readonly string[] | null;
+  related_dir_ids?: readonly string[] | null;
+  corrects_fact_ids?: readonly string[] | null;
+}): RealityFactCore {
+  return {
+    fact_id: input.fact_id,
+    statement: input.statement,
+    status: input.status,
+    verification_level: input.verification_level,
+    source_turn_id: input.source_turn_id ?? null,
+    source_stage: input.source_stage ?? "",
+    user_confirmed: Boolean(input.user_confirmed),
+    fact_roles: [...(input.fact_roles ?? [])].map(String).sort(),
+    related_dir_ids: [...(input.related_dir_ids ?? [])].map(String).sort(),
+    corrects_fact_ids: [...(input.corrects_fact_ids ?? [])].map(String).sort(),
+  };
+}
+
+export function realityFactsCoreEqual(
+  a: readonly RealityFactCore[],
+  b: readonly RealityFactCore[],
+): boolean {
+  if (a.length !== b.length) return false;
+  const sa = [...a].sort((x, y) => x.fact_id.localeCompare(y.fact_id));
+  const sb = [...b].sort((x, y) => x.fact_id.localeCompare(y.fact_id));
+  return JSON.stringify(sa) === JSON.stringify(sb);
+}
+
+/** Status-quo select_role must land a fact on DIR-STATUS-QUO / status_quo. */
+export function assertStatusQuoRoleBinding(input: {
+  facts: readonly RealityFactCore[];
+  expected_source_turn_id: string;
+  expected_statement_fragment: string;
+}): { ok: boolean; notes: string[] } {
+  const notes: string[] = [];
+  const hits = input.facts.filter(
+    (f) => f.source_turn_id === input.expected_source_turn_id,
+  );
+  if (hits.length === 0) {
+    notes.push("status_quo_fact_missing_for_source_turn");
+    return { ok: false, notes };
+  }
+  const bound = hits.find(
+    (f) =>
+      f.fact_roles.includes(H5R4_STATUS_QUO_FACT_ROLE) ||
+      f.related_dir_ids.includes(H5R4_STATUS_QUO_DIR),
+  );
+  if (!bound) {
+    notes.push("status_quo_role_or_dir_not_on_fact");
+    return { ok: false, notes };
+  }
+  if (!bound.fact_roles.includes(H5R4_STATUS_QUO_FACT_ROLE)) {
+    notes.push("status_quo_fact_role_missing");
+  }
+  if (!bound.related_dir_ids.includes(H5R4_STATUS_QUO_DIR)) {
+    notes.push("status_quo_related_dir_missing");
+  }
+  const frag = input.expected_statement_fragment.trim();
+  if (frag && !bound.statement.includes(frag) && bound.statement !== frag) {
+    // Allow exact equality or containment of the pending item text.
+    notes.push("status_quo_fact_statement_mismatch");
+  }
+  if (bound.status === "unknown" && bound.verification_level === "none") {
+    notes.push("status_quo_fact_not_substantive");
+  }
+  return { ok: notes.length === 0, notes };
+}
+
 export type SummaryBuckets = {
   total_cases: number;
+  harness_ok: number;
+  /** @deprecated alias of harness_ok */
   completed: number;
   semantic_failed: number;
   transport_blocked: number;
@@ -335,6 +558,7 @@ export type SummaryBuckets = {
 export function emptySummaryBuckets(total: number): SummaryBuckets {
   return {
     total_cases: total,
+    harness_ok: 0,
     completed: 0,
     semantic_failed: 0,
     transport_blocked: 0,
@@ -351,16 +575,19 @@ export function emptySummaryBuckets(total: number): SummaryBuckets {
 
 export function recordCaseBucket(
   summary: SummaryBuckets,
-  bucket: CaseBucket,
+  bucket: CaseBucket | "completed",
   case_id: string,
   detail: { reason?: string; notes?: string[] },
 ): void {
-  if (bucket === "completed") {
+  const normalized: CaseBucket =
+    bucket === "completed" ? "harness_ok" : bucket;
+  if (normalized === "harness_ok") {
+    summary.harness_ok += 1;
     summary.completed += 1;
     summary.generation_completed += 1;
     return;
   }
-  if (bucket === "transport_blocked") {
+  if (normalized === "transport_blocked") {
     summary.transport_blocked += 1;
     summary.transport_blocked_cases.push({
       case_id,
@@ -368,7 +595,7 @@ export function recordCaseBucket(
     });
     return;
   }
-  if (bucket === "not_run") {
+  if (normalized === "not_run") {
     summary.not_run += 1;
     summary.not_run_cases.push({
       case_id,
@@ -381,4 +608,147 @@ export function recordCaseBucket(
     case_id,
     notes: detail.notes ?? [],
   });
+}
+
+export function summaryBucketTotalsConsistent(summary: SummaryBuckets): boolean {
+  return (
+    summary.harness_ok +
+      summary.semantic_failed +
+      summary.transport_blocked +
+      summary.not_run ===
+    summary.total_cases
+  );
+}
+
+export type LanguageReviewEntry = {
+  case_id: string;
+  language_review: "pending" | "pass" | "fail";
+  reviewer?: string;
+  reviewed_at?: string;
+  notes?: string[];
+  checks?: {
+    locale_correct?: boolean;
+    naturalness_ok?: boolean;
+    no_unnecessary_mix?: boolean;
+    answers_user_intent?: boolean;
+    no_internal_leak?: boolean;
+    faithful_to_user_input?: boolean;
+  };
+};
+
+export type LanguageReviewFinalizeResult = {
+  ok: boolean;
+  verdict: "PASS" | "NOT PASS";
+  notes: string[];
+  reviewed_pass: number;
+  reviewed_fail: number;
+  reviewed_pending: number;
+  ineligible_marked_pass: string[];
+};
+
+/**
+ * Finalize language review against Live evidence case list.
+ * Does not call models. transport/not_run/missing-output cannot pass.
+ */
+export function finalizeLanguageReview(input: {
+  evidence_case_ids: readonly string[];
+  evidence_by_id: Record<
+    string,
+    {
+      outcome: string;
+      generation_completed?: boolean;
+      response_text?: string | null;
+      harness_ok?: boolean;
+    }
+  >;
+  manifest_entries: readonly LanguageReviewEntry[];
+}): LanguageReviewFinalizeResult {
+  const notes: string[] = [];
+  const evidenceSet = new Set(input.evidence_case_ids);
+  const manifestIds = input.manifest_entries.map((e) => e.case_id);
+  const manifestSet = new Set(manifestIds);
+
+  if (manifestIds.length !== manifestSet.size) {
+    notes.push("manifest_duplicate_case_id");
+  }
+  for (const id of evidenceSet) {
+    if (!manifestSet.has(id)) notes.push(`manifest_missing:${id}`);
+  }
+  for (const id of manifestSet) {
+    if (!evidenceSet.has(id)) notes.push(`manifest_extra:${id}`);
+  }
+
+  let reviewed_pass = 0;
+  let reviewed_fail = 0;
+  let reviewed_pending = 0;
+  const ineligible_marked_pass: string[] = [];
+
+  for (const entry of input.manifest_entries) {
+    const ev = input.evidence_by_id[entry.case_id];
+    const ineligible =
+      !ev ||
+      ev.outcome === "transport_blocked" ||
+      ev.outcome === "not_run" ||
+      ev.outcome === "blocked_missing_key" ||
+      ev.generation_completed !== true ||
+      !(ev.response_text ?? "").trim();
+
+    if (entry.language_review === "pass") {
+      if (ineligible) {
+        ineligible_marked_pass.push(entry.case_id);
+        notes.push(`ineligible_pass:${entry.case_id}`);
+      } else {
+        reviewed_pass += 1;
+      }
+    } else if (entry.language_review === "fail") {
+      reviewed_fail += 1;
+    } else {
+      reviewed_pending += 1;
+    }
+  }
+
+  const allPass =
+    notes.length === 0 &&
+    reviewed_fail === 0 &&
+    reviewed_pending === 0 &&
+    ineligible_marked_pass.length === 0 &&
+    reviewed_pass === input.evidence_case_ids.length &&
+    input.evidence_case_ids.length > 0;
+
+  return {
+    ok: allPass,
+    verdict: allPass ? "PASS" : "NOT PASS",
+    notes,
+    reviewed_pass,
+    reviewed_fail,
+    reviewed_pending,
+    ineligible_marked_pass,
+  };
+}
+
+/** Safe answer_interpretation item snapshot for evidence (bounded). */
+export function summarizeExtractedItem(raw: unknown): {
+  semantic_kind: string | null;
+  certainty: string | null;
+  source_quote: string | null;
+  text_preview: string | null;
+  role_code_hint: string | null;
+} | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const it = raw as Record<string, unknown>;
+  const quote =
+    typeof it.source_quote === "string"
+      ? redactUserFacingText(it.source_quote, 400)
+      : null;
+  const text =
+    typeof it.text === "string" ? redactUserFacingText(it.text, 400) : null;
+  return {
+    semantic_kind:
+      typeof it.semantic_kind === "string" ? it.semantic_kind : null,
+    certainty: typeof it.certainty === "string" ? it.certainty : null,
+    source_quote: quote,
+    text_preview: text,
+    role_code_hint:
+      typeof it.role_code_hint === "string" ? it.role_code_hint : null,
+  };
 }

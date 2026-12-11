@@ -75,6 +75,13 @@ check("strict model identity rejects missing metadata", () => {
     }).ok,
     true,
   );
+  assert.equal(
+    assertStrictModelIdentity({
+      served_model: H5R4_REQUESTED_MODEL,
+      served_provider: "openai-compatible",
+    }).ok,
+    false,
+  );
 });
 
 check("HTTP body inspector requires exact production routing fields", () => {
