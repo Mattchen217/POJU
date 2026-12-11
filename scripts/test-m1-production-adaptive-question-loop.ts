@@ -6734,6 +6734,7 @@ async function main() {
             ],
             unresolved_aspects: [],
             explanation: "proposed target change",
+            goal_change_target_quote: "要不要立刻出国读书",
           }),
         },
       });
@@ -6773,6 +6774,7 @@ async function main() {
             ],
             unresolved_aspects: [],
             explanation: "proposed target change",
+            goal_change_target_quote: "要不要立刻出国读书",
           }),
         },
       });
@@ -6839,6 +6841,7 @@ async function main() {
             ],
             unresolved_aspects: [],
             explanation: "proposed target change",
+            goal_change_target_quote: "要不要立刻出国读书",
           }),
         },
       });
@@ -6886,6 +6889,7 @@ async function main() {
             ],
             unresolved_aspects: [],
             explanation: "proposed target change",
+            goal_change_target_quote: "要不要立刻出国读书",
           }),
         },
       });
@@ -6934,6 +6938,7 @@ async function main() {
             ],
             unresolved_aspects: [],
             explanation: "proposed target change",
+            goal_change_target_quote: "要不要立刻出国读书",
           }),
         },
       });
@@ -7116,13 +7121,17 @@ async function main() {
         certainty?: "explicit" | "estimated" | "unclear";
       },
     ) {
+      const semantic_kind = opts.kind ?? "reality_fact";
       return {
         text,
-        semantic_kind: opts.kind ?? "reality_fact",
+        semantic_kind,
         role_hint: null,
         role_code_hint: opts.legalCode,
         certainty: opts.certainty ?? "explicit",
         source_quote: opts.source_quote ?? text,
+        constraint_category: semantic_kind === "constraint" ? ("financial" as const) : null,
+        rigidity: semantic_kind === "constraint" ? ("hard" as const) : null,
+        constraint_metadata_issue: null,
       };
     }
     function fu9Draft(
@@ -7134,6 +7143,7 @@ async function main() {
         extracted_items: items,
         unresolved_aspects: [],
         explanation: "fu9",
+        goal_change_target_quote: null,
         ...extra,
       };
     }
@@ -7807,6 +7817,7 @@ async function main() {
       opts?: {
         statement?: string;
         extracted_items?: import("../lib/poju/decision-intake/types").ModelAnswerDraft["extracted_items"];
+        goal_change_target_quote?: string | null;
       },
     ) {
       const ctx = await seedFu8Ready(tag);
@@ -7819,6 +7830,10 @@ async function main() {
             kind: "definition_patch",
           }),
         ];
+      const goal_change_target_quote =
+        opts?.goal_change_target_quote !== undefined
+          ? opts.goal_change_target_quote
+          : "要不要立刻出国读书";
       stubResponse = `${tag} FREEFORM 1 MUST NOT WIN`;
       const first = await handleUserMessage({
         session: ctx.before,
@@ -7829,6 +7844,7 @@ async function main() {
             fu9Draft(extracted_items, {
               classification: "goal_change",
               explanation: "proposed target change",
+              goal_change_target_quote,
             }),
         },
       });
@@ -7881,7 +7897,11 @@ async function main() {
                   source_quote: "要不要立刻出国读书",
                 }),
               ],
-              { classification: "goal_change", explanation: "paraphrased target" },
+              {
+                classification: "goal_change",
+                explanation: "paraphrased target",
+                goal_change_target_quote: "要不要立刻出国读书",
+              },
             ),
         },
       });
@@ -7905,7 +7925,11 @@ async function main() {
         locale: "zh-CN",
         __testOnlyM1Hooks: {
           interpretAnswerModel: () =>
-            fu9Draft([], { classification: "goal_change", explanation: "no target phrase" }),
+            fu9Draft([], {
+              classification: "goal_change",
+              explanation: "no target phrase",
+              goal_change_target_quote: null,
+            }),
         },
       });
       const item = out.pending_intake_control?.items[0];
@@ -8268,7 +8292,11 @@ async function main() {
         "m24r2sae1",
         statement,
         (code) => [fu10Item("要不要立刻出国读书", { legalCode: code, kind: "definition_patch" })],
-        { classification: "goal_change", explanation: "target" },
+        {
+          classification: "goal_change",
+          explanation: "target",
+          goal_change_target_quote: "要不要立刻出国读书",
+        },
       );
       const item = run.out.pending_intake_control?.items[0];
       assert.ok(item && item.kind === "goal_change");
@@ -8286,7 +8314,11 @@ async function main() {
         "m24r2sae2",
         statement,
         (code) => [fu10Item("要不要立刻出国读书", { legalCode: code, kind: "definition_patch" })],
-        { classification: "goal_change", explanation: "negated target" },
+        {
+          classification: "goal_change",
+          explanation: "negated target",
+          goal_change_target_quote: "要不要立刻出国读书",
+        },
       );
       const item = run.out.pending_intake_control?.items[0];
       assert.ok(item && item.kind === "goal_change" && item.status === "pending");

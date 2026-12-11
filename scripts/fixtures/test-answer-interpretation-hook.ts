@@ -104,6 +104,9 @@ export function deterministicModelAnswerDraft(input: {
             ? "unclear"
             : "explicit",
       source_quote: quote,
+      constraint_category: write.kind === "constraint" ? "financial" : null,
+      rigidity: write.kind === "constraint" ? "hard" : null,
+      constraint_metadata_issue: null,
     });
   }
   return {
@@ -111,6 +114,8 @@ export function deterministicModelAnswerDraft(input: {
     extracted_items,
     unresolved_aspects: [],
     explanation: notes.join("; "),
+    // Deterministic fixture never invents a goal target; scripted Primary/hooks must set this.
+    goal_change_target_quote: null,
   };
 }
 

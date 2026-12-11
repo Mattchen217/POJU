@@ -183,6 +183,14 @@ export type ModelAnswerDraft = {
   }>;
   unresolved_aspects: string[];
   explanation: string;
+  /**
+   * H5-R5-R2: Primary-owned goal-change target quote.
+   * Verbatim contiguous span of the current user statement that names the
+   * proposed new decision target. Null when absent / unrelated / unreliable.
+   * Code only grounds this quote; it never extracts a target from grammar,
+   * definition_patch, or paraphrase. Does not authorize Blueprint Apply.
+   */
+  goal_change_target_quote: string | null;
 };
 
 export type ConstraintMetadataIssue =

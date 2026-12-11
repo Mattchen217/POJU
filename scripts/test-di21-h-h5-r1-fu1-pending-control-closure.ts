@@ -302,6 +302,8 @@ function sessionWithGoalPending(opts?: {
 function jointStub(input: {
   resolution: unknown;
   definition_patch_text?: string;
+  /** H5-R5-R2: explicit Primary target quote; defaults to definition_patch_text. */
+  goal_change_target_quote?: string | null;
   statement?: string;
   topic?: {
     primary_topic_code: string | null;
@@ -322,15 +324,23 @@ function jointStub(input: {
           source_quote: input.definition_patch_text,
           source_start: null,
           source_end: null,
+          constraint_category: null,
+          rigidity: null,
+          constraint_metadata_issue: null,
         },
       ]
     : [];
+  const goal_change_target_quote =
+    input.goal_change_target_quote !== undefined
+      ? input.goal_change_target_quote
+      : input.definition_patch_text ?? null;
   return {
     answer_interpretation: {
       classification: "goal_change",
       extracted_items,
       unresolved_aspects: [],
       explanation: "control turn",
+      goal_change_target_quote,
     },
     understanding: {
       current_understanding_narrative:
@@ -599,7 +609,7 @@ async function main() {
     assert.notEqual(turn.persist_error, "goal_change_blueprint_updated");
     const nextItem = nextPendingControlItem(turn.session.pending_intake_control!);
     assert.ok(nextItem);
-    // Extraction strips trailing punctuation via goalChangeTargetFromClause.
+    // H5-R5-R2: Primary quote grounded to exact raw substring (may keep trailing punct).
     assert.match(String(nextItem!.proposed_decision_target), /先稳住现有工作再考虑搬迁/);
     assert.equal(nextItem!.status, "pending");
   });

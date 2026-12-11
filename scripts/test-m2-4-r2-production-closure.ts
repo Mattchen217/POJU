@@ -433,6 +433,7 @@ async function main() {
         ],
         unresolved_aspects: [],
         explanation: "",
+        goal_change_target_quote: "要不要接受杭州那家公司的offer",
       }));
       const askedBefore = asked(await load(sid));
       const s1 = await say(sid, gc);

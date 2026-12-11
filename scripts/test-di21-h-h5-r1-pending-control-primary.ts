@@ -251,6 +251,7 @@ function jointStub(resolution: unknown) {
       extracted_items: [],
       unresolved_aspects: [],
       explanation: "control confirm turn",
+      goal_change_target_quote: null,
     },
     understanding: {
       current_understanding_narrative:

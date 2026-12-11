@@ -774,10 +774,13 @@ async function main() {
                     certainty: "explicit",
                     // Quote must be the grounded span naming the new target.
                     source_quote: "是否应该现在创业",
+                    constraint_category: null,
+                    rigidity: null,
                   },
                 ],
                 unresolved_aspects: [],
                 explanation: "proposed new decision target",
+                goal_change_target_quote: "是否应该现在创业",
               },
               understanding: {
                 current_understanding_narrative: "用户提出更换决策目标，待确认。",

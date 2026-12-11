@@ -1037,6 +1037,7 @@ export function answerEventFromPendingBind(input: {
     ],
     unresolved_aspects: [],
     explanation: `pending_answer_resolution_bind:${item.item_id}`,
+    goal_change_target_quote: null,
   };
   const event = answerEventFromModelDraft({
     session: input.session,

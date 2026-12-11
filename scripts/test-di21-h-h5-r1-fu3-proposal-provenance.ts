@@ -303,6 +303,7 @@ function sessionWithGoalPending(): POJUSessionState {
 function jointStub(input: {
   resolution: unknown;
   definition_patch_text?: string;
+  goal_change_target_quote?: string | null;
   statement?: string;
   topic?: {
     primary_topic_code: string | null;
@@ -323,15 +324,23 @@ function jointStub(input: {
           source_quote: input.definition_patch_text,
           source_start: null,
           source_end: null,
+          constraint_category: null,
+          rigidity: null,
+          constraint_metadata_issue: null,
         },
       ]
     : [];
+  const goal_change_target_quote =
+    input.goal_change_target_quote !== undefined
+      ? input.goal_change_target_quote
+      : input.definition_patch_text ?? null;
   return {
     answer_interpretation: {
       classification: "goal_change",
       extracted_items,
       unresolved_aspects: [],
       explanation: "control turn",
+      goal_change_target_quote,
     },
     understanding: {
       current_understanding_narrative:

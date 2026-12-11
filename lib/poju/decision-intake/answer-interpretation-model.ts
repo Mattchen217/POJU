@@ -315,7 +315,7 @@ Source authority:
 3. Never paraphrase in source_quote and never quote context facts or your own inference. One item has exactly one source_quote.
 4. If nothing in the current user answer can be quoted for an item, do not emit it as an extracted item. Put it in unresolved_aspects instead.
 5. source_start / source_end are optional 0-based character offsets of source_quote inside user_answer (end exclusive). Return null for both unless you are certain they are exact; wrong offsets cause the item to be rejected.
-6. For classification "goal_change", emit one definition_patch item whose source_quote is only the span that names the proposed new decision target itself, without lead-in words and without the goal being replaced. The user will be asked to confirm it; you do not change any goal.
+6. For goal-change target extraction (H5-R5-R2): set goal_change_target_quote to the exact contiguous span of THIS TURN's user_answer that names the proposed new decision target itself — original language and characters, no paraphrase/translation/normalization/completion. Omit lead-in instruction wording unless those words are themselves part of the target. Return null when no concrete target can be reliably isolated, when the turn is unrelated, or for accept/decline of an existing proposal. Distinguishes: (a) initial goal_change proposal, (b) restating a missing target (awaiting_target), (c) revising an existing proposal, (d) accept/decline — for (d) pending_control_resolution remains authority; this quote never authorizes a Blueprint change. Do not invent a target from context or the current Blueprint. definition_patch items are optional labels only; code grounds goal_change_target_quote alone.
 7. For "unknown" or "declined" answers that address the whole question, extracted_items may be empty.
 8. For "insight_mismatch" (the user says the current understanding / summary of them is wrong), quote the part that says what is wrong.
 
@@ -649,6 +649,21 @@ export function parseAndValidateModelAnswerDraft(
     .filter((a) => a.length > 0)
     .slice(0, MAX_UNRESOLVED_ASPECTS);
 
+  // H5-R5-R2: Primary quote for proposed goal target. Missing → null (compat).
+  // Non-null non-string must not be coerced. Preserve string characters as-is
+  // (no trim/truncate/rewrite); grounding validates or rejects later.
+  let goal_change_target_quote: string | null = null;
+  if ("goal_change_target_quote" in rec && rec.goal_change_target_quote != null) {
+    if (typeof rec.goal_change_target_quote !== "string") {
+      return {
+        ok: false,
+        reason: "invalid_schema",
+        detail: "goal_change_target_quote_not_string_or_null",
+      };
+    }
+    goal_change_target_quote = rec.goal_change_target_quote;
+  }
+
   return {
     ok: true,
     draft: {
@@ -656,6 +671,7 @@ export function parseAndValidateModelAnswerDraft(
       extracted_items: items,
       unresolved_aspects,
       explanation: rec.explanation.trim().slice(0, MAX_EXPLANATION_LENGTH),
+      goal_change_target_quote,
     },
     stripped_authority_fields: [...stripped].sort(),
   };

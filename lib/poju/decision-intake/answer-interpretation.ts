@@ -140,17 +140,7 @@ export type SourceQuoteGroundingResult =
   | { ok: true; span: LocatedSourceSpan }
   | { ok: false; reason: SourceQuoteRejectionReason };
 
-/** Separator characters that may be omitted at either edge of a quote. */
-const EDGE_SEPARATOR_RE = /[\s。｡！？!?；;，,﹐.]/;
 const CLUSTER_EXTEND_RE = /[\p{M}\u200C\u200D\uFE00-\uFE0F]/u;
-
-function trimEdges(s: string, start: number, end: number): [number, number] {
-  let a = start;
-  let b = end;
-  while (a < b && EDGE_SEPARATOR_RE.test(s[a]!)) a++;
-  while (b > a && EDGE_SEPARATOR_RE.test(s[b - 1]!)) b--;
-  return [a, b];
-}
 
 type NormalizedMap = {
   text: string;
@@ -310,28 +300,16 @@ export function groundingRejection(
 }
 
 /**
- * Closed introducer grammar for a goal-change clause ("(我)(想)(把)(决策目标)改成…").
- * Only for presenting a candidate target; the user must confirm it explicitly.
+ * Audit index for `goal_change_target_quote` rejections.
+ * Not an `extracted_items` index — do not invent a fake item row.
  */
-const GOAL_TARGET_INTRODUCER_RE =
-  /^(?:我们|我)?(?:想要|想|要|希望|打算|准备)?(?:把)?(?:这个|我的)?(?:决策目标|决策问题|目标|问题|方向|议题)?(?:改成|换成|改为|换为|变成|变为|转成|转为|调整为|调整成|改到|换到)\s*[:：]?\s*/;
-
-export function goalChangeTargetFromClause(clauseText: string): string {
-  const [a, b] = trimEdges(clauseText, 0, clauseText.length);
-  const clause = clauseText.slice(a, b);
-  const intro = GOAL_TARGET_INTRODUCER_RE.exec(clause);
-  if (intro && intro[0].length < clause.length) {
-    const rest = clause.slice(intro[0].length);
-    const [ra, rb] = trimEdges(rest, 0, rest.length);
-    if (ra < rb) return rest.slice(ra, rb);
-  }
-  return clause;
-}
+export const GOAL_CHANGE_TARGET_QUOTE_REJECTION_INDEX = -1;
 
 /**
- * For goal_change only: the first definition_patch whose source_quote is
- * located in the raw answer supplies the candidate target, taken from the
- * user's original characters (never a model paraphrase).
+ * H5-R5-R2: Ground Primary's `goal_change_target_quote` against the raw user
+ * statement. Code validates only — never extracts via language grammar,
+ * definition_patch, item.text, or paraphrase. On success returns the exact
+ * original substring from the statement (not model wording).
  */
 export function extractGroundedProposedDecisionTarget(
   draft: ModelAnswerDraft,
@@ -340,21 +318,55 @@ export function extractGroundedProposedDecisionTarget(
   proposed_decision_target: string | undefined;
   rejections: SourceQuoteRejection[];
 } {
-  const rejections: SourceQuoteRejection[] = [];
-  let proposed_decision_target: string | undefined;
-  for (let extractedIndex = 0; extractedIndex < draft.extracted_items.length; extractedIndex++) {
-    const item = draft.extracted_items[extractedIndex]!;
-    const grounding = groundExtractedItem(item, statement);
-    if (!grounding.ok) {
-      rejections.push(groundingRejection(extractedIndex, item, grounding.reason));
-      continue;
-    }
-    if (item.semantic_kind === "definition_patch" && !proposed_decision_target) {
-      const target = goalChangeTargetFromClause(grounding.span.text);
-      if (target) proposed_decision_target = target.slice(0, FACT_STATEMENT_MAX_CHARS);
-    }
+  const quote = draft.goal_change_target_quote;
+  if (quote == null || quote.trim() === "") {
+    return { proposed_decision_target: undefined, rejections: [] };
   }
-  return { proposed_decision_target, rejections };
+  if (quote.length > MAX_SOURCE_QUOTE_LENGTH) {
+    return {
+      proposed_decision_target: undefined,
+      rejections: [
+        {
+          extracted_index: GOAL_CHANGE_TARGET_QUOTE_REJECTION_INDEX,
+          text: "",
+          source_quote: quote.slice(0, 500),
+          reason: "source_quote_too_long",
+        },
+      ],
+    };
+  }
+  const located = locateSourceQuote(quote, statement);
+  if (!located.ok) {
+    return {
+      proposed_decision_target: undefined,
+      rejections: [
+        {
+          extracted_index: GOAL_CHANGE_TARGET_QUOTE_REJECTION_INDEX,
+          text: "",
+          source_quote: quote.slice(0, 500),
+          reason: located.reason,
+        },
+      ],
+    };
+  }
+  // Reject oversize targets; never truncate into a shorter accepted string.
+  if (located.text.length > FACT_STATEMENT_MAX_CHARS) {
+    return {
+      proposed_decision_target: undefined,
+      rejections: [
+        {
+          extracted_index: GOAL_CHANGE_TARGET_QUOTE_REJECTION_INDEX,
+          text: "",
+          source_quote: quote.slice(0, 500),
+          reason: "source_statement_exceeds_fact_limit",
+        },
+      ],
+    };
+  }
+  return {
+    proposed_decision_target: located.text,
+    rejections: [],
+  };
 }
 
 /**

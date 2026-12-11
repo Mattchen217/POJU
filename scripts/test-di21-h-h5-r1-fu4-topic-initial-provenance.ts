@@ -277,6 +277,9 @@ function jointStub(input: {
           source_quote: input.definition_patch_text,
           source_start: null,
           source_end: null,
+          constraint_category: null,
+          rigidity: null,
+          constraint_metadata_issue: null,
         },
       ]
     : [];
@@ -286,6 +289,7 @@ function jointStub(input: {
       extracted_items,
       unresolved_aspects: [],
       explanation: "control turn",
+      goal_change_target_quote: null,
     },
     understanding: {
       current_understanding_narrative:

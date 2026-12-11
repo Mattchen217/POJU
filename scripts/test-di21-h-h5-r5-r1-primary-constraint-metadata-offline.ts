@@ -218,6 +218,7 @@ function eventFrom(
       extracted_items: items,
       unresolved_aspects: [],
       explanation: "h5r5r1",
+      goal_change_target_quote: null,
     },
   });
 }
