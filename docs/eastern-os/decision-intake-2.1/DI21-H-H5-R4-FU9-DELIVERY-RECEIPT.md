@@ -7,7 +7,7 @@
 | **Tests / implementation HEAD** | `d9f2df7d59866af540d11b490cc02b7157827748` |
 | **Docs content HEAD** | `bbebd477e45c2f4d7a76dc139258ccad7f452479` |
 | **Final HEAD (SHA-stamp tip)** | `9e7eaba3f860e6e8f3dca599e7ed097b34136552` |
-| **origin/main tip (FU9 delivery)** | _(filled after push)_ |
+| **origin/main tip (FU9 delivery)** | `d0f476ec88381e2e2c89b085fd8dda8d86ecfe71` |
 | **Branch** | `main` |
 | **H5-R4 Code Closure** | **awaiting independent review** (not auto-PASS) |
 | **Live Model E2E** | **NOT RUN** / out of scope |
@@ -15,7 +15,7 @@
 | **Live / model API this round** | **0 requests** |
 | **H5-R5** | **NOT STARTED** |
 | **`public/sw.js`** | unchanged |
-| **Vercel** | record after final push (deploy check only) |
+| **Vercel** | pending at FU9 tip-stamp query (deploy check only; not a Code Closure blocker) |
 
 ## Scope
 
