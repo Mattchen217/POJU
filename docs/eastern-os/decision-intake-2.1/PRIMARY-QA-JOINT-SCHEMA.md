@@ -25,8 +25,10 @@ Source: `lib/poju/decision-intake/types.ts` · parser `parseAndValidateModelAnsw
 | `extracted_items[].certainty` | yes | `explicit` \| `estimated` \| `unclear` |
 | `extracted_items[].source_quote` | yes | Verbatim user excerpt |
 | `extracted_items[].source_start` / `source_end` | optional | UTF-16 offsets; verified or reject |
+| `extracted_items[].constraint_category` / `rigidity` | required nullable | H5-R5-R1; enum-legal when `semantic_kind=constraint`; else null |
 | `unresolved_aspects[]` | yes (array) | Strings |
 | `explanation` | yes | Rationale; not a fact |
+| `goal_change_target_quote` | nullable string | H5-R5-R2: verbatim span of proposed new decision target in this turn's user statement; null when absent/unrelated/accept-decline. Code grounds only — never extracts via language grammar. Does not authorize Blueprint Apply. |
 
 **Must preserve:** authority-field strip (`collectAuthorityFields`), quote grounding via `answerEventFromModelDraft`, role authorization by code (never model).
 
