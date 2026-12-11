@@ -174,6 +174,7 @@ type LegalCand = {
   intake_layer: string | null;
 };
 
+/** Legacy Understanding / Code Gate candidate shape (must NOT appear on Primary USER). */
 function legalCands(payload: Record<string, unknown>): LegalCand[] {
   const block = payload.legal_candidates;
   if (!Array.isArray(block)) return [];
@@ -196,6 +197,112 @@ function legalCands(payload: Record<string, unknown>): LegalCand[] {
     .filter((x): x is LegalCand => Boolean(x));
 }
 
+/** H5-R5-R3: Primary USER projects full SSOT Needs (no legal candidate pool). */
+type PrimarySsotNeed = {
+  need_id: string;
+  dir_ids: string[];
+  source_kind: string;
+  ask_policy: string;
+  applicability: string;
+};
+
+function assertPrimaryUserHasNoCandidatePool(payload: Record<string, unknown>) {
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(payload, "legal_candidates"),
+    false,
+    "Primary USER must not include legal_candidates",
+  );
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(payload, "legal_candidate_ids_presort"),
+    false,
+    "Primary USER must not include legal_candidate_ids_presort",
+  );
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(
+      payload,
+      "investigation_selection_bound_to_legal_candidates",
+    ),
+    false,
+    "Primary USER must not include investigation_selection_bound_to_legal_candidates",
+  );
+}
+
+function primarySsotNeeds(payload: Record<string, unknown>): PrimarySsotNeed[] {
+  const block = payload.report_information_needs;
+  assert.ok(
+    block && typeof block === "object",
+    "Primary USER must include report_information_needs",
+  );
+  const needs = (block as Record<string, unknown>).needs;
+  assert.ok(Array.isArray(needs) && needs.length > 0, "SSOT needs must be non-empty");
+  return needs
+    .map((n) => {
+      if (!n || typeof n !== "object") return null;
+      const o = n as Record<string, unknown>;
+      const need_id = String(o.need_id ?? "").trim();
+      if (!need_id) return null;
+      return {
+        need_id,
+        dir_ids: Array.isArray(o.dir_ids) ? o.dir_ids.map(String) : [],
+        source_kind: String(o.source_kind ?? ""),
+        ask_policy: String(o.ask_policy ?? ""),
+        applicability: String(o.applicability ?? ""),
+      };
+    })
+    .filter((x): x is PrimarySsotNeed => Boolean(x));
+}
+
+function intakeLayerForNeed(need: PrimarySsotNeed): string | null {
+  for (const dirId of need.dir_ids) {
+    const layer = intakeLayerForDir(dirId);
+    if (layer) return layer;
+  }
+  return null;
+}
+
+function blueprintDirIdSet(payload: Record<string, unknown>): Set<string> {
+  const bp = payload.decision_blueprint;
+  if (!bp || typeof bp !== "object") return new Set();
+  const ids = (bp as Record<string, unknown>).dir_ids;
+  if (!Array.isArray(ids)) return new Set();
+  return new Set(ids.map(String));
+}
+
+function pickAskableNeedForLayer(
+  needs: readonly PrimarySsotNeed[],
+  layer: string,
+  blueprintDirs: ReadonlySet<string>,
+): PrimarySsotNeed | null {
+  return (
+    needs.find(
+      (n) =>
+        n.source_kind === "decision_context" &&
+        n.ask_policy === "ask_if_material" &&
+        n.applicability !== "system_derived" &&
+        intakeLayerForNeed(n) === layer &&
+        n.dir_ids.length > 0 &&
+        n.dir_ids.every((d) => blueprintDirs.has(d)),
+    ) ?? null
+  );
+}
+
+function pickAskableNeedWithDir(
+  needs: readonly PrimarySsotNeed[],
+  dirId: string,
+  blueprintDirs?: ReadonlySet<string>,
+): PrimarySsotNeed | null {
+  return (
+    needs.find(
+      (n) =>
+        n.source_kind === "decision_context" &&
+        n.ask_policy === "ask_if_material" &&
+        n.applicability !== "system_derived" &&
+        n.dir_ids.includes(dirId) &&
+        (!blueprintDirs || n.dir_ids.every((d) => blueprintDirs.has(d))),
+    ) ?? null
+  );
+}
+
 function jointJson(args: {
   prefs: Array<{
     candidate_id: string;
@@ -203,7 +310,7 @@ function jointJson(args: {
     rationale: string;
   }>;
   path?: {
-    selected_candidate_id: string | null;
+    formal_question: string | null;
     selected_need_id: string | null;
     selection_reason: string;
   };
@@ -251,7 +358,7 @@ function jointJson(args: {
     investigation_path: {
       current_focus: "keep-focus",
       selected_need_id: args.path?.selected_need_id ?? null,
-      selected_candidate_id: args.path?.selected_candidate_id ?? null,
+      formal_question: args.path?.formal_question ?? null,
       selection_reason: args.path?.selection_reason ?? "",
       deferred_need_ids: [],
       not_relevant_need_ids: [],
@@ -300,7 +407,7 @@ function assertSessionPathEqualsReturned(turn: {
   assert.ok(path, "returned Path must exist");
   const sessionPath = turn.session.decision_understanding?.investigation_path;
   assert.ok(sessionPath, "Session Path must exist");
-  assert.equal(sessionPath.selected_candidate_id, path.selected_candidate_id);
+  assert.equal(sessionPath.formal_question, path.formal_question);
   assert.equal(sessionPath.selected_need_id, path.selected_need_id);
   assert.equal(sessionPath.current_focus, path.current_focus);
   assert.equal(sessionPath.context_id, path.context_id);
@@ -455,7 +562,7 @@ function sessionEarlyLayerNoSelectableCandidate(): POJUSessionState {
       path: {
         current_focus: "keep-focus",
         selected_need_id: null,
-        selected_candidate_id: null,
+        formal_question: null,
         selection_reason: "",
         deferred_need_ids: [],
         not_relevant_need_ids: [],
@@ -612,7 +719,7 @@ async function main() {
   await check("A3: STRICT cross-layer problem→desired authorizes on production path", async () => {
     let observedCodeLayer: string | null = null;
     let observedPickLayer: string | null = null;
-    let observedNeedIds: string[] = [];
+    let observedNeedId: string | null = null;
     const turn = await runAdaptiveQuestionTurn({
       session: sessionProblemLayer(),
       statement: "",
@@ -626,6 +733,7 @@ async function main() {
           const payload = parseUser(
             input.messages as Array<{ role: string; content: string }>,
           );
+          assertPrimaryUserHasNoCandidatePool(payload);
           const tc = payload.turn_control as Record<string, unknown> | undefined;
           observedCodeLayer =
             typeof tc?.current_intake_layer === "string"
@@ -636,35 +744,27 @@ async function main() {
             "problem_understanding",
             "Primary USER current_intake_layer must be problem_understanding",
           );
-          const cands = legalCands(payload);
-          const pick = cands.find(
-            (c) =>
-              c.intake_layer === "desired_outcome" && c.need_ids.length > 0,
-          );
+          const needs = primarySsotNeeds(payload);
+          const bpDirs = blueprintDirIdSet(payload);
+          const pick = pickAskableNeedForLayer(needs, "desired_outcome", bpDirs);
           assert.ok(
             pick,
-            "Primary legal_candidates must include desired_outcome with need_ids",
+            "Primary SSOT needs must include a Blueprint-legal askable desired_outcome Need",
           );
-          observedPickLayer = pick!.intake_layer;
-          observedNeedIds = [...pick!.need_ids];
+          observedPickLayer = intakeLayerForNeed(pick!);
+          observedNeedId = pick!.need_id;
           assert.notEqual(
             observedPickLayer,
             observedCodeLayer,
-            "selected candidate layer must differ from code layer",
+            "selected Need layer must differ from code layer",
           );
           return lunaOk(
             JSON.stringify(
               jointJson({
-                prefs: [
-                  {
-                    candidate_id: pick!.candidate_id,
-                    question_text: `跨层追问 ${pick!.candidate_id}`,
-                    rationale: "fu1_a3_cross_layer",
-                  },
-                ],
+                prefs: [],
                 path: {
-                  selected_candidate_id: pick!.candidate_id,
-                  selected_need_id: pick!.need_ids[0]!,
+                  formal_question: "请补充与当前决策判断相关的关键信息。",
+                  selected_need_id: pick!.need_id,
                   selection_reason: "primary_selected",
                 },
                 layerHint: "problem_understanding",
@@ -679,14 +779,13 @@ async function main() {
     });
     assert.equal(observedCodeLayer, "problem_understanding");
     assert.equal(observedPickLayer, "desired_outcome");
-    assert.ok(observedNeedIds.length > 0);
+    assert.ok(observedNeedId);
     assert.ok(turn.authorized_question, "cross-layer must authorize");
     assert.ok(turn.plan);
     assert.equal(turn.plan!.candidate_id.startsWith("cq_fallback_"), false);
     const path = turn.understanding?.investigation_path;
-    assert.ok(path?.selected_candidate_id);
-    assert.ok(path?.selected_need_id);
-    assert.equal(path!.selected_candidate_id, turn.plan!.candidate_id);
+    assert.ok(path?.formal_question);
+    assert.equal(path?.selected_need_id, observedNeedId);
     assert.equal(
       needEligibleForImmediateAsk({
         need_id: path!.selected_need_id!,
@@ -697,13 +796,14 @@ async function main() {
     );
     assertSessionPathEqualsReturned(turn);
     console.log(
-      `    A3 layers: code=${observedCodeLayer} pick=${observedPickLayer} plan=${turn.plan!.candidate_id}`,
+      `    A3 layers: code=${observedCodeLayer} pick=${observedPickLayer} need=${observedNeedId} plan=${turn.plan!.candidate_id}`,
     );
   });
 
   await check("A4: STRICT cross-layer desired→report_details authorizes", async () => {
     let observedCodeLayer: string | null = null;
     let observedPickLayer: string | null = null;
+    let observedNeedId: string | null = null;
     const turn = await runAdaptiveQuestionTurn({
       session: sessionDesiredLayer(),
       statement: "",
@@ -717,6 +817,7 @@ async function main() {
           const payload = parseUser(
             input.messages as Array<{ role: string; content: string }>,
           );
+          assertPrimaryUserHasNoCandidatePool(payload);
           const tc = payload.turn_control as Record<string, unknown> | undefined;
           observedCodeLayer =
             typeof tc?.current_intake_layer === "string"
@@ -727,30 +828,23 @@ async function main() {
             "desired_outcome",
             "Primary USER current_intake_layer must be desired_outcome",
           );
-          const cands = legalCands(payload);
-          const pick = cands.find(
-            (c) =>
-              c.intake_layer === "report_details" && c.need_ids.length > 0,
-          );
+          const needs = primarySsotNeeds(payload);
+          const bpDirs = blueprintDirIdSet(payload);
+          const pick = pickAskableNeedForLayer(needs, "report_details", bpDirs);
           assert.ok(
             pick,
-            "Primary legal_candidates must include report_details with need_ids",
+            "Primary SSOT needs must include a Blueprint-legal askable report_details Need",
           );
-          observedPickLayer = pick!.intake_layer;
+          observedPickLayer = intakeLayerForNeed(pick!);
+          observedNeedId = pick!.need_id;
           assert.notEqual(observedPickLayer, observedCodeLayer);
           return lunaOk(
             JSON.stringify(
               jointJson({
-                prefs: [
-                  {
-                    candidate_id: pick!.candidate_id,
-                    question_text: `跨层细节 ${pick!.candidate_id}`,
-                    rationale: "fu1_a4_cross_layer",
-                  },
-                ],
+                prefs: [],
                 path: {
-                  selected_candidate_id: pick!.candidate_id,
-                  selected_need_id: pick!.need_ids[0]!,
+                  formal_question: "请补充与当前决策判断相关的关键信息。",
+                  selected_need_id: pick!.need_id,
                   selection_reason: "primary_selected",
                 },
                 layerHint: "desired_outcome",
@@ -765,17 +859,20 @@ async function main() {
     });
     assert.equal(observedCodeLayer, "desired_outcome");
     assert.equal(observedPickLayer, "report_details");
+    assert.ok(observedNeedId);
     assert.ok(turn.authorized_question);
     assert.ok(turn.plan);
-    assert.equal(turn.plan!.candidate_id, turn.understanding?.investigation_path?.selected_candidate_id);
+    assert.equal(turn.understanding?.investigation_path?.selected_need_id, observedNeedId);
+    assert.ok(turn.understanding?.investigation_path?.formal_question);
     assertSessionPathEqualsReturned(turn);
     console.log(
-      `    A4 layers: code=${observedCodeLayer} pick=${observedPickLayer} plan=${turn.plan!.candidate_id}`,
+      `    A4 layers: code=${observedCodeLayer} pick=${observedPickLayer} need=${observedNeedId} plan=${turn.plan!.candidate_id}`,
     );
   });
 
-  await check("B1: illegal Primary id never becomes authorized plan", async () => {
-    const illegalId = "cand_not_in_blueprint_xyz";
+  await check("B1: non-SSOT Primary Need never becomes authorized plan", async () => {
+    const illegalNeedId = "need:does:not:exist";
+    const illegalFormalQ = "这条问题不应被授权。";
     const turn = await runAdaptiveQuestionTurn({
       session: sessionDesiredLayer(),
       statement: "",
@@ -789,16 +886,10 @@ async function main() {
           lunaOk(
             JSON.stringify(
               jointJson({
-                prefs: [
-                  {
-                    candidate_id: illegalId,
-                    question_text: "非法候选？",
-                    rationale: "fail",
-                  },
-                ],
+                prefs: [],
                 path: {
-                  selected_candidate_id: illegalId,
-                  selected_need_id: "need:dc:DIR-OPT-CONSTRAINTS",
+                  formal_question: illegalFormalQ,
+                  selected_need_id: illegalNeedId,
                   selection_reason: "primary_selected",
                 },
                 layerHint: "desired_outcome",
@@ -809,11 +900,32 @@ async function main() {
           ),
       },
     });
-    assert.notEqual(turn.plan?.candidate_id, illegalId);
-    assert.notEqual(
-      turn.understanding?.investigation_path?.selected_candidate_id,
-      illegalId,
-    );
+    // Fail-closed: non-SSOT Need must not authorize; Code Gate must not remapped-pick another Need.
+    assert.equal(turn.authorized_question, null);
+    assert.equal(turn.plan, null);
+    const path = turn.understanding?.investigation_path;
+    if (path) {
+      assert.equal(path.selected_need_id, null);
+      assert.equal(path.formal_question, null);
+      assert.notEqual(path.selected_need_id, illegalNeedId);
+      assert.notEqual(path.formal_question, illegalFormalQ);
+    } else {
+      assert.equal(
+        turn.session.decision_understanding?.investigation_path
+          ?.selected_need_id ?? null,
+        null,
+      );
+      assert.equal(
+        turn.session.decision_understanding?.investigation_path
+          ?.formal_question ?? null,
+        null,
+      );
+      assert.notEqual(
+        turn.session.decision_understanding?.investigation_path
+          ?.selected_need_id ?? null,
+        illegalNeedId,
+      );
+    }
   });
 
   await check("B2: final_understanding_review readiness blocks formal ask (production)", async () => {
@@ -823,9 +935,9 @@ async function main() {
       "final_understanding_review",
     );
     assert.equal(session.decision_understanding?.readiness.can_ask, false);
-    let primarySawLegal = false;
     let primarySawCanAsk: boolean | null = null;
     let primaryLayer: string | null = null;
+    let primarySsotCount = -1;
     const turn = await runAdaptiveQuestionTurn({
       session,
       statement: "",
@@ -839,31 +951,24 @@ async function main() {
           const payload = parseUser(
             input.messages as Array<{ role: string; content: string }>,
           );
+          assertPrimaryUserHasNoCandidatePool(payload);
+          const needs = primarySsotNeeds(payload);
+          primarySsotCount = needs.length;
           const tc = payload.turn_control as Record<string, unknown> | undefined;
           primaryLayer =
             typeof tc?.current_intake_layer === "string"
               ? tc.current_intake_layer
               : null;
           primarySawCanAsk = tc?.can_ask === true;
-          const cands = legalCands(payload);
-          primarySawLegal = cands.length > 0;
-          const pick = cands.find((c) => c.need_ids.length > 0) ?? cands[0];
+          // can_ask=false: Primary must not emit an ordinary formal Path pair.
           return lunaOk(
             JSON.stringify(
               jointJson({
-                prefs: pick
-                  ? [
-                      {
-                        candidate_id: pick.candidate_id,
-                        question_text: `终审阶段提问 ${pick.candidate_id}`,
-                        rationale: "must_not_authorize",
-                      },
-                    ]
-                  : [],
+                prefs: [],
                 path: {
-                  selected_candidate_id: pick?.candidate_id ?? null,
-                  selected_need_id: pick?.need_ids[0] ?? null,
-                  selection_reason: pick ? "primary_selected" : "",
+                  formal_question: null,
+                  selected_need_id: null,
+                  selection_reason: "",
                 },
                 layerHint: "final_understanding_review",
                 problemSufficient: true,
@@ -877,19 +982,19 @@ async function main() {
     });
     assert.equal(primaryLayer, "final_understanding_review");
     assert.equal(primarySawCanAsk, false);
-    assert.equal(primarySawLegal, true, "Primary must still see legal candidates");
+    assert.ok(primarySsotCount > 0, "full report_information_needs must still be present");
     assert.equal(turn.authorized_question, null);
     assert.equal(turn.plan, null);
     const path = turn.understanding?.investigation_path;
     if (path) {
-      assert.equal(path.selected_candidate_id, null);
+      assert.equal(path.formal_question, null);
       assert.equal(path.selected_need_id, null);
       assertSessionPathEqualsReturned(turn);
     } else {
       // Model parse salvage path may omit Path; formal ask must still be absent.
       assert.equal(
         turn.session.decision_understanding?.investigation_path
-          ?.selected_candidate_id ?? null,
+          ?.formal_question ?? null,
         null,
       );
       assert.equal(
@@ -899,7 +1004,7 @@ async function main() {
       );
     }
     console.log(
-      `    B2: layer=${primaryLayer} can_ask=${primarySawCanAsk} legal=${primarySawLegal} auth=${turn.authorized_question}`,
+      `    B2: layer=${primaryLayer} can_ask=${primarySawCanAsk} ssot=${primarySsotCount} auth=${turn.authorized_question}`,
     );
   });
 
@@ -1031,7 +1136,7 @@ async function main() {
                 // (Primary selectedId would rebuild and drop conflict binding.)
                 prefs: [],
                 path: {
-                  selected_candidate_id: null,
+                  formal_question: null,
                   selected_need_id: null,
                   selection_reason: "",
                 },
@@ -1103,6 +1208,7 @@ async function main() {
   });
 
   await check("D2: Primary authorized pick is not catalog fallback id", async () => {
+    let selectedNeedId: string | null = null;
     const turn = await runAdaptiveQuestionTurn({
       session: sessionDesiredLayer(),
       statement: "",
@@ -1116,25 +1222,26 @@ async function main() {
           const payload = parseUser(
             input.messages as Array<{ role: string; content: string }>,
           );
-          const pick = legalCands(payload).find(
-            (c) =>
-              c.need_ids.length > 0 &&
-              c.dir_ids.includes("DIR-OPT-CONSTRAINTS"),
+          assertPrimaryUserHasNoCandidatePool(payload);
+          const needs = primarySsotNeeds(payload);
+          const bpDirs = blueprintDirIdSet(payload);
+          const pick = pickAskableNeedWithDir(
+            needs,
+            "DIR-OPT-CONSTRAINTS",
+            bpDirs,
           );
-          assert.ok(pick);
+          assert.ok(
+            pick,
+            "Primary SSOT must include Blueprint-legal askable Need bound to DIR-OPT-CONSTRAINTS",
+          );
+          selectedNeedId = pick!.need_id;
           return lunaOk(
             JSON.stringify(
               jointJson({
-                prefs: [
-                  {
-                    candidate_id: pick!.candidate_id,
-                    question_text: `Primary ${pick!.candidate_id}`,
-                    rationale: "primary_wins",
-                  },
-                ],
+                prefs: [],
                 path: {
-                  selected_candidate_id: pick!.candidate_id,
-                  selected_need_id: pick!.need_ids[0]!,
+                  formal_question: "请补充与当前决策判断相关的关键信息。",
+                  selected_need_id: pick!.need_id,
                   selection_reason: "primary_selected",
                 },
                 layerHint: "desired_outcome",
@@ -1149,6 +1256,11 @@ async function main() {
     assert.ok(turn.authorized_question);
     assert.ok(turn.plan);
     assert.equal(turn.plan!.candidate_id.startsWith("cq_fallback_"), false);
+    assert.equal(turn.understanding?.investigation_path?.selected_need_id, selectedNeedId);
+    assert.ok(
+      turn.plan!.dir_ids.includes("DIR-OPT-CONSTRAINTS"),
+      "authorized plan must keep DIR-OPT-CONSTRAINTS association",
+    );
     assertSessionPathEqualsReturned(turn);
   });
 
@@ -1203,7 +1315,7 @@ async function main() {
               jointJson({
                 prefs: [],
                 path: {
-                  selected_candidate_id: null,
+                  formal_question: null,
                   selected_need_id: null,
                   selection_reason: "",
                 },
@@ -1252,7 +1364,7 @@ async function main() {
     // H2-R6: Path objects must exist; dual-absence is not a pass.
     assertSessionPathEqualsReturned(turn);
     assert.equal(
-      turn.understanding!.investigation_path!.selected_candidate_id,
+      turn.understanding!.investigation_path!.formal_question,
       null,
     );
     assert.equal(
@@ -1407,7 +1519,7 @@ async function main() {
     session.intake_ask_plan = {
       scored_at: NOW,
       scoring_path: "fu2-e2a",
-      selected_candidate_id: null,
+      formal_question: null,
       ranked_candidate_ids: others,
       unresolved_counts: {},
       gap_types: {},

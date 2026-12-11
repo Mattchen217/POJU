@@ -310,7 +310,7 @@ function invalidProtectionJointStub(kind: "invalid_unusable" | "invalid_off_topi
     investigation_path: {
       current_focus: "intake_protection",
       selected_need_id: null,
-      selected_candidate_id: null,
+      formal_question: null,
       selection_reason: "intake_protection_block",
       deferred_need_ids: [],
       not_relevant_need_ids: [],

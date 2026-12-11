@@ -41,10 +41,12 @@ import {
   parseReportNeedAssessment,
   PROJECTED_REPORT_NEED_SSOT_FIELDS,
   projectReportInformationNeedsForPrimary,
+  primaryNeedInternalCandidateId,
   resolveFormalAskCandidateNeed,
+  resolvePrimarySelectedNeed,
   storeInvestigationPath,
   storeReportNeedAssessment,
-  syncInvestigationPathToCandidate,
+  syncInvestigationPathToNeed,
 } from "../lib/poju/decision-intake/report-need-primary-contract";
 import { isDirBlockingNeedActive } from "../lib/poju/decision-intake/report-section-coverage";
 import type { AdaptiveTurnResult } from "../lib/poju/decision-intake/types";
@@ -322,7 +324,7 @@ function jointPayload(opts: {
             ({
               current_focus: "",
               selected_need_id: null,
-              selected_candidate_id: null,
+              formal_question: null,
               selection_reason: "deferred",
               deferred_need_ids: [],
               not_relevant_need_ids: [],
@@ -389,7 +391,7 @@ function main() {
     assert.doesNotMatch(PRIMARY_QA_DEVELOPER_PROMPT, /personal_profile\.structured/);
     assert.match(
       PRIMARY_QA_DEVELOPER_PROMPT,
-      /must_ask === false：可以返回空数组/,
+      /turn_control\.can_ask === false：selected_need_id 与 formal_question 必须为 null/,
     );
   });
 
@@ -440,10 +442,49 @@ function main() {
     assert.equal(local!.user_ask_eligible, false);
   });
 
-  check("A2: USER projector exposes report_information_needs + candidate maps", () => {
+  check("A2: Primary USER exposes full report_information_needs; omits legal pool", () => {
     const session = minimalSession();
     const understanding = emptyUnderstanding();
-    const ctx = projectUnderstandingUserContext({
+    const primaryCtx = projectUnderstandingUserContext({
+      locale: "zh",
+      init_only: false,
+      user_statement: "我还在犹豫",
+      understanding,
+      legal_candidates: [
+        {
+          candidate_id: "cand_a",
+          dir_ids: ["DIR-DEF-PRIORITIES"],
+          need_ids: [NEED_PRIORITIES],
+          fact_role_codes: ["v1/dir/DIR-DEF-PRIORITIES/role/priority"],
+          ddr_ids: ["ddr_x"],
+          missing_info: "priorities",
+          decision_value: "high",
+          expected_info: "目标优先级",
+          intake_layer: "desired_outcome",
+          report_page_ids: ["01"],
+          report_section_ids: ["01:B"],
+          evidence_requirements: "user_evidence_required",
+          why_it_matters: "排序依据",
+        },
+      ],
+      profile: emptyProfile(),
+      session,
+      readiness_can_ask: true,
+      current_user_message_id: null,
+      omit_legal_candidates_for_primary: true,
+    });
+    assert.equal(
+      primaryCtx.report_information_needs.needs.length,
+      REPORT_INFORMATION_NEEDS.length,
+    );
+    assert.equal(primaryCtx.legal_candidates, undefined);
+    assert.equal(
+      primaryCtx.investigation_selection_bound_to_legal_candidates,
+      undefined,
+    );
+    assert.equal(primaryCtx.turn_control.can_ask, true);
+
+    const legacyCtx = projectUnderstandingUserContext({
       locale: "zh",
       init_only: false,
       user_statement: "我还在犹豫",
@@ -470,61 +511,37 @@ function main() {
       readiness_can_ask: true,
       current_user_message_id: null,
     });
-    assert.equal(
-      ctx.report_information_needs.needs.length,
-      REPORT_INFORMATION_NEEDS.length,
-    );
-    assert.equal(ctx.investigation_selection_bound_to_legal_candidates, true);
-    assert.equal(ctx.legal_candidates.length, 1);
-    assert.deepEqual(ctx.legal_candidates[0].need_ids, [NEED_PRIORITIES]);
-    assert.ok(ctx.legal_candidates[0].fact_role_codes?.length);
-    assert.ok(ctx.legal_candidates[0].report_section_ids?.length);
-    // can_ask true + legal candidates does NOT alone force must_ask
-    assert.equal(ctx.turn_control.can_ask, true);
-    assert.equal(ctx.turn_control.must_ask, false);
+    assert.equal(legacyCtx.legal_candidates?.length, 1);
+    assert.equal(legacyCtx.investigation_selection_bound_to_legal_candidates, true);
   });
 
-  // --- B: Candidate ↔ Need mapping ---
-  check("B: illegal need / candidate / mismatch rejected", () => {
-    const legal = new Set(["cand_a"]);
-    const map = new Map<string, readonly string[]>([
-      ["cand_a", [NEED_PRIORITIES]],
-    ]);
+  // --- B: Path binds selected_need_id + formal_question (no candidate pool authority) ---
+  check("B: illegal need / missing formal question rejected", () => {
     const badNeed = parseInvestigationPath(
       {
         selected_need_id: "need:fabricated",
-        selected_candidate_id: "cand_a",
+        formal_question: "请说明你的真实处境？",
         selection_reason: "x",
       },
-      { ssotNeedIds: ssotIds(), legalCandidateIds: legal, candidateNeedIds: map },
+      { ssotNeedIds: ssotIds() },
     );
     assert.equal(badNeed.ok, false);
 
-    const badCand = parseInvestigationPath(
+    const needWithoutQuestion = parseInvestigationPath(
       {
         selected_need_id: NEED_PRIORITIES,
-        selected_candidate_id: "cand_missing",
+        formal_question: null,
         selection_reason: "x",
       },
-      { ssotNeedIds: ssotIds(), legalCandidateIds: legal, candidateNeedIds: map },
+      { ssotNeedIds: ssotIds() },
     );
-    assert.equal(badCand.ok, false);
-
-    const mismatch = parseInvestigationPath(
-      {
-        selected_need_id: NEED_UNACCEPTABLE,
-        selected_candidate_id: "cand_a",
-        selection_reason: "x",
-      },
-      { ssotNeedIds: ssotIds(), legalCandidateIds: legal, candidateNeedIds: map },
-    );
-    assert.equal(mismatch.ok, false);
+    assert.equal(needWithoutQuestion.ok, false);
 
     const ok = parseInvestigationPath(
       {
         current_focus: "priorities",
         selected_need_id: NEED_PRIORITIES,
-        selected_candidate_id: "cand_a",
+        formal_question: "你现在最看重的结果排序是什么？",
         selection_reason: "mapped",
         deferred_need_ids: [],
         not_relevant_need_ids: [],
@@ -533,9 +550,12 @@ function main() {
         topic_reassessment_required: false,
         next_focus_hints: [],
       },
-      { ssotNeedIds: ssotIds(), legalCandidateIds: legal, candidateNeedIds: map },
+      { ssotNeedIds: ssotIds(), blueprint: minimalSession().decision_blueprint },
     );
     assert.equal(ok.ok, true);
+    if (ok.ok) {
+      assert.equal(ok.path.formal_question, "你现在最看重的结果排序是什么？");
+    }
   });
 
   // --- C: Report Need Assessment ---
@@ -698,7 +718,7 @@ function main() {
         investigation_path: {
           current_focus: "",
           selected_need_id: null,
-          selected_candidate_id: null,
+          formal_question: null,
           selection_reason: "not_relevant",
           deferred_need_ids: [],
           not_relevant_need_ids: [NEED_PRIORITIES],
@@ -731,7 +751,7 @@ function main() {
   });
 
   // --- D: Investigation Path + can_ask/must_ask ---
-  check("D: path binds need↔candidate; no-question when !must_ask", () => {
+  check("D: path uses formal_question; no-question when !must_ask", () => {
     const ask = "你现在最看重的结果排序是什么？";
     const legal = new Set(["cand_a"]);
     const map = new Map<string, readonly string[]>([
@@ -740,7 +760,7 @@ function main() {
     const withAsk = parsePrimaryQaModelOutput(
       jointPayload({
         response_text: NATURAL,
-        preferences: [{ candidate_id: "cand_a", question_text: ask }],
+        preferences: [],
         assessment: [
           {
             need_id: NEED_PRIORITIES,
@@ -751,7 +771,7 @@ function main() {
         path: {
           current_focus: "priorities",
           selected_need_id: NEED_PRIORITIES,
-          selected_candidate_id: "cand_a",
+          formal_question: ask,
           selection_reason: "blocking clarity",
           deferred_need_ids: [],
           not_relevant_need_ids: [],
@@ -769,10 +789,8 @@ function main() {
       withAsk.output.investigation_path.selected_need_id,
       NEED_PRIORITIES,
     );
-    assert.equal(
-      withAsk.output.investigation_path.selected_candidate_id,
-      "cand_a",
-    );
+    assert.equal(withAsk.output.investigation_path.formal_question, ask);
+    assert.equal(withAsk.output.question_preferences.length, 0);
 
     const noAsk = parsePrimaryQaModelOutput(
       jointPayload({
@@ -794,7 +812,7 @@ function main() {
         path: {
           current_focus: "stabilize",
           selected_need_id: null,
-          selected_candidate_id: null,
+          formal_question: null,
           selection_reason: "relevant_later + already_sufficient",
           deferred_need_ids: [NEED_PRIORITIES],
           not_relevant_need_ids: [],
@@ -820,12 +838,30 @@ function main() {
     assert.equal(noAsk.output.response.response_text, NATURAL);
 
     const forcedEmpty = parsePrimaryQaModelOutput(
-      jointPayload({ response_text: NATURAL, preferences: [] }),
+      jointPayload({
+        response_text: NATURAL,
+        preferences: [],
+        path: {
+          current_focus: "",
+          selected_need_id: null,
+          formal_question: null,
+          selection_reason: "",
+          deferred_need_ids: [],
+          not_relevant_need_ids: [],
+          already_sufficient_need_ids: [],
+          insufficient_evidence_need_ids: [],
+          topic_reassessment_required: false,
+          next_focus_hints: [],
+        },
+      }),
       parseOpts({ legal, mustAsk: true }),
     );
     assert.equal(forcedEmpty.ok, true);
     if (!forcedEmpty.ok) return;
-    assert.equal(forcedEmpty.preference_error, "empty_question_preferences");
+    assert.equal(
+      forcedEmpty.preference_error,
+      "must_ask_without_primary_selection",
+    );
   });
 
   check("D2: computeMustAsk requires blocking obligation, not mere candidates", () => {
@@ -919,7 +955,7 @@ function main() {
         path: {
           current_focus: "work_reality",
           selected_need_id: workNeed,
-          selected_candidate_id: "cand_work",
+          formal_question: "你现在真实的工作处境是什么？",
           selection_reason: "missing work facts",
           deferred_need_ids: [NEED_PRIORITIES],
           not_relevant_need_ids: [],
@@ -963,7 +999,7 @@ function main() {
         path: {
           current_focus: "goals",
           selected_need_id: NEED_PRIORITIES,
-          selected_candidate_id: "cand_goal",
+          formal_question: "你更看重稳定还是成长空间？",
           selection_reason: "clarify priorities",
           deferred_need_ids: [],
           not_relevant_need_ids: [],
@@ -1003,7 +1039,7 @@ function main() {
         path: {
           current_focus: "ready",
           selected_need_id: null,
-          selected_candidate_id: null,
+          formal_question: null,
           selection_reason: "all sufficient",
           deferred_need_ids: [],
           not_relevant_need_ids: [],
@@ -1023,13 +1059,15 @@ function main() {
     assert.equal(userC.ok, true);
     if (!userA.ok || !userB.ok || !userC.ok) return;
     assert.notEqual(
-      userA.output.investigation_path.selected_candidate_id,
-      userB.output.investigation_path.selected_candidate_id,
+      userA.output.investigation_path.selected_need_id,
+      userB.output.investigation_path.selected_need_id,
     );
-    assert.equal(userC.output.investigation_path.selected_candidate_id, null);
+    assert.notEqual(
+      userA.output.investigation_path.formal_question,
+      userB.output.investigation_path.formal_question,
+    );
+    assert.equal(userC.output.investigation_path.formal_question, null);
     assert.equal(userC.output.question_preferences.length, 0);
-    // H2 note: still bound to ≤8 legal candidates (H3 expands)
-    assert.ok(legal.size <= 8);
   });
 
   // --- F: History provenance + PFA ---
@@ -1194,7 +1232,19 @@ function main() {
     const okBoth = parsePrimaryQaModelOutput(
       jointPayload({
         response_text: NATURAL,
-        preferences: [{ candidate_id: "cand_a", question_text: ask }],
+        preferences: [],
+        path: {
+          current_focus: "options",
+          selected_need_id: NEED_PRIORITIES,
+          formal_question: ask,
+          selection_reason: "test",
+          deferred_need_ids: [],
+          not_relevant_need_ids: [],
+          already_sufficient_need_ids: [],
+          insufficient_evidence_need_ids: [],
+          topic_reassessment_required: false,
+          next_focus_hints: [],
+        },
       }),
       parseOpts({ legal, mustAsk: true }),
     );
@@ -1204,13 +1254,28 @@ function main() {
       jointPayload({
         response_text: NATURAL,
         preferences: [{ candidate_id: "nope", question_text: ask }],
+        path: {
+          current_focus: "",
+          selected_need_id: null,
+          formal_question: null,
+          selection_reason: "",
+          deferred_need_ids: [],
+          not_relevant_need_ids: [],
+          already_sufficient_need_ids: [],
+          insufficient_evidence_need_ids: [],
+          topic_reassessment_required: false,
+          next_focus_hints: [],
+        },
       }),
       parseOpts({ legal, mustAsk: true }),
     );
     assert.equal(illegalAsk.ok, true);
     if (!illegalAsk.ok) return;
     assert.equal(illegalAsk.output.response.response_text, NATURAL);
-    assert.equal(illegalAsk.preference_error, "empty_question_preferences");
+    assert.equal(
+      illegalAsk.preference_error,
+      "must_ask_without_primary_selection",
+    );
 
     const noAsk = parsePrimaryQaModelOutput(
       jointPayload({ response_text: NATURAL, preferences: [] }),
@@ -1234,12 +1299,11 @@ function main() {
   });
 
   // --- H note: call count / regress covered by existing DI21-G scripts ---
-  check("H note: INPUT legal cap 8 and OUTPUT prefs slice 8 unchanged (H3)", () => {
+  check("H note: Primary output strips legacy question_preferences", () => {
     assert.match(
       PRIMARY_QA_DEVELOPER_PROMPT,
-      /investigation_selection_bound_to_legal_candidates/,
+      /不要输出 question_preferences/,
     );
-    // static: parse still slices preferences to 8 (omit explicit null path)
     const many = Array.from({ length: 12 }, (_, i) => ({
       candidate_id: `cand_${i}`,
       question_text: `问${i}：还需要补充哪些现实约束？`,
@@ -1250,13 +1314,24 @@ function main() {
       jointPayload({
         response_text: NATURAL,
         preferences: many,
-        // no path key → legacy preference slice path
+        path: {
+          current_focus: "constraints",
+          selected_need_id: NEED_PRIORITIES,
+          formal_question: "还需要补充哪些现实约束？",
+          selection_reason: "test",
+          deferred_need_ids: [],
+          not_relevant_need_ids: [],
+          already_sufficient_need_ids: [],
+          insufficient_evidence_need_ids: [],
+          topic_reassessment_required: false,
+          next_focus_hints: [],
+        },
       }),
       parseOpts({ legal, mustAsk: true }),
     );
     assert.equal(parsed.ok, true);
     if (!parsed.ok) return;
-    assert.equal(parsed.output.question_preferences.length, 8);
+    assert.equal(parsed.output.question_preferences.length, 0);
   });
 
   // --- H2-R1 focused repairs ---
@@ -1278,7 +1353,7 @@ function main() {
       path: {
         current_focus: "x",
         selected_need_id: null,
-        selected_candidate_id: null,
+        formal_question: null,
         selection_reason: "n/a",
         deferred_need_ids: [],
         not_relevant_need_ids: [NEED_PRIORITIES],
@@ -1466,7 +1541,7 @@ function main() {
     assert.equal(alwaysRes, alwaysBase);
   });
 
-  check("R1-3: path/prefs contradictions rejected or cleared", () => {
+  check("R1-3: legacy prefs stripped; Path formal_question authoritative", () => {
     const legal = new Set(["cand_a", "cand_b"]);
     const map = new Map<string, readonly string[]>([
       ["cand_a", [NEED_PRIORITIES]],
@@ -1479,7 +1554,7 @@ function main() {
         path: {
           current_focus: "",
           selected_need_id: null,
-          selected_candidate_id: null,
+          formal_question: null,
           selection_reason: "none",
           deferred_need_ids: [],
           not_relevant_need_ids: [],
@@ -1493,11 +1568,10 @@ function main() {
     );
     assert.equal(nullPathPrefs.ok, true);
     if (!nullPathPrefs.ok) return;
-    assert.equal(nullPathPrefs.preference_error, "path_null_with_preferences");
     assert.equal(nullPathPrefs.output.question_preferences.length, 0);
     assert.equal(nullPathPrefs.output.response.response_text, NATURAL);
 
-    const mismatch = parsePrimaryQaModelOutput(
+    const withPath = parsePrimaryQaModelOutput(
       jointPayload({
         response_text: NATURAL,
         preferences: [
@@ -1507,7 +1581,7 @@ function main() {
         path: {
           current_focus: "a",
           selected_need_id: NEED_PRIORITIES,
-          selected_candidate_id: "cand_a",
+          formal_question: "问A？",
           selection_reason: "A",
           deferred_need_ids: [],
           not_relevant_need_ids: [],
@@ -1519,21 +1593,19 @@ function main() {
       }),
       parseOpts({ legal, mustAsk: true, candidateNeedIds: map }),
     );
-    assert.equal(mismatch.ok, true);
-    if (!mismatch.ok) return;
-    assert.equal(mismatch.preference_error, "path_preference_mismatch");
-    assert.equal(mismatch.output.question_preferences.length, 0);
+    assert.equal(withPath.ok, true);
+    if (!withPath.ok) return;
+    assert.equal(withPath.output.investigation_path.formal_question, "问A？");
+    assert.equal(withPath.output.question_preferences.length, 0);
 
     const notRelevantAsk = parseInvestigationPath(
       {
         selected_need_id: NEED_PRIORITIES,
-        selected_candidate_id: "cand_a",
+        formal_question: "问A？",
         selection_reason: "x",
       },
       {
         ssotNeedIds: ssotIds(),
-        legalCandidateIds: legal,
-        candidateNeedIds: map,
         assessment: [
           {
             need_id: NEED_PRIORITIES,
@@ -1653,7 +1725,7 @@ function main() {
   const emptyPath = {
     current_focus: "",
     selected_need_id: null as string | null,
-    selected_candidate_id: null as string | null,
+    formal_question: null as string | null,
     selection_reason: "",
     deferred_need_ids: [] as string[],
     not_relevant_need_ids: [] as string[],
@@ -1663,248 +1735,172 @@ function main() {
     next_focus_hints: [] as string[],
   };
 
-  check("R2-1: no preference + must_ask=false → no formal ask", () => {
+  const formalPrio = "你现在最看重的结果排序是什么？";
+
+  check("R2-1: no Primary selection + must_ask=false → no formal ask", () => {
     const decision = decideOrdinaryFormalAskAuthorization({
-      selected_candidate_id: null,
-      code_gate_candidate_id: "cand_prio",
+      selected_need_id: null,
+      formal_question: null,
       must_ask: false,
-      legal_candidates: legalAskCandidates,
       assessment: [],
       blueprint: minimalSession().decision_blueprint,
     });
     assert.equal(decision.authorize, false);
     assert.equal(decision.candidate_id, null);
     assert.equal(decision.need_id, null);
-    const path = syncInvestigationPathToCandidate({
+    const path = syncInvestigationPathToNeed({
       path: emptyPath,
-      candidate_id: decision.candidate_id,
-      need_id: decision.need_id,
+      need_id: null,
+      formal_question: null,
       reason: decision.authorize ? decision.selection_reason : decision.reason,
     });
-    assert.equal(path.selected_candidate_id, null);
+    assert.equal(path.formal_question, null);
     assert.equal(path.selected_need_id, null);
   });
 
-  check("R2-2: no preference + must_ask + eligible Code Gate → Path sync", () => {
+  check("R2-2: Primary selection + formal_question authorizes", () => {
     const decision = decideOrdinaryFormalAskAuthorization({
-      selected_candidate_id: null,
-      code_gate_candidate_id: "cand_prio",
+      selected_need_id: NEED_PRIORITIES,
+      formal_question: formalPrio,
       must_ask: true,
-      legal_candidates: legalAskCandidates,
-      assessment: [],
-      blueprint: minimalSession().decision_blueprint,
-    });
-    assert.equal(decision.authorize, true);
-    if (!decision.authorize) return;
-    assert.equal(decision.source, "mandatory_code_gate_fallback");
-    assert.equal(decision.candidate_id, "cand_prio");
-    assert.equal(decision.need_id, NEED_PRIORITIES);
-    assert.equal(decision.selection_reason, "mandatory_code_gate_fallback");
-    const path = syncInvestigationPathToCandidate({
-      path: {
-        ...emptyPath,
-        not_relevant_need_ids: [NEED_PRIORITIES],
-        deferred_need_ids: [NEED_PRIORITIES],
-      },
-      candidate_id: decision.candidate_id,
-      need_id: decision.need_id,
-      reason: decision.selection_reason,
-    });
-    assert.equal(path.selected_candidate_id, "cand_prio");
-    assert.equal(path.selected_need_id, NEED_PRIORITIES);
-    assert.equal(path.selection_reason, "mandatory_code_gate_fallback");
-    assert.equal(path.not_relevant_need_ids.includes(NEED_PRIORITIES), false);
-    assert.equal(path.deferred_need_ids.includes(NEED_PRIORITIES), false);
-  });
-
-  check("R2-3: must_ask + Code Gate maps only to blocked assessment → refuse", () => {
-    for (const status of [
-      "not_relevant",
-      "already_sufficient",
-      "relevant_later",
-    ] as const) {
-      const decision = decideOrdinaryFormalAskAuthorization({
-        selected_candidate_id: null,
-        code_gate_candidate_id: "cand_prio",
-        must_ask: true,
-        legal_candidates: legalAskCandidates,
-        assessment: [
-          {
-            need_id: NEED_PRIORITIES,
-            status,
-            rationale: "blocked",
-            ...(status === "already_sufficient"
-              ? { evidence_anchors: ["fact_prio"] }
-              : {}),
-          },
-        ],
-        blueprint: minimalSession().decision_blueprint,
-      });
-      assert.equal(decision.authorize, false, `status=${status}`);
-      assert.equal(decision.candidate_id, null);
-      assert.equal(decision.need_id, null);
-    }
-  });
-
-  check("R2-4: post-DC rejected Primary + eligible Code Gate → same Path", () => {
-    // Primary pick fails eligibility; Code Gate remains askable.
-    const rejectedPrimary = resolveFormalAskCandidateNeed({
-      candidate_id: "cand_prio",
-      legal_candidates: legalAskCandidates,
-      assessment: [
-        {
-          need_id: NEED_PRIORITIES,
-          status: "not_relevant",
-          rationale: "x",
-        },
-      ],
-      blueprint: minimalSession().decision_blueprint,
-    });
-    assert.equal(rejectedPrimary.ok, false);
-    const decision = decideOrdinaryFormalAskAuthorization({
-      selected_candidate_id: null, // cleared after post-DC reject
-      code_gate_candidate_id: "cand_unacc",
-      must_ask: true,
-      legal_candidates: legalAskCandidates,
-      assessment: [
-        {
-          need_id: NEED_PRIORITIES,
-          status: "not_relevant",
-          rationale: "x",
-        },
-      ],
-      blueprint: minimalSession().decision_blueprint,
-    });
-    assert.equal(decision.authorize, true);
-    if (!decision.authorize) return;
-    assert.equal(decision.candidate_id, "cand_unacc");
-    assert.equal(decision.need_id, NEED_UNACCEPTABLE);
-    const path = syncInvestigationPathToCandidate({
-      path: emptyPath,
-      candidate_id: decision.candidate_id,
-      need_id: decision.need_id,
-      reason: decision.selection_reason,
-    });
-    assert.equal(path.selected_candidate_id, decision.candidate_id);
-    assert.equal(path.selected_need_id, decision.need_id);
-  });
-
-  check("R2-5: post-DC rejected Primary + ineligible Code Gate → no ask", () => {
-    const decision = decideOrdinaryFormalAskAuthorization({
-      selected_candidate_id: null,
-      code_gate_candidate_id: "cand_prio",
-      must_ask: true,
-      legal_candidates: legalAskCandidates,
-      assessment: [
-        {
-          need_id: NEED_PRIORITIES,
-          status: "relevant_later",
-          rationale: "later",
-        },
-      ],
-      blueprint: minimalSession().decision_blueprint,
-    });
-    assert.equal(decision.authorize, false);
-  });
-
-  check("R2-6: Init placeholder override uses same Gate Path sync", () => {
-    // After placeholder clear, selected is null; Gate must sync or refuse.
-    const valid = decideOrdinaryFormalAskAuthorization({
-      selected_candidate_id: null,
-      code_gate_candidate_id: "cand_prio",
-      must_ask: true,
-      legal_candidates: legalAskCandidates,
-      assessment: [],
-      blueprint: minimalSession().decision_blueprint,
-    });
-    assert.equal(valid.authorize, true);
-    if (!valid.authorize) return;
-    assert.equal(valid.source, "mandatory_code_gate_fallback");
-    const invalid = decideOrdinaryFormalAskAuthorization({
-      selected_candidate_id: null,
-      code_gate_candidate_id: "cand_prio",
-      must_ask: true,
-      legal_candidates: legalAskCandidates,
-      assessment: [
-        {
-          need_id: NEED_PRIORITIES,
-          status: "not_relevant",
-          rationale: "x",
-        },
-      ],
-      blueprint: minimalSession().decision_blueprint,
-    });
-    assert.equal(invalid.authorize, false);
-  });
-
-  check("R2-7: Primary selected candidate Path ≡ preference", () => {
-    const decision = decideOrdinaryFormalAskAuthorization({
-      selected_candidate_id: "cand_unacc",
-      code_gate_candidate_id: "cand_prio",
-      must_ask: true,
-      legal_candidates: legalAskCandidates,
       assessment: [],
       blueprint: minimalSession().decision_blueprint,
     });
     assert.equal(decision.authorize, true);
     if (!decision.authorize) return;
     assert.equal(decision.source, "primary_selected");
-    assert.equal(decision.candidate_id, "cand_unacc");
-    assert.equal(decision.need_id, NEED_UNACCEPTABLE);
-    // Code Gate must not win when Primary pick is valid.
-    assert.notEqual(decision.candidate_id, "cand_prio");
+    assert.equal(decision.need_id, NEED_PRIORITIES);
+    assert.equal(decision.formal_question, formalPrio);
+    assert.equal(
+      decision.candidate_id,
+      primaryNeedInternalCandidateId(NEED_PRIORITIES),
+    );
+    const path = syncInvestigationPathToNeed({
+      path: {
+        ...emptyPath,
+        not_relevant_need_ids: [NEED_PRIORITIES],
+        deferred_need_ids: [NEED_PRIORITIES],
+      },
+      need_id: decision.need_id,
+      formal_question: decision.formal_question,
+      reason: decision.selection_reason,
+    });
+    assert.equal(path.selected_need_id, NEED_PRIORITIES);
+    assert.equal(path.formal_question, formalPrio);
+    assert.equal(path.not_relevant_need_ids.includes(NEED_PRIORITIES), false);
+    assert.equal(path.deferred_need_ids.includes(NEED_PRIORITIES), false);
   });
 
-  check("R2-8: authorized ask fields mutually consistent", () => {
+  check("R2-3: must_ask without Primary selection fails closed (no Code Gate)", () => {
     const decision = decideOrdinaryFormalAskAuthorization({
-      selected_candidate_id: null,
-      code_gate_candidate_id: "cand_prio",
+      selected_need_id: null,
+      formal_question: null,
       must_ask: true,
+      assessment: [],
+      blueprint: minimalSession().decision_blueprint,
+    });
+    assert.equal(decision.authorize, false);
+    assert.equal(decision.reason, "must_ask_without_primary_selection");
+  });
+
+  check("R2-4: ineligible Primary need refuses authorization", () => {
+    const decision = decideOrdinaryFormalAskAuthorization({
+      selected_need_id: NEED_PRIORITIES,
+      formal_question: formalPrio,
+      must_ask: true,
+      assessment: [
+        {
+          need_id: NEED_PRIORITIES,
+          status: "not_relevant",
+          rationale: "blocked",
+        },
+      ],
+      blueprint: minimalSession().decision_blueprint,
+    });
+    assert.equal(decision.authorize, false);
+    assert.equal(decision.reason, "selected_need_not_ask_eligible");
+  });
+
+  check("R2-5: resolvePrimarySelectedNeed needs no ranked pool membership", () => {
+    const session = minimalSession();
+    const resolved = resolvePrimarySelectedNeed({
+      selected_need_id: NEED_PRIORITIES,
+      assessment: [],
+      blueprint: session.decision_blueprint,
+      dc: session.decision_context,
+      context_id: "c_h2",
+      context_version: 1,
+      blueprint_version: 1,
+    });
+    assert.equal(resolved.ok, true);
+    if (resolved.ok) {
+      assert.equal(resolved.need_id, NEED_PRIORITIES);
+      assert.equal(
+        resolved.internal_candidate_id,
+        primaryNeedInternalCandidateId(NEED_PRIORITIES),
+      );
+    }
+  });
+
+  check("R2-6: legacy candidate map helper still resolves pool rows", () => {
+    const mapped = resolveFormalAskCandidateNeed({
+      candidate_id: "cand_prio",
       legal_candidates: legalAskCandidates,
+      assessment: [],
+      blueprint: minimalSession().decision_blueprint,
+    });
+    assert.equal(mapped.ok, true);
+    if (mapped.ok) {
+      assert.equal(mapped.need_id, NEED_PRIORITIES);
+    }
+  });
+
+  check("R2-7: Primary UNACCEPTABLE selection wins over deprecated Gate ids", () => {
+    const decision = decideOrdinaryFormalAskAuthorization({
+      selected_need_id: NEED_UNACCEPTABLE,
+      formal_question: "有哪些结果是你绝对不能接受的？",
+      must_ask: true,
+      assessment: [],
+      blueprint: minimalSession().decision_blueprint,
+      selected_candidate_id: "cand_prio",
+      code_gate_candidate_id: "cand_prio",
+      legal_candidates: legalAskCandidates,
+    });
+    assert.equal(decision.authorize, true);
+    if (!decision.authorize) return;
+    assert.equal(decision.need_id, NEED_UNACCEPTABLE);
+    assert.equal(decision.source, "primary_selected");
+  });
+
+  check("R2-8: authorized Path pair uses formal_question", () => {
+    const decision = decideOrdinaryFormalAskAuthorization({
+      selected_need_id: NEED_PRIORITIES,
+      formal_question: formalPrio,
+      must_ask: true,
       assessment: [],
       blueprint: minimalSession().decision_blueprint,
     });
     assert.equal(decision.authorize, true);
     if (!decision.authorize) return;
-    const mapped = legalAskCandidates.find(
-      (c) => c.candidate_id === decision.candidate_id,
-    );
-    assert.ok(mapped);
-    assert.equal(mapped!.need_ids.includes(decision.need_id), true);
-    const path = syncInvestigationPathToCandidate({
+    const path = syncInvestigationPathToNeed({
       path: emptyPath,
-      candidate_id: decision.candidate_id,
       need_id: decision.need_id,
+      formal_question: decision.formal_question,
       reason: decision.selection_reason,
     });
-    assert.equal(path.selected_candidate_id, decision.candidate_id);
-    assert.equal(path.selected_need_id, decision.need_id);
-    assert.equal(
-      path.selected_candidate_id === "cand_prio" &&
-        path.selected_need_id === NEED_PRIORITIES,
-      true,
-    );
+    assert.equal(path.selected_need_id, NEED_PRIORITIES);
+    assert.equal(path.formal_question, formalPrio);
   });
 
-  check("R2-9: conflict clarification stays dedicated (not ordinary Gate)", () => {
-    // Ordinary helper is not used for conflict plans — dedicated authority.
-    // Prove ordinary decision would map cand_prio, while conflict path is
-    // separately preserved by adaptive-turn (isPending/conflict checks).
+  check("R2-9: conflict clarification stays dedicated (not ordinary Path)", () => {
     const ordinary = decideOrdinaryFormalAskAuthorization({
-      selected_candidate_id: null,
-      code_gate_candidate_id: "cand_prio",
+      selected_need_id: null,
+      formal_question: null,
       must_ask: true,
-      legal_candidates: legalAskCandidates,
       assessment: [],
       blueprint: minimalSession().decision_blueprint,
     });
-    assert.equal(ordinary.authorize, true);
-    // Source-level marker for Gate; conflict plans never go through this
-    // helper in adaptive-turn when conflict_clarification is set.
-    assert.equal(
-      ordinary.authorize && ordinary.source === "mandatory_code_gate_fallback",
-      true,
-    );
+    assert.equal(ordinary.authorize, false);
     assert.match(
       String(
         require("fs").readFileSync(
@@ -2119,7 +2115,7 @@ function main() {
         path: {
           current_focus: "keep-focus",
           selected_need_id: NEED_PRIORITIES,
-          selected_candidate_id: "cand_prio",
+          formal_question: "你现在最看重的结果排序是什么？",
           selection_reason: "premature_sync",
           deferred_need_ids: [NEED_UNACCEPTABLE],
           not_relevant_need_ids: [],
@@ -2174,7 +2170,7 @@ function main() {
       assert.equal(out.model_response_text, NATURAL);
       const outPath = out.understanding?.investigation_path;
       assert.ok(outPath);
-      assert.equal(outPath!.selected_candidate_id, null);
+      assert.equal(outPath!.formal_question, null);
       assert.equal(outPath!.selected_need_id, null);
       assert.equal(outPath!.current_focus, "keep-focus");
       assert.deepEqual(outPath!.deferred_need_ids, [NEED_UNACCEPTABLE]);
@@ -2188,13 +2184,11 @@ function main() {
       assert.equal(outPath!.blueprint_version, path.blueprint_version);
       assert.equal(outPath!.assessed_at, path.assessed_at);
       assert.equal(
-        out.session.decision_understanding?.investigation_path
-          ?.selected_candidate_id,
+        out.session.decision_understanding?.investigation_path?.formal_question,
         null,
       );
       assert.equal(
-        out.session.decision_understanding?.investigation_path
-          ?.selected_need_id,
+        out.session.decision_understanding?.investigation_path?.selected_need_id,
         null,
       );
       assert.equal(out.session.adaptive_ask_plan, null);
@@ -2210,8 +2204,8 @@ function main() {
     "ask_authorization_rejected:scope_budget_reject:budget_exhausted",
   );
   assertRejectClearsPath(
-    "R3-B: Need-authorized then candidate_not_in_ranked_set clears Path",
-    "ask_authorization_rejected:candidate_not_in_ranked_set",
+    "R3-B: must_ask without Primary selection clears Path",
+    "ask_authorization_rejected:must_ask_without_primary_selection",
   );
   check("R3-C1→H3-R1: cross-layer soft-open (no intake_layer_mismatch reject)", () => {
     const source = require("fs").readFileSync(
@@ -2269,8 +2263,8 @@ function main() {
       path: {
         ...emptyPath,
         current_focus: "focus",
-        selected_candidate_id: "cand_prio",
         selected_need_id: NEED_PRIORITIES,
+        formal_question: "你现在最看重的结果排序是什么？",
         selection_reason: "x",
       },
       understanding: emptyUnderstanding(),
@@ -2281,7 +2275,7 @@ function main() {
       reason: "ask_authorization_rejected",
     });
     assert.ok(cleared);
-    assert.equal(cleared!.selected_candidate_id, null);
+    assert.equal(cleared!.formal_question, null);
     assert.equal(cleared!.selected_need_id, null);
     assert.equal(
       (cleared as typeof stored).report_information_needs_version,
@@ -2292,25 +2286,24 @@ function main() {
 
   check("R3-F: must_ask=false leaves no pseudo-selected Path pair", () => {
     const decision = decideOrdinaryFormalAskAuthorization({
-      selected_candidate_id: null,
-      code_gate_candidate_id: "cand_prio",
+      selected_need_id: null,
+      formal_question: null,
       must_ask: false,
-      legal_candidates: legalAskCandidates,
       assessment: [],
       blueprint: minimalSession().decision_blueprint,
     });
     assert.equal(decision.authorize, false);
-    const path = syncInvestigationPathToCandidate({
+    const path = syncInvestigationPathToNeed({
       path: {
         ...emptyPath,
-        selected_candidate_id: "cand_prio",
         selected_need_id: NEED_PRIORITIES,
+        formal_question: "你现在最看重的结果排序是什么？",
       },
-      candidate_id: null,
       need_id: null,
+      formal_question: null,
       reason: decision.reason,
     });
-    assert.equal(path.selected_candidate_id, null);
+    assert.equal(path.formal_question, null);
     assert.equal(path.selected_need_id, null);
   });
 

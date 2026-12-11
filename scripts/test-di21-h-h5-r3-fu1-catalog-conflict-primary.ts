@@ -361,7 +361,7 @@ function jointStub(overrides?: {
     investigation_path: {
       current_focus: "conflict_clarification",
       selected_need_id: null,
-      selected_candidate_id: null,
+      formal_question: null,
       selection_reason: "h5r3fu1_stub",
       deferred_need_ids: [],
       not_relevant_need_ids: [],
@@ -1202,7 +1202,8 @@ async function main() {
     assert.match(schema, /no production semantic call sites/);
     assert.match(schema, /conflict_clarification_resolution/);
     assert.match(schema, /AdaptiveTurnResult\.model_response_text/);
-    assert.match(schema, /170ea6678fb8c3b4b61f240c941b623ecb2d39cf/);
+    // H5-R5-R3 updated the audited-against stamp; keep conflict inventory intact.
+    assert.match(schema, /H5-R5-R3 Path-owned ask|conflict_clarification_context/);
     const adaptiveSrc = readFileSync(
       join(process.cwd(), "lib/poju/decision-intake/adaptive-turn.ts"),
       "utf8",

@@ -293,7 +293,7 @@ check("A11: malformed structure → invalid, fail-soft", () => {
     {
       current_focus: "ok",
       selected_need_id: null,
-      selected_candidate_id: null,
+      formal_question: null,
       selection_reason: "defer",
       deferred_need_ids: [],
       not_relevant_need_ids: [],
@@ -585,7 +585,7 @@ check("D1–D2: proposal bound to context/blueprint versions; stale drop", () =>
     {
       current_focus: "career",
       selected_need_id: null,
-      selected_candidate_id: null,
+      formal_question: null,
       selection_reason: "defer",
       deferred_need_ids: [],
       not_relevant_need_ids: [],
@@ -660,7 +660,7 @@ check("D3–D8: proposal does not mutate Blueprint / page07 / legal / needs", ()
     {
       current_focus: "x",
       selected_need_id: null,
-      selected_candidate_id: null,
+      formal_question: null,
       selection_reason: "defer",
       deferred_need_ids: [],
       not_relevant_need_ids: [],
@@ -689,7 +689,7 @@ check("D3–D8: proposal does not mutate Blueprint / page07 / legal / needs", ()
   assert.equal(bp.blueprint_version, snap.blueprint_version);
   // Path selected pair still null — no new legal ask / need authorization.
   assert.equal(path.path.selected_need_id, null);
-  assert.equal(path.path.selected_candidate_id, null);
+  assert.equal(path.path.formal_question, null);
 });
 
 console.log("\n=== H4-R1 E · Primary single-call / regex retained ===\n");
@@ -708,7 +708,7 @@ check("E: topic parse failure does not fail Path / does not invent codes", () =>
     {
       current_focus: "keep",
       selected_need_id: null,
-      selected_candidate_id: null,
+      formal_question: null,
       selection_reason: "no ask",
       deferred_need_ids: [],
       not_relevant_need_ids: [],
@@ -999,7 +999,7 @@ function formalAskJoint(topicHypothesis: unknown) {
   const path: Record<string, unknown> = {
     current_focus: "decision_question",
     selected_need_id: FORMAL_NEED_ID,
-    selected_candidate_id: "cand_a",
+    formal_question: FORMAL_ASK_TEXT,
     selection_reason: "blocking clarity on decision object",
     deferred_need_ids: [],
     not_relevant_need_ids: [],
@@ -1046,13 +1046,7 @@ function formalAskJoint(topicHypothesis: unknown) {
       },
     ],
     investigation_path: path,
-    question_preferences: [
-      {
-        candidate_id: "cand_a",
-        question_text: FORMAL_ASK_TEXT,
-        rationale: "clarify decision object",
-      },
-    ],
+    question_preferences: [],
     pending_control_resolution: null,
     pending_answer_resolution: null,
     intake_protection_resolution: {
@@ -1103,9 +1097,9 @@ check("FU2-F: topic anomaly must not strip valid formal ask / authorization", ()
       `natural kept (${c.label})`,
     );
     assert.equal(
-      parsed.output.investigation_path.selected_candidate_id,
-      "cand_a",
-      `selected candidate (${c.label})`,
+      parsed.output.investigation_path.formal_question,
+      FORMAL_ASK_TEXT,
+      `formal question (${c.label})`,
     );
     assert.equal(
       parsed.output.investigation_path.selected_need_id,
@@ -1114,18 +1108,8 @@ check("FU2-F: topic anomaly must not strip valid formal ask / authorization", ()
     );
     assert.equal(
       parsed.output.question_preferences.length,
-      1,
-      `prefs retained (${c.label})`,
-    );
-    assert.equal(
-      parsed.output.question_preferences[0]?.candidate_id,
-      "cand_a",
-      `pref candidate (${c.label})`,
-    );
-    assert.equal(
-      parsed.output.question_preferences[0]?.question_text,
-      FORMAL_ASK_TEXT,
-      `pref text (${c.label})`,
+      0,
+      `legacy prefs stripped (${c.label})`,
     );
     assert.equal(
       parsed.preference_error,
@@ -1134,18 +1118,16 @@ check("FU2-F: topic anomaly must not strip valid formal ask / authorization", ()
     );
 
     const auth = decideOrdinaryFormalAskAuthorization({
-      selected_candidate_id:
-        parsed.output.investigation_path.selected_candidate_id,
-      code_gate_candidate_id: null,
+      selected_need_id: parsed.output.investigation_path.selected_need_id,
+      formal_question: parsed.output.investigation_path.formal_question,
       must_ask: false,
-      legal_candidates,
       assessment,
       blueprint: bp,
     });
     assert.equal(auth.authorize, true, `authorize (${c.label})`);
     if (!auth.authorize) return;
-    assert.equal(auth.candidate_id, "cand_a", `auth candidate (${c.label})`);
     assert.equal(auth.need_id, FORMAL_NEED_ID, `auth need (${c.label})`);
+    assert.equal(auth.formal_question, FORMAL_ASK_TEXT, `auth question (${c.label})`);
   }
 });
 
@@ -1190,7 +1172,7 @@ check("FU3-D: parseInvestigationPath without Blueprint stays fail-soft", () => {
     {
       current_focus: "keep_focus",
       selected_need_id: null,
-      selected_candidate_id: null,
+      formal_question: null,
       selection_reason: "defer",
       deferred_need_ids: [],
       not_relevant_need_ids: [],
@@ -1211,7 +1193,7 @@ check("FU3-D: parseInvestigationPath without Blueprint stays fail-soft", () => {
   if (!path.ok) return;
   assert.equal(path.path.current_focus, "keep_focus");
   assert.equal(path.path.selected_need_id, null);
-  assert.equal(path.path.selected_candidate_id, null);
+  assert.equal(path.path.formal_question, null);
   assert.equal(path.path.topic_hypothesis?.status, "valid");
   assert.equal(
     path.path.topic_reassessment_proposal?.is_effective_proposal,

@@ -20,7 +20,10 @@ import {
   releaseClarificationClaimCas,
   reserveClarificationClaimCas,
 } from "../lib/poju/decision-intake/clarification-claim-cas";
-import { needEligibleForImmediateAsk } from "../lib/poju/decision-intake/report-need-primary-contract";
+import {
+  needEligibleForImmediateAsk,
+  primaryNeedInternalCandidateId,
+} from "../lib/poju/decision-intake/report-need-primary-contract";
 import type {
   AdaptiveQuestionPlan,
   DecisionBlueprint,
@@ -281,19 +284,13 @@ function legalCands(payload: Record<string, unknown>): LegalCand[] {
 }
 
 function jointJson(args: {
-  prefs: Array<{
-    candidate_id: string;
-    question_text: string;
-    rationale: string;
-  }>;
   responseMarker: string;
   path?: {
-    selected_candidate_id: string | null;
+    formal_question: string | null;
     selected_need_id: string | null;
     selection_reason: string;
   };
 }) {
-  const top = args.prefs[0];
   return {
     answer_interpretation: {
       classification: "clear_answer",
@@ -334,7 +331,7 @@ function jointJson(args: {
     investigation_path: {
       current_focus: "keep-focus",
       selected_need_id: args.path?.selected_need_id ?? null,
-      selected_candidate_id: args.path?.selected_candidate_id ?? null,
+      formal_question: args.path?.formal_question ?? null,
       selection_reason: args.path?.selection_reason ?? "",
       deferred_need_ids: ["need:dc:DIR-DEF-UNACCEPTABLE"],
       not_relevant_need_ids: [],
@@ -343,7 +340,7 @@ function jointJson(args: {
       topic_reassessment_required: false,
       next_focus_hints: ["hint-r4"],
     },
-    question_preferences: args.prefs,
+    question_preferences: [],
     response: {
       response_text: `${args.responseMarker}${NATURAL_MARKER}先把硬约束说清楚。`,
       suggested_replies: [
@@ -393,7 +390,7 @@ function assertRejectClearedPath(turn: {
   );
   const path = turn.understanding?.investigation_path;
   assert.ok(path, "investigation_path must remain (version identity)");
-  assert.equal(path.selected_candidate_id, null);
+  assert.equal(path.formal_question, null);
   assert.equal(path.selected_need_id, null);
   assert.equal(path.current_focus, "keep-focus");
   assert.ok(path.report_information_needs_version);
@@ -406,7 +403,7 @@ function assertRejectClearedPath(turn: {
     sessionPath,
     "Session investigation_path must exist (not optional silent pass)",
   );
-  assert.equal(sessionPath.selected_candidate_id, null);
+  assert.equal(sessionPath.formal_question, null);
   assert.equal(sessionPath.selected_need_id, null);
   assert.equal(sessionPath.current_focus, path.current_focus);
   assert.equal(sessionPath.context_id, path.context_id);
@@ -419,31 +416,39 @@ function assertRejectClearedPath(turn: {
   assert.equal(turn.session.adaptive_ask_plan, null);
 }
 
-function pickEligibleLegal(payload: Record<string, unknown>): LegalCand {
-  const cands = legalCands(payload);
-  // Prefer CONSTRAINTS: STATEMENT fills OPT-ON-TABLE facts, so those
-  // candidates often die post-DC and never reach continueEnrich selectedId.
-  const pick =
-    cands.find(
-      (c) =>
-        c.need_ids.length > 0 &&
-        c.dir_ids.includes("DIR-OPT-CONSTRAINTS"),
+function pickEligibleNeed(payload: Record<string, unknown>): {
+  need_id: string;
+  formal_question: string;
+} {
+  assert.equal(payload.legal_candidates, undefined);
+  assert.equal(payload.investigation_selection_bound_to_legal_candidates, undefined);
+  const rin = payload.report_information_needs as
+    | { needs?: Array<{ need_id: string; source_kind?: string; ask_policy?: string }> }
+    | undefined;
+  const needs = rin?.needs ?? [];
+  const hit =
+    needs.find(
+      (n) =>
+        n.need_id === "need:dc:DIR-OPT-CONSTRAINTS" &&
+        n.source_kind === "decision_context" &&
+        n.ask_policy === "ask_if_material",
     ) ??
-    cands.find(
-      (c) =>
-        c.need_ids.length > 0 &&
-        !c.dir_ids.includes("DIR-OPT-ON-TABLE"),
-    ) ??
-    cands.find((c) => c.need_ids.length > 0);
-  assert.ok(pick, "precondition: legal candidate with need_ids in Primary USER");
-  return pick!;
+    needs.find(
+      (n) =>
+        n.source_kind === "decision_context" && n.ask_policy === "ask_if_material",
+    );
+  assert.ok(hit, "precondition: askable need in Primary USER report_information_needs");
+  return {
+    need_id: hit!.need_id,
+    formal_question: "你目前有哪些不能退让的硬约束？",
+  };
 }
 
 async function main() {
   console.log("DI21-H H2-R6 Session Path equality / final ask production");
 
-  await check("A: Ordinary Need-authorized then real scope/budget reject", async () => {
-    let sawLegalPick = false;
+  await check("A: Ordinary Primary Path then scope/budget reject", async () => {
+    let sawNeedPick = false;
     const observe: NonNullable<
       import("../lib/poju/decision-intake/adaptive-turn").AdaptiveTurnTestHooks["formalAskFinalValidationInject"]
     >["__observe"] = {};
@@ -463,23 +468,15 @@ async function main() {
           const payload = parseUser(
             input.messages as Array<{ role: string; content: string }>,
           );
-          const pick = pickEligibleLegal(payload);
-          sawLegalPick = true;
-          const needId = pick.need_ids[0]!;
+          const pick = pickEligibleNeed(payload);
+          sawNeedPick = true;
           return lunaOk(
             JSON.stringify(
               jointJson({
                 responseMarker: "R5_A:",
-                prefs: [
-                  {
-                    candidate_id: pick.candidate_id,
-                    question_text: `继续追问 ${pick.candidate_id}`,
-                    rationale: "need_authorized_then_scope_fail",
-                  },
-                ],
                 path: {
-                  selected_candidate_id: pick.candidate_id,
-                  selected_need_id: needId,
+                  selected_need_id: pick.need_id,
+                  formal_question: pick.formal_question,
                   selection_reason: "primary_selected",
                 },
               }),
@@ -488,53 +485,37 @@ async function main() {
         },
       },
     });
-    assert.equal(sawLegalPick, true);
+    assert.equal(sawNeedPick, true);
     assert.equal(observe.need_authorized, true);
-    assert.equal(observe.ranked_ran, true);
-    assert.equal(observe.ranked_hit_before_filter, true);
-    assert.equal(observe.ranked_hit, true);
+    assert.equal(observe.ranked_ran, false);
     assert.equal(observe.plan_builder_ran, true);
     assert.equal(observe.plan_validation_ok, false);
     assert.equal(observe.plan_validation_reason, "budget_exhausted");
     assertRejectClearedPath(turn, "scope_budget_reject:budget_exhausted");
   });
 
-  await check("B: Ordinary Need-authorized then real ranked-set miss", async () => {
-    const observe: NonNullable<
-      import("../lib/poju/decision-intake/adaptive-turn").AdaptiveTurnTestHooks["formalAskFinalValidationInject"]
-    >["__observe"] = {};
+  await check("B: must_ask without Primary Path fails closed", async () => {
     const turn = await runAdaptiveQuestionTurn({
       session: collectingSession(),
       statement: STATEMENT,
-      source_turn_id: "turn_r5_b_rank",
+      source_turn_id: "turn_r5_b_must_ask",
       now: NOW,
       locale: "zh",
       test_hooks: {
         dcCollectPersist: commitPersist(),
-        formalAskFinalValidationInject: {
-          force_not_in_ranked_set: true,
-          __observe: observe,
-        },
         primaryQaLunaCaller: async (input) => {
           const payload = parseUser(
             input.messages as Array<{ role: string; content: string }>,
           );
-          const pick = pickEligibleLegal(payload);
+          pickEligibleNeed(payload);
           return lunaOk(
             JSON.stringify(
               jointJson({
                 responseMarker: "R5_B:",
-                prefs: [
-                  {
-                    candidate_id: pick.candidate_id,
-                    question_text: `继续追问 ${pick.candidate_id}`,
-                    rationale: "need_authorized_then_rank_fail",
-                  },
-                ],
                 path: {
-                  selected_candidate_id: pick.candidate_id,
-                  selected_need_id: pick.need_ids[0]!,
-                  selection_reason: "primary_selected",
+                  formal_question: null,
+                  selected_need_id: null,
+                  selection_reason: "",
                 },
               }),
             ),
@@ -542,15 +523,10 @@ async function main() {
         },
       },
     });
-    assert.equal(observe.need_authorized, true);
-    assert.equal(observe.ranked_ran, true);
-    assert.equal(observe.ranked_hit_before_filter, true);
-    assert.equal(observe.ranked_hit, false);
-    assert.notEqual(observe.plan_builder_ran, true);
-    assertRejectClearedPath(turn, "candidate_not_in_ranked_set");
+    assertRejectClearedPath(turn, "must_ask_without_primary_selection");
   });
 
-  await check("C: Init Need-authorized then real scope/budget reject", async () => {
+  await check("C: Init Primary Path then scope/budget reject", async () => {
     const observe: NonNullable<
       import("../lib/poju/decision-intake/adaptive-turn").AdaptiveTurnTestHooks["formalAskFinalValidationInject"]
     >["__observe"] = {};
@@ -571,21 +547,14 @@ async function main() {
           const payload = parseUser(
             input.messages as Array<{ role: string; content: string }>,
           );
-          const pick = pickEligibleLegal(payload);
+          const pick = pickEligibleNeed(payload);
           return lunaOk(
             JSON.stringify(
               jointJson({
                 responseMarker: "R5_C:",
-                prefs: [
-                  {
-                    candidate_id: pick.candidate_id,
-                    question_text: `Init 追问 ${pick.candidate_id}`,
-                    rationale: "init_need_then_scope_fail",
-                  },
-                ],
                 path: {
-                  selected_candidate_id: pick.candidate_id,
-                  selected_need_id: pick.need_ids[0]!,
+                  selected_need_id: pick.need_id,
+                  formal_question: pick.formal_question,
                   selection_reason: "primary_selected",
                 },
               }),
@@ -595,20 +564,19 @@ async function main() {
       },
     });
     assert.equal(observe.need_authorized, true);
-    assert.equal(observe.ranked_ran, true);
-    assert.equal(observe.ranked_hit, true);
+    assert.equal(observe.ranked_ran, false);
     assert.equal(observe.plan_builder_ran, true);
     assert.equal(observe.plan_validation_ok, false);
     assert.equal(observe.plan_validation_reason, "depth_exhausted");
     assertRejectClearedPath(turn, "scope_budget_reject:depth_exhausted");
   });
 
-  await check("D: Code Gate fallback success — must authorize + need map", async () => {
-    let legalFromPrimary: LegalCand[] = [];
+  await check("D: Primary Path success — formal_question verbatim + internal plan id", async () => {
+    let picked: { need_id: string; formal_question: string } | null = null;
     const turn = await runAdaptiveQuestionTurn({
       session: collectingSession(),
       statement: STATEMENT,
-      source_turn_id: "turn_r5_d_gate_ok",
+      source_turn_id: "turn_r5_d_primary_ok",
       now: NOW,
       locale: "zh",
       test_hooks: {
@@ -617,16 +585,15 @@ async function main() {
           const payload = parseUser(
             input.messages as Array<{ role: string; content: string }>,
           );
-          legalFromPrimary = legalCands(payload);
+          picked = pickEligibleNeed(payload);
           return lunaOk(
             JSON.stringify(
               jointJson({
                 responseMarker: "R5_D:",
-                prefs: [],
                 path: {
-                  selected_candidate_id: null,
-                  selected_need_id: null,
-                  selection_reason: "",
+                  formal_question: picked.formal_question,
+                  selected_need_id: picked.need_id,
+                  selection_reason: "primary_selected",
                 },
               }),
             ),
@@ -634,39 +601,24 @@ async function main() {
         },
       },
     });
+    assert.ok(picked);
     assert.ok(
       turn.model_response_text?.includes(NATURAL_MARKER),
       "natural preserved",
     );
     assert.ok(
       turn.authorized_question,
-      "precondition failed: Code Gate must authorize a formal ask",
+      "precondition failed: Primary Path must authorize a formal ask",
     );
-    assert.ok(turn.plan, "plan must exist on Gate success");
+    assert.equal(turn.authorized_question, picked!.formal_question);
+    assert.ok(turn.plan, "plan must exist on Primary success");
     const path = turn.understanding?.investigation_path;
     assert.ok(path);
-    assert.equal(path!.selected_candidate_id, turn.plan!.candidate_id);
-    assert.ok(path!.selected_need_id);
+    assert.equal(path!.selected_need_id, picked!.need_id);
+    assert.equal(path!.formal_question, picked!.formal_question);
     assert.equal(
       turn.plan!.candidate_id,
-      path!.selected_candidate_id,
-      "plan.candidate_id must equal Path.selected_candidate_id",
-    );
-    const mapped = legalFromPrimary.find(
-      (c) => c.candidate_id === turn.plan!.candidate_id,
-    );
-    assert.ok(
-      mapped,
-      `plan.candidate_id ${turn.plan!.candidate_id} must appear in Primary USER legal_candidates`,
-    );
-    assert.ok(
-      mapped!.need_ids.length > 0,
-      "matched legal candidate must expose need_ids",
-    );
-    assert.equal(
-      mapped!.need_ids.includes(path!.selected_need_id!),
-      true,
-      `selected_need_id ${path!.selected_need_id} must be in legal candidate need_ids [${mapped!.need_ids.join(",")}]`,
+      primaryNeedInternalCandidateId(picked!.need_id),
     );
     const legalNeedOk = needEligibleForImmediateAsk({
       need_id: path!.selected_need_id!,
@@ -677,9 +629,9 @@ async function main() {
     const sessionPath = turn.session.decision_understanding?.investigation_path;
     assert.ok(
       sessionPath,
-      "Session investigation_path must exist on Gate success",
+      "Session investigation_path must exist on Primary success",
     );
-    assert.equal(sessionPath.selected_candidate_id, path.selected_candidate_id);
+    assert.equal(sessionPath.formal_question, path.formal_question);
     assert.equal(sessionPath.selected_need_id, path.selected_need_id);
     assert.equal(sessionPath.context_id, path.context_id);
     assert.equal(sessionPath.context_version, path.context_version);
@@ -690,7 +642,7 @@ async function main() {
     );
   });
 
-  await check("E: Code Gate via real plan validator reject", async () => {
+  await check("E: Primary Path then plan validator reject", async () => {
     const observe: NonNullable<
       import("../lib/poju/decision-intake/adaptive-turn").AdaptiveTurnTestHooks["formalAskFinalValidationInject"]
     >["__observe"] = {};
@@ -706,30 +658,33 @@ async function main() {
           force_code_gate_final_reject: "gate_post_auth_inject",
           __observe: observe,
         },
-        primaryQaLunaCaller: async () =>
-          lunaOk(
+        primaryQaLunaCaller: async (input) => {
+          const payload = parseUser(
+            input.messages as Array<{ role: string; content: string }>,
+          );
+          const pick = pickEligibleNeed(payload);
+          return lunaOk(
             JSON.stringify(
               jointJson({
                 responseMarker: "R5_E:",
-                prefs: [],
                 path: {
-                  selected_candidate_id: null,
-                  selected_need_id: null,
-                  selection_reason: "",
+                  formal_question: pick.formal_question,
+                  selected_need_id: pick.need_id,
+                  selection_reason: "primary_selected",
                 },
               }),
             ),
-          ),
+          );
+        },
       },
     });
     assert.equal(
       turn.authorized_question,
       null,
-      "Gate must not remain authorized",
+      "Primary-authorized plan must not remain authorized",
     );
     assert.equal(observe.need_authorized, true);
-    assert.equal(observe.ranked_ran, true);
-    assert.equal(observe.ranked_hit, true);
+    assert.equal(observe.ranked_ran, false);
     assert.equal(observe.plan_builder_ran, true);
     assert.equal(observe.plan_validation_ok, false);
     assert.equal(observe.plan_validation_reason, "gate_post_auth_inject");
@@ -753,9 +708,8 @@ async function main() {
             JSON.stringify(
               jointJson({
                 responseMarker: "R6_F:",
-                prefs: [],
                 path: {
-                  selected_candidate_id: null,
+                  formal_question: null,
                   selected_need_id: null,
                   selection_reason: "",
                 },
@@ -773,14 +727,14 @@ async function main() {
     assert.ok(turn.model_response_text?.includes(NATURAL_MARKER));
     const path = turn.understanding?.investigation_path;
     assert.ok(path, "returned investigation_path must exist");
-    assert.equal(path.selected_candidate_id, null);
+    assert.equal(path.formal_question, null);
     assert.equal(path.selected_need_id, null);
     const sessionPath = turn.session.decision_understanding?.investigation_path;
     assert.ok(
       sessionPath,
       "Session investigation_path must exist (not optional silent pass)",
     );
-    assert.equal(sessionPath.selected_candidate_id, null);
+    assert.equal(sessionPath.formal_question, null);
     assert.equal(sessionPath.selected_need_id, null);
     assert.equal(sessionPath.current_focus, path.current_focus);
     assert.equal(sessionPath.context_id, path.context_id);

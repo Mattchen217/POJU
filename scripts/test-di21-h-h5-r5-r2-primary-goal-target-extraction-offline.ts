@@ -325,7 +325,7 @@ function jointStub(input: {
     investigation_path: {
       current_focus: "pending_control",
       selected_need_id: null,
-      selected_candidate_id: null,
+      formal_question: null,
       selection_reason: "awaiting_control_resolution",
       deferred_need_ids: [],
       not_relevant_need_ids: [],

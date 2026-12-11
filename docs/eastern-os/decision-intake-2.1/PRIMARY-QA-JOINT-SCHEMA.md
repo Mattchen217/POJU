@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | **Normative for DI21-A** | Yes — implementation must preserve these fields/validators |
-| **Audited against** | `main` @ `170ea6678fb8c3b4b61f240c941b623ecb2d39cf` (H5-R3-FU1 reviewed HEAD; H5-R3-FU2 aligns this inventory) · code: `primary-qa-model.ts`, `primary-qa-developer-prompt.ts`, `topic-classify.ts`, `conflict-clarification-primary.ts`, Adaptive Turn |
+| **Audited against** | H5-R5-R3 Path-owned ask · code: `primary-qa-model.ts`, `primary-qa-developer-prompt.ts`, `report-need-primary-contract.ts`, Adaptive Turn · topic/conflict fields retained from H4/H5-R3 |
 | **Product rules** | `PRIMARY-QA-MODEL-CONTRACT.md` |
 
 This document is the **schema audit** required before merging Answer Interpretation + Understanding Response into one Primary call. Developers must not invent a thinner JSON from the contract’s “minimum” wording alone.
@@ -59,13 +59,14 @@ Source: `DecisionUnderstandingModelOutput` · `validateOutput` in `understanding
 | `personal_pattern_insight` | **Must not** appear in Primary output or Primary USER chart feed |
 | Chart / `personal_profile.structured` / `ziwei_closed_set` | **Must not** appear in Primary USER |
 
-### Replaced next-question shape
+### Formal-ask shape (H5-R5-R3 current)
 
-| Legacy | DI2.1 Primary |
+| Authority | Shape |
 |---|---|
-| `next_question.selected_candidate_id` + `question_text` + `rationale` | `question_preferences[]`: ordered `{ candidate_id, question_text, rationale }` |
+| **Current** | `investigation_path.selected_need_id` + `investigation_path.formal_question` (paired; both null = no formal ask) |
+| **HISTORICAL** (not current authority) | `question_preferences[]` / `next_question.selected_candidate_id` / Primary selection bound to `legal_candidates` |
 
-Legacy single `next_question` may be accepted as **compat input** during parse only if `question_preferences` absent: synthesize a one-element preferences list. Production prompt asks for preferences.
+Prefer-list / candidate-id fields may still appear on parse types for fixture compat; they **must not** authorize ordinary formal asks.
 
 ---
 
@@ -90,11 +91,17 @@ type PrimaryQaModelOutput = {
     report_coverage_assessment: ReportCoverageAssessmentProposal;
     current_intake_layer: IntakeLayerFocus | null;
   };
+  /** HISTORICAL — parse compat only; never authorizes ordinary formal ask (H5-R5-R3). */
   question_preferences: Array<{
     candidate_id: string;
     question_text: string;
     rationale: string;
   }>;
+  /**
+   * H5-R5-R3 — Path-owned formal ask.
+   * Current authority: selected_need_id + formal_question (not selected_candidate_id).
+   */
+  investigation_path: InvestigationPathModelOutput;
   response: {
     response_text: string;
     suggested_replies: SuggestedReply[]; // 0 or 3
@@ -136,9 +143,29 @@ These four semantic resolution fields are **separate contracts**. Do not merge, 
 
 ---
 
-## 3b. Investigation Path · Topic Hypothesis (H4-R1 → H5-R3-FU1)
+## 3b. Investigation Path · formal ask (H5-R5-R3) + Topic Hypothesis (H4-R1 → H5-R3-FU1)
 
-Source: `investigation_path` in Primary joint JSON · parsers `parseInvestigationPath` + `validateTopicHypothesis`.
+Source: `investigation_path` in Primary joint JSON · parsers `parseInvestigationPath` + `validateTopicHypothesis` · code: `report-need-primary-contract.ts`.
+
+### Formal ask (current authority)
+
+| Field | Required | Notes |
+|---|---|---|
+| `selected_need_id` | soft (null = no ask) | Exact SSOT `need_id`; Primary chooses any Blueprint+SSOT-legal Need from full `report_information_needs` |
+| `formal_question` | paired with need | Non-null iff `selected_need_id` set; delivered **verbatim** to the user — code must not rewrite via `generateQuestionText` |
+| `selection_reason` / focus / deferred lists | soft | Derived Path judgment only |
+
+**Ownership rules (H5-R5-R3):**
+
+1. Primary selects Need + writes `formal_question`.
+2. Code validates after selection (`resolvePrimarySelectedNeed` / Path parse); illegal Need → fail closed (no first-of-list remap).
+3. Ordinary asks: **no Code Gate Need pick**.
+4. `must_ask` is an obligation signal only — it does **not** authorize code to pick Need.
+5. USER carries full Needs SSOT; **not** a Primary-selection bind to `legal_candidates`.
+
+**HISTORICAL (not current authority):** `question_preferences` / `selected_candidate_id` / `legal_candidates` as Primary-selection binding.
+
+### Topic hypothesis
 
 | Field | Required | Notes |
 |---|---|---|
@@ -157,7 +184,7 @@ When `topic_classification_context.catalog_ok` is false, the legal list is empty
 - `validated_topic_codes` / `topic_proposal_dir_ids` (Catalog union via `validateTopicHypothesis`)
 - `topic_reassessment_proposal` (effective only when required + high + legal primary + set ≠ Blueprint packs)
 
-**Hard boundaries:** Topic hypothesis must not mutate Blueprint `topic_tags` / `topic_dir_ids` / `page_07_emit` / legal_candidates / Need SSOT. Fail-soft: malformed topic fields never fail Primary natural reply or formal-ask parse. No second LLM / JSON repair for topic.
+**Hard boundaries:** Topic hypothesis must not mutate Blueprint `topic_tags` / `topic_dir_ids` / `page_07_emit` / Need SSOT. Fail-soft: malformed topic fields never fail Primary natural reply or formal-ask parse. No second LLM / JSON repair for topic.
 
 `classifyDecisionTopic()` is **deprecated legacy** code retained for historical tests only. It has **no production semantic call sites** and must not be described or used as an active initialization or fallback path.
 
@@ -170,7 +197,7 @@ When `topic_classification_context.catalog_ok` is false, the legal list is empty
 | `parseAndValidateModelAnswerDraft` | Answer draft schema |
 | `answerEventFromModelDraft` + quote grounding | AnswerEvent construction |
 | Understanding narrative / response_text minimums (not ZH floors) | Primary parse |
-| Legal candidate membership for preferences when `can_ask` | Primary parse + **post-DC revalidation (DI21-B)** |
+| Path `selected_need_id` ∈ SSOT + Blueprint-legal; `formal_question` structure | Primary parse + Adaptive Turn (H5-R5-R3) |
 | `validateFactIdsExist` on understood / assessments | Primary parse |
 | Authority-field strip on answer draft | Answer parser |
 | **No** automatic JSON repair re-invoke | Primary generation |
@@ -182,7 +209,7 @@ When `topic_classification_context.catalog_ok` is false, the legal list is empty
 | Legacy | DI2.1 Primary |
 |---|---|
 | `answer-interpretation-model.ts` SYSTEM_PROMPT | Merged into Primary developer prompt (interpretation rules) |
-| `understanding-developer-prompt.ts` | Replaced for Primary path: no chart, no PPI, no ZH char floors, preferences not single next_question |
-| `understanding-context-payload.ts` / projector | Primary builds USER **without** personal_profile chart |
+| `understanding-developer-prompt.ts` | Replaced for Primary path: no chart, no PPI, no ZH char floors; formal ask via Path |
+| `understanding-context-payload.ts` / projector | Primary builds USER **without** personal_profile chart; full Needs, no legal_candidates bind |
 
 Legacy modules may remain for non-ordinary control paths until DI21-B closes them; ordinary DI2.1 collecting turns must not invoke both LLM entrypoints.

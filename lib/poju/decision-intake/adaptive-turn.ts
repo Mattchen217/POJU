@@ -31,17 +31,19 @@ import { applyAnswerEventToSessionDc } from "./apply-answer-to-dc";
 import {
   applyPrimaryQaToUnderstandingState,
   generatePrimaryQaTurn,
-  pickPreferenceAfterDcUpdate,
   type PrimaryQaLunaCaller,
   type PrimaryQaModelOutput,
   type PrimaryQaTestHook,
 } from "./primary-qa-model";
 import {
+  buildAdaptiveQuestionPlanFromPrimaryNeed,
   computeMustAsk,
   decideOrdinaryFormalAskAuthorization,
-  resolveFormalAskCandidateNeed,
+  emptyInvestigationPath,
+  primaryNeedInternalCandidateId,
+  resolvePrimarySelectedNeed,
   storeInvestigationPath,
-  syncInvestigationPathToCandidate,
+  syncInvestigationPathToNeed,
   type InvestigationPathModelOutput,
 } from "./report-need-primary-contract";
 import { kickPersonalFeatureAnalysisParallel } from "./personal-feature-analysis-bridge";
@@ -67,7 +69,10 @@ import {
   reconcileClarificationClaims,
   releaseClarification,
 } from "./budget-ledger";
-import { reportInformationNeedById } from "./report-information-needs.v1";
+import {
+  REPORT_INFORMATION_NEEDS_VERSION,
+  reportInformationNeedById,
+} from "./report-information-needs.v1";
 import { bumpBudgetAfterAsk, refundIneffectiveQuestion } from "./scope-budget";
 import {
   buildUnderstandingState,
@@ -1326,147 +1331,81 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
   // or when a special-path Primary was already invoked and then discarded.
   const stashed = primaryScope.primaryOutput;
   if (stashed) {
-    const readinessCanAsk =
-      understanding.readiness.can_ask !== false && legalSet.size > 0;
-    let picked = pickPreferenceAfterDcUpdate(
-      stashed.question_preferences,
-      legalSet,
-      readinessCanAsk,
-    );
-    // Track clear cause before any Gate wording override (DI21-G-R5).
-    type ClearCause = import("./invalidate-unauthorized-ask-plan").CodeGatePrefClearCause;
-    let prefClearCause: ClearCause | null = null;
-    if (!picked) {
-      prefClearCause =
-        stashed.question_preferences.length > 0
-          ? "candidate_rejected_after_dc"
-          : "parser_preferences_invalid";
-    }
-    // If Primary only offered the offline placeholder template and the
-    // post-write code Gate plan is still legal, keep the Gate plan (empty
-    // prefs → continueEnrich). Real Primary wording is never this template.
-    const codeId = result.plan?.candidate_id?.trim() || null;
-    if (
-      picked &&
-      codeId &&
-      legalSet.has(codeId) &&
-      codeId !== picked.candidate_id &&
-      /^为推进当前决策理解，请补充与「/.test(picked.question_text)
-    ) {
-      picked = null;
-      prefClearCause = "gate_overrode_placeholder";
-    }
-    // H2-R2: every formal ask candidate must map to an ask-eligible need.
+    const readinessCanAsk = understanding.readiness.can_ask !== false;
     const assessmentItems = stashed.report_need_assessment ?? [];
     const blueprintPost = result.session.decision_blueprint;
-    const resolveNeedForCandidate = (candidateId: string): string | null => {
-      const resolved = resolveFormalAskCandidateNeed({
-        candidate_id: candidateId,
-        legal_candidates,
-        assessment: assessmentItems,
-        blueprint: blueprintPost,
-      });
-      return resolved.ok ? resolved.need_id : null;
-    };
-    if (picked) {
-      const fallbackNeed = resolveNeedForCandidate(picked.candidate_id);
-      if (!fallbackNeed) {
-        picked = null;
-        prefClearCause = "candidate_rejected_after_dc";
-      }
-    }
-    // Keep only post-write legal prefs (picked first). Never retain illegal
-    // pre-write survivors further down the list. Empty → code-owned plan / stop.
-    const legalPrefsOnly = stashed.question_preferences.filter((p) =>
-      legalSet.has(p.candidate_id.trim()),
-    );
-    const legalDirIdsPost = new Set<string>();
-    for (const c of legal_candidates) {
-      for (const id of c.dir_ids) legalDirIdsPost.add(id);
-    }
+    const dcPost = result.session.decision_context ?? null;
     const unresolvedConflictPost = Boolean(
-      result.session.decision_context?.conflicts?.some(
+      dcPost?.conflicts?.some(
         (c) => c.state === "open" || c.state === "unresolved_in_final",
       ),
     );
     const mustAskPost = computeMustAsk({
       can_ask: readinessCanAsk,
       understanding,
-      legal_candidate_dir_ids: legalDirIdsPost,
       unresolved_conflict: unresolvedConflictPost,
+      blueprint: blueprintPost,
+      dc: dcPost,
     });
-    // H2: empty prefs after DC is only an ask-auth failure when must_ask.
-    // Otherwise natural reply stands and Code Gate must not force a question.
-    const preferenceErrorPostDc =
-      readinessCanAsk && !picked && mustAskPost
-        ? "empty_question_preferences_post_dc"
-        : undefined;
-    const basePath = stashed.investigation_path ?? {
-      current_focus: "",
-      selected_need_id: null,
-      selected_candidate_id: null,
-      selection_reason: "",
-      deferred_need_ids: [],
-      not_relevant_need_ids: [],
-      already_sufficient_need_ids: [],
-      insufficient_evidence_need_ids: [],
-      topic_reassessment_required: false,
-      next_focus_hints: [],
-      topic_hypothesis: null,
-      topic_reassessment_proposal: null,
-    };
+    const basePath =
+      stashed.investigation_path ?? emptyInvestigationPath();
+    const pathNeedId = basePath.selected_need_id?.trim() || null;
+    const pathFormalQ = basePath.formal_question ?? null;
     const codeGateDedicated =
       Boolean(result.plan?.conflict_clarification) ||
       isPendingClarificationPlan(result.plan) ||
       isIntakeControlPlan(result.plan);
-    // H2-R2/R3: decide Primary/Gate eligibility here, but do NOT commit Path
-    // selected pair until continueEnrich finalizes (scope/budget/rank may fail).
-    let syncedPath: InvestigationPathModelOutput;
+    let askDecisionPost:
+      | ReturnType<typeof decideOrdinaryFormalAskAuthorization>
+      | null = null;
+    let pendingPath: InvestigationPathModelOutput;
     if (codeGateDedicated) {
-      // Conflict / pending / intake-control keep dedicated authority — do not
-      // rewrite Path as an ordinary user-reality ask mapping.
-      syncedPath = basePath;
+      // Dedicated authority owns the ask — clear ordinary Path pair; keep must_ask.
+      pendingPath = syncInvestigationPathToNeed({
+        path: basePath,
+        need_id: null,
+        formal_question: null,
+        reason: "dedicated_authority_active",
+      });
     } else {
-      const askDecision = decideOrdinaryFormalAskAuthorization({
-        selected_candidate_id: picked?.candidate_id ?? null,
-        code_gate_candidate_id: result.plan?.candidate_id ?? null,
+      askDecisionPost = decideOrdinaryFormalAskAuthorization({
+        selected_need_id: pathNeedId,
+        formal_question: pathFormalQ,
         must_ask: mustAskPost,
-        legal_candidates,
         assessment: assessmentItems,
         blueprint: blueprintPost,
+        dc: dcPost,
       });
-      // Drop ineligible Primary picks before enrich; Path selected stays null
-      // until final nextPlan is confirmed (H2-R3).
-      if (!askDecision.authorize && picked) {
-        picked = null;
-        prefClearCause = prefClearCause ?? "candidate_rejected_after_dc";
-      }
-      syncedPath = syncInvestigationPathToCandidate({
+      pendingPath = syncInvestigationPathToNeed({
         path: basePath,
-        candidate_id: null,
         need_id: null,
-        reason: askDecision.authorize
+        formal_question: null,
+        reason: askDecisionPost.authorize
           ? "pending_final_ask_validation"
-          : askDecision.reason || prefClearCause || "post_dc_no_ask",
+          : askDecisionPost.reason || "post_dc_no_ask",
       });
     }
-    const adjusted: PrimaryQaModelOutput = {
+    const selectionErrorPostDc =
+      !codeGateDedicated &&
+      mustAskPost &&
+      (!askDecisionPost?.authorize || !pathNeedId)
+        ? askDecisionPost && !askDecisionPost.authorize
+          ? askDecisionPost.reason
+          : "must_ask_without_primary_selection"
+        : undefined;
+    const primaryForEnrich: PrimaryQaModelOutput = {
       ...stashed,
       report_need_assessment: assessmentItems,
-      investigation_path: syncedPath,
-      question_preferences: picked
-        ? [
-            picked,
-            ...legalPrefsOnly.filter(
-              (p) => p.candidate_id.trim() !== picked.candidate_id,
-            ),
-          ]
-        : [],
-      // DI21-G: keep validated natural reply even when prefs die post-write.
+      investigation_path: basePath,
+      question_preferences: [],
       response: {
         ...stashed.response,
         response_text: stashed.response.response_text,
       },
+    };
+    const adjusted: PrimaryQaModelOutput = {
+      ...primaryForEnrich,
+      investigation_path: pendingPath,
     };
     const applied = applyPrimaryQaToUnderstandingState(
       understanding,
@@ -1474,39 +1413,26 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       adjusted,
       decision_question_current,
     );
-    // Empty Primary prefs after DC: keep natural reply; continueEnrich may still
-    // authorize the code Gate plan only when must_ask AND need-eligible (H2-R2).
     const enrichStashed = await continueEnrichAfterPrimary({
       result,
       input,
       understanding: applied.understanding,
-      primaryOutput: adjusted,
+      primaryOutput: primaryForEnrich,
       legal_candidates,
       intake_layer,
       must_ask: mustAskPost,
     });
     // Stashed Primary output only exists after validatePrimaryNaturalResponse passed.
     const stashedNaturalValidated = true;
-    if (preferenceErrorPostDc && !enrichStashed.authorized_question) {
+    if (selectionErrorPostDc && !enrichStashed.authorized_question) {
       const {
         buildAskAuthorizationRejectedResult,
         makePrimaryPartialSubstatus,
       } = await import(
         "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
       );
-      const cause =
-        prefClearCause ??
-        (stashed.question_preferences.length > 0
-          ? ("candidate_rejected_after_dc" as const)
-          : ("parser_preferences_invalid" as const));
-      const question_preferences =
-        cause === "parser_preferences_invalid" ? "invalid" : "valid";
-      const post_dc_candidate_validation =
-        cause === "gate_overrode_placeholder"
-          ? "passed"
-          : cause === "candidate_rejected_after_dc"
-            ? "rejected"
-            : "not_evaluated";
+      const pathInvalid =
+        !pathNeedId || !pathFormalQ?.trim() ? "invalid" : "valid";
       return buildAskAuthorizationRejectedResult({
         base: enrichStashed,
         session: enrichStashed.session,
@@ -1518,7 +1444,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
           enrichStashed.suggested_replies || stashed.response.suggested_replies,
         ask_error:
           enrichStashed.ask_error ||
-          `ask_authorization_rejected:${preferenceErrorPostDc}`,
+          `ask_authorization_rejected:${selectionErrorPostDc}`,
         profile_hash: enrichStashed.profile_hash,
         answer_event: enrichStashed.answer_event,
         primary_partial: makePrimaryPartialSubstatus({
@@ -1527,39 +1453,11 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
             ? "validated"
             : "unavailable",
           understanding: "validated",
-          question_preferences,
-          post_dc_candidate_validation,
+          question_preferences: pathInvalid,
+          post_dc_candidate_validation: "not_required",
           formal_ask: "rejected",
         }),
       });
-    }
-    if (preferenceErrorPostDc && enrichStashed.authorized_question) {
-      // Code Gate authorized — distinguish genuine post-DC rejection from
-      // placeholder wording override (DI21-G-R5).
-      const {
-        makePrimaryPartialSubstatus,
-        auditWhenCodeGateAuthorized,
-      } = await import(
-        "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
-      );
-      const gateAudit = auditWhenCodeGateAuthorized({
-        clear_cause:
-          prefClearCause ??
-          (stashed.question_preferences.length > 0
-            ? "candidate_rejected_after_dc"
-            : "parser_preferences_invalid"),
-      });
-      return {
-        ...enrichStashed,
-        primary_partial: makePrimaryPartialSubstatus({
-          model: "model_success",
-          natural_response: stashedNaturalValidated
-            ? "validated"
-            : "unavailable",
-          understanding: "validated",
-          ...gateAudit,
-        }),
-      };
     }
     return enrichStashed;
   }
@@ -1629,141 +1527,81 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
   stashPrimaryOutput(primaryScope, primary.output);
 
   {
-    const readinessCanAskInit =
-      understanding.readiness.can_ask !== false && legalSet.size > 0;
-    let pickedInit = pickPreferenceAfterDcUpdate(
-      primary.output.question_preferences,
-      legalSet,
-      readinessCanAskInit,
-    );
-    type ClearCauseInit =
-      import("./invalidate-unauthorized-ask-plan").CodeGatePrefClearCause;
-    let prefClearCauseInit: ClearCauseInit | null = null;
-    if (primary.preference_error || primary.output.question_preferences.length === 0) {
-      prefClearCauseInit = "parser_preferences_invalid";
-    } else if (!pickedInit) {
-      // Init Primary already sees post-DC legal set — rare, but keep parity.
-      prefClearCauseInit = "candidate_rejected_after_dc";
-    }
-    // Same Gate-vs-placeholder rule as ordinary stash path: keep Code Gate when
-    // Primary only offered the offline template and Gate remains legal.
-    const codeIdInit = result.plan?.candidate_id?.trim() || null;
-    if (
-      pickedInit &&
-      codeIdInit &&
-      legalSet.has(codeIdInit) &&
-      codeIdInit !== pickedInit.candidate_id &&
-      /^为推进当前决策理解，请补充与「/.test(pickedInit.question_text)
-    ) {
-      pickedInit = null;
-      prefClearCauseInit = "gate_overrode_placeholder";
-    }
+    const readinessCanAskInit = understanding.readiness.can_ask !== false;
     const assessmentItemsInit = primary.output.report_need_assessment ?? [];
     const blueprintInit = result.session.decision_blueprint;
-    const resolveNeedForCandidateInit = (candidateId: string): string | null => {
-      const resolved = resolveFormalAskCandidateNeed({
-        candidate_id: candidateId,
-        legal_candidates,
-        assessment: assessmentItemsInit,
-        blueprint: blueprintInit,
-      });
-      return resolved.ok ? resolved.need_id : null;
-    };
-    if (pickedInit) {
-      const needInit = resolveNeedForCandidateInit(pickedInit.candidate_id);
-      if (!needInit) {
-        pickedInit = null;
-        prefClearCauseInit = "candidate_rejected_after_dc";
-      }
-    }
-    const legalPrefsOnlyInit = primary.output.question_preferences.filter((p) =>
-      legalSet.has(p.candidate_id.trim()),
-    );
-    const legalDirIdsInit = new Set<string>();
-    for (const c of legal_candidates) {
-      for (const id of c.dir_ids) legalDirIdsInit.add(id);
-    }
+    const dcInit = result.session.decision_context ?? null;
     const unresolvedConflictInit = Boolean(
-      result.session.decision_context?.conflicts?.some(
+      dcInit?.conflicts?.some(
         (c) => c.state === "open" || c.state === "unresolved_in_final",
       ),
     );
     const mustAskInit = computeMustAsk({
       can_ask: readinessCanAskInit,
       understanding,
-      legal_candidate_dir_ids: legalDirIdsInit,
       unresolved_conflict: unresolvedConflictInit,
+      blueprint: blueprintInit,
+      dc: dcInit,
     });
-    const preferenceError =
-      primary.preference_error ||
-      (readinessCanAskInit && !pickedInit && mustAskInit
-        ? "empty_question_preferences_post_dc"
-        : undefined);
-    const basePathInit: InvestigationPathModelOutput =
-      primary.output.investigation_path ?? {
-        current_focus: "",
-        selected_need_id: null,
-        selected_candidate_id: null,
-        selection_reason: "",
-        deferred_need_ids: [],
-        not_relevant_need_ids: [],
-        already_sufficient_need_ids: [],
-        insufficient_evidence_need_ids: [],
-        topic_reassessment_required: false,
-        next_focus_hints: [],
-        topic_hypothesis: null,
-        topic_reassessment_proposal: null,
-      };
+    const basePathInit =
+      primary.output.investigation_path ?? emptyInvestigationPath();
+    const pathNeedIdInit = basePathInit.selected_need_id?.trim() || null;
+    const pathFormalQInit = basePathInit.formal_question ?? null;
     const codeGateDedicatedInit =
       Boolean(result.plan?.conflict_clarification) ||
       isPendingClarificationPlan(result.plan) ||
       isIntakeControlPlan(result.plan);
-    let syncedPathInit: InvestigationPathModelOutput;
+    let askDecisionInit:
+      | ReturnType<typeof decideOrdinaryFormalAskAuthorization>
+      | null = null;
+    let pendingPathInit: InvestigationPathModelOutput;
     if (codeGateDedicatedInit) {
-      syncedPathInit = basePathInit;
+      pendingPathInit = syncInvestigationPathToNeed({
+        path: basePathInit,
+        need_id: null,
+        formal_question: null,
+        reason: "dedicated_authority_active",
+      });
     } else {
-      const askDecisionInit = decideOrdinaryFormalAskAuthorization({
-        selected_candidate_id: pickedInit?.candidate_id ?? null,
-        code_gate_candidate_id: result.plan?.candidate_id ?? null,
+      askDecisionInit = decideOrdinaryFormalAskAuthorization({
+        selected_need_id: pathNeedIdInit,
+        formal_question: pathFormalQInit,
         must_ask: mustAskInit,
-        legal_candidates,
         assessment: assessmentItemsInit,
         blueprint: blueprintInit,
+        dc: dcInit,
       });
-      // H2-R3: same as ordinary — no Path selected pair until enrich finalizes.
-      if (!askDecisionInit.authorize && pickedInit) {
-        pickedInit = null;
-        prefClearCauseInit =
-          prefClearCauseInit ?? "candidate_rejected_after_dc";
-      }
-      syncedPathInit = syncInvestigationPathToCandidate({
+      pendingPathInit = syncInvestigationPathToNeed({
         path: basePathInit,
-        candidate_id: null,
         need_id: null,
+        formal_question: null,
         reason: askDecisionInit.authorize
           ? "pending_final_ask_validation"
-          : askDecisionInit.reason ||
-            prefClearCauseInit ||
-            "post_dc_no_ask",
+          : askDecisionInit.reason || "post_dc_no_ask",
       });
     }
-    const adjustedInit: PrimaryQaModelOutput = {
+    const selectionErrorInit =
+      primary.preference_error ||
+      (!codeGateDedicatedInit &&
+        mustAskInit &&
+        (!askDecisionInit?.authorize || !pathNeedIdInit)
+        ? askDecisionInit && !askDecisionInit.authorize
+          ? askDecisionInit.reason
+          : "must_ask_without_primary_selection"
+        : undefined);
+    const primaryForEnrichInit: PrimaryQaModelOutput = {
       ...primary.output,
       report_need_assessment: assessmentItemsInit,
-      investigation_path: syncedPathInit,
-      question_preferences: pickedInit
-        ? [
-            pickedInit,
-            ...legalPrefsOnlyInit.filter(
-              (p) => p.candidate_id.trim() !== pickedInit.candidate_id,
-            ),
-          ]
-        : [],
-      // DI21-G: never replace a validated natural reply with plan ask text.
+      investigation_path: basePathInit,
+      question_preferences: [],
       response: {
         ...primary.output.response,
         response_text: primary.output.response.response_text,
       },
+    };
+    const adjustedInit: PrimaryQaModelOutput = {
+      ...primaryForEnrichInit,
+      investigation_path: pendingPathInit,
     };
     const appliedInit = applyPrimaryQaToUnderstandingState(
       understanding,
@@ -1771,39 +1609,30 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       adjustedInit,
       decision_question_current,
     );
-    // Preference parse failure: still keep natural reply. Code Gate plan (if any)
-    // may authorize via continueEnrich only when must_ask AND need-eligible (H2-R2).
     const enrichResult = await continueEnrichAfterPrimary({
       result,
       input,
       understanding: appliedInit.understanding,
-      primaryOutput: adjustedInit,
+      primaryOutput: primaryForEnrichInit,
       legal_candidates,
       intake_layer,
       must_ask: mustAskInit,
     });
     // primary.ok ⇒ response_text already passed validatePrimaryNaturalResponse.
     const initNaturalValidated = true;
-    if (preferenceError && !enrichResult.authorized_question) {
+    if (selectionErrorInit && !enrichResult.authorized_question) {
       const {
         buildAskAuthorizationRejectedResult,
         makePrimaryPartialSubstatus,
       } = await import(
         "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
       );
-      const cause =
-        prefClearCauseInit ??
-        (primary.output.question_preferences.length > 0
-          ? ("candidate_rejected_after_dc" as const)
-          : ("parser_preferences_invalid" as const));
-      const question_preferences =
-        cause === "parser_preferences_invalid" ? "invalid" : "valid";
-      const post_dc_candidate_validation =
-        cause === "gate_overrode_placeholder"
-          ? "passed"
-          : cause === "candidate_rejected_after_dc"
-            ? "rejected"
-            : "not_evaluated";
+      const pathInvalidInit =
+        primary.preference_error ||
+        !pathNeedIdInit ||
+        !pathFormalQInit?.trim()
+          ? "invalid"
+          : "valid";
       return buildAskAuthorizationRejectedResult({
         base: enrichResult,
         session: enrichResult.session,
@@ -1817,7 +1646,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
           primary.output.response.suggested_replies,
         ask_error:
           enrichResult.ask_error ||
-          `ask_authorization_rejected:${preferenceError}`,
+          `ask_authorization_rejected:${selectionErrorInit}`,
         profile_hash: enrichResult.profile_hash,
         answer_event: enrichResult.answer_event,
         primary_partial: makePrimaryPartialSubstatus({
@@ -1826,43 +1655,20 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
             ? "validated"
             : "unavailable",
           understanding: "validated",
-          question_preferences,
-          post_dc_candidate_validation,
+          question_preferences: pathInvalidInit,
+          post_dc_candidate_validation: "not_required",
           formal_ask: "rejected",
         }),
       });
-    }
-    if (preferenceError && enrichResult.authorized_question) {
-      // Code Gate authorized — same clear-cause semantics as ordinary path.
-      const {
-        makePrimaryPartialSubstatus,
-        auditWhenCodeGateAuthorized,
-      } = await import(
-        "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
-      );
-      const gateAudit = auditWhenCodeGateAuthorized({
-        clear_cause:
-          prefClearCauseInit ??
-          (primary.output.question_preferences.length > 0
-            ? "candidate_rejected_after_dc"
-            : "parser_preferences_invalid"),
-      });
-      return {
-        ...enrichResult,
-        primary_partial: makePrimaryPartialSubstatus({
-          model: "model_success",
-          natural_response: "validated",
-          understanding: "validated",
-          ...gateAudit,
-        }),
-      };
     }
     return enrichResult;
   }
 }
 
 function primaryOutputToCompat(output: PrimaryQaModelOutput) {
-  const top = output.question_preferences[0] ?? null;
+  const path = output.investigation_path ?? emptyInvestigationPath();
+  const needId = path.selected_need_id?.trim() || null;
+  const formalQ = path.formal_question ?? null;
   return {
     current_understanding_narrative:
       output.understanding.current_understanding_narrative,
@@ -1875,9 +1681,11 @@ function primaryOutputToCompat(output: PrimaryQaModelOutput) {
     report_coverage_assessment: output.understanding.report_coverage_assessment,
     current_intake_layer: output.understanding.current_intake_layer,
     next_question: {
-      selected_candidate_id: top?.candidate_id ?? null,
-      question_text: top?.question_text ?? null,
-      rationale: top?.rationale ?? "",
+      selected_candidate_id: needId
+        ? primaryNeedInternalCandidateId(needId)
+        : null,
+      question_text: formalQ,
+      rationale: path.selection_reason ?? "",
     },
     suggested_replies: output.response.suggested_replies,
     response_text: output.response.response_text,
@@ -1909,41 +1717,28 @@ async function continueEnrichAfterPrimary(args: {
     profile: { profile_hash: null as string | null },
     call_meta: { model_status: "model_success" as const },
   };
-  // Model chooses among legal candidates; code only validates membership +
-  // intake-layer / scope / budget. Code rank is a hint — not a hard preselection.
+  // H5-R5-R3: ordinary asks authorize only from Primary Path need + formal_question.
   let nextPlan = result.plan;
-  // H2-R4 test-only: strip Gate plan so empty prefs finish with no formal ask.
   if (inject?.force_no_formal_ask) {
     nextPlan = null;
   }
-  const selectedId =
-    modelResult.output.next_question.selected_candidate_id?.trim() || null;
+  const pathSel =
+    primaryOutput.investigation_path ?? emptyInvestigationPath();
+  const selectedNeedId = pathSel.selected_need_id?.trim() || null;
+  // Do not trim formal_question — structure validation rejects surrounding whitespace.
+  const formalQuestion =
+    typeof pathSel.formal_question === "string" && pathSel.formal_question.length > 0
+      ? pathSel.formal_question
+      : null;
   const assessmentItems = primaryOutput.report_need_assessment ?? [];
   const blueprint = result.session.decision_blueprint;
   const dedicatedAuthorityPlan =
     Boolean(nextPlan?.conflict_clarification) ||
     isPendingClarificationPlan(nextPlan) ||
     isIntakeControlPlan(nextPlan);
-  // H2-R2: ordinary Primary / Code Gate share one authorization decision.
-  // Dedicated conflict / pending / intake-control plans keep their own authority.
   let ordinaryAsk:
     | ReturnType<typeof decideOrdinaryFormalAskAuthorization>
     | null = null;
-  if (!dedicatedAuthorityPlan) {
-    ordinaryAsk = decideOrdinaryFormalAskAuthorization({
-      selected_candidate_id: selectedId,
-      code_gate_candidate_id: nextPlan?.candidate_id ?? null,
-      must_ask,
-      legal_candidates,
-      assessment: assessmentItems,
-      blueprint,
-    });
-    if (!ordinaryAsk.authorize) {
-      // Refuse leftover Code Gate when prefs empty / need ineligible.
-      // Primary-selected failure is handled below via askAuthFailed.
-      if (!selectedId) nextPlan = null;
-    }
-  }
 
   const {
     buildAskAuthorizationRejectedResult,
@@ -1951,13 +1746,7 @@ async function continueEnrichAfterPrimary(args: {
   } = await import(
     "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
   );
-  // primaryOutput arrived via successful parse → natural reply already validated.
   const naturalValidated = true;
-  /**
-   * Candidate-path ask auth failed: prefs were selected (valid) but post-DC
-   * candidate validation rejected. Keep natural reply + Understanding; clear
-   * rejected plan_id in Session.
-   */
   const askAuthFailed = (ask_error: string): AdaptiveTurnResult =>
     buildAskAuthorizationRejectedResult({
       base: result,
@@ -1973,319 +1762,138 @@ async function continueEnrichAfterPrimary(args: {
         model: "model_success",
         natural_response: naturalValidated ? "validated" : "unavailable",
         understanding: "validated",
-        question_preferences: "valid",
-        post_dc_candidate_validation: "rejected",
+        question_preferences: selectedNeedId ? "valid" : "invalid",
+        post_dc_candidate_validation: "not_required",
         formal_ask: "rejected",
       }),
     });
 
-  /**
-   * H2-R5: rebuild formal plan via real ranked-set + buildAdaptiveQuestionPlan.
-   * H3-R2-FU1: cq_fallback_* uses dedicated current-state canonical validation —
-   * never ordinary L1 ranked lookup (those IDs are cq_dir_* only).
-   * Test injects only filter ranked results or force validator output — they do
-   * not short-circuit before those calls.
-   */
-  const rebuildAuthorizedCandidate = async (
-    candidateId: string,
-    scoringSuffix: string,
-  ): Promise<
-    | { ok: true; plan: NonNullable<typeof nextPlan> }
-    | { ok: false; result: AdaptiveTurnResult }
-  > => {
-    const observe = inject?.__observe;
-    const needResolved = resolveFormalAskCandidateNeed({
-      candidate_id: candidateId,
-      legal_candidates,
+  if (!dedicatedAuthorityPlan) {
+    ordinaryAsk = decideOrdinaryFormalAskAuthorization({
+      selected_need_id: selectedNeedId,
+      formal_question: formalQuestion,
+      must_ask,
       assessment: assessmentItems,
       blueprint,
+      dc: result.session.decision_context,
     });
-    if (!needResolved.ok) {
-      return {
-        ok: false,
-        result: askAuthFailed(
-          `ask_authorization_rejected:need_ineligible:${needResolved.reason}`,
-        ),
-      };
-    }
-    if (observe) observe.need_authorized = true;
-    const hit = legal_candidates.find((c) => c.candidate_id === candidateId);
-    if (!hit) {
-      return {
-        ok: false,
-        result: askAuthFailed("ask_authorization_rejected:illegal_candidate"),
-      };
-    }
-    // H3-R1: layer is metadata only (no layer allowlist reject here).
-    const dc = result.session.decision_context;
-    if (!dc || !blueprint) {
-      return {
-        ok: false,
-        result: askAuthFailed(
+    if (!ordinaryAsk.authorize) {
+      if (must_ask && !selectedNeedId) {
+        return askAuthFailed(
+          "ask_authorization_rejected:must_ask_without_primary_selection",
+        );
+      }
+      if (must_ask) {
+        return askAuthFailed(
+          `ask_authorization_rejected:${ordinaryAsk.reason}`,
+        );
+      }
+      nextPlan = null;
+    } else {
+      const dc = result.session.decision_context;
+      if (!dc || !blueprint) {
+        return askAuthFailed(
           "ask_authorization_rejected:missing_dc_or_blueprint",
-        ),
-      };
-    }
-
-    const forceReject =
-      inject?.force_scope_budget_reject?.trim() ||
-      (inject?.force_code_gate_final_reject
-        ? inject.force_code_gate_final_reject
-            .replace(/^ask_authorization_rejected:/, "")
-            .replace(/^scope_budget_reject:/, "")
-            .trim()
-        : undefined);
-
-    // Catalog fallback: validate against current Need/DC; do not re-rank L1.
-    if (isCatalogFallbackCandidateId(candidateId)) {
-      const storedPlan =
-        nextPlan?.candidate_id === candidateId
-          ? nextPlan
-          : result.plan?.candidate_id === candidateId
-            ? result.plan
-            : null;
-      if (!storedPlan) {
-        return {
-          ok: false,
-          result: askAuthFailed(
-            "ask_authorization_rejected:fallback_plan_missing",
-          ),
-        };
+        );
       }
-      const blockingNeedsForAuth = (
-        understanding.need_to_understand.items ?? []
-      ).filter(
-        (n): n is Extract<NeedItem, { kind: "dir_based" }> =>
-          n.kind === "dir_based" && n.must_continue === true,
-      );
-      if (observe) {
-        observe.ranked_ran = false;
-        observe.ranked_hit_before_filter = true;
-        observe.ranked_hit = true;
-      }
-      const authorized = authorizeCatalogFallbackAskFromCurrentState({
-        plan: storedPlan,
-        dc,
+      // Authorize against LIVE post-DC DC/Blueprint identity — do not require
+      // pre-Primary Understanding version mirrors (those go stale after DC write).
+      const resolved = resolvePrimarySelectedNeed({
+        selected_need_id: ordinaryAsk.need_id,
+        assessment: assessmentItems,
         blueprint,
+        dc,
+        context_id: dc.context_id,
+        context_version: dc.version,
+        blueprint_version: blueprint.blueprint_version,
+        report_information_needs_version: REPORT_INFORMATION_NEEDS_VERSION,
+      });
+      if (!resolved.ok) {
+        return askAuthFailed(`ask_authorization_rejected:${resolved.reason}`);
+      }
+      const observe = inject?.__observe;
+      if (observe) {
+        observe.need_authorized = true;
+        observe.ranked_ran = false;
+        observe.ranked_hit_before_filter = false;
+        observe.ranked_hit = false;
+      }
+      const forceReject =
+        inject?.force_scope_budget_reject?.trim() ||
+        (inject?.force_code_gate_final_reject
+          ? inject.force_code_gate_final_reject
+              .replace(/^ask_authorization_rejected:/, "")
+              .replace(/^scope_budget_reject:/, "")
+              .trim()
+          : undefined);
+      const built = buildAdaptiveQuestionPlanFromPrimaryNeed({
+        resolved,
+        formal_question: ordinaryAsk.formal_question,
+        selection_reason: ordinaryAsk.selection_reason,
+        blueprint,
+        dc,
         budget: understanding.budget,
-        blocking_needs: blockingNeedsForAuth,
         now: new Date().toISOString(),
-        last_sent_question_text:
-          understanding.last_sent_question?.question_text ?? null,
-        scoring_path: `${INTAKE_ASK_SCORING_PATH}→${scoringSuffix}→catalog_fallback→buildAdaptiveQuestionPlan`,
+        scoring_path: `${INTAKE_ASK_SCORING_PATH}→primary_selected→buildAdaptiveQuestionPlanFromPrimaryNeed`,
         ...(forceReject
           ? { __test_force_validation_reject: forceReject }
           : {}),
       });
       if (observe) {
         observe.plan_builder_ran = true;
-        observe.plan_validation_ok = authorized.ok;
-        observe.plan_validation_reason = authorized.ok
+        observe.plan_validation_ok = built.validation.ok;
+        observe.plan_validation_reason = built.validation.ok
           ? undefined
-          : authorized.reason.replace(/^scope_budget_reject:/, "");
+          : built.validation.reason_code;
       }
-      if (!authorized.ok) {
-        return {
-          ok: false,
-          result: askAuthFailed(
-            `ask_authorization_rejected:${authorized.reason}`,
-          ),
-        };
-      }
-      return {
-        ok: true,
-        plan: bindConflictClarificationToPlan(result.session, authorized.plan),
-      };
-    }
-
-    const naValidation = await buildProductionNaValidationContextFromSession(
-      result.session,
-      { nowIso: new Date().toISOString() },
-    );
-    const purposeFiltered = buildIntakeCandidatesFromDc(dc, blueprint).filter(
-      (c) => candidateHasReportPurpose(c.dir_ids),
-    );
-    const ranked = planNextAskFromCandidates({
-      candidates: purposeFiltered,
-      snap: snapshotFromDc(dc),
-      naValidation,
-      remaining_hard_budget: understanding.budget.remaining_hard_budget,
-    });
-    if (observe) observe.ranked_ran = true;
-    const hitBeforeFilter = ranked.ranked.some(
-      (r) => r.candidate.candidate_id === candidateId,
-    );
-    if (observe) observe.ranked_hit_before_filter = hitBeforeFilter;
-    // H2-R5 test-only: exclude after real ranking so production find() misses.
-    const rankedForLookup = inject?.force_not_in_ranked_set
-      ? ranked.ranked.filter((r) => r.candidate.candidate_id !== candidateId)
-      : ranked.ranked;
-    const selectedRanked =
-      rankedForLookup.find((r) => r.candidate.candidate_id === candidateId) ??
-      null;
-    if (observe) observe.ranked_hit = Boolean(selectedRanked);
-    if (!selectedRanked) {
-      return {
-        ok: false,
-        result: askAuthFailed(
-          "ask_authorization_rejected:candidate_not_in_ranked_set",
-        ),
-      };
-    }
-    const built = buildAdaptiveQuestionPlan({
-      dc,
-      blueprint,
-      selected: selectedRanked,
-      budget: understanding.budget,
-      now: new Date().toISOString(),
-      last_sent_question_text:
-        understanding.last_sent_question?.question_text ?? null,
-      scoring_path: `${INTAKE_ASK_SCORING_PATH}→${scoringSuffix}→buildAdaptiveQuestionPlan`,
-      ...(forceReject
-        ? { __test_force_validation_reject: forceReject }
-        : {}),
-    });
-    if (observe) {
-      observe.plan_builder_ran = true;
-      observe.plan_validation_ok = built.validation.ok;
-      observe.plan_validation_reason = built.validation.ok
-        ? undefined
-        : built.validation.reason_code;
-    }
-    if (!built.validation.ok) {
-      return {
-        ok: false,
-        result: askAuthFailed(
+      if (!built.validation.ok) {
+        return askAuthFailed(
           `ask_authorization_rejected:scope_budget_reject:${built.validation.reason_code}`,
-        ),
-      };
+        );
+      }
+      nextPlan = bindConflictClarificationToPlan(result.session, built.plan);
     }
-    return {
-      ok: true,
-      plan: bindConflictClarificationToPlan(result.session, built.plan),
-    };
-  };
-
-  if (selectedId) {
-    const rebuilt = await rebuildAuthorizedCandidate(
-      selectedId,
-      "model_selected",
-    );
-    if (!rebuilt.ok) return rebuilt.result;
-    nextPlan = rebuilt.plan;
-    const modelQ = modelResult.output.next_question.question_text?.trim();
-    // Conflict clarification wording is code-owned. Also keep rebuilt Gate
-    // wording when the model emits the offline placeholder template.
-    const keepCodeWording =
-      Boolean(nextPlan.conflict_clarification) ||
-      /^为推进当前决策理解，请补充与「/.test(modelQ ?? "");
-    if (modelQ && !keepCodeWording) {
-      nextPlan = {
-        ...nextPlan,
-        question_text: modelQ,
-        ask_now_reason:
-          modelResult.output.next_question.rationale || nextPlan.ask_now_reason,
-        rationale: `model_selected:${selectedId}`,
-        scoring_path: `${nextPlan.scoring_path}→model_wording`,
-      };
-    }
-  } else if (
-    !selectedId &&
-    nextPlan?.candidate_id &&
-    ordinaryAsk?.authorize &&
-    ordinaryAsk.source === "mandatory_code_gate_fallback" &&
-    (isCatalogFallbackCandidateId(nextPlan.candidate_id) ||
-      inject?.force_code_gate_final_reject ||
-      inject?.force_scope_budget_reject)
-  ) {
-    // H2-R5: Gate Need-authorized → real ranked + plan validator (with inject).
-    // H3-R2-FU1: Catalog fallback always re-validates via dedicated current-state path.
-    const gateId = nextPlan.candidate_id.trim();
-    const rebuilt = await rebuildAuthorizedCandidate(
-      gateId,
-      "mandatory_code_gate_fallback",
-    );
-    if (!rebuilt.ok) return rebuilt.result;
-    nextPlan = rebuilt.plan;
-  } else if (
-    nextPlan &&
-    modelResult.output.next_question.question_text &&
-    nextPlan.candidate_id ===
-      (selectedId ?? nextPlan.candidate_id)
-  ) {
-    nextPlan = {
-      ...nextPlan,
-      question_text: modelResult.output.next_question.question_text,
-      ask_now_reason:
-        modelResult.output.next_question.rationale || nextPlan.ask_now_reason,
-    };
   }
 
-  // H2-R3: commit Path selected pair only after final nextPlan is confirmed.
   const nowIso = new Date().toISOString();
   let nextPath = understanding.investigation_path ?? null;
-  const pathBase: InvestigationPathModelOutput =
-    primaryOutput.investigation_path ?? {
-      current_focus: "",
-      selected_need_id: null,
-      selected_candidate_id: null,
-      selection_reason: "",
-      deferred_need_ids: [],
-      not_relevant_need_ids: [],
-      already_sufficient_need_ids: [],
-      insufficient_evidence_need_ids: [],
-      topic_reassessment_required: false,
-      next_focus_hints: [],
-      topic_hypothesis: null,
-      topic_reassessment_proposal: null,
-    };
-  if (!dedicatedAuthorityPlan && nextPlan?.candidate_id) {
-    const finalResolved = resolveFormalAskCandidateNeed({
-      candidate_id: nextPlan.candidate_id,
-      legal_candidates,
-      assessment: assessmentItems,
-      blueprint,
-    });
-    if (!finalResolved.ok) {
-      // Final plan cannot map to an eligible Need — refuse formal ask.
-      nextPlan = null;
-      nextPath = storeInvestigationPath({
-        path: syncInvestigationPathToCandidate({
-          path: pathBase,
-          candidate_id: null,
-          need_id: null,
-          reason: finalResolved.reason,
-        }),
-        understanding,
-        now: nowIso,
-      });
-    } else {
-      nextPath = storeInvestigationPath({
-        path: syncInvestigationPathToCandidate({
-          path: pathBase,
-          candidate_id: finalResolved.candidate_id,
-          need_id: finalResolved.need_id,
-          reason:
-            ordinaryAsk?.authorize &&
-            ordinaryAsk.candidate_id === finalResolved.candidate_id
-              ? ordinaryAsk.selection_reason
-              : selectedId
-                ? "post_dc_fallback_synced"
-                : "mandatory_code_gate_fallback",
-        }),
-        understanding,
-        now: nowIso,
-      });
-    }
-  } else if (!dedicatedAuthorityPlan && !nextPlan) {
+  const pathBase: InvestigationPathModelOutput = pathSel;
+  if (dedicatedAuthorityPlan) {
+    // H5-R5-R3-FU1: dedicated Pending/Control/Conflict owns the user-visible ask.
+    // Keep must_ask honest upstream; clear ordinary Path pair so a second
+    // formal investigation question cannot persist alongside the dedicated plan.
+    // Do NOT treat must_ask + null Path as ordinary Primary failure here.
     nextPath = storeInvestigationPath({
-      path: syncInvestigationPathToCandidate({
+      path: syncInvestigationPathToNeed({
         path: pathBase,
-        candidate_id: null,
         need_id: null,
-        reason: ordinaryAsk?.authorize
-          ? "final_ask_validation_failed"
-          : ordinaryAsk?.reason || "post_dc_no_ask",
+        formal_question: null,
+        reason: "dedicated_authority_active",
+      }),
+      understanding,
+      now: nowIso,
+    });
+  } else if (nextPlan && ordinaryAsk?.authorize) {
+    nextPath = storeInvestigationPath({
+      path: syncInvestigationPathToNeed({
+        path: pathBase,
+        need_id: ordinaryAsk.need_id,
+        formal_question: ordinaryAsk.formal_question,
+        reason: ordinaryAsk.selection_reason,
+      }),
+      understanding,
+      now: nowIso,
+    });
+  } else if (!nextPlan) {
+    nextPath = storeInvestigationPath({
+      path: syncInvestigationPathToNeed({
+        path: pathBase,
+        need_id: null,
+        formal_question: null,
+        reason:
+          ordinaryAsk && !ordinaryAsk.authorize
+            ? ordinaryAsk.reason
+            : "post_dc_no_ask",
       }),
       understanding,
       now: nowIso,
@@ -2293,7 +1901,11 @@ async function continueEnrichAfterPrimary(args: {
   }
 
   // Persist code-validated intake layer (model proposal cannot advance gates).
-  const nextUnderstanding = {
+  // H5-R5-R3-FU1: NEVER write last_sent_question here. That field means the
+  // question was actually sent (agent alreadySentPlan / budget / ASR). Only
+  // guardAndAttachAuthorizedQuestion may set it after attached === true.
+  // Persist pending next_question_plan + investigation_path only.
+  const nextUnderstanding: typeof understanding = {
     ...understanding,
     current_intake_layer: intake_layer ?? understanding.current_intake_layer,
     next_question_plan: nextPlan,
@@ -2362,23 +1974,21 @@ async function continueEnrichAfterPrimary(args: {
       post_dc_candidate_validation: "not_required",
       formal_ask: "not_required",
     });
-  } else if (nextPlan && selectedId) {
+  } else if (nextPlan && ordinaryAsk?.authorize) {
     primary_partial = makePrimaryPartialSubstatus({
       model: "model_success",
       natural_response: "validated",
       understanding: "validated",
-      question_preferences: "valid",
-      post_dc_candidate_validation: "passed",
+      question_preferences: selectedNeedId ? "valid" : "not_required",
+      post_dc_candidate_validation: "not_required",
       formal_ask: "authorized",
     });
-  } else if (nextPlan && !selectedId) {
-    // Code Gate / existing plan authorized without a model preference pick.
+  } else if (nextPlan && dedicatedAuthorityPlan) {
     primary_partial = makePrimaryPartialSubstatus({
       model: "model_success",
       natural_response: "validated",
       understanding: "validated",
-      question_preferences:
-        primaryOutput.question_preferences.length > 0 ? "valid" : "invalid",
+      question_preferences: "not_required",
       post_dc_candidate_validation: "not_required",
       formal_ask: "authorized",
     });
@@ -3942,6 +3552,7 @@ export function guardAndAttachAuthorizedQuestion(
           direction_id: planWithMode.direction_id,
           dir_ids: planWithMode.dir_ids,
           ddr_ids: planWithMode.ddr_ids,
+          need_ids: [...(planWithMode.need_ids ?? [])],
           fact_role_codes: [...planWithMode.fact_role_codes],
           turn_id: turnId,
           conflict_clarification: planWithMode.conflict_clarification

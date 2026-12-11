@@ -68,9 +68,10 @@ import {
   computeMustAsk,
   parseInvestigationPath,
   parseReportNeedAssessment,
+  primaryNeedInternalCandidateId,
   storeInvestigationPath,
   storeReportNeedAssessment,
-  syncInvestigationPathToCandidate,
+  syncInvestigationPathToNeed,
 } from "./report-need-primary-contract";
 import {
   REPORT_INFORMATION_NEEDS,
@@ -592,42 +593,9 @@ export function parsePrimaryQaModelOutput(
     // Tolerate presence but ignore — Primary must not use it.
   }
 
-  // --- question_preferences ---
-  let preferences: PrimaryQaQuestionPreference[] = [];
-  if (Array.isArray(root.question_preferences)) {
-    preferences = root.question_preferences
-      .map((item) => {
-        if (!item || typeof item !== "object") return null;
-        const o = item as Record<string, unknown>;
-        const candidate_id = asString(o.candidate_id, 120);
-        const question_text = asString(o.question_text, 500);
-        if (!candidate_id || !question_text) return null;
-        return {
-          candidate_id,
-          question_text,
-          rationale: asString(o.rationale, 400),
-        };
-      })
-      .filter((x): x is PrimaryQaQuestionPreference => Boolean(x))
-      .slice(0, 8);
-  } else if (root.next_question && typeof root.next_question === "object") {
-    // Compat shim for transitional hooks
-    const nq = root.next_question as Record<string, unknown>;
-    const candidate_id = asString(nq.selected_candidate_id, 120);
-    const question_text = asString(nq.question_text, 500);
-    if (candidate_id && question_text) {
-      preferences = [
-        {
-          candidate_id,
-          question_text,
-          rationale: asString(nq.rationale, 400),
-        },
-      ];
-    }
-  }
-
-  // Drop illegal ids. Preference failure must not discard a valid natural reply.
-  preferences = preferences.filter((p) => opts.legalCandidateIds.has(p.candidate_id));
+  // H5-R5-R3: formal ask authority is investigation_path only.
+  // Ignore legacy question_preferences / next_question.selected_candidate_id.
+  const preferences: PrimaryQaQuestionPreference[] = [];
 
   const evidence = buildEvidenceAnchorContext(opts.session.decision_context);
   const assessmentParsed = parseReportNeedAssessment(
@@ -643,21 +611,15 @@ export function parsePrimaryQaModelOutput(
       primary_partial: parseFailurePartial({
         natural_response: earlyNaturalAudit,
         understanding: "validated",
-        question_preferences:
-          preferences.length > 0
-            ? "valid"
-            : opts.mustAsk
-              ? "invalid"
-              : "not_required",
+        question_preferences: opts.mustAsk ? "invalid" : "not_required",
       }),
     };
   }
   const pathParsed = parseInvestigationPath(root.investigation_path, {
     ssotNeedIds: opts.ssotNeedIds,
-    legalCandidateIds: opts.legalCandidateIds,
-    candidateNeedIds: opts.candidateNeedIds,
     assessment: assessmentParsed.items,
     blueprint: opts.session.decision_blueprint,
+    can_ask: opts.readinessCanAsk,
   });
   if (!pathParsed.ok) {
     return {
@@ -667,72 +629,26 @@ export function parsePrimaryQaModelOutput(
       primary_partial: parseFailurePartial({
         natural_response: earlyNaturalAudit,
         understanding: "validated",
-        question_preferences:
-          preferences.length > 0
-            ? "valid"
-            : opts.mustAsk
-              ? "invalid"
-              : "not_required",
+        question_preferences: opts.mustAsk ? "invalid" : "not_required",
       }),
     };
   }
 
   let investigation_path = pathParsed.path;
   let preference_error: string | undefined;
-  const pathExplicitlyProvided =
-    root.investigation_path != null && typeof root.investigation_path === "object";
-
-  // H2-R1: path ↔ preferences consistency (never silently issue a different ask).
-  const pathCand = investigation_path.selected_candidate_id;
-  const pathNeed = investigation_path.selected_need_id;
-  if (pathExplicitlyProvided && !pathCand && !pathNeed) {
-    if (preferences.length > 0) {
-      preferences = [];
-      preference_error = "path_null_with_preferences";
-    }
-  } else if (pathCand && pathNeed) {
-    const first = preferences[0]?.candidate_id?.trim() || null;
-    if (!first) {
-      preferences = [];
-      preference_error = "path_selected_without_preference";
-    } else if (first !== pathCand) {
-      preferences = [];
-      preference_error = "path_preference_mismatch";
-    } else {
-      // Keep selected preference first; drop divergent trailing rows only.
-      preferences = [
-        preferences[0],
-        ...preferences.slice(1).filter((p) => p.candidate_id === pathCand),
-      ];
-    }
-  } else if (!pathExplicitlyProvided && preferences.length > 0) {
-    // Legacy / transitional payloads without investigation_path: derive a path
-    // from the first legal preference when a need mapping exists.
-    const firstId = preferences[0]?.candidate_id?.trim() || null;
-    const mappedNeeds = firstId
-      ? opts.candidateNeedIds.get(firstId) ?? []
-      : [];
-    const needId = mappedNeeds[0] ?? null;
-    if (firstId && needId) {
-      investigation_path = syncInvestigationPathToCandidate({
-        path: investigation_path,
-        candidate_id: firstId,
-        need_id: needId,
-        reason: "derived_from_preference_legacy",
-      });
-    }
-  }
 
   if (!opts.readinessCanAsk) {
-    preferences = [];
-    investigation_path = syncInvestigationPathToCandidate({
+    investigation_path = syncInvestigationPathToNeed({
       path: investigation_path,
-      candidate_id: null,
       need_id: null,
+      formal_question: null,
       reason: "readiness_cannot_ask",
     });
-  } else if (opts.mustAsk && preferences.length === 0) {
-    preference_error = preference_error ?? "empty_question_preferences";
+  } else if (
+    opts.mustAsk &&
+    (!investigation_path.selected_need_id || !investigation_path.formal_question)
+  ) {
+    preference_error = preference_error ?? "must_ask_without_primary_selection";
   }
 
   // --- response (never rewritten from question_preferences) ---
@@ -755,7 +671,7 @@ export function parsePrimaryQaModelOutput(
         understanding: "validated",
         question_preferences: preference_error
           ? "invalid"
-          : preferences.length > 0
+          : investigation_path.selected_need_id
             ? "valid"
             : opts.mustAsk
               ? "invalid"
@@ -859,7 +775,7 @@ export function parsePrimaryQaModelOutput(
           understanding: "validated",
           question_preferences: preference_error
             ? "invalid"
-            : preferences.length > 0
+            : investigation_path.selected_need_id
               ? "valid"
               : opts.mustAsk
                 ? "invalid"
@@ -881,7 +797,7 @@ export function parsePrimaryQaModelOutput(
           understanding: "validated",
           question_preferences: preference_error
             ? "invalid"
-            : preferences.length > 0
+            : investigation_path.selected_need_id
               ? "valid"
               : opts.mustAsk
                 ? "invalid"
@@ -960,7 +876,10 @@ export function parsePrimaryQaModelOutput(
 export function primaryOutputToUnderstandingModelOutput(
   output: PrimaryQaModelOutput,
 ): DecisionUnderstandingModelOutput {
-  const top = output.question_preferences[0] ?? null;
+  // H5-R5-R3: Path owns formal ask. Compat next_question mirrors Path for
+  // narrative overlay only — not a second authorization gate.
+  const needId = output.investigation_path.selected_need_id;
+  const formalQ = output.investigation_path.formal_question;
   return {
     current_understanding_narrative:
       output.understanding.current_understanding_narrative,
@@ -973,9 +892,11 @@ export function primaryOutputToUnderstandingModelOutput(
     report_coverage_assessment: output.understanding.report_coverage_assessment,
     current_intake_layer: output.understanding.current_intake_layer,
     next_question: {
-      selected_candidate_id: top?.candidate_id ?? null,
-      question_text: top?.question_text ?? null,
-      rationale: top?.rationale ?? "",
+      selected_candidate_id: needId
+        ? primaryNeedInternalCandidateId(needId)
+        : null,
+      question_text: formalQ,
+      rationale: output.investigation_path.selection_reason ?? "",
     },
     suggested_replies: output.response.suggested_replies,
     response_text: output.response.response_text,
@@ -983,23 +904,14 @@ export function primaryOutputToUnderstandingModelOutput(
 }
 
 /**
- * After DC update: walk Primary preferences in order; pick the first still-legal
- * candidate under post-write legality + Readiness. Never authorize from pre-write set.
+ * @deprecated H5-R5-R3 — ordinary Primary asks no longer use preference walks.
+ * Kept for legacy Understanding tests; always returns null for Primary path.
  */
 export function pickPreferenceAfterDcUpdate(
-  preferences: PrimaryQaQuestionPreference[],
-  postUpdateLegalIds: Set<string>,
-  readinessCanAsk: boolean,
+  _preferences: PrimaryQaQuestionPreference[],
+  _postUpdateLegalIds: Set<string>,
+  _readinessCanAsk: boolean,
 ): PrimaryQaQuestionPreference | null {
-  if (!readinessCanAsk) return null;
-  for (const p of preferences) {
-    const id = p.candidate_id.trim();
-    const text = p.question_text.trim();
-    if (!id || !text) continue;
-    if (postUpdateLegalIds.has(id)) {
-      return { ...p, candidate_id: id, question_text: text };
-    }
-  }
   return null;
 }
 
@@ -1061,6 +973,7 @@ function buildPrimaryUserPayload(input: {
     session: input.session,
     readiness_can_ask: input.readiness_can_ask,
     source_turn_id: input.source_turn_id ?? null,
+    omit_legal_candidates_for_primary: true,
     system_prompt_parts: [
       { key: "primary_qa_developer", text: PRIMARY_QA_DEVELOPER_PROMPT },
     ],
@@ -1068,6 +981,10 @@ function buildPrimaryUserPayload(input: {
   // Strip chart / PPI from USER — Primary must not receive chart or analysis body.
   const parsed = JSON.parse(payload.text) as Record<string, unknown>;
   delete parsed.personal_profile;
+  // Defense in depth: never leave pool keys on Primary USER.
+  delete parsed.legal_candidates;
+  delete parsed.legal_candidate_ids_presort;
+  delete parsed.investigation_selection_bound_to_legal_candidates;
   const us = parsed.understanding_state as Record<string, unknown> | undefined;
   if (us && "personal_pattern_insight" in us) {
     delete us.personal_pattern_insight;
@@ -1127,13 +1044,8 @@ export async function generatePrimaryQaTurn(input: {
     input.understanding.current_understanding.decision_question ||
     input.session.original_question ||
     "";
-  const legalSet = new Set(input.legal_candidate_ids);
-  const readinessCanAsk =
-    input.understanding.readiness.can_ask !== false && legalSet.size > 0;
-  const legalDirIds = new Set<string>();
-  for (const c of input.legal_candidates) {
-    for (const id of c.dir_ids ?? []) legalDirIds.add(id);
-  }
+  // H5-R5-R3: can_ask no longer requires a non-empty legal candidate pool.
+  const readinessCanAsk = input.understanding.readiness.can_ask !== false;
   const unresolved_conflict = Boolean(
     input.session.decision_context?.conflicts?.some(
       (c) => c.state === "open" || c.state === "unresolved_in_final",
@@ -1142,15 +1054,16 @@ export async function generatePrimaryQaTurn(input: {
   const mustAsk = computeMustAsk({
     can_ask: readinessCanAsk,
     understanding: input.understanding,
-    legal_candidate_dir_ids: legalDirIds,
     unresolved_conflict,
+    blueprint: input.session.decision_blueprint,
+    dc: input.session.decision_context,
   });
   const parseAuthority = {
-    legalCandidateIds: legalSet,
+    legalCandidateIds: new Set<string>(),
     readinessCanAsk,
     mustAsk,
     ssotNeedIds: ssotNeedIdSet(),
-    candidateNeedIds: candidateNeedIdMap(input.legal_candidates),
+    candidateNeedIds: new Map<string, readonly string[]>(),
   };
   const codeLayer = input.understanding.current_intake_layer ?? null;
   const startedAt = Date.now();

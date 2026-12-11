@@ -160,6 +160,12 @@ async function main() {
           },
         ],
       },
+      // UnderstandingState requires personal_pattern_insight; incomplete fixtures
+      // crash priorPpiStillValid when applyUnderstandingModelToState reads status.
+      personal_pattern_insight: {
+        status: "none",
+        insights: [],
+      },
       readiness: {
         verdict: "continue",
         can_ask: true,
@@ -190,7 +196,7 @@ async function main() {
         },
       ],
       understood_labels: [],
-      personal_pattern_insight: { insights: [] },
+      personal_pattern_insight: { status: "none", insights: [] },
       next_question: {
         selected_candidate_id: null,
         rationale: null,

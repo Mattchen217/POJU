@@ -283,7 +283,7 @@ function attachEffectiveProposal(
       investigation_path: {
         current_focus: "topic_shift",
         selected_need_id: null,
-        selected_candidate_id: null,
+        formal_question: null,
         selection_reason: "topic_reassessment_test",
         deferred_need_ids: [],
         not_relevant_need_ids: [],

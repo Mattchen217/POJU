@@ -46,6 +46,12 @@ export type AnswerSourceRecord = {
   raw_user_statement: string;
   sent_question_id: string;
   sent_question_text: string;
+  /**
+   * Exact Report Need IDs from the successfully sent Plan.
+   * Optional on historical records written before H5-R5-R3-FU1 — treat missing as [].
+   * Never invent by reverse-mapping DIR/DDR.
+   */
+  authorized_need_ids?: string[];
   authorized_dir_ids: string[];
   authorized_ddr_ids: string[];
   authorized_role_codes: string[];
@@ -830,6 +836,11 @@ export type UnderstandingState = {
     direction_id: string;
     dir_ids: string[];
     ddr_ids: string[];
+    /**
+     * Exact Need IDs from the successfully sent Plan (H5-R5-R3-FU1).
+     * Optional on historical sessions — treat missing as [].
+     */
+    need_ids?: string[];
     /** Roles authorized by the actually-sent Plan; optional on historical sessions. */
     fact_role_codes?: string[];
     turn_id: string;

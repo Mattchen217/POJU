@@ -524,6 +524,16 @@ export function assertPlanQuestionTextValid(
     return { ok: true, text };
   }
 
+  // H5-R5-R3: Primary-owned formal_question — structural non-empty only.
+  // Do not require DIR.need / role-stem keyword matches.
+  if (
+    plan.scoring_path.includes("primary_selected_need") ||
+    plan.scoring_path.includes("buildAdaptiveQuestionPlanFromPrimaryNeed") ||
+    plan.missing_info === "primary_selected_need"
+  ) {
+    return { ok: true, text };
+  }
+
   const dirHit = plan.dir_ids.some((id) => id.length >= 3 && text.includes(id));
 
   const expected = plan.expected_info?.trim() ?? "";

@@ -150,7 +150,7 @@ function modelOutput(
     report_coverage_assessment: { missing_required_sections: [], notes: "" },
     current_intake_layer: "report_details",
     next_question: {
-      selected_candidate_id: null,
+      formal_question: null,
       question_text: null,
       rationale: "",
     },

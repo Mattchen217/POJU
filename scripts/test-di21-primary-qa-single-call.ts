@@ -1,6 +1,6 @@
 /**
  * DI21-A: Primary Q&A is one generation invoke; no chart in USER; no ZH floors;
- * answer_interpretation + preferences preserved.
+ * answer_interpretation + investigation_path (H5-R5-R3) preserved.
  *
  *   pnpm exec tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-di21-primary-qa-single-call.ts
  */
@@ -9,11 +9,18 @@ import { PRIMARY_QA_DEVELOPER_PROMPT } from "../lib/poju/decision-intake/primary
 import {
   generatePrimaryQaTurn,
   parsePrimaryQaModelOutput,
-  pickPreferenceAfterDcUpdate,
 } from "../lib/poju/decision-intake/primary-qa-model";
+import {
+  decideOrdinaryFormalAskAuthorization,
+} from "../lib/poju/decision-intake/report-need-primary-contract";
+import { REPORT_INFORMATION_NEEDS } from "../lib/poju/decision-intake/report-information-needs.v1";
 import { UNDERSTANDING_DEVELOPER_PROMPT } from "../lib/poju/decision-intake/understanding-developer-prompt";
+import { projectUnderstandingUserContext } from "../lib/poju/decision-intake/understanding-user-context-projector";
+import type { PersonalProfileContext } from "../lib/poju/decision-intake/personal-profile-context";
 import type { UnderstandingState } from "../lib/poju/decision-intake/types";
 import type { POJUSessionState } from "../lib/poju/types";
+
+const NEED_SAMPLE = "need:dc:DIR-DEF-QUESTION";
 
 function baseUnderstanding(): UnderstandingState {
   return {
@@ -142,7 +149,9 @@ function sessionStub(): POJUSessionState {
   } as unknown as POJUSessionState;
 }
 
-function jointHookPayload(candidateId: string) {
+const FORMAL_ASK = "如果换工作，财务上你能撑多久？";
+
+function jointHookPayload(needId: string) {
   return {
     answer_interpretation: {
       classification: "clear_answer",
@@ -184,18 +193,20 @@ function jointHookPayload(candidateId: string) {
       },
       current_intake_layer: "report_details",
     },
-    question_preferences: [
-      {
-        candidate_id: candidateId,
-        question_text: "如果换工作，财务上你能撑多久？",
-        rationale: "财务边界影响可行性",
-      },
-      {
-        candidate_id: "cand_dead",
-        question_text: "这个问题在更新后应被跳过",
-        rationale: "将被剔除",
-      },
-    ],
+    report_need_assessment: [],
+    investigation_path: {
+      current_focus: "financial_buffer",
+      selected_need_id: needId,
+      formal_question: FORMAL_ASK,
+      selection_reason: "financial_boundary_for_job_change",
+      deferred_need_ids: [],
+      not_relevant_need_ids: [],
+      already_sufficient_need_ids: [],
+      insufficient_evidence_need_ids: [],
+      topic_reassessment_required: false,
+      next_focus_hints: [],
+    },
+    question_preferences: [],
     response: {
       response_text:
         "高压加班确实会把判断压得很窄。我们先把财务缓冲说清楚，再谈去留会更稳。",
@@ -218,7 +229,8 @@ async function main() {
   // Prompt: no Chinese character floors; no chart / PPI duties for Primary
   assert.doesNotMatch(PRIMARY_QA_DEVELOPER_PROMPT, /不少于\s*\d+\s*个中文/);
   assert.doesNotMatch(UNDERSTANDING_DEVELOPER_PROMPT, /不少于\s*\d+\s*个中文/);
-  assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /question_preferences/);
+  assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /investigation_path/);
+  assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /formal_question/);
   assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /answer_interpretation/);
   assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /must_ask/);
   assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /report_need_assessment/);
@@ -231,8 +243,52 @@ async function main() {
     /"personal_pattern_insight"\s*:/,
   );
 
+  const emptyProfile = {
+    profile_id: null,
+    profile_hash: null,
+    decision_question_current: "是否应该换工作",
+    profile: null,
+  } satisfies PersonalProfileContext;
+
+  const primaryUser = projectUnderstandingUserContext({
+    locale: "zh",
+    init_only: false,
+    user_statement: "最近工作压力很大，经常加班。",
+    understanding: baseUnderstanding(),
+    legal_candidates: [
+      {
+        candidate_id: "cand_ok",
+        dir_ids: ["DIR-OPT-ON-TABLE"],
+        need_ids: [NEED_SAMPLE],
+        fact_role_codes: [],
+        ddr_ids: [],
+        missing_info: "m",
+        decision_value: "d",
+        expected_info: "e",
+        intake_layer: "report_details",
+        report_page_ids: [],
+        report_section_ids: [],
+        evidence_requirements: "user_evidence_required",
+        why_it_matters: "w",
+      },
+    ],
+    profile: emptyProfile,
+    session: sessionStub(),
+    readiness_can_ask: true,
+    current_user_message_id: null,
+    omit_legal_candidates_for_primary: true,
+  });
+  assert.equal(
+    primaryUser.report_information_needs.needs.length,
+    REPORT_INFORMATION_NEEDS.length,
+  );
+  assert.equal(primaryUser.legal_candidates, undefined);
+  assert.equal(
+    primaryUser.investigation_selection_bound_to_legal_candidates,
+    undefined,
+  );
+
   let hookCalls = 0;
-  const cand = "cand_ok";
   const session = sessionStub();
   const understanding = baseUnderstanding();
 
@@ -240,16 +296,17 @@ async function main() {
     session,
     understanding,
     plan: null,
-    legal_candidate_ids: [cand],
+    legal_candidate_ids: ["cand_ok"],
     legal_candidates: [
       {
-        candidate_id: cand,
+        candidate_id: "cand_ok",
         direction_id: "DIRN-A",
         dir_ids: ["DIR-A"],
         missing_info: "m",
         decision_value: "d",
         expected_info: "e",
         template_question: "q",
+        need_ids: [NEED_SAMPLE],
       },
     ],
     locale: "zh",
@@ -258,7 +315,7 @@ async function main() {
     source_turn_id: "u1",
     testHook: async () => {
       hookCalls += 1;
-      return jointHookPayload(cand);
+      return jointHookPayload(NEED_SAMPLE);
     },
   });
 
@@ -268,39 +325,49 @@ async function main() {
   }
   assert.equal(result.call_meta.attempt_count, 1);
   assert.equal(result.output.answer_interpretation.classification, "clear_answer");
-  assert.equal(result.output.question_preferences[0]?.candidate_id, cand);
+  assert.equal(result.output.question_preferences.length, 0);
+  assert.equal(result.output.investigation_path.selected_need_id, NEED_SAMPLE);
+  assert.equal(result.output.investigation_path.formal_question, FORMAL_ASK);
   assert.ok(!("personal_pattern_insight" in (result.output as object)));
   assert.match(result.output.response.response_text, /高压加班/);
 
-  // Post-DC preference pick drops eliminated candidates
-  const picked = pickPreferenceAfterDcUpdate(
-    result.output.question_preferences,
-    new Set([cand]),
-    true,
-  );
-  assert.equal(picked?.candidate_id, cand);
-  const noneLeft = pickPreferenceAfterDcUpdate(
-    result.output.question_preferences,
-    new Set(["other"]),
-    true,
-  );
-  assert.equal(noneLeft, null);
+  const auth = decideOrdinaryFormalAskAuthorization({
+    selected_need_id: NEED_SAMPLE,
+    formal_question: FORMAL_ASK,
+    must_ask: true,
+    assessment: [],
+    blueprint: session.decision_blueprint,
+    dc: session.decision_context,
+  });
+  assert.equal(auth.authorize, true);
+  if (!auth.authorize) {
+    throw new Error(`expected auth ok, got ${auth.reason}`);
+  }
 
-  // All preferences illegal → preference_error when must_ask (no second attempt / repair)
-  const bad = parsePrimaryQaModelOutput(jointHookPayload("not_legal"), {
-    legalCandidateIds: new Set([cand]),
+  const withoutAsk = {
+    ...jointHookPayload(NEED_SAMPLE),
+    investigation_path: {
+      ...jointHookPayload(NEED_SAMPLE).investigation_path,
+      selected_need_id: null,
+      formal_question: null,
+    },
+  };
+  const mustAskFail = parsePrimaryQaModelOutput(withoutAsk, {
+    legalCandidateIds: new Set<string>(),
     readinessCanAsk: true,
     mustAsk: true,
-    ssotNeedIds: new Set<string>(),
-    candidateNeedIds: new Map([[cand, [] as readonly string[]]]),
+    ssotNeedIds: new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id)),
+    candidateNeedIds: new Map(),
     session,
     codeLayer: "report_details",
     init_only: false,
   });
-  assert.equal(bad.ok, true);
-  if (!bad.ok) throw new Error("expected parse ok with preference_error");
-  assert.equal(bad.preference_error, "empty_question_preferences");
-  assert.equal(bad.output.question_preferences.length, 0);
+  assert.equal(mustAskFail.ok, true);
+  if (!mustAskFail.ok) throw new Error("expected parse ok");
+  assert.equal(
+    mustAskFail.preference_error,
+    "must_ask_without_primary_selection",
+  );
 
   console.log("ok: DI21-A Primary Q&A single-call + joint schema + no ZH floors");
 }

@@ -15,6 +15,9 @@ import {
   emptyPrimaryProfileStub,
   type PrimaryQaTestHook,
 } from "../../lib/poju/decision-intake/primary-qa-model";
+import { reportInformationNeedById } from "../../lib/poju/decision-intake/report-information-needs.v1";
+import type { InvestigationPathModelOutput } from "../../lib/poju/decision-intake/report-need-primary-contract";
+import type { AdaptiveQuestionPlan } from "../../lib/poju/decision-intake/types";
 import type {
   DecisionUnderstandingModelOutput,
   UnderstandingModelTestHook,
@@ -310,6 +313,96 @@ function synthesizeH5R3PrimaryFixtureFields<T extends Record<string, unknown>>(r
   };
 }
 
+const DETERMINISTIC_PRIMARY_FALLBACK_NEED = "need:dc:DIR-DEF-QUESTION";
+
+function isAskableSsotNeedId(needId: string): boolean {
+  const need = reportInformationNeedById(needId);
+  return Boolean(
+    need &&
+      need.source_kind === "decision_context" &&
+      need.ask_policy === "ask_if_material",
+  );
+}
+
+/** H5-R5-R3: derive SSOT need_id — never use question_preferences as ask authority. */
+function deriveDeterministicPrimaryNeedId(input: {
+  plan: AdaptiveQuestionPlan | null;
+  legal_candidates: Array<{ candidate_id: string; need_ids?: readonly string[] }>;
+  legal_candidate_ids: string[];
+  preferred_candidate_id?: string | null;
+}): string | null {
+  const planNeed = input.plan?.need_ids?.[0]?.trim();
+  if (planNeed && isAskableSsotNeedId(planNeed)) return planNeed;
+
+  const needFromCandidate = (candidateId: string | null | undefined): string | null => {
+    const id = candidateId?.trim();
+    if (!id) return null;
+    const row = input.legal_candidates.find((c) => c.candidate_id === id);
+    const needId = row?.need_ids?.[0]?.trim();
+    if (needId && isAskableSsotNeedId(needId)) return needId;
+    return null;
+  };
+
+  const preferred =
+    input.preferred_candidate_id?.trim() || input.plan?.candidate_id?.trim() || null;
+  const fromPreferred = needFromCandidate(preferred);
+  if (fromPreferred) return fromPreferred;
+
+  for (const candidateId of input.legal_candidate_ids) {
+    const hit = needFromCandidate(candidateId);
+    if (hit) return hit;
+  }
+
+  if (isAskableSsotNeedId(DETERMINISTIC_PRIMARY_FALLBACK_NEED)) {
+    return DETERMINISTIC_PRIMARY_FALLBACK_NEED;
+  }
+  return null;
+}
+
+function deterministicPrimaryInvestigationPath(input: {
+  need_id: string | null;
+  formal_question: string | null;
+  selection_reason: string;
+}): InvestigationPathModelOutput {
+  return {
+    current_focus: input.need_id ? "deterministic_primary_hook" : "",
+    selected_need_id: input.need_id,
+    formal_question: input.formal_question,
+    selection_reason: input.selection_reason,
+    deferred_need_ids: [],
+    not_relevant_need_ids: [],
+    already_sufficient_need_ids: [],
+    insufficient_evidence_need_ids: [],
+    topic_reassessment_required: false,
+    next_focus_hints: [],
+    topic_hypothesis: null,
+    topic_reassessment_proposal: null,
+  };
+}
+
+function dedicatedPendingNullInvestigationPath(
+  reason: string,
+): InvestigationPathModelOutput {
+  return deterministicPrimaryInvestigationPath({
+    need_id: null,
+    formal_question: null,
+    selection_reason: reason,
+  });
+}
+
+function formalQuestionForDeterministicPrimary(input: {
+  need_id: string | null;
+  plan: AdaptiveQuestionPlan | null;
+  fallback_question: string | null | undefined;
+}): string | null {
+  if (!input.need_id) return null;
+  const fromPlan = input.plan?.question_text?.trim();
+  if (fromPlan) return fromPlan;
+  const fallback = input.fallback_question?.trim();
+  if (fallback) return fallback;
+  return "为推进当前决策理解，请补充与此相关的关键信息。";
+}
+
 /**
  * Deterministic Understanding hook for offline regressions.
  * Picks a legal candidate (prefer code plan / rank hint) and authors NL —
@@ -422,37 +515,48 @@ export const deterministicPrimaryQaModelHook: PrimaryQaTestHook = async (input) 
     init_only: input.init_only,
     user_statement: input.user_statement,
   });
-  const prefs: Array<{
-    candidate_id: string;
-    question_text: string;
-    rationale: string;
-  }> = [];
-  if (
-    currentCand &&
-    input.legal_candidate_ids.includes(currentCand) &&
-    input.plan?.question_text?.trim()
-  ) {
-    prefs.push({
-      candidate_id: currentCand,
-      question_text: input.plan.question_text.trim(),
-      rationale: "deterministic_primary_current_sent",
+  const pendingControl = synthesizePendingControlResolutionForTests({
+    session: input.session,
+    statement: input.user_statement,
+  });
+  const pendingAnswer = synthesizePendingAnswerResolutionForTests({
+    session: input.session,
+    statement: input.user_statement,
+  });
+  const dedicatedPending =
+    Boolean(resolveAwaitingConfirmationControl(input.session)) ||
+    isActivePendingAnswerResolution(input.session.pending_answer_resolution);
+
+  let investigation_path: InvestigationPathModelOutput;
+  if (dedicatedPending) {
+    investigation_path = dedicatedPendingNullInvestigationPath(
+      pendingControl
+        ? "awaiting_pending_control_resolution"
+        : "awaiting_pending_answer_resolution",
+    );
+  } else {
+    const selected_need_id = deriveDeterministicPrimaryNeedId({
+      plan: input.plan ?? null,
+      legal_candidates: input.legal_candidates,
+      legal_candidate_ids: input.legal_candidate_ids,
+      preferred_candidate_id: currentCand,
     });
-  } else if (
-    understandingOut.next_question.selected_candidate_id &&
-    understandingOut.next_question.question_text
-  ) {
-    prefs.push({
-      candidate_id: understandingOut.next_question.selected_candidate_id,
-      question_text: understandingOut.next_question.question_text,
-      rationale: understandingOut.next_question.rationale || "deterministic_primary",
+    const formal_question = formalQuestionForDeterministicPrimary({
+      need_id: selected_need_id,
+      plan: input.plan ?? null,
+      fallback_question: understandingOut.next_question.question_text,
     });
-  } else if (input.legal_candidate_ids[0]) {
-    prefs.push({
-      candidate_id: input.legal_candidate_ids[0],
-      question_text: `为推进当前决策理解，请补充与「${input.legal_candidate_ids[0]}」相关的关键信息。`,
-      rationale: "deterministic_primary_fallback",
+    investigation_path = deterministicPrimaryInvestigationPath({
+      need_id: selected_need_id,
+      formal_question,
+      selection_reason: selected_need_id
+        ? currentCand
+          ? "deterministic_primary_current_sent"
+          : "deterministic_primary_hook"
+        : "",
     });
   }
+
   return synthesizeH5R3PrimaryFixtureFields({
     answer_interpretation,
     understanding: {
@@ -466,21 +570,15 @@ export const deterministicPrimaryQaModelHook: PrimaryQaTestHook = async (input) 
       report_coverage_assessment: understandingOut.report_coverage_assessment,
       current_intake_layer: understandingOut.current_intake_layer,
     },
-    question_preferences: prefs,
+    report_need_assessment: [],
+    investigation_path,
+    question_preferences: [],
     response: {
-      // Keep response aligned with top pref. When that pref dies post-write,
-      // enrich replaces response_text with the code Gate plan wording.
-      response_text: prefs[0]?.question_text || understandingOut.response_text,
+      response_text: understandingOut.response_text,
       suggested_replies: understandingOut.suggested_replies,
     },
-    pending_control_resolution: synthesizePendingControlResolutionForTests({
-      session: input.session,
-      statement: input.user_statement,
-    }),
-    pending_answer_resolution: synthesizePendingAnswerResolutionForTests({
-      session: input.session,
-      statement: input.user_statement,
-    }),
+    pending_control_resolution: pendingControl,
+    pending_answer_resolution: pendingAnswer,
   });
 };
 
@@ -525,60 +623,52 @@ export function primaryQaHookFromInterpret(
       init_only: input.init_only,
       user_statement: input.user_statement,
     });
-    // Ordered prefs: selected first, then remaining legal ids (Primary-era).
-    // Post-write revalidation drops answered / illegal survivors.
-    const prefs: Array<{
-      candidate_id: string;
-      question_text: string;
-      rationale: string;
-    }> = [];
-    const selectedId = understandingOut.next_question.selected_candidate_id?.trim() || null;
-    const selectedText = understandingOut.next_question.question_text?.trim() || null;
-    if (selectedId && selectedText && input.legal_candidate_ids.includes(selectedId)) {
-      prefs.push({
-        candidate_id: selectedId,
-        question_text: selectedText,
-        rationale:
-          understandingOut.next_question.rationale || "bridged_primary_from_interpret",
-      });
-    }
-    for (const id of input.legal_candidate_ids) {
-      if (!id || prefs.some((p) => p.candidate_id === id)) continue;
-      const fromPayload = input.legal_candidates.find((c) => c.candidate_id === id);
-      prefs.push({
-        candidate_id: id,
-        question_text:
-          (fromPayload && "template_question" in fromPayload
-            ? String(
-                (fromPayload as { template_question?: string }).template_question ?? "",
-              ).trim()
-            : "") ||
-          (input.plan?.candidate_id === id ? input.plan.question_text.trim() : "") ||
-          `为推进当前决策理解，请补充与「${id}」相关的关键信息。`,
-        rationale: "bridged_primary_legal_tail",
-      });
-    }
-    // Ordinary non-init: prefer "current sent dies post-write" so Gate plan
-    // wording / conflict bind win after revalidation (M1 Primary-era).
-    if (!input.init_only) {
-      const currentCand =
-        input.plan?.candidate_id ??
+    const pendingControl = synthesizePendingControlResolutionForTests({
+      session: input.session,
+      statement: input.user_statement,
+    });
+    const pendingAnswer = synthesizePendingAnswerResolutionForTests({
+      session: input.session,
+      statement: input.user_statement,
+    });
+    const dedicatedPending =
+      Boolean(resolveAwaitingConfirmationControl(input.session)) ||
+      isActivePendingAnswerResolution(input.session.pending_answer_resolution);
+
+    const currentCand = !input.init_only
+      ? input.plan?.candidate_id ??
         input.understanding.next_question_plan?.candidate_id ??
-        null;
-      if (
-        currentCand &&
-        input.legal_candidate_ids.includes(currentCand) &&
-        input.plan?.question_text?.trim()
-      ) {
-        const rest = prefs.filter((p) => p.candidate_id !== currentCand);
-        prefs.length = 0;
-        prefs.push({
-          candidate_id: currentCand,
-          question_text: input.plan.question_text.trim(),
-          rationale: "bridged_primary_current_sent",
-        });
-        prefs.push(...rest);
-      }
+        null
+      : null;
+
+    let investigation_path: InvestigationPathModelOutput;
+    if (dedicatedPending) {
+      investigation_path = dedicatedPendingNullInvestigationPath(
+        pendingControl
+          ? "awaiting_pending_control_resolution"
+          : "awaiting_pending_answer_resolution",
+      );
+    } else {
+      const selected_need_id = deriveDeterministicPrimaryNeedId({
+        plan: input.plan ?? null,
+        legal_candidates: input.legal_candidates,
+        legal_candidate_ids: input.legal_candidate_ids,
+        preferred_candidate_id: currentCand,
+      });
+      const formal_question = formalQuestionForDeterministicPrimary({
+        need_id: selected_need_id,
+        plan: input.plan ?? null,
+        fallback_question: understandingOut.next_question.question_text,
+      });
+      investigation_path = deterministicPrimaryInvestigationPath({
+        need_id: selected_need_id,
+        formal_question,
+        selection_reason: selected_need_id
+          ? currentCand
+            ? "bridged_primary_current_sent"
+            : "bridged_primary_from_interpret"
+          : "",
+      });
     }
     return synthesizeH5R3PrimaryFixtureFields({
       answer_interpretation,
@@ -593,20 +683,15 @@ export function primaryQaHookFromInterpret(
         report_coverage_assessment: understandingOut.report_coverage_assessment,
         current_intake_layer: understandingOut.current_intake_layer,
       },
-      question_preferences: prefs,
+      report_need_assessment: [],
+      investigation_path,
+      question_preferences: [],
       response: {
-        response_text:
-          prefs[0]?.question_text || understandingOut.response_text,
+        response_text: understandingOut.response_text,
         suggested_replies: understandingOut.suggested_replies,
       },
-      pending_control_resolution: synthesizePendingControlResolutionForTests({
-        session: input.session,
-        statement: input.user_statement,
-      }),
-      pending_answer_resolution: synthesizePendingAnswerResolutionForTests({
-        session: input.session,
-        statement: input.user_statement,
-      }),
+      pending_control_resolution: pendingControl,
+      pending_answer_resolution: pendingAnswer,
     });
   };
 }

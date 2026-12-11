@@ -10,15 +10,25 @@ import {
   type ReportInformationNeed,
   reportInformationNeedById,
 } from "@/lib/poju/decision-intake/report-information-needs.v1";
+import {
+  blueprintAllowsDir,
+  directionIdForDir,
+  resolveDdrIdsForDir,
+} from "@/lib/poju/decision-intake/blueprint";
 import type {
+  AdaptiveQuestionPlan,
   DecisionBlueprint,
+  SessionBudgetSnapshot,
   UnderstandingState,
 } from "@/lib/poju/decision-intake/types";
+import { dirDefinitionById } from "@/lib/poju/decision-context/catalog/dir-definition-catalog.v1";
+import { isDirAnsweredForIntake } from "@/lib/poju/decision-intake/intake-answer-coverage";
 import type {
   TopicReassessmentProposal,
   ValidatedTopicHypothesis,
 } from "./topic-hypothesis";
 import { attachTopicHypothesisToPathFields } from "./topic-hypothesis";
+import { validateScopeDepthBudget } from "./scope-budget";
 
 export const REPORT_NEED_ASSESSMENT_STATUSES = [
   "relevant_now",
@@ -94,8 +104,13 @@ export type ReportNeedAssessmentItem = {
 
 export type InvestigationPathModelOutput = {
   current_focus: string;
+  /** Primary-owned Need selection (exact SSOT need_id). */
   selected_need_id: string | null;
-  selected_candidate_id: string | null;
+  /**
+   * Primary-owned formal question text. Non-null iff selected_need_id is set.
+   * Code must deliver this verbatim — never rewrite via generateQuestionText.
+   */
+  formal_question: string | null;
   selection_reason: string;
   deferred_need_ids: string[];
   not_relevant_need_ids: string[];
@@ -113,6 +128,11 @@ export type InvestigationPathModelOutput = {
    * Non-authoritative; H4-R2 consumes acceptance / Blueprint rebuild.
    */
   topic_reassessment_proposal?: TopicReassessmentProposal | null;
+};
+
+/** @deprecated H5-R5-R3 — candidate pool selection removed from Primary Path. */
+export type InvestigationPathLegacyCandidateFields = {
+  selected_candidate_id?: string | null;
 };
 
 export type StoredReportNeedAssessment = {
@@ -229,24 +249,81 @@ export function projectReportInformationNeedsForPrimary(input: {
 }
 
 /**
- * Force-ask only when code-confirmed blocking obligation intersects this turn's
- * legal candidates (or open conflict). Presence of any legal candidate alone
- * does not imply must_ask.
+ * H5-R5-R3-FU2 — same DIR eligibility as buildIntakeCandidatesFromDc /
+ * resolvePrimarySelectedNeed: present in DC, not deprecated, not known/n_a,
+ * and not already answered for intake (incl. unknown/declined coverage +
+ * P0 user_estimate depth exception via isDirAnsweredForIntake).
+ */
+function dcDirStillOpenForInvestigation(
+  dc: DecisionContext | null | undefined,
+  dirId: string,
+): { ok: true } | { ok: false; reason: string } {
+  if (!dc) {
+    return { ok: false, reason: `dir_missing_from_dc:${dirId}` };
+  }
+  const dcDir = dc.dirs.find((d) => d.dir_id === dirId);
+  if (!dcDir) {
+    return { ok: false, reason: `dir_missing_from_dc:${dirId}` };
+  }
+  if (dcDir.id_lifecycle === "deprecated") {
+    return { ok: false, reason: `dir_deprecated:${dirId}` };
+  }
+  if (dcDir.current_state === "known" || dcDir.current_state === "n_a") {
+    return {
+      ok: false,
+      reason: `dir_already_resolved:${dirId}:${dcDir.current_state}`,
+    };
+  }
+  if (isDirAnsweredForIntake(dc, dcDir)) {
+    return { ok: false, reason: `dir_answered_for_intake:${dirId}` };
+  }
+  return { ok: true };
+}
+
+/**
+ * Force-ask when code-confirmed blocking investigation obligation remains
+ * (or open conflict). H5-R5-R3: no longer intersects a pre-ranked legal
+ * candidate pool — Blueprint-eligible open dirs / askable SSOT Needs count.
+ *
+ * `legal_candidate_dir_ids` semantics (H5-R5-R3-FU1):
+ * - `undefined` / omitted — Primary path: Blueprint + DC only (no pool).
+ * - explicit `Set` (including empty) — legacy Understanding path: intersect
+ *   with that pool; empty Set means no dir can form must_ask.
+ *
+ * H5-R5-R3-FU2: Primary no-pool mode also excludes missing / deprecated /
+ * known|n_a / intake-answered DIRs (same eligibility as the Need resolver).
  */
 export function computeMustAsk(input: {
   can_ask: boolean;
   understanding: UnderstandingState;
-  legal_candidate_dir_ids: ReadonlySet<string>;
   unresolved_conflict: boolean;
+  /** Legacy Understanding-path pool. Omit for Primary. Empty Set = no must_ask from dirs. */
+  legal_candidate_dir_ids?: ReadonlySet<string>;
+  blueprint?: DecisionBlueprint | null;
+  dc?: DecisionContext | null;
 }): boolean {
   if (!input.can_ask) return false;
   if (input.unresolved_conflict) return true;
   const blocking = input.understanding.need_to_understand.items.filter(
     (n) => n.kind === "dir_based" && n.must_continue === true,
   );
+  const pool = input.legal_candidate_dir_ids;
   for (const n of blocking) {
     if (n.kind !== "dir_based") continue;
-    if (n.dir_id && input.legal_candidate_dir_ids.has(n.dir_id)) return true;
+    const dirId = n.dir_id?.trim();
+    if (!dirId) continue;
+    // Explicit pool (incl. empty): only dirs in the set count. Empty → none.
+    if (pool !== undefined && !pool.has(dirId)) continue;
+    if (input.blueprint && !input.blueprint.dir_ids.includes(dirId)) continue;
+    if (pool === undefined) {
+      // Primary no-pool: inherit intake eligibility (missing/deprecated/answered).
+      if (!dcDirStillOpenForInvestigation(input.dc, dirId).ok) continue;
+    } else {
+      // Legacy Understanding pool path: only skip known/n_a when DC is present.
+      const state = input.dc?.dirs.find((d) => d.dir_id === dirId)?.current_state;
+      if (state === "known" || state === "n_a") continue;
+    }
+    return true;
   }
   return false;
 }
@@ -427,66 +504,117 @@ export function needEligibleForImmediateAsk(input: {
   return true;
 }
 
+/**
+ * Structural checks only — no semantic / keyword / DIR.need stem matching.
+ * H5-R5-R3-FU1: surrounding whitespace is rejected (not silently trimmed) so
+ * authorized formal_question stays byte-stable through parse → plan → send → ASR.
+ */
+export function validatePrimaryFormalQuestionStructure(
+  text: string | null | undefined,
+): { ok: true; text: string } | { ok: false; reason: string } {
+  if (typeof text !== "string") {
+    return { ok: false, reason: "formal_question_not_string" };
+  }
+  if (!text) {
+    return { ok: false, reason: "formal_question_empty" };
+  }
+  if (text !== text.trim()) {
+    return { ok: false, reason: "formal_question_has_surrounding_whitespace" };
+  }
+  if (text.length > 500) {
+    return { ok: false, reason: "formal_question_too_long" };
+  }
+  // Reject obvious internal identifiers leaking into user-facing ask.
+  if (
+    /\b(?:DIR|DDR|DIRN)-[A-Z0-9-]+\b/.test(text) ||
+    /\bneed:[a-z0-9:_-]+\b/i.test(text) ||
+    /\bcq_(?:dir|need|fallback)_/i.test(text)
+  ) {
+    return { ok: false, reason: "formal_question_contains_internal_ids" };
+  }
+  return { ok: true, text };
+}
+
+export function emptyInvestigationPath(): InvestigationPathModelOutput {
+  return {
+    current_focus: "",
+    selected_need_id: null,
+    formal_question: null,
+    selection_reason: "",
+    deferred_need_ids: [],
+    not_relevant_need_ids: [],
+    already_sufficient_need_ids: [],
+    insufficient_evidence_need_ids: [],
+    topic_reassessment_required: false,
+    next_focus_hints: [],
+    topic_hypothesis: null,
+    topic_reassessment_proposal: null,
+  };
+}
+
 export function parseInvestigationPath(
   raw: unknown,
   input: {
     ssotNeedIds: ReadonlySet<string>;
-    legalCandidateIds: ReadonlySet<string>;
-    candidateNeedIds: ReadonlyMap<string, readonly string[]>;
     assessment?: readonly ReportNeedAssessmentItem[];
     blueprint?: DecisionBlueprint | null;
+    /** When false, selected_need_id + formal_question must both be null. */
+    can_ask?: boolean;
+    /**
+     * @deprecated H5-R5-R3 — ignored. Kept so call sites compile during migration.
+     */
+    legalCandidateIds?: ReadonlySet<string>;
+    /**
+     * @deprecated H5-R5-R3 — ignored.
+     */
+    candidateNeedIds?: ReadonlyMap<string, readonly string[]>;
   },
 ):
   | { ok: true; path: InvestigationPathModelOutput }
   | { ok: false; reason: string } {
   if (raw == null || typeof raw !== "object") {
-    return {
-      ok: true,
-      path: {
-        current_focus: "",
-        selected_need_id: null,
-        selected_candidate_id: null,
-        selection_reason: "",
-        deferred_need_ids: [],
-        not_relevant_need_ids: [],
-        already_sufficient_need_ids: [],
-        insufficient_evidence_need_ids: [],
-        topic_reassessment_required: false,
-        next_focus_hints: [],
-        topic_hypothesis: null,
-        topic_reassessment_proposal: null,
-      },
-    };
+    return { ok: true, path: emptyInvestigationPath() };
   }
   const o = raw as Record<string, unknown>;
-  const selected_need_id =
-    asString(o.selected_need_id, 120) || null;
-  const selected_candidate_id =
-    asString(o.selected_candidate_id, 120) || null;
+  const selected_need_id = asString(o.selected_need_id, 120) || null;
+  // Legacy field: never authorize from selected_candidate_id.
+  const legacyCandidate = asString(o.selected_candidate_id, 120) || null;
+  let formal_question: string | null = null;
+  if ("formal_question" in o) {
+    if (o.formal_question == null) {
+      formal_question = null;
+    } else if (typeof o.formal_question === "string") {
+      formal_question = o.formal_question;
+    } else {
+      return { ok: false, reason: "formal_question_not_string" };
+    }
+  } else if (legacyCandidate && typeof o.selection_reason === "string") {
+    // No formal_question key and legacy candidate present without question → fail.
+    // Prefer explicit formal_question; transitional hooks may still send prefs
+    // elsewhere — Path itself must not invent wording from candidate ids.
+  }
+
   if (selected_need_id && !input.ssotNeedIds.has(selected_need_id)) {
     return { ok: false, reason: `illegal_selected_need_id:${selected_need_id}` };
   }
-  if (selected_candidate_id && !input.legalCandidateIds.has(selected_candidate_id)) {
-    return {
-      ok: false,
-      reason: `illegal_selected_candidate_id:${selected_candidate_id}`,
-    };
+  if (selected_need_id && !formal_question?.trim()) {
+    return { ok: false, reason: "selected_need_without_formal_question" };
   }
-  if (selected_need_id && selected_candidate_id) {
-    const mapped = input.candidateNeedIds.get(selected_candidate_id) ?? [];
-    if (!mapped.includes(selected_need_id)) {
-      return {
-        ok: false,
-        reason: `need_candidate_mismatch:${selected_need_id}/${selected_candidate_id}`,
-      };
-    }
+  if (!selected_need_id && formal_question?.trim()) {
+    return { ok: false, reason: "formal_question_without_selected_need" };
   }
-  if (selected_need_id && !selected_candidate_id) {
-    return { ok: false, reason: "selected_need_without_candidate" };
+  if (input.can_ask === false && (selected_need_id || formal_question?.trim())) {
+    return { ok: false, reason: "formal_ask_when_can_ask_false" };
   }
-  if (!selected_need_id && selected_candidate_id) {
-    return { ok: false, reason: "selected_candidate_without_need" };
+
+  if (selected_need_id && formal_question != null) {
+    const q = validatePrimaryFormalQuestionStructure(formal_question);
+    if (!q.ok) return { ok: false, reason: q.reason };
+    formal_question = q.text;
+  } else {
+    formal_question = null;
   }
+
   const filterNeedIds = (v: unknown) =>
     asStringArray(v, 64, 120).filter((id) => input.ssotNeedIds.has(id));
   const topic_reassessment_required = o.topic_reassessment_required === true;
@@ -499,7 +627,7 @@ export function parseInvestigationPath(
   const path: InvestigationPathModelOutput = {
     current_focus: asString(o.current_focus, 200),
     selected_need_id,
-    selected_candidate_id,
+    formal_question,
     selection_reason: asString(o.selection_reason, 400),
     deferred_need_ids: filterNeedIds(o.deferred_need_ids),
     not_relevant_need_ids: filterNeedIds(o.not_relevant_need_ids),
@@ -710,115 +838,122 @@ export function resolveFormalAskCandidateNeed(input: {
 }
 
 /**
- * H2-R2 — final ordinary formal-ask authorization (Primary pick or Code Gate).
- * Dedicated conflict / pending / intake-control plans bypass this helper.
- *
- * Invariant: authorize ⇒ selected candidate/need pair; else no formal ask.
+ * H5-R5-R3 — ordinary formal-ask authorization from Primary Need selection.
+ * Code Gate must NOT pick a Need when Primary did not. Dedicated conflict /
+ * pending / intake-control plans bypass this helper.
  */
 export function decideOrdinaryFormalAskAuthorization(input: {
-  selected_candidate_id: string | null | undefined;
-  code_gate_candidate_id: string | null | undefined;
+  selected_need_id: string | null | undefined;
+  formal_question: string | null | undefined;
   must_ask: boolean;
-  legal_candidates: ReadonlyArray<FormalAskLegalCandidate>;
   assessment: readonly ReportNeedAssessmentItem[];
   blueprint?: DecisionBlueprint | null;
+  dc?: DecisionContext | null;
+  /** @deprecated Ignored — Code Gate fallback removed for ordinary asks. */
+  selected_candidate_id?: string | null | undefined;
+  /** @deprecated Ignored. */
+  code_gate_candidate_id?: string | null | undefined;
+  /** @deprecated Ignored. */
+  legal_candidates?: ReadonlyArray<FormalAskLegalCandidate>;
 }):
   | {
       authorize: true;
-      source: "primary_selected" | "mandatory_code_gate_fallback";
-      candidate_id: string;
+      source: "primary_selected";
       need_id: string;
+      formal_question: string;
       selection_reason: string;
+      /** Post-choice internal plan id only — not a Primary-selectable pool id. */
+      candidate_id: string;
     }
   | {
       authorize: false;
       reason: string;
-      candidate_id: null;
       need_id: null;
+      formal_question: null;
+      candidate_id: null;
     } {
-  const selectedId = input.selected_candidate_id?.trim() || null;
-  if (selectedId) {
-    const resolved = resolveFormalAskCandidateNeed({
-      candidate_id: selectedId,
-      legal_candidates: input.legal_candidates,
-      assessment: input.assessment,
-      blueprint: input.blueprint,
-    });
-    if (!resolved.ok) {
+  const needId = input.selected_need_id?.trim() || null;
+  const questionRaw = input.formal_question;
+  if (needId) {
+    const q = validatePrimaryFormalQuestionStructure(questionRaw);
+    if (!q.ok) {
       return {
         authorize: false,
-        reason: resolved.reason,
-        candidate_id: null,
+        reason: q.reason,
         need_id: null,
+        formal_question: null,
+        candidate_id: null,
+      };
+    }
+    if (
+      !needEligibleForImmediateAsk({
+        need_id: needId,
+        assessment: input.assessment,
+        blueprint: input.blueprint,
+      })
+    ) {
+      return {
+        authorize: false,
+        reason: "selected_need_not_ask_eligible",
+        need_id: null,
+        formal_question: null,
+        candidate_id: null,
       };
     }
     return {
       authorize: true,
       source: "primary_selected",
-      candidate_id: resolved.candidate_id,
-      need_id: resolved.need_id,
-      selection_reason: "post_dc_fallback_synced",
+      need_id: needId,
+      formal_question: q.text,
+      selection_reason: "primary_selected_need",
+      candidate_id: primaryNeedInternalCandidateId(needId),
     };
   }
-  if (!input.must_ask) {
+  if (input.must_ask) {
     return {
       authorize: false,
-      reason: "no_preference_and_must_ask_false",
-      candidate_id: null,
+      reason: "must_ask_without_primary_selection",
       need_id: null,
-    };
-  }
-  const gateId = input.code_gate_candidate_id?.trim() || null;
-  if (!gateId) {
-    return {
-      authorize: false,
-      reason: "must_ask_without_code_gate_candidate",
+      formal_question: null,
       candidate_id: null,
-      need_id: null,
-    };
-  }
-  const gateResolved = resolveFormalAskCandidateNeed({
-    candidate_id: gateId,
-    legal_candidates: input.legal_candidates,
-    assessment: input.assessment,
-    blueprint: input.blueprint,
-  });
-  if (!gateResolved.ok) {
-    return {
-      authorize: false,
-      reason: gateResolved.reason,
-      candidate_id: null,
-      need_id: null,
     };
   }
   return {
-    authorize: true,
-    source: "mandatory_code_gate_fallback",
-    candidate_id: gateResolved.candidate_id,
-    need_id: gateResolved.need_id,
-    selection_reason: "mandatory_code_gate_fallback",
+    authorize: false,
+    reason: "no_primary_selection_and_must_ask_false",
+    need_id: null,
+    formal_question: null,
+    candidate_id: null,
   };
 }
 
-/** Sync investigation_path selected pair to the actually authorized candidate. */
-export function syncInvestigationPathToCandidate(input: {
+/** Deterministic post-choice plan id derived from Need (never a selection pool). */
+export function primaryNeedInternalCandidateId(needId: string): string {
+  const sanitized = needId.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 80);
+  return `cq_need_${sanitized}`;
+}
+
+/** Sync Path to Primary-authorized Need + formal question (or clear). */
+export function syncInvestigationPathToNeed(input: {
   path: InvestigationPathModelOutput;
-  candidate_id: string | null;
   need_id: string | null;
+  formal_question: string | null;
   reason: string;
 }): InvestigationPathModelOutput {
-  if (!input.candidate_id || !input.need_id) {
+  // Do not trim formal_question — structure validation already rejected
+  // surrounding whitespace; keep the authorized string byte-stable.
+  if (!input.need_id || input.formal_question == null || input.formal_question === "") {
     return {
       ...input.path,
       selected_need_id: null,
-      selected_candidate_id: null,
+      formal_question: null,
       selection_reason: input.reason,
     };
   }
   return {
     ...input.path,
     selected_need_id: input.need_id,
-    selected_candidate_id: input.candidate_id,
+    formal_question: input.formal_question,
     selection_reason: input.reason,
     deferred_need_ids: input.path.deferred_need_ids.filter(
       (id) => id !== input.need_id,
@@ -833,6 +968,32 @@ export function syncInvestigationPathToCandidate(input: {
 }
 
 /**
+ * @deprecated H5-R5-R3 — use syncInvestigationPathToNeed. Adapts old candidate
+ * sync call sites without reintroducing pool authority.
+ */
+export function syncInvestigationPathToCandidate(input: {
+  path: InvestigationPathModelOutput;
+  candidate_id: string | null;
+  need_id: string | null;
+  reason: string;
+  formal_question?: string | null;
+}): InvestigationPathModelOutput {
+  return syncInvestigationPathToNeed({
+    path: input.path,
+    need_id: input.need_id,
+    formal_question:
+      input.need_id &&
+      typeof input.formal_question === "string" &&
+      input.formal_question.length > 0
+        ? input.formal_question
+        : input.need_id
+          ? input.path.formal_question
+          : null,
+    reason: input.reason,
+  });
+}
+
+/**
  * H2-R3 — clear Path selected pair on formal-ask rejection without destroying
  * StoredInvestigationPath version / context identity.
  */
@@ -842,11 +1003,11 @@ export function clearInvestigationPathSelectedPair(input: {
 }): StoredInvestigationPath | InvestigationPathModelOutput | null {
   const path = input.path;
   if (!path) return null;
-  const cleared = syncInvestigationPathToCandidate({
+  const cleared = syncInvestigationPathToNeed({
     path: {
       current_focus: path.current_focus,
       selected_need_id: null,
-      selected_candidate_id: null,
+      formal_question: null,
       selection_reason: input.reason,
       deferred_need_ids: [...path.deferred_need_ids],
       not_relevant_need_ids: [...path.not_relevant_need_ids],
@@ -857,8 +1018,8 @@ export function clearInvestigationPathSelectedPair(input: {
       topic_hypothesis: path.topic_hypothesis ?? null,
       topic_reassessment_proposal: path.topic_reassessment_proposal ?? null,
     },
-    candidate_id: null,
     need_id: null,
+    formal_question: null,
     reason: input.reason,
   });
   if (
@@ -876,6 +1037,344 @@ export function clearInvestigationPathSelectedPair(input: {
     };
   }
   return cleared;
+}
+
+export type PrimarySelectedNeedResolution =
+  | {
+      ok: true;
+      need: ReportInformationNeed;
+      need_id: string;
+      dir_ids: string[];
+      ddr_ids: string[];
+      fact_role_codes: string[];
+      direction_id: string;
+      gate_class: "P0" | "P1" | "P2";
+      internal_candidate_id: string;
+    }
+  | { ok: false; reason: string };
+
+/**
+ * H5-R5-R3 — authorize the exact Primary-selected Need from SSOT + Catalog.
+ * Never remaps to another Need. Never drops required associations without
+ * SSOT basis. Never consults ranked / legal candidate pools.
+ *
+ * H5-R5-R3-FU2: inherits buildIntakeCandidatesFromDc eligibility —
+ * DC DIR must exist; deprecated / known|n_a / intake-answered DIRs fail closed
+ * (via isDirAnsweredForIntake; every DIR checked, not first-only).
+ */
+export function resolvePrimarySelectedNeed(input: {
+  selected_need_id: string | null | undefined;
+  assessment: readonly ReportNeedAssessmentItem[];
+  blueprint: DecisionBlueprint | null | undefined;
+  dc: DecisionContext | null | undefined;
+  context_id?: string | null;
+  context_version?: number | null;
+  blueprint_version?: number | null;
+  report_information_needs_version?: string | null;
+}): PrimarySelectedNeedResolution {
+  const needId = input.selected_need_id?.trim() || "";
+  if (!needId) {
+    return { ok: false, reason: "missing_selected_need_id" };
+  }
+  if (
+    input.report_information_needs_version != null &&
+    input.report_information_needs_version !== "" &&
+    input.report_information_needs_version !== REPORT_INFORMATION_NEEDS_VERSION
+  ) {
+    return {
+      ok: false,
+      reason: `report_needs_version_mismatch:${input.report_information_needs_version}`,
+    };
+  }
+  if (
+    input.blueprint &&
+    input.blueprint_version != null &&
+    input.blueprint.blueprint_version !== input.blueprint_version
+  ) {
+    return {
+      ok: false,
+      reason: `blueprint_version_mismatch:${input.blueprint_version}`,
+    };
+  }
+  if (
+    input.dc &&
+    input.context_id != null &&
+    input.context_id !== "" &&
+    input.dc.context_id !== input.context_id
+  ) {
+    return {
+      ok: false,
+      reason: `context_id_mismatch:${input.context_id}`,
+    };
+  }
+  // DecisionContext uses `version`; Understanding mirrors it as context_version.
+  if (
+    input.dc &&
+    input.context_version != null &&
+    input.dc.version !== input.context_version
+  ) {
+    return {
+      ok: false,
+      reason: `context_version_mismatch:${input.context_version}`,
+    };
+  }
+
+  const need = reportInformationNeedById(needId);
+  if (!need) {
+    return { ok: false, reason: `need_not_in_ssot:${needId}` };
+  }
+  if (need.source_kind !== "decision_context") {
+    return { ok: false, reason: `need_source_kind_not_askable:${need.source_kind}` };
+  }
+  if (need.ask_policy !== "ask_if_material") {
+    return { ok: false, reason: `need_ask_policy_blocks:${need.ask_policy}` };
+  }
+  if (need.applicability === "system_derived") {
+    return { ok: false, reason: "need_system_derived_not_user_askable" };
+  }
+  // C1: page_07 / always are code gates; model_judged is not pre-filtered here.
+  if (codeApplicabilityActive(need, input.blueprint) === false) {
+    return { ok: false, reason: "need_code_applicability_inactive" };
+  }
+  if (
+    !needEligibleForImmediateAsk({
+      need_id: needId,
+      assessment: input.assessment,
+      blueprint: input.blueprint,
+    })
+  ) {
+    return { ok: false, reason: "selected_need_not_ask_eligible" };
+  }
+  if (!input.blueprint) {
+    return { ok: false, reason: "missing_blueprint" };
+  }
+  if (!need.dir_ids.length) {
+    return { ok: false, reason: "need_missing_dir_ids" };
+  }
+  if (!input.dc) {
+    return { ok: false, reason: "missing_decision_context" };
+  }
+
+  // C2: resolve FULL required association set — reject Need if any required
+  // association fails. Do not take first-only; do not silently drop.
+  const dir_ids: string[] = [];
+  const ddr_ids: string[] = [];
+  const fact_role_codes: string[] = [];
+  const ddrSeen = new Set<string>();
+  const roleSeen = new Set<string>();
+
+  for (const dirId of need.dir_ids) {
+    if (!blueprintAllowsDir(input.blueprint, dirId)) {
+      return { ok: false, reason: `dir_out_of_blueprint:${dirId}` };
+    }
+    const eligibility = dcDirStillOpenForInvestigation(input.dc, dirId);
+    if (!eligibility.ok) {
+      return { ok: false, reason: eligibility.reason };
+    }
+    const resolvedDdr = resolveDdrIdsForDir(dirId, input.blueprint);
+    if (!resolvedDdr.length || resolvedDdr.some((id) => id.startsWith("DDR_FOR_"))) {
+      return { ok: false, reason: `ddr_mapping_invalid:${dirId}` };
+    }
+    // Every SSOT-listed related_ddr that applies to this dir must resolve;
+    // related_ddr_ids is derived from dirs — require Catalog coverage for all.
+    for (const ddrId of resolvedDdr) {
+      if (!ddrSeen.has(ddrId)) {
+        ddrSeen.add(ddrId);
+        ddr_ids.push(ddrId);
+      }
+    }
+    dir_ids.push(dirId);
+  }
+
+  // fact_role_refs are required associations for askable DC needs.
+  const refs = need.fact_role_refs;
+  if (!refs.length) {
+    return { ok: false, reason: "need_missing_fact_role_refs" };
+  }
+  for (const ref of refs) {
+    if (!need.dir_ids.includes(ref.dir_id)) {
+      return {
+        ok: false,
+        reason: `fact_role_dir_not_in_need:${ref.dir_id}/${ref.fact_role}`,
+      };
+    }
+    if (!blueprintAllowsDir(input.blueprint, ref.dir_id)) {
+      return {
+        ok: false,
+        reason: `fact_role_dir_out_of_blueprint:${ref.dir_id}`,
+      };
+    }
+    const def = dirDefinitionById(ref.dir_id);
+    if (!def?.required_fact_roles.includes(ref.fact_role)) {
+      return {
+        ok: false,
+        reason: `fact_role_not_in_catalog:${ref.dir_id}/${ref.fact_role}`,
+      };
+    }
+    const code = `v1/dir/${ref.dir_id}/role/${ref.fact_role}`;
+    if (!roleSeen.has(code)) {
+      roleSeen.add(code);
+      fact_role_codes.push(code);
+    }
+  }
+
+  // SSOT related_ddr_ids must all be present in the resolved Catalog set
+  // (or reject — never drop without optional marker; SSOT has no optional DDR).
+  for (const ddrId of need.related_ddr_ids) {
+    if (ddrId.startsWith("DDR_FOR_")) {
+      return { ok: false, reason: `ddr_placeholder:${ddrId}` };
+    }
+    if (!ddrSeen.has(ddrId)) {
+      // related_ddr may be broader than Blueprint-filtered resolve — require
+      // Blueprint allows it and Catalog maps it, else reject Need.
+      const stillValid = dir_ids.some((dirId) =>
+        resolveDdrIdsForDir(dirId, null).includes(ddrId),
+      );
+      if (!stillValid) {
+        return { ok: false, reason: `related_ddr_unresolved:${ddrId}` };
+      }
+      // Blueprint filtered it out → required association failed.
+      return { ok: false, reason: `related_ddr_out_of_blueprint:${ddrId}` };
+    }
+  }
+
+  const primaryDir = dir_ids[0]!;
+  const direction_id = directionIdForDir(input.blueprint, primaryDir);
+  const gate_class: "P0" | "P1" | "P2" =
+    need.necessity === "required" || need.decision_materiality === "decision_critical"
+      ? "P0"
+      : need.decision_materiality === "ranking_relevant"
+        ? "P1"
+        : "P2";
+
+  return {
+    ok: true,
+    need,
+    need_id: needId,
+    dir_ids,
+    ddr_ids,
+    fact_role_codes,
+    direction_id,
+    gate_class,
+    internal_candidate_id: primaryNeedInternalCandidateId(needId),
+  };
+}
+
+/**
+ * Build AdaptiveQuestionPlan AFTER Primary selected a Need. Stamps
+ * formal_question verbatim. Does not call generateQuestionText or ranking.
+ */
+export function buildAdaptiveQuestionPlanFromPrimaryNeed(input: {
+  resolved: Extract<PrimarySelectedNeedResolution, { ok: true }>;
+  formal_question: string;
+  selection_reason: string;
+  blueprint: DecisionBlueprint;
+  dc: DecisionContext;
+  budget: SessionBudgetSnapshot;
+  now: string;
+  scoring_path?: string;
+  __test_force_validation_reject?: string;
+}): { plan: AdaptiveQuestionPlan; validation: ReturnType<typeof validateScopeDepthBudget> } {
+  const q = validatePrimaryFormalQuestionStructure(input.formal_question);
+  if (!q.ok) {
+    const shell: AdaptiveQuestionPlan = {
+      plan_id: `qp_blocked_${input.resolved.internal_candidate_id}_${input.now}`.slice(
+        0,
+        120,
+      ),
+      candidate_id: input.resolved.internal_candidate_id,
+      direction_id: input.resolved.direction_id,
+      ddr_ids: [...input.resolved.ddr_ids],
+      dir_ids: [...input.resolved.dir_ids],
+      fact_role_codes: [...input.resolved.fact_role_codes],
+      missing_info: "primary_formal_question_invalid",
+      decision_value: "supporting",
+      ask_now_reason: q.reason,
+      expected_info: input.resolved.need_id,
+      depth: 1,
+      budget_cost: 1,
+      remaining_hard_budget: input.budget.remaining_hard_budget,
+      gate_class: input.resolved.gate_class,
+      scope_boundary: "blocked",
+      rationale: q.reason,
+      question_text: "",
+      built_at: input.now,
+      scoring_path:
+        input.scoring_path ??
+        "primary_selected_need→buildAdaptiveQuestionPlanFromPrimaryNeed",
+      collection_mode: "ordinary",
+      question_shape: "single",
+      need_ids: [input.resolved.need_id],
+    };
+    return {
+      plan: shell,
+      validation: {
+        ok: false,
+        reason_code: q.reason,
+        detail: "primary formal_question failed structural validation",
+      },
+    };
+  }
+
+  const primaryDir = input.resolved.dir_ids[0] ?? "";
+  const direction = input.blueprint.directions.find(
+    (d) => d.direction_id === input.resolved.direction_id,
+  );
+  const depth = (input.budget.depth_by_dir[primaryDir] ?? 0) + 1;
+  const expected =
+    input.dc.dirs.find((d) => d.dir_id === primaryDir)?.need ??
+    input.resolved.need.description_zh.slice(0, 80);
+
+  const plan: AdaptiveQuestionPlan = {
+    plan_id: `qp_${input.resolved.internal_candidate_id}_${input.now}`.slice(0, 120),
+    candidate_id: input.resolved.internal_candidate_id,
+    direction_id: input.resolved.direction_id,
+    ddr_ids: [...input.resolved.ddr_ids],
+    dir_ids: [...input.resolved.dir_ids],
+    fact_role_codes: [...input.resolved.fact_role_codes],
+    missing_info: "primary_selected_need",
+    decision_value:
+      input.resolved.gate_class === "P0"
+        ? "decision_critical"
+        : input.resolved.gate_class === "P1"
+          ? "may_affect_p5"
+          : "supporting",
+    ask_now_reason: input.selection_reason || "primary_selected_need",
+    expected_info: expected,
+    depth,
+    budget_cost: 1,
+    remaining_hard_budget: input.budget.remaining_hard_budget,
+    gate_class: input.resolved.gate_class,
+    scope_boundary:
+      direction?.scope_boundary ??
+      "Only Blueprint DIR/DDR; no model scope expansion",
+    rationale: `primary_need:${input.resolved.need_id}`,
+    question_text: q.text,
+    built_at: input.now,
+    scoring_path:
+      input.scoring_path ??
+      "primary_selected_need→buildAdaptiveQuestionPlanFromPrimaryNeed",
+    collection_mode: "ordinary",
+    question_shape: "single",
+    need_ids: [input.resolved.need_id],
+  };
+
+  const validation = validateScopeDepthBudget({
+    blueprint: input.blueprint,
+    plan,
+    budget: input.budget,
+  });
+  if (input.__test_force_validation_reject?.trim()) {
+    return {
+      plan,
+      validation: {
+        ok: false,
+        reason_code: input.__test_force_validation_reject.trim(),
+        detail: "test_only_forced_after_real_validateScopeDepthBudget",
+      },
+    };
+  }
+  return { plan, validation };
 }
 
 export function storeReportNeedAssessment(input: {

@@ -80,11 +80,12 @@ export type ProjectedPersonalProfile = {
 };
 
 export type ProjectedTurnControl = {
-  /** Code allows asking this turn (budget / readiness / legal set). */
+  /** Code allows asking this turn (budget / readiness). */
   can_ask: boolean;
   /**
-   * Code-confirmed forced investigation obligation intersecting legal candidates.
-   * Must NOT equal can_ask merely because legal candidates exist (DI21-H H2).
+   * Code-confirmed forced investigation obligation (Blueprint-eligible open
+   * blocking dirs / open conflict). Must NOT equal can_ask merely because
+   * candidates exist (DI21-H H2). H5-R5-R3: not bound to a ranked pool.
    */
   must_ask: boolean;
   readiness_status: string | null;
@@ -102,17 +103,21 @@ export type ProjectedUnderstandingUserContext = {
   current_user_message: { id: string | null; text: string };
   conversation_history: ProjectedHistoryTurn[];
   turn_control: ProjectedTurnControl;
-  legal_candidates: ProjectedLegalCandidate[];
-  legal_candidate_ids_presort: string[];
+  /**
+   * Understanding / chart paths may still project a pool.
+   * Ordinary Primary USER omits this field entirely (H5-R5-R3).
+   */
+  legal_candidates?: ProjectedLegalCandidate[];
+  legal_candidate_ids_presort?: string[];
   report_information_needs: {
     report_information_needs_version: string;
     needs: ProjectedReportNeed[];
   };
   /**
-   * H2 note for model: full Report Needs are visible, but formal asks may only
-   * select candidates present in legal_candidates this turn (H3 expands completeness).
+   * @deprecated H5-R5-R3 — never set on ordinary Primary USER.
+   * Understanding-only legacy marker when a pool is still projected.
    */
-  investigation_selection_bound_to_legal_candidates: true;
+  investigation_selection_bound_to_legal_candidates?: boolean;
   decision_blueprint: DecisionBlueprint | null;
   decision_context: DecisionContext | null;
   understanding_state: UnderstandingState | null;
@@ -348,6 +353,11 @@ export function projectUnderstandingUserContext(input: {
   session: POJUSessionState;
   readiness_can_ask: boolean;
   current_user_message_id?: string | null;
+  /**
+   * H5-R5-R3: ordinary Primary USER — omit legal_candidates pool and bind flag;
+   * must_ask uses Blueprint-eligible blocking dirs (not ranked pool intersection).
+   */
+  omit_legal_candidates_for_primary?: boolean;
 }): ProjectedUnderstandingUserContext {
   const current_user_message_id =
     typeof input.current_user_message_id === "string" &&
@@ -361,10 +371,10 @@ export function projectUnderstandingUserContext(input: {
     understanding: input.understanding,
   });
 
-  const { projected, presort_ids } = projectLegalCandidatesNeutral(
-    input.legal_candidates,
-    input.locale,
-  );
+  const forPrimary = input.omit_legal_candidates_for_primary === true;
+  const { projected, presort_ids } = forPrimary
+    ? { projected: [] as ProjectedLegalCandidate[], presort_ids: [] as string[] }
+    : projectLegalCandidatesNeutral(input.legal_candidates, input.locale);
 
   const unresolved_conflict = Boolean(
     input.session.decision_context?.conflicts?.some(
@@ -373,16 +383,28 @@ export function projectUnderstandingUserContext(input: {
   );
 
   const can_ask = input.readiness_can_ask === true;
-  const legalDirIds = new Set<string>();
-  for (const c of projected) {
-    for (const id of c.dir_ids) legalDirIds.add(id);
-  }
-  const must_ask = computeMustAsk({
-    can_ask,
-    understanding: input.understanding,
-    legal_candidate_dir_ids: legalDirIds,
-    unresolved_conflict,
-  });
+  const must_ask = forPrimary
+    ? computeMustAsk({
+        can_ask,
+        understanding: input.understanding,
+        unresolved_conflict,
+        blueprint: input.session.decision_blueprint,
+        dc: input.session.decision_context,
+      })
+    : (() => {
+        const legalDirIds = new Set<string>();
+        for (const c of projected) {
+          for (const id of c.dir_ids) legalDirIds.add(id);
+        }
+        return computeMustAsk({
+          can_ask,
+          understanding: input.understanding,
+          legal_candidate_dir_ids: legalDirIds,
+          unresolved_conflict,
+          blueprint: input.session.decision_blueprint,
+          dc: input.session.decision_context,
+        });
+      })();
   const turn_control: ProjectedTurnControl = {
     can_ask,
     must_ask,
@@ -401,7 +423,7 @@ export function projectUnderstandingUserContext(input: {
     blueprint: input.session.decision_blueprint,
   });
 
-  return {
+  const base: ProjectedUnderstandingUserContext = {
     language: languageCode(input.locale),
     init_only: input.init_only,
     initial_decision_question,
@@ -415,10 +437,7 @@ export function projectUnderstandingUserContext(input: {
       current_user_message_id,
     ),
     turn_control,
-    legal_candidates: projected,
-    legal_candidate_ids_presort: presort_ids,
     report_information_needs,
-    investigation_selection_bound_to_legal_candidates: true,
     decision_blueprint: input.session.decision_blueprint
       ? losslessClone(input.session.decision_blueprint)
       : null,
@@ -427,5 +446,15 @@ export function projectUnderstandingUserContext(input: {
       : null,
     understanding_state: losslessClone(input.understanding),
     personal_profile: projectPersonalProfileForUser(input.profile),
+  };
+
+  if (forPrimary) {
+    return base;
+  }
+  return {
+    ...base,
+    legal_candidates: projected,
+    legal_candidate_ids_presort: presort_ids,
+    investigation_selection_bound_to_legal_candidates: true,
   };
 }

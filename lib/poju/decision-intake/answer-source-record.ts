@@ -37,6 +37,9 @@ export function recordAnswerSource(
     raw_user_statement: raw,
     sent_question_id: last?.plan_id ?? "",
     sent_question_text: last?.question_text ?? "",
+    // H5-R5-R3-FU1: copy exact Need IDs from the successfully sent plan only.
+    // Historical last_sent without need_ids → [] (never reverse-map from DIR).
+    authorized_need_ids: [...(last?.need_ids ?? [])],
     authorized_dir_ids: [...(last?.dir_ids ?? [])],
     authorized_ddr_ids: [...(last?.ddr_ids ?? [])],
     authorized_role_codes: [...(last?.fact_role_codes ?? [])],

@@ -224,7 +224,7 @@ function sessionWithTopicPending(opts?: {
       investigation_path: {
         current_focus: "topic_shift",
         selected_need_id: null,
-        selected_candidate_id: null,
+        formal_question: null,
         selection_reason: "fu4_test",
         deferred_need_ids: [],
         not_relevant_need_ids: [],
@@ -318,7 +318,7 @@ function jointStub(input: {
     investigation_path: {
       current_focus: input.topic ? "topic_shift" : "pending_control",
       selected_need_id: null,
-      selected_candidate_id: null,
+      formal_question: null,
       selection_reason: input.topic
         ? "init_topic_hypothesis"
         : "awaiting_control_resolution",
@@ -382,7 +382,7 @@ async function main() {
         investigation_path: {
           current_focus: "topic_shift",
           selected_need_id: null,
-          selected_candidate_id: null,
+          formal_question: null,
           selection_reason: "fu4",
           deferred_need_ids: [],
           not_relevant_need_ids: [],

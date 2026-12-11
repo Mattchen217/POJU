@@ -773,6 +773,8 @@ const SYNTHETIC_NEEDS: readonly ReportInformationNeed[] = [
     description_zh: "选项之间的真实冲突",
     why_it_matters_zh: "无冲突时不制造慎选路径",
     dir_ids: ["DIR-OPT-ON-TABLE"],
+    // H5-R5-R3-FU2: askable DC Needs must carry full Catalog required roles.
+    fact_role_refs: factRolesForDir("DIR-OPT-ON-TABLE"),
   }),
   synthNeed({
     need_id: "need:default:05d-qualitative-exit",
@@ -919,6 +921,8 @@ const SYNTHETIC_NEEDS: readonly ReportInformationNeed[] = [
     description_zh: "用户观察到的关系互动",
     why_it_matters_zh: "不要求他人命盘补洞",
     dir_ids: ["DIR-REL-DYNAMICS"],
+    // H5-R5-R3-FU2: askable DC Needs must carry full Catalog required roles.
+    fact_role_refs: factRolesForDir("DIR-REL-DYNAMICS"),
   }),
   synthNeed({
     need_id: "need:local:07b-counterparty-profile",
@@ -1618,6 +1622,54 @@ export function assertReportInformationNeedsIntegrity(): void {
       }
     }
   }
+
+  // H5-R5-R3-FU2: askable DC Needs must expose complete Catalog role associations.
+  for (const need of REPORT_INFORMATION_NEEDS) {
+    const err = validateAskableDcNeedFactRoleCompleteness(need);
+    if (err) throw new Error(err);
+  }
+}
+
+/**
+ * H5-R5-R3-FU2 — fail-fast association completeness for askable DC Needs.
+ * Exported so tests can assert mutated copies fail without reloading the module.
+ */
+export function validateAskableDcNeedFactRoleCompleteness(
+  need: ReportInformationNeed,
+): string | null {
+  if (need.source_kind !== "decision_context") return null;
+  if (need.ask_policy !== "ask_if_material") return null;
+  if (!need.dir_ids.length) return null;
+
+  for (const dirId of need.dir_ids) {
+    const def = dirDefinitionById(dirId);
+    if (!def) {
+      return `Askable DC need ${need.need_id} binds unknown DIR ${dirId}`;
+    }
+    const refsForDir = need.fact_role_refs.filter((r) => r.dir_id === dirId);
+    for (const role of def.required_fact_roles) {
+      if (!refsForDir.some((r) => r.fact_role === role)) {
+        return `Askable DC need ${need.need_id} missing required fact_role ${dirId}/${role}`;
+      }
+    }
+  }
+
+  const seen = new Set<string>();
+  for (const ref of need.fact_role_refs) {
+    if (!need.dir_ids.includes(ref.dir_id)) {
+      return `Askable DC need ${need.need_id} fact_role_ref points outside need DIRs: ${ref.dir_id}/${ref.fact_role}`;
+    }
+    const key = `${ref.dir_id}/${ref.fact_role}`;
+    if (seen.has(key)) {
+      return `Askable DC need ${need.need_id} duplicate fact_role_ref ${key}`;
+    }
+    seen.add(key);
+    const def = dirDefinitionById(ref.dir_id);
+    if (!def?.required_fact_roles.includes(ref.fact_role)) {
+      return `Askable DC need ${need.need_id} invalid catalog fact_role ${key}`;
+    }
+  }
+  return null;
 }
 
 // Fail fast at module load in development builds.

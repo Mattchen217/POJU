@@ -346,7 +346,7 @@ console.log("U1 understood_labels overlay keeps valid fact_ids");
       report_coverage_assessment: { missing_required_sections: [], notes: "" },
       current_intake_layer: "desired_outcome",
       next_question: {
-        selected_candidate_id: null,
+        formal_question: null,
         question_text: null,
         rationale: "",
       },

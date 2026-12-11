@@ -171,6 +171,8 @@ export function buildUnderstandingUserPayload(input: {
   system_prompt_parts?: Array<{ key: string; text: string }>;
   /** Override soft ceiling (tests). */
   context_window_soft_limit_tokens?: number;
+  /** H5-R5-R3: Primary USER omits legal_candidates pool entirely. */
+  omit_legal_candidates_for_primary?: boolean;
 }): UnderstandingUserPayloadBuild {
   const softLimit =
     typeof input.context_window_soft_limit_tokens === "number" &&
@@ -179,6 +181,7 @@ export function buildUnderstandingUserPayload(input: {
       ? input.context_window_soft_limit_tokens
       : UNDERSTANDING_CONTEXT_WINDOW_TOKEN_SOFT_LIMIT;
 
+  const forPrimary = input.omit_legal_candidates_for_primary === true;
   const projected = projectUnderstandingUserContext({
     locale: input.locale,
     init_only: input.init_only,
@@ -189,10 +192,12 @@ export function buildUnderstandingUserPayload(input: {
     session: input.session,
     readiness_can_ask: input.readiness_can_ask,
     current_user_message_id: input.source_turn_id ?? null,
+    omit_legal_candidates_for_primary: forPrimary,
   });
 
   // Full authoritative bodies — do not strip chart / DC / US fields for token savings.
-  const userObject = {
+  // Ordinary Primary: omit legal_candidates + bind flag (H5-R5-R3).
+  const userObject: Record<string, unknown> = {
     language: projected.language,
     init_only: projected.init_only,
     initial_decision_question: projected.initial_decision_question,
@@ -200,15 +205,17 @@ export function buildUnderstandingUserPayload(input: {
     current_user_message: projected.current_user_message,
     conversation_history: projected.conversation_history,
     turn_control: projected.turn_control,
-    legal_candidates: projected.legal_candidates,
     report_information_needs: projected.report_information_needs,
-    investigation_selection_bound_to_legal_candidates:
-      projected.investigation_selection_bound_to_legal_candidates,
     decision_blueprint: projected.decision_blueprint,
     decision_context: projected.decision_context,
     understanding_state: projected.understanding_state,
     personal_profile: projected.personal_profile,
   };
+  if (!forPrimary) {
+    userObject.legal_candidates = projected.legal_candidates;
+    userObject.investigation_selection_bound_to_legal_candidates =
+      projected.investigation_selection_bound_to_legal_candidates;
+  }
 
   const text = JSON.stringify(userObject);
 
@@ -237,8 +244,8 @@ export function buildUnderstandingUserPayload(input: {
     },
     {
       key: "legal_candidates",
-      body: JSON.stringify(projected.legal_candidates),
-      records: projected.legal_candidates.length,
+      body: JSON.stringify(projected.legal_candidates ?? []),
+      records: projected.legal_candidates?.length ?? 0,
     },
     {
       key: "report_information_needs",
@@ -322,7 +329,7 @@ export function buildUnderstandingUserPayload(input: {
       (projected.decision_context?.reality_facts as unknown[] | undefined)?.length ?? 0,
     understood_item_count: input.understanding.understood.items.length,
     need_item_count: input.understanding.need_to_understand.items.length,
-    legal_candidate_count: projected.legal_candidates.length,
+    legal_candidate_count: projected.legal_candidates?.length ?? 0,
     context_window_exceeded: estimated_tokens > softLimit,
     context_window_soft_limit_tokens: softLimit,
   };

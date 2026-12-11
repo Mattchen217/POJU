@@ -315,7 +315,7 @@ function jointStub(overrides?: {
     investigation_path: {
       current_focus: "ordinary",
       selected_need_id: null,
-      selected_candidate_id: null,
+      formal_question: null,
       selection_reason: "h5r3_stub",
       deferred_need_ids: [],
       not_relevant_need_ids: [],

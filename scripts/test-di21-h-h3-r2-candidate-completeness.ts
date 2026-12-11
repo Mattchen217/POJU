@@ -12,6 +12,7 @@ import {
   runAdaptiveQuestionTurn,
   tryCatalogFallbackForOpenBlocking,
 } from "../lib/poju/decision-intake/adaptive-turn";
+import { primaryNeedInternalCandidateId } from "../lib/poju/decision-intake/report-need-primary-contract";
 import { ensureDecisionBlueprint } from "../lib/poju/decision-intake/blueprint";
 import { createDefaultControlPlane } from "../lib/poju/decision-context/control-plane";
 import { buildIntakeCandidatesFromDc } from "../lib/poju/decision-context/production-intake-ask";
@@ -206,13 +207,8 @@ function lunaOk(content: string) {
 }
 
 function jointPrimary(args: {
-  prefs: Array<{
-    candidate_id: string;
-    question_text: string;
-    rationale: string;
-  }>;
   path?: {
-    selected_candidate_id: string | null;
+    formal_question: string | null;
     selected_need_id: string | null;
     selection_reason: string;
   };
@@ -248,7 +244,7 @@ function jointPrimary(args: {
     investigation_path: {
       current_focus: "keep-focus",
       selected_need_id: args.path?.selected_need_id ?? null,
-      selected_candidate_id: args.path?.selected_candidate_id ?? null,
+      formal_question: args.path?.formal_question ?? null,
       selection_reason: args.path?.selection_reason ?? "",
       deferred_need_ids: [],
       not_relevant_need_ids: [],
@@ -257,7 +253,7 @@ function jointPrimary(args: {
       topic_reassessment_required: false,
       next_focus_hints: [],
     },
-    question_preferences: args.prefs,
+    question_preferences: [],
     response: {
       response_text: `${args.marker} natural reply`,
       suggested_replies: [
@@ -285,7 +281,7 @@ function fallbackAuthSession(): POJUSessionState {
       investigation_path: {
         current_focus: "keep-focus",
         selected_need_id: null,
-        selected_candidate_id: null,
+        formal_question: null,
         selection_reason: "",
         deferred_need_ids: [],
         not_relevant_need_ids: [],
@@ -429,7 +425,7 @@ async function main() {
     session.intake_ask_plan = {
       scored_at: NOW,
       scoring_path: "r2",
-      selected_candidate_id: null,
+      formal_question: null,
       ranked_candidate_ids: ranked,
       unresolved_counts: {},
       gap_types: {},
@@ -456,7 +452,7 @@ async function main() {
     session.intake_ask_plan = {
       scored_at: NOW,
       scoring_path: "r2",
-      selected_candidate_id: null,
+      formal_question: null,
       ranked_candidate_ids: [
         "cq_dir_NOT_REAL",
         l2[0]!.candidate_id,
@@ -488,7 +484,7 @@ async function main() {
     session.intake_ask_plan = {
       scored_at: NOW,
       scoring_path: "r2",
-      selected_candidate_id: null,
+      formal_question: null,
       ranked_candidate_ids: l2.slice(0, 3).map((c) => c.candidate_id),
       unresolved_counts: {},
       gap_types: {},
@@ -521,7 +517,7 @@ async function main() {
     session.intake_ask_plan = {
       scored_at: NOW,
       scoring_path: "r2-e2a",
-      selected_candidate_id: null,
+      formal_question: null,
       ranked_candidate_ids: others,
       unresolved_counts: {},
       gap_types: {},
@@ -648,7 +644,7 @@ async function main() {
     session.intake_ask_plan = {
       scored_at: NOW,
       scoring_path: "r2",
-      selected_candidate_id: null,
+      formal_question: null,
       ranked_candidate_ids: [],
       unresolved_counts: {},
       gap_types: {},
@@ -662,7 +658,7 @@ async function main() {
     assert.equal(legal[0]!.candidate_id, fb.plan!.candidate_id);
   });
 
-  await check("FU1: Primary-selected catalog fallback authorizes via dedicated path", async () => {
+  await check("FU1: Primary Path authorizes need plan (ignores seeded fallback id)", async () => {
     const session = fallbackAuthSession();
     const u = session.decision_understanding!;
     const fb = tryCatalogFallbackForOpenBlocking({
@@ -701,6 +697,8 @@ async function main() {
     >["__observe"] = {};
     const needId = (seed.need_ids ?? [])[0]!;
     assert.ok(needId);
+    const formalFallbackAsk =
+      "请补充一下当前最影响判断的那一点现实信息。";
     const turn = await runAdaptiveQuestionTurn({
       session,
       statement: "",
@@ -718,31 +716,18 @@ async function main() {
           const payload = parseUser(
             input.messages as Array<{ role: string; content: string }>,
           );
-          const block = Array.isArray(payload.legal_candidates)
-            ? payload.legal_candidates
-            : [];
-          const hit = block.find(
-            (c) =>
-              c &&
-              typeof c === "object" &&
-              String((c as { candidate_id?: string }).candidate_id) ===
-                seed.candidate_id,
+          assert.equal(payload.legal_candidates, undefined);
+          assert.equal(
+            payload.investigation_selection_bound_to_legal_candidates,
+            undefined,
           );
-          assert.ok(hit, "Primary USER must expose seeded cq_fallback_*");
           return lunaOk(
             JSON.stringify(
               jointPrimary({
                 marker: "FU1_PRIMARY:",
-                prefs: [
-                  {
-                    candidate_id: seed.candidate_id,
-                    question_text: `Primary wording ${seed.candidate_id}`,
-                    rationale: "select_fallback",
-                  },
-                ],
                 path: {
-                  selected_candidate_id: seed.candidate_id,
                   selected_need_id: needId,
+                  formal_question: formalFallbackAsk,
                   selection_reason: "primary_selected",
                 },
               }),
@@ -756,29 +741,28 @@ async function main() {
       true,
       `must not reject ranked-set: ${turn.ask_error}`,
     );
-    assert.equal(observe.need_authorized, true);
     assert.equal(observe.ranked_ran, false, "fallback must skip ordinary rank");
-    assert.equal(observe.ranked_hit, true);
     assert.equal(observe.plan_builder_ran, true);
     assert.equal(observe.plan_validation_ok, true);
-    assert.ok(turn.authorized_question, `auth failed: ${turn.ask_error}`);
+    assert.equal(turn.authorized_question, formalFallbackAsk);
     assert.ok(turn.plan);
-    assert.equal(turn.plan!.candidate_id, seed.candidate_id);
-    assert.ok(isCatalogFallbackCandidateId(turn.plan!.candidate_id));
+    assert.equal(
+      turn.plan!.candidate_id,
+      primaryNeedInternalCandidateId(needId),
+    );
     const path = turn.understanding?.investigation_path;
     assert.ok(path);
-    assert.equal(path!.selected_candidate_id, turn.plan!.candidate_id);
     assert.ok(path!.selected_need_id);
     const sessionPath = turn.session.decision_understanding?.investigation_path;
     assert.ok(sessionPath);
-    assert.equal(sessionPath!.selected_candidate_id, path!.selected_candidate_id);
+    assert.equal(sessionPath!.formal_question, path!.formal_question);
     assert.equal(sessionPath!.selected_need_id, path!.selected_need_id);
     assert.equal(sessionPath!.context_id, path!.context_id);
     assert.equal(sessionPath!.context_version, path!.context_version);
     assert.equal(sessionPath!.blueprint_version, path!.blueprint_version);
   });
 
-  await check("FU1: Code Gate catalog fallback authorizes via dedicated path", async () => {
+  await check("FU1: seeded fallback alone does not bypass must_ask (fail closed)", async () => {
     const session = fallbackAuthSession();
     const u = session.decision_understanding!;
     const fb = tryCatalogFallbackForOpenBlocking({
@@ -811,10 +795,9 @@ async function main() {
           lunaOk(
             JSON.stringify(
               jointPrimary({
-                marker: "FU1_GATE:",
-                prefs: [],
+                marker: "FU1_DEDICATED:",
                 path: {
-                  selected_candidate_id: null,
+                  formal_question: null,
                   selected_need_id: null,
                   selection_reason: "",
                 },
@@ -823,29 +806,16 @@ async function main() {
           ),
       },
     });
-    assert.notEqual(
-      String(turn.ask_error ?? "").includes("candidate_not_in_ranked_set"),
-      true,
-    );
-    assert.equal(observe.need_authorized, true);
-    assert.equal(observe.ranked_ran, false);
-    assert.equal(observe.plan_builder_ran, true);
-    assert.equal(observe.plan_validation_ok, true);
-    assert.ok(turn.authorized_question, `gate auth failed: ${turn.ask_error}`);
-    assert.ok(turn.plan);
-    assert.equal(turn.plan!.candidate_id, seed.candidate_id);
+    assert.equal(turn.outcome, "ask_authorization_rejected");
+    assert.equal(turn.authorized_question, null);
+    assert.equal(turn.plan, null);
     assert.ok(
-      seed.dir_ids.every((d) =>
-        blockingNeedsOf(turn.understanding!).some((n) => n.dir_id === d),
-      ),
-      "authorized only for current blocking Need DIR",
+      String(turn.ask_error ?? "").includes("must_ask_without_primary_selection"),
     );
     const path = turn.understanding?.investigation_path;
-    const sessionPath = turn.session.decision_understanding?.investigation_path;
-    assert.ok(path && sessionPath);
-    assert.equal(path!.selected_candidate_id, turn.plan!.candidate_id);
-    assert.equal(sessionPath!.selected_candidate_id, path!.selected_candidate_id);
-    assert.equal(sessionPath!.selected_need_id, path!.selected_need_id);
+    assert.ok(path);
+    assert.equal(path!.formal_question, null);
+    assert.equal(path!.selected_need_id, null);
   });
 
   await check("FU1: stale catalog fallback rejected (current-state authority)", () => {
@@ -1116,7 +1086,7 @@ async function main() {
         intake_ask_plan: {
           scored_at: NOW,
           scoring_path: "r2-budget-restrict",
-          selected_candidate_id: null,
+          formal_question: null,
           ranked_candidate_ids: rankedWithSupport,
           unresolved_counts: {},
           gap_types: {},

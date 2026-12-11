@@ -954,9 +954,17 @@ async function main() {
     assert.match(devSrc, /buildUserFacingExpressionContractBlock/);
     assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /Force ask \/ force silence/);
     assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /Role · Eastern OS/);
-    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /用户可见输出长度与深度（硬）/);
-    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /不少于 180 个中文有效字符/);
-    assert.doesNotMatch(UNDERSTANDING_DEVELOPER_PROMPT, /禁止规定固定字数\/句数/);
+    // Baseline prompt title (no fixed Chinese char floor) — match stable stem only.
+    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /用户可见输出长度与深度（硬/);
+    assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /无中文字符地板/);
+    assert.match(
+      UNDERSTANDING_DEVELOPER_PROMPT,
+      /禁止任何「不少于 N 个中文字符」或其它语言固定字数门槛/,
+    );
+    assert.match(
+      UNDERSTANDING_DEVELOPER_PROMPT,
+      /长度由沟通需要与内容价值决定/,
+    );
     assert.doesNotMatch(modelSrc, /content: EASTERN_OS_PERSONA/);
 
     const understanding = baseUnderstanding();
