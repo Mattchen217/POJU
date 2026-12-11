@@ -5,8 +5,8 @@
 | **Start HEAD** | `07fafe76a2082a3552e4dabc418e96adb95bcf66` |
 | **Production HEAD** | none (no production code change) |
 | **Tests HEAD** | `fb03f59da06b7a4f6905a092cceb902266c9fc05` |
-| **Docs HEAD** | _(filled after docs commit)_ |
-| **Final HEAD** | _(filled after docs / SHA stamp)_ |
+| **Docs HEAD** | `eca917532947360719f2d5eb77eb3811406d3123` |
+| **Final HEAD** | `eca917532947360719f2d5eb77eb3811406d3123` |
 | **Branch** | `main` |
 | **main = origin/main** | true after push |
 | **Verdict** | **H5-R4 still NOT PASS** — offline harness/evidence binding closed further; Live multilingual semantics still unverified |
