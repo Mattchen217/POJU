@@ -5,9 +5,9 @@
 | **Start HEAD** | `0ce4a5192e378a3a4da94bc04ddc836f66f18172` |
 | **Production / Tests HEAD** | `738fe6ac8dd4246ee8ffb07b57f532d471dae4fa` |
 | **Docs content HEAD** | `8a9ff4e2bde5a4d650dc4e24bbbef571e1fef05c` |
-| **Final HEAD (SHA-stamp tip)** | `c13c14c549e6d6dda864b6c49c65bef9461aa54e` |
-| **origin/main tip (field)** | `c13c14c549e6d6dda864b6c49c65bef9461aa54e` |
-| **origin/main tip (actual)** | _(verify after push; may differ from field)_ |
+| **Final HEAD (SHA-stamp tip)** | `bea365ae78b979bd4b26dbae028cc585e9dcb5bc` |
+| **origin/main tip (field)** | `bea365ae78b979bd4b26dbae028cc585e9dcb5bc` |
+| **origin/main tip (actual)** | `bea365ae78b979bd4b26dbae028cc585e9dcb5bc` |
 | **Branch** | `main` |
 | **H5-R5-R1 / FU1** | independently reviewed PASS; **not reopened** |
 | **H5-R5-R2** | **awaiting independent review** |
