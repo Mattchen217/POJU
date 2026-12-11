@@ -6,11 +6,12 @@
 | **Final HEAD (original R4 ship)** | `01dbb79c7fdd04f0460368bde0363842131c4392` |
 | **H5-R4-FU1 Start → tip** | `01dbb79c` → `7ad890fe0341b7416cd3b7a4d98288b70f223ba6` |
 | **H5-R4-FU2 Start HEAD** | `7ad890fe0341b7416cd3b7a4d98288b70f223ba6` |
-| **Production HEAD** | none (no production code change in R4 / FU1 / FU2) |
+| **H5-R4-FU3 Start HEAD** | `64e1e93912027d639a0a8473963eeb4de629d11f` |
+| **Production HEAD** | none (no production code change in R4 / FU1 / FU2 / FU3) |
 | **Branch** | `main` |
-| **Verdict** | **NOT PASS** — geo-blocked Live; FU1/FU2 repaired harness only |
+| **Verdict** | **NOT PASS** — geo-blocked Live; FU1–FU3 repaired harness / evidence integrity only |
 | **Live API (original R4)** | attempted; OpenRouter 403 geo restriction |
-| **Live API (FU1 / FU2)** | not intentionally re-executed on this geo host |
+| **Live API (FU1 / FU2 / FU3)** | not intentionally re-executed on this geo host |
 | **Actual model requested** | `openai/gpt-6-luna-pro` |
 | **Actual providers ordered** | Azure → OpenAI (`allow_fallbacks=false`) |
 | **Reasoning effort** | `high` |
@@ -23,7 +24,16 @@
 | Round | Receipt | Result |
 |-------|---------|--------|
 | FU1 | [`DI21-H-H5-R4-FU1-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU1-DELIVERY-RECEIPT.md) | Independent review: harness gaps remain → **not sufficient** |
-| FU2 | [`DI21-H-H5-R4-FU2-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU2-DELIVERY-RECEIPT.md) | Harness verification completion (strict provider, DC state asserts, language finalize) — **H5-R4 still NOT PASS** |
+| FU2 | [`DI21-H-H5-R4-FU2-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU2-DELIVERY-RECEIPT.md) | Harness verification completion — independent review: evidence gaps remain → **not sufficient** |
+| FU3 | [`DI21-H-H5-R4-FU3-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU3-DELIVERY-RECEIPT.md) | Evidence integrity closure (language checks, quote grounding, R2 content, script IO, conflict) — **H5-R4 still NOT PASS** |
+
+### FU2 review residue (addressed in FU3)
+
+- Empty language-review pass → require reviewer + ISO `reviewed_at` + six checks === true
+- R3 quote `length >= 4` bypass → quote must appear in user statement
+- R2 `.length > 0` vacuous content pass → content linkage / Definition or asserted fact
+- Script combined response/question signal + circular `expectsQuestion` → independent fields + case-declared require_question
+- Conflict tautological `noWrongSelect` → unique Primary↔recorded select
 
 ### FU1 review residue (addressed in FU2)
 
