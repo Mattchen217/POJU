@@ -1,8 +1,9 @@
-# H5-R5-R3-FU3 SOURCE REVIEW PACKAGE (test-only)
+# H5-R5-R3-FU3 / FU3-R1 SOURCE REVIEW PACKAGE (test-only)
 # Base SHA: 46cfc11bdec2f7f626761347d915f3c2fc462416
-# Contains ONLY the three FU3 test-file diffs vs HEAD
-# Generated: 2026-12-11T10:50:52.189828
-# FU3 test changes UNCOMMITTED; R3/FU1/FU2 production UNCOMMITTED; R4 NOT STARTED
+# FU3-R1: Legacy Understanding next_question.selected_candidate_id restored (3 fixtures)
+# Contains ONLY the three test-file diffs vs base
+# Generated: 2026-12-11T11:01:16.741313
+# Test changes UNCOMMITTED; production UNCOMMITTED; R4 NOT STARTED
 #
 # === PART A: git status --short (three test files) ===
  M scripts/test-di2-report-information-needs.ts
@@ -11,7 +12,7 @@
 
 # === PART B: unified diff vs 46cfc11bdec2f7f626761347d915f3c2fc462416 ===
 diff --git a/scripts/test-di2-report-information-needs.ts b/scripts/test-di2-report-information-needs.ts
-index f7b66e57..ef358099 100644
+index f7b66e57..634dce86 100644
 --- a/scripts/test-di2-report-information-needs.ts
 +++ b/scripts/test-di2-report-information-needs.ts
 @@ -160,6 +160,12 @@ async function main() {
@@ -27,18 +28,15 @@ index f7b66e57..ef358099 100644
        readiness: {
          verdict: "continue",
          can_ask: true,
-@@ -190,9 +196,9 @@ async function main() {
+@@ -190,7 +196,7 @@ async function main() {
          },
        ],
        understood_labels: [],
 -      personal_pattern_insight: { insights: [] },
 +      personal_pattern_insight: { status: "none", insights: [] },
        next_question: {
--        selected_candidate_id: null,
-+        formal_question: null,
+         selected_candidate_id: null,
          rationale: null,
-       },
-     } as Parameters<typeof applyUnderstandingModelToState>[2]);
 diff --git a/scripts/test-di21-h-h3-r1-layer-soft-open.ts b/scripts/test-di21-h-h3-r1-layer-soft-open.ts
 index cee4b3e2..80a7449f 100644
 --- a/scripts/test-di21-h-h3-r1-layer-soft-open.ts
@@ -561,27 +559,9 @@ index cee4b3e2..80a7449f 100644
        unresolved_counts: {},
        gap_types: {},
 diff --git a/scripts/test-understanding-context-integrity.ts b/scripts/test-understanding-context-integrity.ts
-index 888f5012..96262a15 100644
+index 888f5012..c64aeb5a 100644
 --- a/scripts/test-understanding-context-integrity.ts
 +++ b/scripts/test-understanding-context-integrity.ts
-@@ -657,7 +657,7 @@ async function main() {
-           report_coverage_assessment: { missing_required_sections: [], notes: "" },
-           current_intake_layer: "problem_understanding",
-           next_question: {
--            selected_candidate_id: null,
-+            formal_question: null,
-             question_text: null,
-             rationale: "skip",
-           },
-@@ -924,7 +924,7 @@ async function main() {
-       report_coverage_assessment: { missing_required_sections: [], notes: "" },
-       current_intake_layer: "desired_outcome",
-       next_question: {
--        selected_candidate_id: null,
-+        formal_question: null,
-         question_text: null,
-         rationale: "",
-       },
 @@ -954,9 +954,17 @@ async function main() {
      assert.match(devSrc, /buildUserFacingExpressionContractBlock/);
      assert.match(UNDERSTANDING_DEVELOPER_PROMPT, /Force ask \/ force silence/);
