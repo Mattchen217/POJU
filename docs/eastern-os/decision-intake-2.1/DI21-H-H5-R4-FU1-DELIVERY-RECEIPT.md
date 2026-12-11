@@ -6,7 +6,7 @@
 | **Production HEAD** | none (no production code change) |
 | **Tests HEAD** | `670547191a4a010db883e4bd434d251ecd6a207e` |
 | **Docs HEAD** | `4fe45103e9644b41c39d83ea7978fa44c2d32636` |
-| **Final HEAD** | `f1d91e51a8ccf7f5d30ac86ee25f6feac2315d6b` |
+| **Final HEAD** | `7ad890fe0341b7416cd3b7a4d98288b70f223ba6` (actual `main` tip after FU1; supersedes earlier `f1d91e51` note) |
 | **Branch** | `main` |
 | **main = origin/main** | true after push |
 | **Verdict** | **H5-R4 still NOT PASS** — harness fixed; live multilingual semantics still unverified |
