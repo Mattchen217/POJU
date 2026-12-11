@@ -5,10 +5,10 @@
 | **Start HEAD** | `7ad890fe0341b7416cd3b7a4d98288b70f223ba6` |
 | **Production HEAD** | none (no production code change) |
 | **Tests HEAD** | `ddc868017ef8be4acd4fbbe46e439e30ca3b190b` |
-| **Docs HEAD** | `4d63b28b1a39a813ea7de165233e6ef08af117eb` |
-| **Final HEAD** | `4d63b28b1a39a813ea7de165233e6ef08af117eb` |
+| **Docs HEAD** | `af7d99fec706ddc3e353598ff00eb4f748bd8383` |
+| **Final HEAD** | `af7d99fec706ddc3e353598ff00eb4f748bd8383` |
 | **Branch** | `main` |
-| **main = origin/main** | true after push |
+| **main = origin/main** | true after push — if tip is +1 SHA-stamp only, Tests HEAD + this Final HEAD remain the delivery content tip |
 | **Verdict** | **H5-R4 still NOT PASS** — harness verification strengthened; Live multilingual semantics still unverified |
 | **Live API this round** | **not executed** (geo-restricted host) |
 | **H5-R5** | **not started** |
