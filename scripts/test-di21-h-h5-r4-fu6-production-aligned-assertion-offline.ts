@@ -141,6 +141,7 @@ function write(partial: {
     verification_level: partial.vl ?? "user_asserted",
     fact_roles: [partial.role ?? "status_quo"],
     related_dir_ids: [partial.dir ?? "DIR-STATUS-QUO"],
+    corrects_fact_ids: [],
     provenance: partial.provenance,
   };
 }

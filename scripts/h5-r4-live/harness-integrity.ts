@@ -982,6 +982,8 @@ export type ProposedWriteCore = {
   fact_roles: string[];
   related_dir_ids: string[];
   provenance: ProvenanceLocatorCore[];
+  /** Production ProposedWrite.corrects_fact_ids (correction links). */
+  corrects_fact_ids?: string[];
 };
 
 export type InterpretationWriteCore = {
@@ -991,6 +993,7 @@ export type InterpretationWriteCore = {
   fact_role: string;
   dir_id: string;
   locators: ProvenanceLocatorCore[];
+  corrects_fact_ids?: string[];
 };
 
 export type ExtractedItemAssertInput = {
@@ -1081,11 +1084,7 @@ function writeGroupKey(kind: string, dir: string, role: string): string {
 }
 
 function proposedWriteGroupKey(w: ProposedWriteCore): string {
-  return writeGroupKey(
-    w.kind,
-    String(w.related_dir_ids[0] ?? ""),
-    String(w.fact_roles[0] ?? ""),
-  );
+  return productionProposedWriteGroupKey(w);
 }
 
 function arraysExactSorted(
@@ -1145,8 +1144,22 @@ export function interpretationAuditFromProposedWrites(
     verification_level: w.verification_level,
     fact_role: w.fact_roles[0] ?? "",
     dir_id: w.related_dir_ids[0] ?? "",
+    corrects_fact_ids: [...(w.corrects_fact_ids ?? [])].map(String).sort(),
     locators: w.provenance.map((p) => ({ ...p })),
   }));
+}
+
+/** Production upsertWrite identity: kind + related_dir_ids[0] + fact_roles[0]. */
+export function productionProposedWriteGroupKey(w: {
+  kind: string;
+  related_dir_ids: readonly string[];
+  fact_roles: readonly string[];
+}): string {
+  return writeGroupKey(
+    w.kind,
+    String(w.related_dir_ids[0] ?? ""),
+    String(w.fact_roles[0] ?? ""),
+  );
 }
 
 function normalizeLocatorCore(loc: ProvenanceLocatorCore): ProvenanceLocatorCore {
@@ -1191,6 +1204,7 @@ function statementMatchesRaw(
  *
  * Extracted items ↔ ProposedWrite provenance locators (N:1 merge by kind+DIR+role).
  * ProposedWrite groups ↔ RealityFacts (1:1). Never force 1 extracted item = 1 fact.
+ * Production upsertWrite identity = kind + related_dir_ids[0] + fact_roles[0].
  */
 export function assertExpectedRealityFactWrites(input: {
   before: readonly RealityFactCore[];
@@ -1210,6 +1224,13 @@ export function assertExpectedRealityFactWrites(input: {
   /** When true, evidence truncated below extracted_items_count. */
   extracted_evidence_incomplete?: boolean;
   expected_semantic_kind?: string;
+  /** Allowed ProposedWrite kinds; ordinary R3 fixtures = reality_fact only. */
+  expected_write_kinds?: readonly string[];
+  /**
+   * Expected persisted corrects_fact_ids for every RealityFact write/fact
+   * in this turn. Ordinary R3 fixtures: [].
+   */
+  expected_corrects_fact_ids?: readonly string[];
   allowed_certainties: readonly string[];
   authorized_fact_roles?: readonly string[];
   authorized_dir_ids?: readonly string[];
@@ -1217,6 +1238,12 @@ export function assertExpectedRealityFactWrites(input: {
 }): { ok: boolean; notes: string[] } {
   const notes: string[] = [];
   const expectedKind = input.expected_semantic_kind ?? "reality_fact";
+  const expectedWriteKinds = new Set(
+    input.expected_write_kinds ?? ["reality_fact"],
+  );
+  const expectedCorrects = [...(input.expected_corrects_fact_ids ?? [])]
+    .map(String)
+    .sort();
   const allowedCertainty = new Set(input.allowed_certainties);
   const requireAudit =
     input.require_interpretation_audit ?? input.allow_no_writes !== true;
@@ -1249,6 +1276,19 @@ export function assertExpectedRealityFactWrites(input: {
     }
   }
 
+  // Full ProposedWrite list — do not silently drop unexpected kinds.
+  const seenGroupKeys = new Set<string>();
+  for (const w of input.proposed_writes) {
+    if (!expectedWriteKinds.has(w.kind)) {
+      notes.push(`unexpected_proposed_write_kind:${w.kind}`);
+    }
+    const gKey = proposedWriteGroupKey(w);
+    if (seenGroupKeys.has(gKey)) {
+      notes.push(`proposed_write_duplicate_group:${gKey}`);
+    }
+    seenGroupKeys.add(gKey);
+  }
+
   const realityWrites = input.proposed_writes.filter(
     (w) => w.kind === "reality_fact",
   );
@@ -1279,6 +1319,14 @@ export function assertExpectedRealityFactWrites(input: {
           `proposed_write_unauthorized_role:${proposedWriteGroupKey(w)}`,
         );
       }
+      if (
+        input.authorized_fact_roles.length === 1 &&
+        !arraysExactSorted(w.fact_roles, input.authorized_fact_roles)
+      ) {
+        notes.push(
+          `proposed_write_roles_not_exact:${proposedWriteGroupKey(w)}`,
+        );
+      }
     }
     if (input.authorized_dir_ids && input.authorized_dir_ids.length > 0) {
       if (
@@ -1289,6 +1337,20 @@ export function assertExpectedRealityFactWrites(input: {
           `proposed_write_unauthorized_dir:${proposedWriteGroupKey(w)}`,
         );
       }
+      if (
+        input.authorized_dir_ids.length === 1 &&
+        !arraysExactSorted(w.related_dir_ids, input.authorized_dir_ids)
+      ) {
+        notes.push(
+          `proposed_write_dirs_not_exact:${proposedWriteGroupKey(w)}`,
+        );
+      }
+    }
+    const writeCorrects = [...(w.corrects_fact_ids ?? [])].map(String).sort();
+    if (JSON.stringify(writeCorrects) !== JSON.stringify(expectedCorrects)) {
+      notes.push(
+        `proposed_write_corrects_mismatch:${proposedWriteGroupKey(w)}:${writeCorrects.join(",")}`,
+      );
     }
     if (!statementMatchesRaw(w.statement, input.user_statement)) {
       notes.push(`proposed_write_statement_not_raw:${proposedWriteGroupKey(w)}`);
@@ -1371,21 +1433,24 @@ export function assertExpectedRealityFactWrites(input: {
       notes.push("interpretation_writes_missing");
     } else if (
       input.interpretation_writes.length === 0 &&
-      realityWrites.length > 0
+      input.proposed_writes.length > 0
     ) {
       notes.push("interpretation_writes_empty");
     } else {
-      const auditReality = input.interpretation_writes.filter(
-        (w) => w.kind === "reality_fact",
-      );
-      if (auditReality.length !== realityWrites.length) {
+      const auditAll = [...input.interpretation_writes];
+      if (auditAll.length !== input.proposed_writes.length) {
         notes.push(
-          `interpretation_writes_count_mismatch:got=${auditReality.length}:expected=${realityWrites.length}`,
+          `interpretation_writes_count_mismatch:got=${auditAll.length}:expected=${input.proposed_writes.length}`,
         );
       }
+      for (const a of auditAll) {
+        if (!expectedWriteKinds.has(a.kind)) {
+          notes.push(`unexpected_interpretation_write_kind:${a.kind}`);
+        }
+      }
       const usedAudit = new Set<number>();
-      for (const w of realityWrites) {
-        const auditIdx = auditReality.findIndex(
+      for (const w of input.proposed_writes) {
+        const auditIdx = auditAll.findIndex(
           (a, idx) =>
             !usedAudit.has(idx) &&
             a.kind === w.kind &&
@@ -1399,7 +1464,7 @@ export function assertExpectedRealityFactWrites(input: {
           continue;
         }
         usedAudit.add(auditIdx);
-        const audit = auditReality[auditIdx]!;
+        const audit = auditAll[auditIdx]!;
         if (audit.status !== w.status) {
           notes.push(
             `interpretation_status_mismatch:${proposedWriteGroupKey(w)}:${audit.status}`,
@@ -1410,16 +1475,85 @@ export function assertExpectedRealityFactWrites(input: {
             `interpretation_vl_mismatch:${proposedWriteGroupKey(w)}:${audit.verification_level}`,
           );
         }
+        const auditCorrects = [...(audit.corrects_fact_ids ?? [])]
+          .map(String)
+          .sort();
+        const writeCorrects = [...(w.corrects_fact_ids ?? [])].map(String).sort();
+        if (JSON.stringify(auditCorrects) !== JSON.stringify(writeCorrects)) {
+          notes.push(
+            `interpretation_corrects_mismatch:${proposedWriteGroupKey(w)}`,
+          );
+        }
         if (!locatorsContentEqual(audit.locators, w.provenance)) {
           notes.push(
             `interpretation_locator_content_mismatch:${proposedWriteGroupKey(w)}`,
           );
         }
+        // Exact locator field presence — fail on missing/extra/dup indexes.
+        if (audit.locators.length !== w.provenance.length) {
+          notes.push(
+            `interpretation_locator_count_mismatch:${proposedWriteGroupKey(w)}`,
+          );
+        }
+        const auditIdxSeen = new Set<number>();
+        for (const loc of audit.locators) {
+          if (loc.extracted_index == null) {
+            notes.push(
+              `interpretation_locator_null_index:${proposedWriteGroupKey(w)}`,
+            );
+            continue;
+          }
+          if (auditIdxSeen.has(loc.extracted_index)) {
+            notes.push(
+              `interpretation_locator_duplicated:${loc.extracted_index}`,
+            );
+          }
+          auditIdxSeen.add(loc.extracted_index);
+          const peer = w.provenance.find(
+            (p) => p.extracted_index === loc.extracted_index,
+          );
+          if (!peer) {
+            notes.push(
+              `interpretation_locator_extra:${loc.extracted_index}`,
+            );
+            continue;
+          }
+          if (loc.source_turn_id !== peer.source_turn_id) {
+            notes.push(
+              `interpretation_locator_source_turn_mismatch:${loc.extracted_index}`,
+            );
+          }
+          if (loc.statement_basis !== peer.statement_basis) {
+            notes.push(
+              `interpretation_locator_statement_basis_mismatch:${loc.extracted_index}`,
+            );
+          }
+          if (loc.extracted_text !== peer.extracted_text) {
+            notes.push(
+              `interpretation_locator_extracted_text_mismatch:${loc.extracted_index}`,
+            );
+          }
+          if (loc.source_quote !== peer.source_quote) {
+            notes.push(
+              `interpretation_locator_source_quote_mismatch:${loc.extracted_index}`,
+            );
+          }
+        }
+        for (const peer of w.provenance) {
+          if (
+            peer.extracted_index != null &&
+            !audit.locators.some((l) => l.extracted_index === peer.extracted_index)
+          ) {
+            notes.push(
+              `interpretation_locator_missing:${peer.extracted_index}`,
+            );
+          }
+        }
       }
-      for (let i = 0; i < auditReality.length; i++) {
+      for (let i = 0; i < auditAll.length; i++) {
         if (!usedAudit.has(i)) {
           notes.push(
-            `interpretation_write_extra_group:${auditReality[i]!.fact_role}|${auditReality[i]!.dir_id}`,
+            `interpretation_write_extra_group:${auditAll[i]!.kind}|${auditAll[i]!.fact_role}|${auditAll[i]!.dir_id}`,
           );
         }
       }
@@ -1452,6 +1586,7 @@ export function assertExpectedRealityFactWrites(input: {
   const usedFactIds = new Set<string>();
   for (const w of realityWrites) {
     const expectedPersist = expectedPersistedRealityFactFromProposedWrite(w);
+    const writeCorrects = [...(w.corrects_fact_ids ?? [])].map(String).sort();
     const match = changed.find(
       (f) =>
         !usedFactIds.has(f.fact_id) &&
@@ -1462,11 +1597,17 @@ export function assertExpectedRealityFactWrites(input: {
         f.verification_level === expectedPersist.verification_level &&
         f.status === expectedPersist.status &&
         f.user_confirmed === expectedPersist.user_confirmed &&
-        f.source_stage === expectedPersist.source_stage,
+        f.source_stage === expectedPersist.source_stage &&
+        arraysExactSorted(f.corrects_fact_ids, writeCorrects),
     );
     if (!match) {
       notes.push(`proposed_write_unmapped_fact:${proposedWriteGroupKey(w)}`);
       continue;
+    }
+    if (!arraysExactSorted(match.corrects_fact_ids, expectedCorrects)) {
+      notes.push(
+        `fact_corrects_mismatch:${match.fact_id}:${match.corrects_fact_ids.join(",")}`,
+      );
     }
     usedFactIds.add(match.fact_id);
   }
@@ -1476,6 +1617,14 @@ export function assertExpectedRealityFactWrites(input: {
     }
     if (!usedFactIds.has(f.fact_id)) {
       notes.push(`extra_unmapped_fact:${f.fact_id}`);
+    }
+    if (!arraysExactSorted(f.corrects_fact_ids, expectedCorrects)) {
+      // Catch unexpected corrects even on otherwise-unmapped extras.
+      if (!notes.some((n) => n.startsWith(`fact_corrects_mismatch:${f.fact_id}:`))) {
+        notes.push(
+          `fact_corrects_mismatch:${f.fact_id}:${f.corrects_fact_ids.join(",")}`,
+        );
+      }
     }
   }
   if (realityWrites.length > 0 && changed.length !== realityWrites.length) {

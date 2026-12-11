@@ -403,6 +403,7 @@ async function main() {
       verification_level: "user_asserted",
       fact_roles: ["status_quo"],
       related_dir_ids: ["DIR-STATUS-QUO"],
+      corrects_fact_ids: [],
       provenance: [
         {
           source_turn_id: "t1",

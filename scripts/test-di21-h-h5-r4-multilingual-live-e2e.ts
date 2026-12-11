@@ -1060,6 +1060,7 @@ function proposedWriteCores(
     verification_level: w.verification_level,
     fact_roles: [...(w.fact_roles ?? [])],
     related_dir_ids: [...(w.related_dir_ids ?? [])],
+    corrects_fact_ids: [...(w.corrects_fact_ids ?? [])].map(String).sort(),
     provenance: (w.provenance ?? []).map((p) => ({
       source_turn_id: p.source_turn_id,
       statement_basis: p.statement_basis,
@@ -1084,6 +1085,7 @@ function interpretationWriteCores(
     verification_level: w.verification_level,
     fact_role: w.fact_role,
     dir_id: w.dir_id,
+    corrects_fact_ids: [...(w.corrects_fact_ids ?? [])].map(String).sort(),
     locators: (w.locators ?? []).map((p) => ({
       source_turn_id: p.source_turn_id,
       statement_basis: p.statement_basis,
@@ -1590,12 +1592,12 @@ const PA_EXTRA: PaExtra[] = [
     expected_fact_role: H5R4_STATUS_QUO_FACT_ROLE,
     expected_related_dir_id: H5R4_STATUS_QUO_DIR,
     // Production apply-answer-to-dc writes user_asserted + user_confirmed=false.
-    // Category from constraintCategoryFor(pending source statement); ES seed has no
-    // financial keyword hit → responsibility + hard rigidity.
+    // Category from constraintCategoryFor(pending source_statement). Seed includes
+    // "coste" so production /cost/i maps to financial; rigidity stays hard.
     expected_verification_level: "user_asserted",
     expected_constraint_user_confirmed: false,
     expected_constraint_status: "unverified",
-    expected_constraint_category: "responsibility",
+    expected_constraint_category: "financial",
     expected_constraint_rigidity: "hard",
     expected_companion_status: "unverified",
     expected_companion_user_confirmed: false,
@@ -1671,8 +1673,9 @@ for (const row of PA_EXTRA) {
       const seedText =
         row.semantic_kind === "constraint"
           ? locale === "es"
-            ? "Quizá necesito al menos unos seis meses de pista."
-            : "Maybe I need about six months of runway."
+            ? // "coste" matches production constraintCategoryFor(/cost/i) → financial
+              "Quizá necesito al menos unos seis meses de pista por el coste financiero."
+            : "Maybe I need about six months of runway for the budget cost."
           : row.semantic_kind === "definition_patch"
             ? "On appelle « piste » la trésorerie disponible avant salaire."
             : locale === "zh"
@@ -2414,6 +2417,8 @@ for (const locale of LOCALES) {
           allowed_certainties: [...expectedCertainty],
           authorized_fact_roles: [H5R4_STATUS_QUO_FACT_ROLE],
           authorized_dir_ids: [H5R4_STATUS_QUO_DIR],
+          expected_write_kinds: ["reality_fact"],
+          expected_corrects_fact_ids: [],
           allow_no_writes: !expectFactWrites,
         });
         const invented =
