@@ -1,14 +1,12 @@
-# H5-R5-R3-FU3 / FU3-R1 SOURCE REVIEW PACKAGE (test-only)
+# H5-R5-R3-FU3 / FU3-R2-Final SOURCE REVIEW PACKAGE (test-only)
 # Base SHA: 46cfc11bdec2f7f626761347d915f3c2fc462416
-# FU3-R1: Legacy Understanding next_question.selected_candidate_id restored (3 fixtures)
-# Contains ONLY the three test-file diffs vs base
-# Generated: 2026-12-11T11:01:16.741313
-# Test changes UNCOMMITTED; production UNCOMMITTED; R4 NOT STARTED
+# FU3-R2-Final: B1 illegal Need fail-closed on auth/send (plan may remain unauthorized precompute)
+# Production NOT modified; B1 test fix uncommitted except via this review package body
+# Generated: 2026-12-11T11:23:41.565042
+# R4 NOT STARTED
 #
 # === PART A: git status --short (three test files) ===
- M scripts/test-di2-report-information-needs.ts
  M scripts/test-di21-h-h3-r1-layer-soft-open.ts
- M scripts/test-understanding-context-integrity.ts
 
 # === PART B: unified diff vs 46cfc11bdec2f7f626761347d915f3c2fc462416 ===
 diff --git a/scripts/test-di2-report-information-needs.ts b/scripts/test-di2-report-information-needs.ts
@@ -38,7 +36,7 @@ index f7b66e57..634dce86 100644
          selected_candidate_id: null,
          rationale: null,
 diff --git a/scripts/test-di21-h-h3-r1-layer-soft-open.ts b/scripts/test-di21-h-h3-r1-layer-soft-open.ts
-index cee4b3e2..80a7449f 100644
+index cee4b3e2..fa51220b 100644
 --- a/scripts/test-di21-h-h3-r1-layer-soft-open.ts
 +++ b/scripts/test-di21-h-h3-r1-layer-soft-open.ts
 @@ -174,6 +174,7 @@ type LegalCand = {
@@ -343,7 +341,7 @@ index cee4b3e2..80a7449f 100644
                    selection_reason: "primary_selected",
                  },
                  layerHint: "desired_outcome",
-@@ -765,12 +859,14 @@ async function main() {
+@@ -765,19 +859,25 @@ async function main() {
      });
      assert.equal(observedCodeLayer, "desired_outcome");
      assert.equal(observedPickLayer, "report_details");
@@ -360,25 +358,91 @@ index cee4b3e2..80a7449f 100644
      );
    });
  
-@@ -797,7 +893,7 @@ async function main() {
-                   },
-                 ],
+-  await check("B1: illegal Primary id never becomes authorized plan", async () => {
+-    const illegalId = "cand_not_in_blueprint_xyz";
++  await check("B1: non-SSOT Primary Need never becomes authorized plan", async () => {
++    const illegalNeedId = "need:does:not:exist";
++    const illegalFormalQ = "这条问题不应被授权。";
++    const session = sessionDesiredLayer();
++    const budgetBefore =
++      session.decision_understanding?.budget.session_asked_count ?? 0;
+     const turn = await runAdaptiveQuestionTurn({
+-      session: sessionDesiredLayer(),
++      session,
+       statement: "",
+       source_turn_id: "turn_fu1_b1",
+       now: NOW,
+@@ -789,16 +889,10 @@ async function main() {
+           lunaOk(
+             JSON.stringify(
+               jointJson({
+-                prefs: [
+-                  {
+-                    candidate_id: illegalId,
+-                    question_text: "非法候选？",
+-                    rationale: "fail",
+-                  },
+-                ],
++                prefs: [],
                  path: {
 -                  selected_candidate_id: illegalId,
-+                  formal_question: "这条问题不应被授权。",
-                   selected_need_id: "need:dc:DIR-OPT-CONSTRAINTS",
+-                  selected_need_id: "need:dc:DIR-OPT-CONSTRAINTS",
++                  formal_question: illegalFormalQ,
++                  selected_need_id: illegalNeedId,
                    selection_reason: "primary_selected",
                  },
-@@ -811,7 +907,7 @@ async function main() {
+                 layerHint: "desired_outcome",
+@@ -809,11 +903,46 @@ async function main() {
+           ),
+       },
      });
-     assert.notEqual(turn.plan?.candidate_id, illegalId);
+-    assert.notEqual(turn.plan?.candidate_id, illegalId);
++    // Fail-closed on authorization / send boundary — not on internal plan object.
++    // plan may be null OR retain an unauthorized Code Gate precompute; plan !== auth.
++    assert.equal(turn.authorized_question, null);
++    assert.equal(
++      (turn as { outcome?: string }).outcome,
++      "understanding_model_failed",
++    );
++    assert.match(
++      String((turn as { ask_error?: string }).ask_error ?? ""),
++      /illegal_selected_need_id:need:does:not:exist/,
++    );
++    assert.notEqual(
++      turn.understanding?.investigation_path?.selected_need_id ?? null,
++      illegalNeedId,
++    );
      assert.notEqual(
 -      turn.understanding?.investigation_path?.selected_candidate_id,
-+      turn.understanding?.investigation_path?.formal_question,
-       illegalId,
+-      illegalId,
++      turn.session.decision_understanding?.investigation_path
++        ?.selected_need_id ?? null,
++      illegalNeedId,
      );
++    // Illegal Need must not be recorded as a successfully sent / authorized ask.
++    const lastSent =
++      turn.understanding?.last_sent_question ??
++      turn.session.decision_understanding?.last_sent_question ??
++      null;
++    if (lastSent) {
++      assert.notEqual(lastSent.question_text, illegalFormalQ);
++      const needIds = Array.isArray(lastSent.need_ids) ? lastSent.need_ids : [];
++      assert.equal(needIds.includes(illegalNeedId), false);
++    }
++    // Budget must not advance for an unauthorized formal ask this turn.
++    const budgetAfter =
++      turn.understanding?.budget.session_asked_count ??
++      turn.session.decision_understanding?.budget.session_asked_count ??
++      0;
++    assert.equal(budgetAfter, budgetBefore);
++    // Internal precompute plan (if any) must not be returned as the authorized ask.
++    if (turn.plan) {
++      assert.notEqual(turn.plan.question_text, illegalFormalQ);
++    }
    });
-@@ -823,9 +919,9 @@ async function main() {
+ 
+   await check("B2: final_understanding_review readiness blocks formal ask (production)", async () => {
+@@ -823,9 +952,9 @@ async function main() {
        "final_understanding_review",
      );
      assert.equal(session.decision_understanding?.readiness.can_ask, false);
@@ -389,7 +453,7 @@ index cee4b3e2..80a7449f 100644
      const turn = await runAdaptiveQuestionTurn({
        session,
        statement: "",
-@@ -839,31 +935,24 @@ async function main() {
+@@ -839,31 +968,24 @@ async function main() {
            const payload = parseUser(
              input.messages as Array<{ role: string; content: string }>,
            );
@@ -429,7 +493,7 @@ index cee4b3e2..80a7449f 100644
                  },
                  layerHint: "final_understanding_review",
                  problemSufficient: true,
-@@ -877,19 +966,19 @@ async function main() {
+@@ -877,19 +999,19 @@ async function main() {
      });
      assert.equal(primaryLayer, "final_understanding_review");
      assert.equal(primarySawCanAsk, false);
@@ -452,7 +516,7 @@ index cee4b3e2..80a7449f 100644
          null,
        );
        assert.equal(
-@@ -899,7 +988,7 @@ async function main() {
+@@ -899,7 +1021,7 @@ async function main() {
        );
      }
      console.log(
@@ -461,7 +525,7 @@ index cee4b3e2..80a7449f 100644
      );
    });
  
-@@ -1031,7 +1120,7 @@ async function main() {
+@@ -1031,7 +1153,7 @@ async function main() {
                  // (Primary selectedId would rebuild and drop conflict binding.)
                  prefs: [],
                  path: {
@@ -470,7 +534,7 @@ index cee4b3e2..80a7449f 100644
                    selected_need_id: null,
                    selection_reason: "",
                  },
-@@ -1103,6 +1192,7 @@ async function main() {
+@@ -1103,6 +1225,7 @@ async function main() {
    });
  
    await check("D2: Primary authorized pick is not catalog fallback id", async () => {
@@ -478,7 +542,7 @@ index cee4b3e2..80a7449f 100644
      const turn = await runAdaptiveQuestionTurn({
        session: sessionDesiredLayer(),
        statement: "",
-@@ -1116,25 +1206,26 @@ async function main() {
+@@ -1116,25 +1239,26 @@ async function main() {
            const payload = parseUser(
              input.messages as Array<{ role: string; content: string }>,
            );
@@ -519,7 +583,7 @@ index cee4b3e2..80a7449f 100644
                    selection_reason: "primary_selected",
                  },
                  layerHint: "desired_outcome",
-@@ -1149,6 +1240,11 @@ async function main() {
+@@ -1149,6 +1273,11 @@ async function main() {
      assert.ok(turn.authorized_question);
      assert.ok(turn.plan);
      assert.equal(turn.plan!.candidate_id.startsWith("cq_fallback_"), false);
@@ -531,7 +595,7 @@ index cee4b3e2..80a7449f 100644
      assertSessionPathEqualsReturned(turn);
    });
  
-@@ -1203,7 +1299,7 @@ async function main() {
+@@ -1203,7 +1332,7 @@ async function main() {
                jointJson({
                  prefs: [],
                  path: {
@@ -540,7 +604,7 @@ index cee4b3e2..80a7449f 100644
                    selected_need_id: null,
                    selection_reason: "",
                  },
-@@ -1252,7 +1348,7 @@ async function main() {
+@@ -1252,7 +1381,7 @@ async function main() {
      // H2-R6: Path objects must exist; dual-absence is not a pass.
      assertSessionPathEqualsReturned(turn);
      assert.equal(
@@ -549,7 +613,7 @@ index cee4b3e2..80a7449f 100644
        null,
      );
      assert.equal(
-@@ -1407,7 +1503,7 @@ async function main() {
+@@ -1407,7 +1536,7 @@ async function main() {
      session.intake_ask_plan = {
        scored_at: NOW,
        scoring_path: "fu2-e2a",
