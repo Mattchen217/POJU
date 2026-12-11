@@ -1,4 +1,39 @@
-﻿# DI21-H H5-R4 — Full Multilingual Live-Model E2E
+﻿# DI21-H H5-R4 — Code Closure Status (authoritative)
+
+## Acceptance boundary (FU8+)
+
+| Track | Definition | Blocks Code Closure? |
+|-------|------------|----------------------|
+| **H5-R4 Code Closure** | Harness / assertion / offline evidence / TypeScript / build / independent source review | **Yes** — this is the completion track |
+| **Live Model E2E** | Real Luna / OpenRouter multilingual 57-case run + human language review of model generations | **No** — status **NOT RUN**; explicitly out of scope for Code Closure |
+| **Real-model semantic quality** | Whether Primary answers are natural / locale-correct in production | **Not verified**; do not claim |
+
+The historical 57-case Live E2E plan remains below as **historical context only**. It is **superseded** as a prerequisite for H5-R4 Code Closure PASS.
+
+| Field | Value |
+|-------|-------|
+| **H5-R4-FU8 Start HEAD** | `63d07fcdd56cddf47796e9dd647ddc4515e84634` |
+| **Production HEAD** | none (no production code change in R4 / FU1–FU8) |
+| **Branch** | `main` |
+| **H5-R4 Code Closure** | **awaiting independent review** after FU8 (not auto-PASS) |
+| **Live Model E2E** | **NOT RUN** / out of scope for Code Closure |
+| **H5-R5** | **NOT STARTED** |
+| **`public/sw.js`** | unchanged |
+
+### H5-R4 Code Closure PASS requires
+
+- FU1–FU8 harness / offline tests / docs delivered on `main`
+- Mandated offline suites + `tsc` + `build` pass
+- No production-scope regression; `public/sw.js` unchanged
+- Independent source-level review finds no blocking gaps
+
+### Live Model E2E (explicitly excluded)
+
+- Status: **NOT RUN**
+- Not a prerequisite for Code Closure PASS
+- No claim that 57 real cases passed or that human review of real model outputs occurred
+
+## Historical Live E2E context (superseded prerequisite)
 
 | Field | Value |
 |-------|-------|
@@ -11,17 +46,13 @@
 | **H5-R4-FU5 Start HEAD** | `07fafe76a2082a3552e4dabc418e96adb95bcf66` |
 | **H5-R4-FU6 Start HEAD** | `84bda510c72e5923dbbbff3141aaa12aa2fb4b7a` |
 | **H5-R4-FU7 Start HEAD** | `32377ba66223878e287f69cd74d896ba060b1d99` |
-| **Production HEAD** | none (no production code change in R4 / FU1–FU7) |
-| **Branch** | `main` |
-| **Verdict** | **NOT PASS** — geo-blocked Live; FU1–FU7 repaired harness / evidence integrity only |
 | **Live API (original R4)** | attempted; OpenRouter 403 geo restriction |
-| **Live API (FU1–FU7)** | not intentionally re-executed on this geo host |
-| **Actual model requested** | `openai/gpt-6-luna-pro` |
-| **Actual providers ordered** | Azure → OpenAI (`allow_fallbacks=false`) |
-| **Reasoning effort** | `high` |
-| **Locale coverage planned** | `en` / `es` / `fr` / `zh` |
+| **Live API (FU1–FU8)** | not executed (FU8 forbids model calls) |
+| **Actual model requested (historical)** | `openai/gpt-6-luna-pro` |
+| **Actual providers ordered (historical)** | Azure → OpenAI (`allow_fallbacks=false`) |
+| **Reasoning effort (historical)** | `high` |
+| **Locale coverage planned (historical)** | `en` / `es` / `fr` / `zh` |
 | **Browser E2E** | not run — must not be claimed complete |
-| **`public/sw.js`** | unchanged |
 
 ## Follow-ups
 
@@ -33,7 +64,15 @@
 | FU4 | [`DI21-H-H5-R4-FU4-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU4-DELIVERY-RECEIPT.md) | Final harness fail-closed closure (canonical 57 inventory, min-8 link, R3 writes, conflict snapshots) — independent review: evidence binding gaps remain → **not sufficient** |
 | FU5 | [`DI21-H-H5-R4-FU5-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU5-DELIVERY-RECEIPT.md) | Evidence-to-review binding + state assertion closure — independent review: ProposedWrite alignment gaps remain → **not sufficient** |
 | FU6 | [`DI21-H-H5-R4-FU6-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU6-DELIVERY-RECEIPT.md) | Production-aligned evidence assertion closure — independent review: R3 double-summarize + audit/state gaps remain → **not sufficient** |
-| FU7 | [`DI21-H-H5-R4-FU7-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU7-DELIVERY-RECEIPT.md) | R3 evidence pipeline + full write-state closure — **H5-R4 still NOT PASS** |
+| FU7 | [`DI21-H-H5-R4-FU7-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU7-DELIVERY-RECEIPT.md) | R3 evidence pipeline + full write-state closure — independent review: group uniqueness / audit kinds / corrects / R2 financial fixture gaps → **not sufficient** |
+| FU8 | [`DI21-H-H5-R4-FU8-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU8-DELIVERY-RECEIPT.md) | Final Code Closure: group integrity, audit completeness, corrects_fact_ids, R2 financial asserts + acceptance boundary — **Code Closure awaiting independent review**; Live **NOT RUN** |
+
+### FU7 review residue (addressed in FU8)
+
+- Duplicate ProposedWrite groups accepted → reject using production upsertWrite identity
+- AnswerSourceRecord audit filtered to reality_fact only → full write-kind contract + exact locator fields
+- `corrects_fact_ids` ignored → expected empty on ordinary R3; exact match when declared
+- R2 confirm_constraint expected `responsibility` while intending financial runway → seed uses production-recognized `coste`/`budget` → `financial` + `hard`
 
 ### FU6 review residue (addressed in FU7)
 
