@@ -9,11 +9,12 @@
 | **H5-R4-FU3 Start HEAD** | `64e1e93912027d639a0a8473963eeb4de629d11f` |
 | **H5-R4-FU4 Start HEAD** | `45cf0e9448b6506ad776b814c27c773880debd86` |
 | **H5-R4-FU5 Start HEAD** | `07fafe76a2082a3552e4dabc418e96adb95bcf66` |
-| **Production HEAD** | none (no production code change in R4 / FU1–FU5) |
+| **H5-R4-FU6 Start HEAD** | `84bda510c72e5923dbbbff3141aaa12aa2fb4b7a` |
+| **Production HEAD** | none (no production code change in R4 / FU1–FU6) |
 | **Branch** | `main` |
-| **Verdict** | **NOT PASS** — geo-blocked Live; FU1–FU5 repaired harness / evidence integrity only |
+| **Verdict** | **NOT PASS** — geo-blocked Live; FU1–FU6 repaired harness / evidence integrity only |
 | **Live API (original R4)** | attempted; OpenRouter 403 geo restriction |
-| **Live API (FU1–FU5)** | not intentionally re-executed on this geo host |
+| **Live API (FU1–FU6)** | not intentionally re-executed on this geo host |
 | **Actual model requested** | `openai/gpt-6-luna-pro` |
 | **Actual providers ordered** | Azure → OpenAI (`allow_fallbacks=false`) |
 | **Reasoning effort** | `high` |
@@ -29,7 +30,16 @@
 | FU2 | [`DI21-H-H5-R4-FU2-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU2-DELIVERY-RECEIPT.md) | Harness verification completion — independent review: evidence gaps remain → **not sufficient** |
 | FU3 | [`DI21-H-H5-R4-FU3-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU3-DELIVERY-RECEIPT.md) | Evidence integrity closure — independent review: inventory/content gaps remain → **not sufficient** |
 | FU4 | [`DI21-H-H5-R4-FU4-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU4-DELIVERY-RECEIPT.md) | Final harness fail-closed closure (canonical 57 inventory, min-8 link, R3 writes, conflict snapshots) — independent review: evidence binding gaps remain → **not sufficient** |
-| FU5 | [`DI21-H-H5-R4-FU5-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU5-DELIVERY-RECEIPT.md) | Evidence-to-review binding + state assertion closure — **H5-R4 still NOT PASS** |
+| FU5 | [`DI21-H-H5-R4-FU5-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU5-DELIVERY-RECEIPT.md) | Evidence-to-review binding + state assertion closure — independent review: ProposedWrite alignment gaps remain → **not sufficient** |
+| FU6 | [`DI21-H-H5-R4-FU6-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU6-DELIVERY-RECEIPT.md) | Production-aligned evidence assertion closure — **H5-R4 still NOT PASS** |
+
+### FU5 review residue (addressed in FU6)
+
+- R3 forced 1 extracted item → 1 RealityFact → align to ProposedWrite group + provenance locators
+- R3 certainty null vacuous pass → require allowed certainty
+- R2 explicit/confirm only checked one find() hit → full delta shared helpers
+- Finalize ignored script_sanity warn + IO/invocation integrity → gate on pass + require_* + counts/effort
+- FU5 receipt Final HEAD vs tip → Docs content HEAD vs SHA-stamp Final HEAD
 
 ### FU4 review residue (addressed in FU5)
 
