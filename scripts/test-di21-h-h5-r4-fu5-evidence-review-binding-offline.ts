@@ -10,6 +10,7 @@ import {
   assertConfirmConstraintWrites,
   assertExpectedRealityFactWrites,
   assertPendingExplicitFactWrites,
+  interpretationAuditFromProposedWrites,
   compareToCanonicalInventory,
   computeReviewInputSha256,
   conflictLifecycleSnapshot,
@@ -444,6 +445,7 @@ async function main() {
       expected_source_turn_id: "t1",
       user_statement: user,
       proposed_writes: [write],
+      interpretation_writes: interpretationAuditFromProposedWrites([write]),
       extracted_items: items,
       allowed_certainties: ["explicit", "estimated"],
     });

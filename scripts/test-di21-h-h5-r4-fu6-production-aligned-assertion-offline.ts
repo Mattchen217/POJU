@@ -17,6 +17,7 @@ import {
   H5R4_CANONICAL_CASE_IDS,
   H5R4_REQUESTED_MODEL,
   H5R4_TOTAL_CASES,
+  interpretationAuditFromProposedWrites,
   realityFactCore,
   type ProposedWriteCore,
 } from "./h5-r4-live/harness-integrity";
@@ -177,6 +178,7 @@ async function main() {
       expected_source_turn_id: "t1",
       user_statement: user,
       proposed_writes: [w],
+      interpretation_writes: interpretationAuditFromProposedWrites([w]),
       extracted_items: [
         {
           index: 0,
@@ -249,6 +251,7 @@ async function main() {
       expected_source_turn_id: "t1",
       user_statement: user,
       proposed_writes: [w1, w2],
+      interpretation_writes: interpretationAuditFromProposedWrites([w1, w2]),
       extracted_items: [
         {
           index: 0,
@@ -558,6 +561,7 @@ async function main() {
           source_turn_id: "src",
           user_confirmed: false,
           related_dir_ids: ["DIR-STATUS-QUO"],
+          source_stage: "collecting",
         }),
       ],
       expected_source_turn_id: "src",
@@ -589,6 +593,7 @@ async function main() {
             source_turn_id: "src",
             user_confirmed: true,
             related_dir_ids: ["DIR-STATUS-QUO"],
+            source_stage: "collecting",
           }),
         ],
         expected_source_turn_id: "src",
@@ -621,6 +626,7 @@ async function main() {
             source_turn_id: "src",
             user_confirmed: false,
             related_dir_ids: ["DIR-STATUS-QUO"],
+            source_stage: "collecting",
           }),
           constraintCore({
             constraint_id: "c2",
@@ -630,6 +636,7 @@ async function main() {
             source_turn_id: "src",
             user_confirmed: false,
             related_dir_ids: ["DIR-STATUS-QUO"],
+            source_stage: "collecting",
           }),
         ],
         expected_source_turn_id: "src",

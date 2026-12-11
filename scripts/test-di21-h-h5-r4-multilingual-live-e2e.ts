@@ -78,6 +78,7 @@ import {
   evaluateTopicHypothesisResult,
   expectedSelectRoleCodeForStatusQuoFixture,
   extractFetchBodyText,
+  H5R4_MAX_EXTRACTED_ITEMS,
   H5R4_OPENROUTER_RESPONSES_URL,
   H5R4_OPTION_ROLE,
   H5R4_REQUESTED_MODEL,
@@ -88,6 +89,7 @@ import {
   inspectOpenRouterResponsesBody,
   isTransportBlockError,
   languageScriptSanity,
+  normalizeExtractedItemsForAssert,
   quoteGroundedInUserStatement,
   realityFactCore,
   realityFactCoreDelta,
@@ -169,13 +171,19 @@ function summarizeAnswerInterpretation(raw: unknown): Record<string, unknown> | 
   const a = raw as Record<string, unknown>;
   const items = Array.isArray(a.extracted_items) ? a.extracted_items : [];
   const aspects = Array.isArray(a.unresolved_aspects) ? a.unresolved_aspects : [];
+  // Preserve original Primary indexes; do not renumber after dropping invalids.
+  const extracted_items = items
+    .slice(0, H5R4_MAX_EXTRACTED_ITEMS)
+    .map((it, originalIndex) =>
+      summarizeExtractedItem(it, { extracted_index: originalIndex }),
+    )
+    .filter((it): it is NonNullable<typeof it> => it != null);
   return {
     classification: typeof a.classification === "string" ? a.classification : null,
     extracted_items_count: items.length,
-    extracted_items: items
-      .slice(0, 8)
-      .map((it) => summarizeExtractedItem(it))
-      .filter(Boolean),
+    extracted_items,
+    extracted_items_evidence_incomplete: items.length > H5R4_MAX_EXTRACTED_ITEMS,
+    extracted_items_evidence_cap: H5R4_MAX_EXTRACTED_ITEMS,
     semantic_kinds: items
       .map((it) =>
         it && typeof it === "object"
@@ -1096,6 +1104,9 @@ function constraintCoresFromSession(session: POJUSessionState) {
       source_turn_id: c.source_turn_id,
       user_confirmed: c.user_confirmed,
       related_dir_ids: c.related_dir_ids,
+      category: c.category ?? null,
+      rigidity: c.rigidity ?? null,
+      source_stage: String(c.source_stage ?? ""),
     }),
   );
 }
@@ -1521,6 +1532,15 @@ type PaExtra = {
   expected_related_dir_id?: string;
   expected_verification_level?: string;
   expected_constraint_user_confirmed?: boolean;
+  expected_constraint_status?: string;
+  expected_constraint_category?: string;
+  expected_constraint_rigidity?: string;
+  expected_companion_status?: string;
+  expected_companion_user_confirmed?: boolean;
+  expected_companion_source_stage?: string;
+  expected_fact_status?: string;
+  expected_fact_user_confirmed?: boolean;
+  expected_fact_source_stage?: string;
 };
 const PA_EXTRA: PaExtra[] = [
   {
@@ -1536,6 +1556,9 @@ const PA_EXTRA: PaExtra[] = [
     expected_fact_role: H5R4_STATUS_QUO_FACT_ROLE,
     expected_related_dir_id: H5R4_STATUS_QUO_DIR,
     expected_verification_level: "user_asserted",
+    expected_fact_status: "unverified",
+    expected_fact_user_confirmed: false,
+    expected_fact_source_stage: "collecting",
   },
   {
     case_id: "en_r2_estimated",
@@ -1567,8 +1590,16 @@ const PA_EXTRA: PaExtra[] = [
     expected_fact_role: H5R4_STATUS_QUO_FACT_ROLE,
     expected_related_dir_id: H5R4_STATUS_QUO_DIR,
     // Production apply-answer-to-dc writes user_asserted + user_confirmed=false.
+    // Category from constraintCategoryFor(pending source statement); ES seed has no
+    // financial keyword hit → responsibility + hard rigidity.
     expected_verification_level: "user_asserted",
     expected_constraint_user_confirmed: false,
+    expected_constraint_status: "unverified",
+    expected_constraint_category: "responsibility",
+    expected_constraint_rigidity: "hard",
+    expected_companion_status: "unverified",
+    expected_companion_user_confirmed: false,
+    expected_companion_source_stage: "collecting",
   },
   {
     case_id: "es_r2_keep_estimate",
@@ -1739,6 +1770,9 @@ for (const row of PA_EXTRA) {
           expected_fact_role: expectedRole,
           expected_related_dir_id: expectedDir,
           expected_verification_level: expectedVl,
+          expected_status: row.expected_fact_status ?? "unverified",
+          expected_user_confirmed: row.expected_fact_user_confirmed ?? false,
+          expected_source_stage: row.expected_fact_source_stage ?? "collecting",
           expected_fact_count: 1,
         });
         const bind = assertStatusQuoRoleBinding({
@@ -1799,6 +1833,15 @@ for (const row of PA_EXTRA) {
           expected_related_dir_id: expectedDir,
           expected_verification_level: expectedVl,
           expected_user_confirmed: expectedConfirmed,
+          expected_constraint_status: row.expected_constraint_status ?? "unverified",
+          expected_constraint_category: row.expected_constraint_category,
+          expected_constraint_rigidity: row.expected_constraint_rigidity,
+          expected_constraint_source_stage: "collecting",
+          expected_companion_status: row.expected_companion_status ?? "unverified",
+          expected_companion_user_confirmed:
+            row.expected_companion_user_confirmed ?? false,
+          expected_companion_source_stage:
+            row.expected_companion_source_stage ?? "collecting",
           expected_constraint_count: 1,
           expected_companion_fact_count: 1,
         });
@@ -2301,50 +2344,19 @@ for (const locale of LOCALES) {
           turn.persist_error === "goal_change_blueprint_updated" ||
           turn.persist_error === "topic_reassessment_blueprint_updated" ||
           controlRes != null;
-        const extractedRaw = (ai?.extracted_items ?? []).filter(Boolean) as Array<{
-          semantic_kind?: string | null;
-          certainty?: string | null;
-          source_quote?: string | null;
-          text?: string | null;
-          text_preview?: string | null;
-          source_turn_id?: string | null;
-          source_turn_id_presence?: "absent" | "present";
-          role_code_hint?: string | null;
-        }>;
-        // Prefer full Primary draft items from answer_event when available.
-        const eventItems =
-          turn.answer_event?.proposed_writes != null
-            ? (observer.observed.last_structured?.answer_interpretation as {
-                extracted_items?: unknown[];
-              } | null)?.extracted_items
-            : null;
-        const extractedForAssert = (
-          Array.isArray(eventItems) ? eventItems : extractedRaw
-        )
-          .map((raw, index) => {
-            const summarized = summarizeExtractedItem(raw) ?? {
-              semantic_kind: null,
-              certainty: null,
-              source_quote: null,
-              text_preview: null,
-              role_code_hint: null,
-              source_turn_id_presence: "absent" as const,
-            };
-            return {
-              index,
-              text: String(
-                summarized.text_preview ??
-                  (raw && typeof raw === "object"
-                    ? (raw as { text?: string }).text ?? ""
-                    : ""),
-              ),
-              source_quote: summarized.source_quote,
-              semantic_kind: summarized.semantic_kind,
-              certainty: summarized.certainty,
-              source_turn_id_presence: summarized.source_turn_id_presence,
-              source_turn_id: summarized.source_turn_id,
-            };
-          });
+        // Observer already summarized Primary items to text_preview.
+        // normalizeExtractedItemsForAssert is idempotent — never drop preview.
+        const aiExtracted = Array.isArray(ai?.extracted_items)
+          ? (ai!.extracted_items as unknown[])
+          : [];
+        const extractedCount =
+          typeof ai?.extracted_items_count === "number"
+            ? ai.extracted_items_count
+            : aiExtracted.length;
+        const evidenceIncomplete =
+          ai?.extracted_items_evidence_incomplete === true ||
+          extractedCount > aiExtracted.length;
+        const extractedForAssert = normalizeExtractedItemsForAssert(aiExtracted);
         const persistableExtracted = extractedForAssert.filter(
           (it) => it.semantic_kind === expectedSemanticKind,
         );
@@ -2395,7 +2407,9 @@ for (const locale of LOCALES) {
           user_statement: statement,
           proposed_writes: proposed,
           interpretation_writes: interpretationWrites,
+          require_interpretation_audit: true,
           extracted_items: extractedForAssert,
+          extracted_evidence_incomplete: evidenceIncomplete,
           expected_semantic_kind: expectedSemanticKind,
           allowed_certainties: [...expectedCertainty],
           authorized_fact_roles: [H5R4_STATUS_QUO_FACT_ROLE],
