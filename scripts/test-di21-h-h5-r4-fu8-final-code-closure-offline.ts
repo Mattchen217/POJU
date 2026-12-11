@@ -554,6 +554,13 @@ async function main() {
       ),
       "utf8",
     );
+    const fu9 = readFileSync(
+      join(
+        process.cwd(),
+        "scripts/test-di21-h-h5-r4-fu9-audit-negatives-financial-offline.ts",
+      ),
+      "utf8",
+    );
     assert.match(live, /expected_corrects_fact_ids:\s*\[\]/);
     assert.match(live, /expected_write_kinds:\s*\["reality_fact"\]/);
     assert.match(live, /coste financiero/);
@@ -564,6 +571,11 @@ async function main() {
     assert.match(integrity, /productionProposedWriteGroupKey/);
     assert.match(statusDoc, /Code Closure/);
     assert.match(statusDoc, /NOT RUN/);
+    // FU9 extends audit isolation + deterministic pending-bind financial path.
+    assert.match(fu9, /answerEventFromPendingBind/);
+    assert.match(fu9, /interpretation_locator_source_turn_mismatch/);
+    assert.match(fu9, /interpretation_corrects_mismatch/);
+    assert.match(fu9, /unexpected_interpretation_write_kind/);
   });
 
   console.log(
