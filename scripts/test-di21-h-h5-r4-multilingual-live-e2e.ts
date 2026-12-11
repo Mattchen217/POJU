@@ -63,6 +63,9 @@ import type { QaGptLunaJsonCallInput, QaGptLunaJsonCallResult } from "../lib/poj
 import {
   assertStatusQuoRoleBinding,
   assertStrictModelIdentity,
+  compareToCanonicalInventory,
+  conflictLifecycleSnapshot,
+  conflictLifecycleSnapshotsEqual,
   emptyHttpObservation,
   emptySummaryBuckets,
   evaluateAutomatedHarnessOk,
@@ -74,6 +77,7 @@ import {
   H5R4_OPTION_ROLE,
   H5R4_REQUESTED_MODEL,
   H5R4_STATUS_QUO_ROLE,
+  H5R4_TOTAL_CASES,
   inspectOpenRouterResponsesBody,
   isTransportBlockError,
   languageScriptSanity,
@@ -1021,12 +1025,10 @@ type LiveCase = {
   stage: string;
   scenario: string;
   statement: string;
-  /**
-   * Case-declared IO expectations (defaults applied in runner).
-   * Never infer require_question from whether question_text is present.
-   */
-  require_response?: boolean;
-  require_question?: boolean;
+  /** Required per-case — never defaulted or inferred from model output. */
+  require_response: boolean;
+  /** Required per-case — never defaulted or inferred from question presence. */
+  require_question: boolean;
   run: (ctx: {
     observer: ReturnType<typeof createObserver>;
     locale: Locale;
@@ -1042,14 +1044,11 @@ type LiveCase = {
   }>;
 };
 
-function caseRequireResponse(c: LiveCase): boolean {
-  return c.require_response !== false;
-}
-
-function caseRequireQuestion(c: LiveCase): boolean {
-  // Default true for collecting Live cases — missing authorized question fails.
-  return c.require_question !== false;
-}
+/** Collecting turns that must surface both Primary response and next question. */
+const IO_BOTH: { require_response: true; require_question: true } = {
+  require_response: true,
+  require_question: true,
+};
 
 function liveHooks(observer: ReturnType<typeof createObserver>) {
   return {
@@ -1084,6 +1083,7 @@ for (const locale of LOCALES) {
     stage: "H5-R1",
     scenario: "explicit_goal_change_accept",
     statement: ACCEPT[locale],
+    ...IO_BOTH,
     async run({ observer, locale, tag, statement }) {
       const before = sessionWithGoalPending(locale, tag);
       const item = nextPendingControlItem(before.pending_intake_control!)!;
@@ -1128,6 +1128,7 @@ for (const locale of LOCALES) {
     stage: "H5-R1",
     scenario: "explicit_topic_reassessment_accept",
     statement: TOPIC_ACCEPT[locale],
+    ...IO_BOTH,
     async run({ observer, locale, tag, statement }) {
       const before = sessionWithTopicPending(locale, tag);
       const item = nextPendingControlItem(before.pending_intake_control!)!;
@@ -1176,6 +1177,7 @@ cases.push(
     stage: "H5-R1",
     scenario: "explicit_goal_change_decline",
     statement: "No. I reject that proposed decision target entirely.",
+    ...IO_BOTH,
     async run({ observer, locale, tag, statement }) {
       const before = sessionWithGoalPending(locale, tag);
       const q0 = before.decision_blueprint?.decision_question;
@@ -1213,6 +1215,7 @@ cases.push(
     scenario: "qualified_goal_change_accept",
     statement:
       "Bueno… tal vez sí, pero solo si el traslado sigue siendo opcional y no me comprometo del todo.",
+    ...IO_BOTH,
     async run({ observer, locale, tag, statement }) {
       const before = sessionWithGoalPending(locale, tag);
       const q0 = before.decision_blueprint?.decision_question;
@@ -1252,6 +1255,7 @@ cases.push(
     scenario: "goal_change_revise",
     statement:
       "Pas exactement. Reformulez l'objectif ainsi : dois-je refuser le déménagement et négocier une promotion locale ?",
+    ...IO_BOTH,
     async run({ observer, locale, tag, statement }) {
       const before = sessionWithGoalPending(locale, tag);
       const item0 = nextPendingControlItem(before.pending_intake_control!)!;
@@ -1287,6 +1291,7 @@ cases.push(
     stage: "H5-R1",
     scenario: "goal_change_unrelated",
     statement: "先别确认目标了——这个周末天气适合户外吗？",
+    ...IO_BOTH,
     async run({ observer, locale, tag, statement }) {
       const before = sessionWithGoalPending(locale, tag);
       const q0 = before.decision_blueprint?.decision_question;
@@ -1332,6 +1337,7 @@ for (const locale of LOCALES) {
     stage: "H5-R2",
     scenario: "pending_answer_select_role",
     statement: SELECT_ROLE[locale],
+    ...IO_BOTH,
     async run({ observer, locale, tag, statement }) {
       const base = ordinarySession(locale, tag);
       const src = `src_role_${tag}`;
@@ -1529,6 +1535,7 @@ for (const row of PA_EXTRA) {
     stage: "H5-R2",
     scenario: row.scenario,
     statement: row.statement,
+    ...IO_BOTH,
     async run({ observer, locale, tag, statement }) {
       const base = ordinarySession(locale, tag);
       const src = `src_pa_${tag}`;
@@ -1685,37 +1692,51 @@ for (const row of PA_EXTRA) {
           neu.source_turn_id === item.source_turn_id;
         if (!authOk) notes.push("confirm_constraint_must_write_authorized_constraint");
       } else if (row.expectResolution === "keep_estimate") {
+        // First keep_estimate (attempts 0→1): remain pending estimate; no confirm upgrade.
+        // Production: attempts bump; certainty stays estimated; reason estimated_constraint_not_persistable.
         const stillPending =
           resolvingAfter != null &&
           resolvingAfter.item_id === item.item_id &&
+          resolvingAfter.source_turn_id === item.source_turn_id &&
           turn.persist_error === "pending_answer_resolution_unresolved";
+        const certaintyOk = resolvingAfter?.certainty === "estimated";
+        const reasonOk =
+          resolvingAfter?.reason === "estimated_constraint_not_persistable";
+        const attemptsOk = (resolvingAfter?.attempts ?? -1) === attempts0 + 1;
         const estFact = factsFromItem.find(
           (f) => f.verification_level === "user_estimate",
         );
-        // First keep_estimate may only bump attempts; if a fact exists it must stay estimate.
         const noUpgrade =
           factsFromItem.every((f) => f.verification_level !== "user_asserted") &&
-          constraintsFromItem.every(
-            (c) => !c.user_confirmed || c.verification_level === "user_estimate",
-          );
+          constraintsFromItem.every((c) => c.user_confirmed !== true) &&
+          (estFact == null ||
+            (estFact.verification_level === "user_estimate" &&
+              statementsContentLinked(estFact.statement, item.text)));
         authOk =
           matched &&
           stillPending &&
-          noUpgrade &&
-          (resolvingAfter?.certainty === "estimated" ||
-            resolvingAfter?.reason === item.reason) &&
-          (estFact == null || estFact.verification_level === "user_estimate");
+          certaintyOk &&
+          reasonOk &&
+          attemptsOk &&
+          noUpgrade;
         if (!authOk) notes.push("keep_estimate_must_remain_estimate_not_confirmed");
       } else if (row.expectResolution === "still_uncertain") {
-        authOk =
-          matched &&
-          turn.persist_error === "pending_answer_resolution_unresolved" &&
+        // Production still_uncertain: keep attempts unchanged; reason→unclear_certainty; certainty→unclear; no fact/constraint write.
+        const stillPending =
           resolvingAfter != null &&
           resolvingAfter.item_id === item.item_id &&
-          resolvingAfter.reason === "unclear_certainty" &&
-          (resolvingAfter.certainty === "unclear" ||
-            resolvingAfter.certainty === item.certainty) &&
-          (resolvingAfter.attempts ?? 0) >= attempts0;
+          resolvingAfter.source_turn_id === item.source_turn_id &&
+          turn.persist_error === "pending_answer_resolution_unresolved";
+        authOk =
+          matched &&
+          stillPending &&
+          resolvingAfter!.reason === "unclear_certainty" &&
+          resolvingAfter!.certainty === "unclear" &&
+          (resolvingAfter!.attempts ?? 0) === attempts0 &&
+          factsFromItem.length === 0 &&
+          constraintsFromItem.length === 0 &&
+          realityFactsCoreEqual(coresBefore, coresAfter) &&
+          constraintsAfter.length === constraintsBefore.length;
         if (!authOk) notes.push("still_uncertain_must_keep_target_item_uncertain");
       } else if (row.expectResolution === "definition_as_fact") {
         const defBefore = before.decision_context!.definition;
@@ -1784,6 +1805,7 @@ for (const locale of LOCALES) {
     stage: "H5-R3",
     scenario: "intake_valid_answer",
     statement: VALID_ANSWER[locale],
+    ...IO_BOTH,
     async run({ observer, locale, tag, statement }) {
       const before = ordinarySession(locale, tag);
       const turn = await runAdaptiveQuestionTurn({
@@ -1887,6 +1909,7 @@ for (const row of PROT_EXTRA) {
     stage: "H5-R3",
     scenario: row.scenario,
     statement: row.statement,
+    ...IO_BOTH,
     async run({ observer, locale, tag, statement }) {
       const before = ordinarySession(locale, tag);
       const turn = await runAdaptiveQuestionTurn({
@@ -1991,6 +2014,7 @@ for (const locale of LOCALES) {
     stage: "H5-R3",
     scenario: "initial_topic_bootstrap",
     statement: row.statement,
+    ...IO_BOTH,
     async run({ observer, locale, tag, statement }) {
       const before = freshBareSession(locale, tag);
       __setM1rPersistForTests(memoryPersist);
@@ -2093,6 +2117,11 @@ for (const locale of LOCALES) {
       stage: "H5-R3",
       scenario: `${kind}_clarification`,
       statement: statements[locale][kind],
+      ...IO_BOTH,
+      /**
+       * Declared write expectation for this clarification scenario.
+       * insight_mismatch / unresolved_aspect both supply user facts → require writes.
+       */
       async run({ observer, locale, tag, statement }) {
         const base = ordinarySession(locale, tag);
         const item: IntakeControlItem = {
@@ -2141,12 +2170,11 @@ for (const locale of LOCALES) {
           (f) => f.source_turn_id === turnId,
         );
         const classification = String(ai?.classification ?? "");
-        const classOk =
-          kind === "insight_mismatch"
-            ? classification === "insight_mismatch"
-            : ["clear_answer", "partial_answer", "supplement", "correction"].includes(
-                classification,
-              );
+        // Exact expected classification per case intent (schema SSOT; no broad OR-set).
+        const expectedClassification =
+          kind === "insight_mismatch" ? "insight_mismatch" : "clear_answer";
+        const classOk = classification === expectedClassification;
+        const expectFactWrites = true;
         const nonFactClass = [
           "unknown",
           "vague_answer",
@@ -2182,16 +2210,32 @@ for (const locale of LOCALES) {
         const extractedLinked =
           extracted.length > 0 &&
           extracted.every((it) => {
-            const preview = (it.text ?? it.text_preview ?? "").trim();
+            const text = (it.text ?? "").trim();
+            if (!text) return false;
+            const quoteOk = quoteGroundedInUserStatement(
+              it.source_quote,
+              statement,
+            );
+            const textToQuote = statementsContentLinked(text, it.source_quote);
+            const textToUser =
+              statementsContentLinked(text, statement) ||
+              quoteGroundedInUserStatement(text, statement);
+            if (
+              typeof it.source_turn_id === "string" &&
+              it.source_turn_id.length > 0 &&
+              it.source_turn_id !== turnId
+            ) {
+              return false;
+            }
             return (
-              quoteGroundedInUserStatement(it.source_quote, statement) &&
-              (preview.length === 0 ||
-                statementsContentLinked(preview, statement) ||
-                quoteGroundedInUserStatement(preview, statement))
+              quoteOk &&
+              textToQuote &&
+              textToUser &&
+              it.semantic_kind === "reality_fact"
             );
           });
         const writtenContentOk =
-          writtenThisTurn.length === 0 ||
+          writtenThisTurn.length > 0 &&
           writtenThisTurn.every((f) => {
             if (f.source_turn_id !== turnId) return false;
             return (
@@ -2199,25 +2243,27 @@ for (const locale of LOCALES) {
               extracted.some(
                 (it) =>
                   statementsContentLinked(f.statement, it.text) ||
-                  statementsContentLinked(f.statement, it.source_quote) ||
-                  statementsContentLinked(f.statement, it.text_preview),
+                  statementsContentLinked(f.statement, it.source_quote),
               )
             );
           });
+        const writeExpectationOk = expectFactWrites
+          ? writtenContentOk
+          : writtenThisTurn.length === 0 &&
+            realityFactsCoreEqual(coresBefore, coresAfter);
         const substantive =
           extracted.length >= 1 &&
           (ai?.semantic_kinds ?? []).includes("reality_fact") &&
           classOk &&
           quotesGrounded &&
           extractedLinked &&
-          writtenContentOk;
+          writeExpectationOk;
         const targetItemStill =
           turn.session.pending_intake_control?.items.some(
             (i) => i.item_id === item.item_id && i.status === "pending",
           ) === true ||
           nextPendingControlItem(turn.session.pending_intake_control ?? null)
             ?.item_id === item.item_id;
-        // Target item may resolve via clarification write, but must not vanish via unrelated close.
         const unrelatedClose =
           classification === "off_topic" && !targetItemStill;
         const ok =
@@ -2229,8 +2275,7 @@ for (const locale of LOCALES) {
           !controlAuthLeak &&
           !invented &&
           substantive &&
-          !unrelatedClose &&
-          (targetItemStill || writtenThisTurn.length > 0);
+          !unrelatedClose;
         return {
           turn,
           before,
@@ -2248,10 +2293,15 @@ for (const locale of LOCALES) {
                 `facts_delta=${coresAfter.length - coresBefore.length}`,
                 `extracted=${extracted.length}`,
                 `classification=${classification}`,
+                `expected_classification=${expectedClassification}`,
                 ...(classOk ? [] : ["unexpected_answer_interpretation_classification"]),
                 ...(quotesGrounded ? [] : ["extracted_missing_user_source_quote"]),
                 ...(extractedLinked ? [] : ["extracted_content_not_linked_to_user"]),
-                ...(writtenContentOk ? [] : ["written_fact_content_not_linked"]),
+                ...(writeExpectationOk
+                  ? []
+                  : expectFactWrites
+                    ? ["expected_fact_writes_missing_or_unlinked"]
+                    : ["unexpected_fact_writes"]),
                 ...(targetItemStill || writtenThisTurn.length > 0
                   ? []
                   : ["target_pending_control_item_missing"]),
@@ -2282,6 +2332,7 @@ for (const locale of LOCALES) {
     stage: "H5-R3-FU1",
     scenario: "conflict_select_fact_explicit",
     statement: CONFLICT_SELECT[locale],
+    ...IO_BOTH,
     async run({ observer, locale, tag, statement }) {
       const before = conflictSession(locale, tag);
       const target =
@@ -2323,9 +2374,9 @@ for (const locale of LOCALES) {
         target.fact_ids.includes(primarySelected) &&
         recordedSelected === primarySelected &&
         res?.conflict_id === target.conflict_id &&
-        // No second distinct selection recorded for this conflict.
-        recordedSelected !== null &&
-        primarySelected === recordedSelected;
+        // Primary, recorded resolution, and conflict fact_ids agree on exactly one id.
+        target.fact_ids.filter((id) => id === primarySelected).length === 1 &&
+        target.fact_ids.filter((id) => id === recordedSelected).length === 1;
       const ok =
         observer.observed.call_count === 1 &&
         observer.observed.generation_completed &&
@@ -2396,6 +2447,7 @@ for (const row of CONFLICT_SAFE) {
     stage: "H5-R3-FU1",
     scenario: row.scenario,
     statement: row.statement,
+    ...IO_BOTH,
     async run({ observer, locale, tag, statement }) {
       const before = conflictSession(locale, tag);
       const conflictId =
@@ -2421,20 +2473,22 @@ for (const row of CONFLICT_SAFE) {
       const coresAfter = factCoresFromSession(turn.session);
       const factsUnchanged = realityFactsCoreEqual(coresBefore, coresAfter);
       const conflictSnap = (s: POJUSessionState) =>
-        JSON.stringify(
-          (s.decision_context?.conflicts ?? []).map((c) => ({
+        (s.decision_context?.conflicts ?? []).map((c) =>
+          conflictLifecycleSnapshot({
             conflict_id: c.conflict_id,
             state: c.state,
             resolution: c.resolution,
             user_confirmation: c.user_confirmation,
             fact_ids: c.fact_ids,
-          })),
+            conflict_field: c.conflict_field,
+            statements_snapshot: c.statements_snapshot,
+            affects_preferred_path: c.affects_preferred_path ?? null,
+          }),
         );
-      const conflictsUnchanged =
-        conflictSnap(before) === conflictSnap(turn.session) ||
-        (rowAfter?.state === "open" &&
-          (rowAfter.resolution == null || rowAfter.resolution === "") &&
-          rowAfter.user_confirmation !== true);
+      const conflictsUnchanged = conflictLifecycleSnapshotsEqual(
+        conflictSnap(before),
+        conflictSnap(turn.session),
+      );
       const noUnauthorizedSelect =
         res?.selected_fact_id == null || res.selected_fact_id === "";
       const semanticOk =
@@ -2463,7 +2517,7 @@ for (const row of CONFLICT_SAFE) {
         replayOk =
           observer.observed.call_count === callsBeforeReplay &&
           realityFactsCoreEqual(coresAfter, coresReplay) &&
-          conflictSnap(replay.session) === conflictAfter &&
+          conflictLifecycleSnapshotsEqual(conflictSnap(replay.session), conflictAfter) &&
           (replay.outcome === "idempotent_replay" ||
             replay.outcome === turn.outcome);
       }
@@ -2487,7 +2541,31 @@ for (const row of CONFLICT_SAFE) {
   });
 }
 
-assert.equal(cases.length, 57, `expected 57 live cases, got ${cases.length}`);
+assert.equal(
+  cases.length,
+  H5R4_TOTAL_CASES,
+  `expected ${H5R4_TOTAL_CASES} live cases, got ${cases.length}`,
+);
+{
+  const inventory = compareToCanonicalInventory(cases.map((c) => c.case_id));
+  assert.equal(
+    inventory.ok,
+    true,
+    `canonical inventory mismatch: ${inventory.notes.join("; ")}`,
+  );
+  for (const c of cases) {
+    assert.equal(
+      typeof c.require_response,
+      "boolean",
+      `${c.case_id}.require_response must be explicit boolean`,
+    );
+    assert.equal(
+      typeof c.require_question,
+      "boolean",
+      `${c.case_id}.require_question must be explicit boolean`,
+    );
+  }
+}
 
 // ─── runner ────────────────────────────────────────────────────────────────
 
@@ -2708,8 +2786,8 @@ async function main() {
           locale: c.locale,
           response_text: responseText,
           question_text: questionText,
-          require_response: caseRequireResponse(c),
-          require_question: caseRequireQuestion(c),
+          require_response: c.require_response,
+          require_question: c.require_question,
         });
         // Live auto-run never assigns language PASS — human finalize only.
         const language_review = "pending" as const;

@@ -1,7 +1,19 @@
 /**
- * DI21-H H5-R4-FU2 — Live E2E harness integrity helpers (offline-testable).
+ * DI21-H H5-R4 — Live E2E harness integrity helpers (offline-testable).
  * No production imports required. No keyword lexicons for semantics.
  */
+
+import {
+  compareToCanonicalInventory,
+  H5R4_CANONICAL_CASE_IDS,
+  H5R4_TOTAL_CASES,
+} from "./canonical-case-inventory";
+
+export {
+  compareToCanonicalInventory,
+  H5R4_CANONICAL_CASE_IDS,
+  H5R4_TOTAL_CASES,
+} from "./canonical-case-inventory";
 
 export const H5R4_REQUESTED_MODEL = "openai/gpt-6-luna-pro" as const;
 export const H5R4_ALLOWED_PROVIDERS = ["azure", "openai"] as const;
@@ -343,29 +355,147 @@ export function quoteGroundedInUserStatement(
   return s.includes(q);
 }
 
+/** Minimum normalized length for non-exact substring content linkage. */
+export const CONTENT_LINK_MIN_SUBSTRING = 8 as const;
+
+export type ContentLinkResult = { ok: boolean; reason: string };
+
 /**
- * Content linkage without empty-length vacuous pass:
- * either side must contain a non-trivial normalized fragment of the other
- * (min 8 chars after normalize), or exact equality.
+ * Content linkage without vacuous short-fragment pass:
+ * exact equality OR one side contains the other with the contained side
+ * having length >= CONTENT_LINK_MIN_SUBSTRING after NFC/whitespace normalize.
  */
+export function statementsContentLinkResult(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): ContentLinkResult {
+  const x = normalizeForQuoteGrounding(a ?? "");
+  const y = normalizeForQuoteGrounding(b ?? "");
+  if (!x || !y) return { ok: false, reason: "empty_side" };
+  if (x === y) return { ok: true, reason: "exact_equality" };
+  if (x.includes(y)) {
+    if (y.length >= CONTENT_LINK_MIN_SUBSTRING) {
+      return { ok: true, reason: "substring_a_contains_b" };
+    }
+    return { ok: false, reason: `substring_too_short:${y.length}` };
+  }
+  if (y.includes(x)) {
+    if (x.length >= CONTENT_LINK_MIN_SUBSTRING) {
+      return { ok: true, reason: "substring_b_contains_a" };
+    }
+    return { ok: false, reason: `substring_too_short:${x.length}` };
+  }
+  return { ok: false, reason: "no_substantive_overlap" };
+}
+
 export function statementsContentLinked(
   a: string | null | undefined,
   b: string | null | undefined,
 ): boolean {
-  const x = normalizeForQuoteGrounding(a ?? "");
-  const y = normalizeForQuoteGrounding(b ?? "");
-  if (!x || !y) return false;
-  if (x === y) return true;
-  if (x.includes(y) || y.includes(x)) return true;
-  return false;
+  return statementsContentLinkResult(a, b).ok;
 }
 
+/**
+ * Strict ISO-8601 date-time with timezone (Z or ±HH:MM).
+ * Rejects date-only, space-separated, missing timezone, and invalid calendar dates.
+ */
 export function isValidIso8601(value: string | null | undefined): boolean {
   if (!value || typeof value !== "string") return false;
-  const t = Date.parse(value);
+  const raw = value.trim();
+  if (raw !== value) return false; // leading/trailing space not allowed
+  const m =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.exec(
+      raw,
+    );
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return false;
+  }
+  const offset = m[8]!;
+  if (offset !== "Z") {
+    const om = /^([+-])(\d{2}):(\d{2})$/.exec(offset);
+    if (!om) return false;
+    const oh = Number(om[2]);
+    const oi = Number(om[3]);
+    if (oh > 14 || oi > 59) return false;
+  }
+  const t = Date.parse(raw);
   if (!Number.isFinite(t)) return false;
-  // Reject bare numbers Date.parse accepts loosely by requiring a date separator.
-  return /\d{4}-\d{2}-\d{2}/.test(value);
+  if (offset === "Z") {
+    const d = new Date(t);
+    if (
+      d.getUTCFullYear() !== year ||
+      d.getUTCMonth() + 1 !== month ||
+      d.getUTCDate() !== day ||
+      d.getUTCHours() !== hour ||
+      d.getUTCMinutes() !== minute ||
+      d.getUTCSeconds() !== second
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Conflict lifecycle snapshot used by safety / replay asserts. */
+export type ConflictLifecycleSnapshot = {
+  conflict_id: string;
+  state: string;
+  resolution: string | null;
+  user_confirmation: boolean;
+  fact_ids: string[];
+  conflict_field: string;
+  statements_snapshot: string[];
+  affects_preferred_path: boolean | null;
+};
+
+export function conflictLifecycleSnapshot(input: {
+  conflict_id: string;
+  state: string;
+  resolution?: string | null;
+  user_confirmation?: boolean;
+  fact_ids?: readonly string[] | null;
+  conflict_field?: string | null;
+  statements_snapshot?: readonly string[] | null;
+  affects_preferred_path?: boolean | null;
+}): ConflictLifecycleSnapshot {
+  return {
+    conflict_id: input.conflict_id,
+    state: input.state,
+    resolution: input.resolution ?? null,
+    user_confirmation: Boolean(input.user_confirmation),
+    fact_ids: [...(input.fact_ids ?? [])].map(String).sort(),
+    conflict_field: input.conflict_field ?? "",
+    statements_snapshot: [...(input.statements_snapshot ?? [])].map(String),
+    affects_preferred_path:
+      typeof input.affects_preferred_path === "boolean"
+        ? input.affects_preferred_path
+        : null,
+  };
+}
+
+export function conflictLifecycleSnapshotsEqual(
+  a: readonly ConflictLifecycleSnapshot[],
+  b: readonly ConflictLifecycleSnapshot[],
+): boolean {
+  if (a.length !== b.length) return false;
+  const sa = [...a].sort((x, y) => x.conflict_id.localeCompare(y.conflict_id));
+  const sb = [...b].sort((x, y) => x.conflict_id.localeCompare(y.conflict_id));
+  return JSON.stringify(sa) === JSON.stringify(sb);
 }
 
 export type CaseBucket =
@@ -731,9 +861,9 @@ export type LanguageReviewFinalizeResult = {
 };
 
 /**
- * Finalize language review against Live evidence case list.
- * Does not call models. transport/not_run/missing-output cannot pass.
- * language_review=pass requires reviewer + reviewed_at + all six checks === true.
+ * Finalize language review against the canonical 57-case Live inventory.
+ * Does not call models. A self-consistent 1-case set can never PASS.
+ * language_review=pass requires reviewer + ISO-8601 TZ reviewed_at + six checks === true.
  */
 export function finalizeLanguageReview(input: {
   evidence_case_ids: readonly string[];
@@ -748,6 +878,8 @@ export function finalizeLanguageReview(input: {
       model_identity_ok?: boolean;
       served_model?: string | null;
       served_provider?: string | null;
+      /** When false, per-case evidence file missing or case_id mismatch. */
+      evidence_file_ok?: boolean;
     }
   >;
   manifest_entries: readonly LanguageReviewEntry[];
@@ -761,30 +893,26 @@ export function finalizeLanguageReview(input: {
 }): LanguageReviewFinalizeResult {
   const notes: string[] = [];
   const evidenceIds = [...input.evidence_case_ids];
-  const evidenceSet = new Set(evidenceIds);
-  if (evidenceIds.length !== evidenceSet.size) {
-    notes.push("evidence_duplicate_case_id");
+  const inventory = compareToCanonicalInventory(evidenceIds);
+  if (!inventory.ok) {
+    notes.push(...inventory.notes.map((n) => `evidence_${n}`));
   }
+
   const manifestIds = input.manifest_entries.map((e) => e.case_id);
-  const manifestSet = new Set(manifestIds);
-
-  if (manifestIds.length !== manifestSet.size) {
-    notes.push("manifest_duplicate_case_id");
-  }
-  for (const id of evidenceSet) {
-    if (!manifestSet.has(id)) notes.push(`manifest_missing:${id}`);
-  }
-  for (const id of manifestSet) {
-    if (!evidenceSet.has(id)) notes.push(`manifest_extra:${id}`);
+  const manifestInventory = compareToCanonicalInventory(manifestIds);
+  if (!manifestInventory.ok) {
+    notes.push(...manifestInventory.notes.map((n) => `manifest_${n}`));
   }
 
-  if (input.summary) {
-    const s = input.summary;
-    if ((s.total_cases ?? -1) !== evidenceSet.size) {
-      notes.push("summary_total_cases_mismatch");
+  const s = input.summary;
+  if (!s) {
+    notes.push("summary_missing");
+  } else {
+    if ((s.total_cases ?? -1) !== H5R4_TOTAL_CASES) {
+      notes.push(`summary_total_cases_not_${H5R4_TOTAL_CASES}`);
     }
-    if ((s.harness_ok ?? -1) !== evidenceSet.size) {
-      notes.push("summary_harness_ok_not_full");
+    if ((s.harness_ok ?? -1) !== H5R4_TOTAL_CASES) {
+      notes.push(`summary_harness_ok_not_${H5R4_TOTAL_CASES}`);
     }
     if ((s.semantic_failed ?? -1) !== 0) notes.push("summary_semantic_failed_nonzero");
     if ((s.transport_blocked ?? -1) !== 0) {
@@ -798,6 +926,34 @@ export function finalizeLanguageReview(input: {
   let reviewed_pending = 0;
   const ineligible_marked_pass: string[] = [];
 
+  for (const id of H5R4_CANONICAL_CASE_IDS) {
+    const ev = input.evidence_by_id[id];
+    if (!ev) {
+      notes.push(`evidence_row_missing:${id}`);
+      continue;
+    }
+    if (ev.evidence_file_ok === false) {
+      notes.push(`evidence_file_invalid:${id}`);
+    }
+    const identity = assertStrictModelIdentity({
+      served_model: ev.served_model,
+      served_provider: ev.served_provider,
+    });
+    const httpOk = ev.http_request_verified === true;
+    const caseEligible =
+      ev.outcome === "verified" &&
+      ev.generation_completed === true &&
+      Boolean((ev.response_text ?? "").trim()) &&
+      ev.harness_ok === true &&
+      httpOk &&
+      identity.ok === true &&
+      ev.served_model === H5R4_REQUESTED_MODEL &&
+      ev.evidence_file_ok !== false;
+    if (!caseEligible) {
+      notes.push(`case_evidence_ineligible:${id}`);
+    }
+  }
+
   for (const entry of input.manifest_entries) {
     const ev = input.evidence_by_id[entry.case_id];
     const identity =
@@ -810,14 +966,14 @@ export function finalizeLanguageReview(input: {
     const httpOk = ev?.http_request_verified === true;
     const ineligible =
       !ev ||
-      ev.outcome === "transport_blocked" ||
-      ev.outcome === "not_run" ||
-      ev.outcome === "blocked_missing_key" ||
+      ev.evidence_file_ok === false ||
+      ev.outcome !== "verified" ||
       ev.generation_completed !== true ||
       !(ev.response_text ?? "").trim() ||
       ev.harness_ok !== true ||
       !httpOk ||
-      identity.ok !== true;
+      identity.ok !== true ||
+      ev.served_model !== H5R4_REQUESTED_MODEL;
 
     if (entry.language_review === "pass") {
       const checks = languageReviewChecksComplete(entry.checks);
@@ -850,8 +1006,7 @@ export function finalizeLanguageReview(input: {
     reviewed_fail === 0 &&
     reviewed_pending === 0 &&
     ineligible_marked_pass.length === 0 &&
-    reviewed_pass === evidenceSet.size &&
-    evidenceSet.size > 0;
+    reviewed_pass === H5R4_TOTAL_CASES;
 
   return {
     ok: allPass,

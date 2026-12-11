@@ -160,15 +160,17 @@ async function main() {
     assert.equal(again, payload);
   });
 
-  await check("finalize good path requires reviewer + ISO reviewed_at + six true checks", () => {
+  await check("finalize rejects incomplete inventory even with reviewer+checks", () => {
     assert.equal(isValidIso8601("2026-12-10T19:00:00.000Z"), true);
     assert.equal(isValidIso8601("not-a-date"), false);
+    assert.equal(isValidIso8601("2026-12-10 19:00:00Z"), false);
     assert.equal(languageReviewChecksComplete(SIX_TRUE).ok, true);
     assert.equal(languageReviewChecksComplete(null).ok, false);
 
-    const good = finalizeLanguageReview({
+    // FU4: 1-case cannot PASS regardless of review completeness.
+    const one = finalizeLanguageReview({
       evidence_case_ids: ["a"],
-      evidence_by_id: { a: eligibleEvidence() },
+      evidence_by_id: { a: eligibleEvidence({ evidence_file_ok: true }) },
       summary: {
         total_cases: 1,
         harness_ok: 1,
@@ -178,8 +180,7 @@ async function main() {
       },
       manifest_entries: [passEntry()],
     });
-    assert.equal(good.verdict, "PASS");
-    assert.equal(good.reviewed_pass, 1);
+    assert.equal(one.verdict, "NOT PASS");
   });
 
   await check("finalize negatives: bare pass / false check / missing check / bad meta", () => {
@@ -356,7 +357,8 @@ async function main() {
     assert.equal(/signalText\s*=\s*response\s*\|\|/.test(integrity), false);
     assert.match(live, /quoteGroundedInUserStatement/);
     assert.match(live, /statementsContentLinked/);
-    assert.match(live, /caseRequireQuestion/);
+    assert.match(live, /require_question/);
+    assert.match(live, /\.\.\.IO_BOTH|require_response:\s*true/);
     assert.match(integrity, /Request\.clone|input\.clone/);
     assert.match(integrity, /languageReviewChecksComplete/);
     assert.equal(

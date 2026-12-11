@@ -282,6 +282,7 @@ await check("language finalize rejects pending/ineligible pass and set mismatch"
   });
   assert.equal(barePass.verdict, "NOT PASS");
 
+  // FU4: even a fully reviewed single-case set cannot PASS — inventory must be 57.
   const sixTrue = {
     locale_correct: true,
     naturalness_ok: true,
@@ -290,7 +291,7 @@ await check("language finalize rejects pending/ineligible pass and set mismatch"
     no_internal_leak: true,
     faithful_to_user_input: true,
   } as const;
-  const good = finalizeLanguageReview({
+  const singleComplete = finalizeLanguageReview({
     evidence_case_ids: ["a"],
     evidence_by_id: {
       a: {
@@ -301,6 +302,7 @@ await check("language finalize rejects pending/ineligible pass and set mismatch"
         http_request_verified: true,
         served_model: H5R4_REQUESTED_MODEL,
         served_provider: "Azure",
+        evidence_file_ok: true,
       },
     },
     summary: {
@@ -320,7 +322,7 @@ await check("language finalize rejects pending/ineligible pass and set mismatch"
       },
     ],
   });
-  assert.equal(good.verdict, "PASS");
+  assert.equal(singleComplete.verdict, "NOT PASS");
 });
 
 await check("live runner source uses harness_ok and strict provider helpers", () => {
@@ -333,8 +335,9 @@ await check("live runner source uses harness_ok and strict provider helpers", ()
   assert.match(src, /assertStatusQuoRoleBinding/);
   assert.match(src, /realityFactsCoreEqual/);
   assert.match(src, /extractFetchBodyText/);
-  assert.match(src, /caseRequireResponse|require_response/);
-  assert.match(src, /caseRequireQuestion|require_question/);
+  assert.match(src, /require_response/);
+  assert.match(src, /require_question/);
+  assert.match(src, /compareToCanonicalInventory|H5R4_CANONICAL_CASE_IDS/);
   assert.match(src, /language-review-manifest\.json/);
   assert.equal(src.includes('language_review = "pass"'), false);
   assert.equal(src.includes("meta.model.includes"), false);
