@@ -6,7 +6,7 @@
 | **Production HEAD** | none (no production code change) |
 | **Tests HEAD** | `48072cdac286b0452b067ffa4f97caea6243d363` |
 | **Docs content HEAD** | `d773d7385c2ba80a6a78573e57537a4f446a881b` |
-| **Final HEAD (SHA-stamp tip)** | `d773d7385c2ba80a6a78573e57537a4f446a881b` |
+| **Final HEAD (SHA-stamp tip)** | `f25c47cc33b10489942811a594aa90a30a489bf1` |
 | **Branch** | `main` |
 | **main = origin/main** | true after push |
 | **Verdict** | **H5-R4 still NOT PASS** — offline assertion alignment only; Live multilingual semantics still unverified |
