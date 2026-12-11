@@ -1,6 +1,6 @@
 ﻿# DI21-H H5-R4 — Code Closure Status (authoritative)
 
-## Acceptance boundary (FU8+)
+## Acceptance boundary (FU9+)
 
 | Track | Definition | Blocks Code Closure? |
 |-------|------------|----------------------|
@@ -14,25 +14,33 @@ The historical 57-case Live E2E plan remains below as **historical context only*
 |-------|-------|
 | **H5-R4-FU8 Start HEAD** | `63d07fcdd56cddf47796e9dd647ddc4515e84634` |
 | **H5-R4-FU9 Start HEAD** | `51cefe5d3594a11227eaa6179b771ede188b5e25` |
-| **Production HEAD** | none (no production code change in R4 / FU1–FU9) |
+| **H5-R4-FU10 Start HEAD** | `4857e675d498fffcb922131388c10ea62cf06ec9` |
+| **Production HEAD** | none (no production code change in R4 / FU1–FU10) |
 | **Branch** | `main` |
-| **H5-R4 Code Closure** | **awaiting independent review** after FU8 (not auto-PASS) |
+| **H5-R4 Code Closure** | **awaiting final independent Code Closure review after FU9** (FU10 = docs alignment only; not auto-PASS) |
 | **Live Model E2E** | **NOT RUN** / out of scope for Code Closure |
 | **H5-R5** | **NOT STARTED** |
 | **`public/sw.js`** | unchanged |
 
 ### H5-R4 Code Closure PASS requires
 
-- FU1–FU8 harness / offline tests / docs delivered on `main`
-- Mandated offline suites + `tsc` + `build` pass
-- No production-scope regression; `public/sw.js` unchanged
-- Independent source-level review finds no blocking gaps
+1. FU1–FU9 code, harness, offline tests, and documentation delivered on `main`
+2. Required offline suites pass
+3. TypeScript and build pass
+4. No production-scope regression
+5. `public/sw.js` remains unchanged
+6. Independent source-level review finds no blocking gaps
 
 ### Live Model E2E (explicitly excluded)
 
 - Status: **NOT RUN**
+- Explicitly outside Code Closure acceptance
 - Not a prerequisite for Code Closure PASS
-- No claim that 57 real cases passed or that human review of real model outputs occurred
+- No requirement to call Luna Pro
+- No requirement to execute the 57 real-model cases
+- No requirement for human language review of real model generations
+- No claim that real-model semantic quality has been verified
+- H5-R5 remains **NOT STARTED** until separately directed
 
 ## Historical Live E2E context (superseded prerequisite)
 
@@ -67,7 +75,8 @@ The historical 57-case Live E2E plan remains below as **historical context only*
 | FU6 | [`DI21-H-H5-R4-FU6-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU6-DELIVERY-RECEIPT.md) | Production-aligned evidence assertion closure — independent review: R3 double-summarize + audit/state gaps remain → **not sufficient** |
 | FU7 | [`DI21-H-H5-R4-FU7-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU7-DELIVERY-RECEIPT.md) | R3 evidence pipeline + full write-state closure — independent review: group uniqueness / audit kinds / corrects / R2 financial fixture gaps → **not sufficient** |
 | FU8 | [`DI21-H-H5-R4-FU8-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU8-DELIVERY-RECEIPT.md) | Final Code Closure: group integrity, audit completeness, corrects_fact_ids, R2 financial asserts + acceptance boundary — independent review: audit negative coverage + deterministic financial path gaps → **not sufficient** |
-| FU9 | [`DI21-H-H5-R4-FU9-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU9-DELIVERY-RECEIPT.md) | Audit isolated negatives + `answerEventFromPendingBind` financial mapping + docs — **Code Closure awaiting independent review**; Live **NOT RUN** |
+| FU9 | [`DI21-H-H5-R4-FU9-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU9-DELIVERY-RECEIPT.md) | Audit isolated negatives + `answerEventFromPendingBind` financial mapping + docs — source review: tech closed; authoritative acceptance text still listed FU1–FU8 → FU10 docs align |
+| FU10 | _(this document)_ | Authoritative Code Closure acceptance record alignment only — **awaiting final independent Code Closure review after FU9**; Live **NOT RUN** |
 
 ### FU8 review residue (addressed in FU9)
 
@@ -139,4 +148,4 @@ openrouter_http_403: This model is not available in your region.
 
 The original instruction to re-run the Live runner from a region-allowed environment, human-edit `language-review-manifest.json`, and run `scripts/finalize-di21-h-h5-r4-language-review.ts` is **historical only**. It is **not** part of current H5-R4 Code Closure acceptance and is **not** a task for FU9 or later Code Closure follow-ups. Live Model E2E remains **NOT RUN** / out of scope; do not treat this block as an actionable checklist.
 
-**STOP** — Code Closure awaiting independent review. No H5-R5. No Live/model calls.
+**STOP** — Code Closure awaiting final independent review after FU9 (FU10 docs alignment). No H5-R5. No Live/model calls.
