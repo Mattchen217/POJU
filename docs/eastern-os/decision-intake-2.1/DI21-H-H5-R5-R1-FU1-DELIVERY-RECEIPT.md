@@ -7,7 +7,7 @@
 | **Docs content HEAD** | `96adc583aafb606940f7160ede5d961b8f1b708c` |
 | **Final HEAD (SHA-stamp tip)** | `570da49c3f8dd6352c4f156e805666d06c7a703a` |
 | **origin/main tip (field)** | `72ea5ae34d9384e243baba5cd9cf0857adf8c29b` |
-| **origin/main tip (actual)** | `bb20a7e9f5024ca93f7faf18da16ed28deff0f08` |
+| **origin/main tip (actual)** | `0ffd5c2d8ed8e1823903caf1e774e59c76efb8bf` |
 | **Branch** | `main` |
 | **H5-R5-R1** | **awaiting independent review after FU1** (not auto-PASS) |
 | **H5-R5-R2** | **NOT STARTED** |
