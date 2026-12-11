@@ -9,6 +9,7 @@ export {
   classifyAnswer,
   writesFor,
   answerEventFromModelDraft,
+  isValidConstraintMetadata,
   ANSWER_INTERPRETATION_VERSION,
   MODEL_ANSWER_INTERPRETER_VERSION,
 } from "./answer-interpretation";

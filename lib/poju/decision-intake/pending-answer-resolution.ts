@@ -17,6 +17,7 @@ import type {
 } from "./types";
 import {
   answerEventFromModelDraft,
+  isValidConstraintMetadata,
   unresolvedItemId,
 } from "./answer-interpretation";
 
@@ -1003,7 +1004,15 @@ export function answerEventFromPendingBind(input: {
 
   // The bind persists the raw answer of the item's own source turn, never the
   // extraction text; the quote only locates the item inside it.
+  // H5-R5-R1: Constraint category/rigidity come from the pending item's stored
+  // Primary judgment — never re-inferred from the statement.
   const sourceStatement = pendingItemSourceStatement(input.pending, item, input.session);
+  const constraint_category =
+    semantic_kind === "constraint" ? (item.constraint_category ?? null) : null;
+  const rigidity = semantic_kind === "constraint" ? (item.rigidity ?? null) : null;
+  const metaOk =
+    semantic_kind !== "constraint" ||
+    isValidConstraintMetadata({ constraint_category, rigidity });
   const draft: ModelAnswerDraft = {
     classification,
     extracted_items: [
@@ -1014,6 +1023,16 @@ export function answerEventFromPendingBind(input: {
         role_code_hint,
         certainty,
         source_quote: item.source_quote ?? item.text,
+        constraint_category,
+        rigidity,
+        constraint_metadata_issue:
+          semantic_kind === "constraint" && !metaOk
+            ? constraint_category == null
+              ? "missing_category"
+              : rigidity == null
+                ? "missing_rigidity"
+                : "invalid_category"
+            : null,
       },
     ],
     unresolved_aspects: [],
@@ -1039,6 +1058,13 @@ export function answerEventFromPendingBind(input: {
           ? u.authorized_role_codes
           : [...item.authorized_role_codes],
       sent_question_id: u.sent_question_id || item.sent_question_id,
+      // Keep Primary metadata across follow-up unresolved (never re-guess).
+      ...(item.semantic_kind === "constraint" || semantic_kind === "constraint"
+        ? {
+            constraint_category: u.constraint_category ?? item.constraint_category ?? null,
+            rigidity: u.rigidity ?? item.rigidity ?? null,
+          }
+        : {}),
     }));
   }
   return event;

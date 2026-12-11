@@ -675,6 +675,11 @@ function constraintEstimateIsPersistable(): boolean {
   return false;
 }
 
+/**
+ * @deprecated H5-R5-R1 — production ordinary / pending-bind paths must not call this.
+ * Legacy `writesFor` / `interpretUserAnswer` may still use keyword heuristics.
+ * Primary owns constraint_category; code only validates the closed enum.
+ */
 function constraintCategoryFor(text: string): ProposedWrite["constraint_category"] {
   return /预算|budget|钱|salary|cost|财务/i.test(text)
     ? "financial"
@@ -683,6 +688,32 @@ function constraintCategoryFor(text: string): ProposedWrite["constraint_category
       : /不可逆|退出成本|exit/i.test(text)
         ? "exit_cost"
         : "responsibility";
+}
+
+const CONSTRAINT_CATEGORY_SET = new Set<string>([
+  "time",
+  "financial",
+  "responsibility",
+  "reversibility",
+  "exit_cost",
+  "unacceptable_outcome",
+]);
+const CONSTRAINT_RIGIDITY_SET = new Set<string>(["hard", "soft"]);
+
+/** True when both fields are enum-legal (no defaults, no coercion). */
+export function isValidConstraintMetadata(input: {
+  constraint_category?: string | null;
+  rigidity?: string | null;
+}): input is {
+  constraint_category: NonNullable<ProposedWrite["constraint_category"]>;
+  rigidity: NonNullable<ProposedWrite["rigidity"]>;
+} {
+  return (
+    typeof input.constraint_category === "string" &&
+    CONSTRAINT_CATEGORY_SET.has(input.constraint_category) &&
+    typeof input.rigidity === "string" &&
+    CONSTRAINT_RIGIDITY_SET.has(input.rigidity)
+  );
 }
 
 /**
@@ -870,6 +901,8 @@ export function answerEventFromModelDraft(input: {
     role_code_hint?: string | null;
     reason: UnresolvedAnswerReason;
     note: string;
+    constraint_category?: ProposedWrite["constraint_category"] | null;
+    rigidity?: ProposedWrite["rigidity"] | null;
   }) => {
     unresolvedItems.push({
       item_id: unresolvedItemId(input.source_turn_id, item.extracted_index),
@@ -889,6 +922,12 @@ export function answerEventFromModelDraft(input: {
       authorized_ddr_ids: [...authorizedDdrIds],
       status: "pending",
       attempts: 0,
+      ...(item.semantic_kind === "constraint"
+        ? {
+            constraint_category: item.constraint_category ?? null,
+            rigidity: item.rigidity ?? null,
+          }
+        : {}),
     });
     unresolved.push(item.note);
   };
@@ -1001,6 +1040,8 @@ export function answerEventFromModelDraft(input: {
         role_code_hint: code,
         reason: "unauthorized_role_code",
         note: `unauthorized_role_code:${code}:${span.text.slice(0, 40)}`,
+        constraint_category: item.constraint_category,
+        rigidity: item.rigidity,
       });
       notes.push("rejected_unauthorized_role_code");
       continue;
@@ -1014,6 +1055,8 @@ export function answerEventFromModelDraft(input: {
         role_code_hint: code,
         reason: "unlocated_role_code",
         note: `unlocated_role_code:${span.text.slice(0, 100)}`,
+        constraint_category: item.constraint_category,
+        rigidity: item.rigidity,
       });
       notes.push("rejected_null_role_code_multi_auth");
       continue;
@@ -1029,6 +1072,8 @@ export function answerEventFromModelDraft(input: {
         role_code_hint: acceptedCode,
         reason: "illegal_role_code",
         note: `illegal_role_code:${acceptedCode}:${span.text.slice(0, 40)}`,
+        constraint_category: item.constraint_category,
+        rigidity: item.rigidity,
       });
       notes.push("rejected_illegal_role_code");
       continue;
@@ -1118,6 +1163,8 @@ export function answerEventFromModelDraft(input: {
         role_code_hint: accepted.bound_role_code,
         reason: "unclear_certainty",
         note: `unclear_certainty:${accepted.span.text.slice(0, 100)}`,
+        constraint_category: item.constraint_category,
+        rigidity: item.rigidity,
       });
       continue;
     }
@@ -1141,6 +1188,30 @@ export function answerEventFromModelDraft(input: {
       continue;
     }
     if (item.semantic_kind === "constraint") {
+      const metaIssue = item.constraint_metadata_issue ?? null;
+      const metaProbe = {
+        constraint_category: item.constraint_category ?? null,
+        rigidity: item.rigidity ?? null,
+      };
+      if (metaIssue || !isValidConstraintMetadata(metaProbe)) {
+        // Item-level fail-closed: no Constraint write, no companion RealityFact,
+        // no responsibility/hard default. Non-continuable — audited only.
+        pushUnresolvedItem({
+          extracted_index: accepted.extracted_index,
+          span: accepted.span,
+          semantic_kind: item.semantic_kind,
+          certainty: item.certainty,
+          role_code_hint: accepted.bound_role_code,
+          reason: "invalid_constraint_metadata",
+          note: `invalid_constraint_metadata:${metaIssue ?? "incomplete"}:${accepted.span.text.slice(0, 80)}`,
+          constraint_category: metaProbe.constraint_category,
+          rigidity: metaProbe.rigidity,
+        });
+        notes.push(
+          `rejected_invalid_constraint_metadata:${metaIssue ?? "incomplete"}`,
+        );
+        continue;
+      }
       if (verification_level === "user_estimate" && !constraintEstimateIsPersistable()) {
         pushUnresolvedItem({
           extracted_index: accepted.extracted_index,
@@ -1150,6 +1221,8 @@ export function answerEventFromModelDraft(input: {
           role_code_hint: accepted.bound_role_code,
           reason: "estimated_constraint_not_persistable",
           note: `estimated_constraint_not_persistable:${accepted.span.text.slice(0, 100)}`,
+          constraint_category: metaProbe.constraint_category,
+          rigidity: metaProbe.rigidity,
         });
         notes.push("estimated_constraint_unresolved");
         continue;
@@ -1161,8 +1234,8 @@ export function answerEventFromModelDraft(input: {
         verification_level,
         fact_roles,
         related_dir_ids,
-        constraint_category: constraintCategoryFor(statement),
-        rigidity: "hard",
+        constraint_category: metaProbe.constraint_category,
+        rigidity: metaProbe.rigidity,
         provenance,
       });
     }

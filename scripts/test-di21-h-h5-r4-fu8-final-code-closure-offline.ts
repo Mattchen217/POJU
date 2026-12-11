@@ -571,8 +571,9 @@ async function main() {
     assert.match(integrity, /productionProposedWriteGroupKey/);
     assert.match(statusDoc, /Code Closure/);
     assert.match(statusDoc, /NOT RUN/);
-    // FU9 extends audit isolation + deterministic pending-bind financial path.
+    // FU9 extends audit isolation + pending-bind Primary metadata path.
     assert.match(fu9, /answerEventFromPendingBind/);
+    assert.match(fu9, /preserves Primary constraint metadata/);
     assert.match(fu9, /interpretation_locator_source_turn_mismatch/);
     assert.match(fu9, /interpretation_corrects_mismatch/);
     assert.match(fu9, /unexpected_interpretation_write_kind/);

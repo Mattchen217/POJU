@@ -17,10 +17,32 @@ import {
 } from "@/lib/poju/qa-gpt-luna/call-json";
 import type { POJUSessionState } from "@/lib/poju/types";
 import { activeTargets, correctablePriorAnswers } from "./answer-interpretation";
-import type { AnswerClass, ModelAnswerDraft, UnderstandingState } from "./types";
+import type {
+  AnswerClass,
+  ConstraintCategory,
+  ConstraintMetadataIssue,
+  ConstraintRigidity,
+  ModelAnswerDraft,
+  UnderstandingState,
+} from "./types";
 import { refreshDecisionUnderstanding } from "./understanding-state";
 
 export const MODEL_ANSWER_INTERPRETER_VERSION = "model_m2_4_r2" as const;
+
+/** SSOT enums from Decision Context — Primary must emit exactly these values. */
+export const MODEL_CONSTRAINT_CATEGORIES = [
+  "time",
+  "financial",
+  "responsibility",
+  "reversibility",
+  "exit_cost",
+  "unacceptable_outcome",
+] as const satisfies readonly ConstraintCategory[];
+
+export const MODEL_CONSTRAINT_RIGIDITIES = [
+  "hard",
+  "soft",
+] as const satisfies readonly ConstraintRigidity[];
 
 /** One independent model call — same 280s ceiling as OpenRouter / delivery SSOT. */
 export const ANSWER_INTERPRETATION_MODEL_TIMEOUT_MS = OPENROUTER_DEFAULT_TIMEOUT_MS;
@@ -173,6 +195,60 @@ export type AnswerInterpretationModelHook = (input: {
 const CLASS_SET = new Set<string>(MODEL_ANSWER_CLASSIFICATIONS);
 const KIND_SET = new Set<string>(MODEL_SEMANTIC_KINDS);
 const CERT_SET = new Set<string>(MODEL_CERTAINTIES);
+const CAT_SET = new Set<string>(MODEL_CONSTRAINT_CATEGORIES);
+const RIG_SET = new Set<string>(MODEL_CONSTRAINT_RIGIDITIES);
+
+function parseConstraintMetadataFields(
+  semantic_kind: ModelSemanticKind,
+  row: Record<string, unknown>,
+): {
+  constraint_category: ConstraintCategory | null;
+  rigidity: ConstraintRigidity | null;
+  constraint_metadata_issue: ConstraintMetadataIssue | null;
+} {
+  if (semantic_kind !== "constraint") {
+    return {
+      constraint_category: null,
+      rigidity: null,
+      constraint_metadata_issue: null,
+    };
+  }
+  const rawCat = row.constraint_category;
+  const rawRig = row.rigidity;
+  if (rawCat == null || (typeof rawCat === "string" && rawCat.trim() === "")) {
+    return {
+      constraint_category: null,
+      rigidity: null,
+      constraint_metadata_issue: "missing_category",
+    };
+  }
+  if (typeof rawCat !== "string" || !CAT_SET.has(rawCat)) {
+    return {
+      constraint_category: null,
+      rigidity: null,
+      constraint_metadata_issue: "invalid_category",
+    };
+  }
+  if (rawRig == null || (typeof rawRig === "string" && rawRig.trim() === "")) {
+    return {
+      constraint_category: rawCat as ConstraintCategory,
+      rigidity: null,
+      constraint_metadata_issue: "missing_rigidity",
+    };
+  }
+  if (typeof rawRig !== "string" || !RIG_SET.has(rawRig)) {
+    return {
+      constraint_category: rawCat as ConstraintCategory,
+      rigidity: null,
+      constraint_metadata_issue: "invalid_rigidity",
+    };
+  }
+  return {
+    constraint_category: rawCat as ConstraintCategory,
+    rigidity: rawRig as ConstraintRigidity,
+    constraint_metadata_issue: null,
+  };
+}
 
 const AUTHORITY_FIELD_NAMES = new Set([
   "user_confirmed",
@@ -255,7 +331,9 @@ JSON shape:
       "certainty": "explicit" | "estimated" | "unclear",
       "source_quote": "verbatim excerpt of the current user answer",
       "source_start": null,
-      "source_end": null
+      "source_end": null,
+      "constraint_category": "time|financial|responsibility|reversibility|exit_cost|unacceptable_outcome|null",
+      "rigidity": "hard|soft|null"
     }
   ],
   "unresolved_aspects": ["aspects that cannot be safely extracted"],
@@ -547,6 +625,7 @@ export function parseAndValidateModelAnswerDraft(
     if (items.length >= MAX_EXTRACTED_ITEMS) continue;
     const hint = asTrimmedString(row.role_hint);
     const codeHint = asTrimmedString(row.role_code_hint);
+    const meta = parseConstraintMetadataFields(semantic_kind, row);
     items.push({
       text,
       semantic_kind,
@@ -558,6 +637,9 @@ export function parseAndValidateModelAnswerDraft(
       // they are never trusted, clamped, or repaired here.
       source_start: typeof row.source_start === "number" ? row.source_start : null,
       source_end: typeof row.source_end === "number" ? row.source_end : null,
+      constraint_category: meta.constraint_category,
+      rigidity: meta.rigidity,
+      constraint_metadata_issue: meta.constraint_metadata_issue,
     });
   }
 

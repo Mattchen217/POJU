@@ -5,7 +5,13 @@
  * Blueprint seeds investigation; live DIR state lives only on DC.dirs.
  */
 
-import type { DecisionContext } from "@/lib/poju/decision-context/types";
+import type {
+  ConstraintCategory,
+  ConstraintRigidity,
+  DecisionContext,
+} from "@/lib/poju/decision-context/types";
+
+export type { ConstraintCategory, ConstraintRigidity };
 
 export type AnswerClass =
   | "clear_answer"
@@ -161,10 +167,29 @@ export type ModelAnswerDraft = {
      */
     source_start?: number | null;
     source_end?: number | null;
+    /**
+     * H5-R5-R1: Primary-owned Constraint metadata.
+     * Required (non-null, enum-legal) when semantic_kind=constraint.
+     * Must be null for reality_fact / definition_patch.
+     * Parser never coerces illegal values into responsibility/hard.
+     */
+    constraint_category: ConstraintCategory | null;
+    rigidity: ConstraintRigidity | null;
+    /**
+     * Item-level fail-closed marker from the parser. Distinguishes missing vs
+     * illegal without silently defaulting. Null when metadata is valid or N/A.
+     */
+    constraint_metadata_issue?: ConstraintMetadataIssue | null;
   }>;
   unresolved_aspects: string[];
   explanation: string;
 };
+
+export type ConstraintMetadataIssue =
+  | "missing_category"
+  | "invalid_category"
+  | "missing_rigidity"
+  | "invalid_rigidity";
 
 export type UnresolvedAnswerReason =
   | "unlocated_role_code"
@@ -173,6 +198,7 @@ export type UnresolvedAnswerReason =
   | "unclear_certainty"
   | "estimated_constraint_not_persistable"
   | "definition_patch_not_persistable"
+  | "invalid_constraint_metadata"
   | "missing_authorized_answer_target"
   | "missing_authorized_fact_roles";
 
@@ -206,6 +232,13 @@ export type UnresolvedAnswerItem = {
   status?: UnresolvedAnswerItemStatus;
   /** Unclear clarification replies so far; bounded by the pending policy. */
   attempts?: number;
+  /**
+   * H5-R5-R1: Primary Constraint metadata preserved across pending lifecycle.
+   * Required for semantic_kind=constraint before a Constraint may be written.
+   * Legacy items missing these fields fail closed on bind (no responsibility/hard).
+   */
+  constraint_category?: ConstraintCategory | null;
+  rigidity?: ConstraintRigidity | null;
 };
 
 export type SourceQuoteRejectionReason =
@@ -600,7 +633,9 @@ export type PendingRejectedItem = {
     | "unclear_after_retries"
     | "user_cannot_determine"
     | "budget_exhausted"
-    | "depth_exhausted";
+    | "depth_exhausted"
+    /** H5-R5-R1: Constraint metadata missing/illegal on bind; item closed, no write loop. */
+    | "invalid_constraint_metadata";
 };
 
 /**

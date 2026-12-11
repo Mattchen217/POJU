@@ -4573,6 +4573,29 @@ async function handlePendingAnswerResolutionTurn(input: {
   );
 
   if (answer_event.proposed_writes.length === 0) {
+    // H5-R5-R1: invalid Constraint metadata cannot be fixed by Pending Answer
+    // clarification choices — reject the item so the user is not trapped in a
+    // bind loop. Auditable via rejected_items + answer_event unresolved notes.
+    const invalidMetaOnly =
+      followUp.length === 0 &&
+      answer_event.unresolved_items.some(
+        (u) => u.reason === "invalid_constraint_metadata",
+      );
+    if (invalidMetaOnly) {
+      const nextPending = rejectPendingItem({
+        session: current,
+        pending,
+        item: resolving,
+        rejected_at_turn_id: input.source_turn_id,
+        rejected_statement: input.statement,
+        now: input.now,
+        terminal_reason: "invalid_constraint_metadata",
+      });
+      return closeOrContinue(
+        nextPending,
+        "pending_answer_resolution_invalid_constraint_metadata",
+      );
+    }
     const remaining = followUp.length > 0 ? [...siblings, ...followUp] : pending.unresolved_items;
     const nextPending = pendingWithRemainingItems({
       session: current,

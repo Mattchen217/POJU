@@ -537,8 +537,9 @@ async function main() {
   });
 
   await check(
-    "answerEventFromPendingBind maps coste/budget source_statement → financial+hard",
+    "answerEventFromPendingBind preserves Primary constraint metadata (not coste regex)",
     () => {
+      // Statement contains "coste" (old regex → financial). Primary stored exit_cost+soft.
       const sourceStatement =
         "Quizá necesito al menos unos seis meses de pista por el coste financiero.";
       const item: UnresolvedAnswerItem = {
@@ -554,6 +555,8 @@ async function main() {
         source_statement: sourceStatement,
         source_quote: sourceStatement,
         attempts: 0,
+        constraint_category: "exit_cost",
+        rigidity: "soft",
       };
       const pending: PendingAnswerResolution = {
         status: "pending",
@@ -586,8 +589,8 @@ async function main() {
       assert.equal(constraints.length, 1, event.notes.join("; "));
       assert.equal(facts.length, 1, "companion reality_fact required");
       const c = constraints[0]!;
-      assert.equal(c.constraint_category, "financial");
-      assert.equal(c.rigidity, "hard");
+      assert.equal(c.constraint_category, "exit_cost", "must not reclassify via coste");
+      assert.equal(c.rigidity, "soft", "must not force hard");
       assert.equal(c.statement, sourceStatement);
       assert.equal(c.status, "unverified");
       assert.equal(c.verification_level, "user_asserted");
@@ -596,7 +599,7 @@ async function main() {
       assert.equal(facts[0]!.statement, sourceStatement);
       assert.equal(facts[0]!.verification_level, "user_asserted");
 
-      // English recognized phrase via same converter path.
+      // English "budget cost" + Primary financial+hard preserved.
       const enStmt =
         "Maybe I need about six months of runway for the budget cost.";
       const enItem: UnresolvedAnswerItem = {
@@ -606,6 +609,8 @@ async function main() {
         text: enStmt,
         source_statement: enStmt,
         source_quote: enStmt,
+        constraint_category: "financial",
+        rigidity: "hard",
       };
       const enPending: PendingAnswerResolution = {
         ...pending,
@@ -629,6 +634,40 @@ async function main() {
       assert.ok(enCst);
       assert.equal(enCst!.constraint_category, "financial");
       assert.equal(enCst!.rigidity, "hard");
+
+      // Legacy pending missing metadata → fail closed (no responsibility/hard).
+      const legacyItem: UnresolvedAnswerItem = {
+        ...item,
+        item_id: "src_fu9_legacy#0",
+        source_turn_id: "src_fu9_legacy",
+        constraint_category: null,
+        rigidity: null,
+      };
+      const legacyEvent = answerEventFromPendingBind({
+        session,
+        pending: {
+          ...pending,
+          source_turn_id: legacyItem.source_turn_id,
+          unresolved_items: [legacyItem],
+          resolving_item_id: legacyItem.item_id,
+          source_turn_ids: [legacyItem.source_turn_id],
+        },
+        item: legacyItem,
+        choice: {
+          type: "constraint_confirm",
+          confirmed: true,
+          still_uncertain: false,
+        },
+      });
+      assert.equal(
+        legacyEvent.proposed_writes.filter((w) => w.kind === "constraint").length,
+        0,
+      );
+      assert.ok(
+        legacyEvent.unresolved_items.some(
+          (u) => u.reason === "invalid_constraint_metadata",
+        ),
+      );
     },
   );
 

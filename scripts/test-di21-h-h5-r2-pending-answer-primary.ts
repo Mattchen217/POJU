@@ -223,8 +223,12 @@ function unresolvedItem(input: {
   certainty?: UnresolvedAnswerItem["certainty"];
   text?: string;
   source_statement?: string;
+  source_quote?: string;
   authorized_role_codes?: string[];
   attempts?: number;
+  /** H5-R5-R1: Primary Constraint metadata preserved on pending items. */
+  constraint_category?: UnresolvedAnswerItem["constraint_category"];
+  rigidity?: UnresolvedAnswerItem["rigidity"];
 }): UnresolvedAnswerItem {
   const semantic_kind = input.semantic_kind ?? "reality_fact";
   const certainty =
@@ -255,6 +259,13 @@ function unresolvedItem(input: {
     source_statement,
     source_quote,
     attempts: input.attempts ?? 0,
+    ...(semantic_kind === "constraint"
+      ? {
+          // Default Primary-legal metadata for R2 constraint fixtures (not regex).
+          constraint_category: input.constraint_category ?? "financial",
+          rigidity: input.rigidity ?? "hard",
+        }
+      : {}),
   };
 }
 

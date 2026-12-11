@@ -11,11 +11,47 @@ import { buildRealityFact } from "@/lib/poju/decision-context/fact-combination";
 import { reaggregateDirsOnSession } from "@/lib/poju/decision-context/na-validation-from-session";
 import type {
   Constraint,
+  ConstraintCategory,
+  ConstraintRigidity,
   DecisionContext,
   RealityFact,
 } from "@/lib/poju/decision-context/types";
 import type { POJUSessionState } from "@/lib/poju/types";
-import type { AnswerClass, AnswerEvent } from "./types";
+import { isValidConstraintMetadata } from "./answer-interpretation";
+import type { AnswerClass, AnswerEvent, ProposedWrite } from "./types";
+
+const CONSTRAINT_CATEGORY_SET = new Set<string>([
+  "time",
+  "financial",
+  "responsibility",
+  "reversibility",
+  "exit_cost",
+  "unacceptable_outcome",
+]);
+const CONSTRAINT_RIGIDITY_SET = new Set<string>(["hard", "soft"]);
+
+/** H5-R5-R1: writer-boundary re-check; never default category/rigidity. */
+function constraintWriteMetadata(
+  w: ProposedWrite,
+):
+  | { ok: true; category: ConstraintCategory; rigidity: ConstraintRigidity }
+  | { ok: false } {
+  if (
+    !isValidConstraintMetadata({
+      constraint_category: w.constraint_category,
+      rigidity: w.rigidity,
+    }) ||
+    !CONSTRAINT_CATEGORY_SET.has(w.constraint_category!) ||
+    !CONSTRAINT_RIGIDITY_SET.has(w.rigidity!)
+  ) {
+    return { ok: false };
+  }
+  return {
+    ok: true,
+    category: w.constraint_category as ConstraintCategory,
+    rigidity: w.rigidity as ConstraintRigidity,
+  };
+}
 
 export type ApplyAnswerResult = {
   session: POJUSessionState;
@@ -254,6 +290,25 @@ export async function applyAnswerEventToSessionDc(
     };
   }
 
+  // H5-R5-R1: validate every Constraint write before mutating DC. Illegal
+  // metadata is dropped (no responsibility/hard default); RealityFacts keep.
+  const writesForApply: ProposedWrite[] = [];
+  for (const w of event.proposed_writes) {
+    if (w.kind === "constraint") {
+      if (!constraintWriteMetadata(w).ok) continue;
+    }
+    writesForApply.push(w);
+  }
+  if (writesForApply.length === 0) {
+    return {
+      session,
+      applied: false,
+      skipped_reason: "invalid_constraint_metadata",
+      fact_ids_written: [],
+      constraint_ids_written: [],
+    };
+  }
+
   const now = opts?.now ?? new Date().toISOString();
   const reality_facts = [...dc.reality_facts];
   const constraints = [...dc.constraints];
@@ -265,8 +320,8 @@ export async function applyAnswerEventToSessionDc(
   const existingFactIds = new Set(reality_facts.map((f) => f.fact_id));
   const existingConstraintIds = new Set(constraints.map((c) => c.constraint_id));
 
-  for (let i = 0; i < event.proposed_writes.length; i++) {
-    const w = event.proposed_writes[i]!;
+  for (let i = 0; i < writesForApply.length; i++) {
+    const w = writesForApply[i]!;
     if (w.kind === "reality_fact" || w.kind === "constraint") {
       if (
         writeAlreadyPresent(
@@ -363,17 +418,19 @@ export async function applyAnswerEventToSessionDc(
       reality_facts.push(fact);
       fact_ids_written.push(fact.fact_id);
     } else if (w.kind === "constraint") {
+      const meta = constraintWriteMetadata(w);
+      if (!meta.ok) continue;
       const constraintId = uniqueRecordId("cst_m1_", turnId, i, existingConstraintIds);
       existingConstraintIds.add(constraintId);
       const c: Constraint = {
         constraint_id: constraintId,
         statement: w.statement.slice(0, 500),
-        category: w.constraint_category ?? "responsibility",
+        category: meta.category,
         status: "unverified",
         verification_level: "user_asserted",
         source_stage: "collecting",
         source_turn_id: turnId,
-        rigidity: w.rigidity ?? "hard",
+        rigidity: meta.rigidity,
         user_confirmed: false,
         updated_at: now,
         related_dir_ids: w.related_dir_ids,
