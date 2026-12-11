@@ -6,8 +6,8 @@
 | **Production / Tests HEAD** | `b0794b9cbae957df73bc15d906b15aa6869f8199` |
 | **Docs content HEAD** | `96adc583aafb606940f7160ede5d961b8f1b708c` |
 | **Final HEAD (SHA-stamp tip)** | `570da49c3f8dd6352c4f156e805666d06c7a703a` |
-| **origin/main tip (field)** | _(filled after tip-stamp)_ |
-| **origin/main tip (actual)** | _(filled after final push)_ |
+| **origin/main tip (field)** | `bb20a7e9f5024ca93f7faf18da16ed28deff0f08` |
+| **origin/main tip (actual)** | `bb20a7e9f5024ca93f7faf18da16ed28deff0f08` |
 | **Branch** | `main` |
 | **H5-R5-R1** | **awaiting independent review after FU1** (not auto-PASS) |
 | **H5-R5-R2** | **NOT STARTED** |
