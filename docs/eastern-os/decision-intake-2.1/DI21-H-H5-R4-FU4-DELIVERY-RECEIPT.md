@@ -5,8 +5,8 @@
 | **Start HEAD** | `45cf0e9448b6506ad776b814c27c773880debd86` |
 | **Production HEAD** | none (no production code change) |
 | **Tests HEAD** | `29359f70438d256acefdad66055dfb20d4021fed` |
-| **Docs HEAD** | _(stamped to docs content commit)_ |
-| **Final HEAD** | _(stamped to Docs HEAD; tip may be +1 SHA-stamp only)_ |
+| **Docs HEAD** | `fae9613be7e3b2ec6fe4fd0224f9cac13b73f065` |
+| **Final HEAD** | `fae9613be7e3b2ec6fe4fd0224f9cac13b73f065` |
 | **Branch** | `main` |
 | **main = origin/main** | true after push — if tip is +1 SHA-stamp only, Tests HEAD + this Final HEAD remain the delivery content tip |
 | **Verdict** | **H5-R4 still NOT PASS** — fail-closed harness closure offline; Live multilingual semantics still unverified |
