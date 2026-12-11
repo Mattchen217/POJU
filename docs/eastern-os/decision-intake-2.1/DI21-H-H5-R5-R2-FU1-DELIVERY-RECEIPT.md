@@ -5,9 +5,9 @@
 | **Start HEAD** | `4ea56bb7b9964a1d1dc79c932cc6417802da357a` |
 | **Production / Tests HEAD** | `5b6bc43aaf2f2f57b1a139f0b4eff87cbba4f186` |
 | **Docs content HEAD** | `a3653221f89f38c2c521dc097f72fb44a0002270` |
-| **Final HEAD (SHA-stamp tip)** | `a3653221f89f38c2c521dc097f72fb44a0002270` |
-| **origin/main tip (field)** | `a3653221f89f38c2c521dc097f72fb44a0002270` |
-| **origin/main tip (actual)** | _(verify after push; may differ from field)_ |
+| **Final HEAD (SHA-stamp tip)** | `4ffdde5342c0fd40d85cae2e7e15c0cbecb84149` |
+| **origin/main tip (field)** | `4ffdde5342c0fd40d85cae2e7e15c0cbecb84149` |
+| **origin/main tip (actual)** | `4ffdde5342c0fd40d85cae2e7e15c0cbecb84149` |
 | **Branch** | `main` |
 | **H5-R5-R1 / FU1** | independently reviewed PASS; **not reopened** |
 | **H5-R5-R2** | **awaiting independent review after FU1** (was NOT PASS for audit gap) |
