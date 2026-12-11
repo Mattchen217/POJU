@@ -5,8 +5,8 @@
 | **Start HEAD** | `0ce4a5192e378a3a4da94bc04ddc836f66f18172` |
 | **Production / Tests HEAD** | `738fe6ac8dd4246ee8ffb07b57f532d471dae4fa` |
 | **Docs content HEAD** | `8a9ff4e2bde5a4d650dc4e24bbbef571e1fef05c` |
-| **Final HEAD (SHA-stamp tip)** | _(filled after stamp commit)_ |
-| **origin/main tip (field)** | _(receipt field at stamp time)_ |
+| **Final HEAD (SHA-stamp tip)** | `7f640185427193479128401f8f70db6fb32d0827` |
+| **origin/main tip (field)** | `7f640185427193479128401f8f70db6fb32d0827` |
 | **origin/main tip (actual)** | _(verify after push; may differ from field)_ |
 | **Branch** | `main` |
 | **H5-R5-R1 / FU1** | independently reviewed PASS; **not reopened** |
