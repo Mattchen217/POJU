@@ -4,8 +4,8 @@
 |-------|-------|
 | **Start HEAD** | `4124ac49672488f379f7e69e4105ea6d363cf3f7` |
 | **Production / Tests HEAD** | `b0794b9cbae957df73bc15d906b15aa6869f8199` |
-| **Docs content HEAD** | _(filled after docs commit)_ |
-| **Final HEAD (SHA-stamp tip)** | _(filled after SHA-stamp)_ |
+| **Docs content HEAD** | `96adc583aafb606940f7160ede5d961b8f1b708c` |
+| **Final HEAD (SHA-stamp tip)** | `96adc583aafb606940f7160ede5d961b8f1b708c` |
 | **origin/main tip (field)** | _(filled after tip-stamp)_ |
 | **origin/main tip (actual)** | _(filled after final push)_ |
 | **Branch** | `main` |
