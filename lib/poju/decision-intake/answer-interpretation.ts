@@ -844,12 +844,27 @@ export function answerEventFromModelDraft(input: {
     authorized_dir_ids: [...authorizedDirIds],
   }));
 
+  // H5-R5-R2-FU1: ground a supplied goal_change_target_quote for audit on
+  // every classification. Pending awaiting_target / revise may classify as
+  // clear_answer / partial_answer; rejection must still reach AnswerEvent and
+  // AnswerSourceRecord before recordAnswerInterpretation. Control-item creation
+  // stays goal_change-only — a quote never invents a new proposal by itself.
+  const extractedTarget = extractGroundedProposedDecisionTarget(input.draft, statement);
+  for (const r of extractedTarget.rejections) {
+    const already = groundingRejections.some(
+      (prev) =>
+        prev.extracted_index === r.extracted_index &&
+        prev.reason === r.reason &&
+        prev.source_quote === r.source_quote,
+    );
+    if (already) continue;
+    groundingRejections.push(r);
+    notes.push(`rejected_${r.reason}`);
+  }
+
   const controlItems: IntakeControlItem[] = [];
   if (cls === "goal_change") {
-    const extractedTarget = extractGroundedProposedDecisionTarget(input.draft, statement);
-    groundingRejections.push(...extractedTarget.rejections);
     const goalChangeTarget = extractedTarget.proposed_decision_target;
-    for (const r of extractedTarget.rejections) notes.push(`rejected_${r.reason}`);
     if (!goalChangeTarget) notes.push("goal_change_target_unresolved");
     {
       const goalItemId = intakeControlItemId(input.source_turn_id, "goal_change");

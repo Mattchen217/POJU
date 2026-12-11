@@ -5252,6 +5252,9 @@ async function handlePendingIntakeControlTurn(input: {
     if (!hasResolvedProposedDecisionTarget(resolving)) {
       const r = await interpret();
       if (!r.ok) return r.result;
+      // Target grounding + rejection audit already ran inside eventFromInterpretation
+      // (answerEventFromModelDraft) regardless of classification — H5-R5-R2-FU1.
+      // Re-read the shared validator result for control update only.
       const extracted = extractGroundedProposedDecisionTarget(r.draft, input.statement);
       if (!extracted.proposed_decision_target) {
         discardPrimaryOutput(input.primaryScope);
@@ -5364,6 +5367,8 @@ async function handlePendingIntakeControlTurn(input: {
       return advance(declined, null, "pending_intake_control_goal_change_declined");
     }
     if (choice === "revise") {
+      // Rejection audit for an invalid quote is already on r.event (FU1); do not
+      // invent a second control item or Apply from a grounded quote alone.
       const extracted = extractGroundedProposedDecisionTarget(r.draft, input.statement);
       if (!extracted.proposed_decision_target) {
         // Keep original pending; do not count as uncertain attempt / do not close.

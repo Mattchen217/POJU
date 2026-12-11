@@ -456,12 +456,32 @@ async function main() {
     const item = event.control_items.find((i) => i.kind === "goal_change");
     assert.equal(item!.proposed_decision_target, undefined);
     assert.ok(event.notes.some((n) => n.includes("source_quote_not_grounded")));
-    assert.ok(
-      event.grounding_rejections.some(
-        (r) =>
-          r.extracted_index === GOAL_CHANGE_TARGET_QUOTE_REJECTION_INDEX &&
-          r.reason === "source_quote_not_grounded",
-      ),
+    const goalRej = event.grounding_rejections.filter(
+      (r) => r.extracted_index === GOAL_CHANGE_TARGET_QUOTE_REJECTION_INDEX,
+    );
+    assert.equal(goalRej.length, 1, "no duplicate goal-quote rejection entries");
+    assert.equal(goalRej[0]!.reason, "source_quote_not_grounded");
+
+    // FU1: same invalid quote under clear_answer still audits; no new control item.
+    const clearEvent = answerEventFromModelDraft({
+      session: s,
+      statement,
+      source_turn_id: "t_ungrounded_clear",
+      draft: goalDraft({
+        statement,
+        target_quote: paraphrased,
+        classification: "clear_answer",
+      }),
+    });
+    assert.equal(
+      clearEvent.control_items.filter((i) => i.kind === "goal_change").length,
+      0,
+    );
+    assert.equal(
+      clearEvent.grounding_rejections.filter(
+        (r) => r.extracted_index === GOAL_CHANGE_TARGET_QUOTE_REJECTION_INDEX,
+      ).length,
+      1,
     );
   });
 
@@ -771,10 +791,245 @@ async function main() {
     );
     assert.match(prompt, /goal_change_target_quote/);
     assert.match(prompt, /H5-R5-R2/);
+    // FU1: quote grounding must not be gated solely on classification === goal_change.
+    assert.match(interp, /H5-R5-R2-FU1/);
+    const goalBlock = interp.slice(
+      interp.indexOf("const extractedTarget = extractGroundedProposedDecisionTarget"),
+      interp.indexOf('if (cls === "goal_change")'),
+    );
+    assert.ok(
+      goalBlock.includes("extractGroundedProposedDecisionTarget"),
+      "goal-quote grounding must run before the goal_change control-item branch",
+    );
+  });
+
+  await check("J — awaiting_target ungrounded quote with clear_answer is audited", async () => {
+    const s = sessionWithGoalPending({ proposed_target: null });
+    const item = nextPendingControlItem(s.pending_intake_control!)!;
+    assert.equal(item.proposed_decision_target, undefined);
+    const statement = "我想先把目标说清楚";
+    const invented = "whether I should relocate to Barcelona this year";
+    const bpBefore = JSON.stringify(s.decision_blueprint);
+    const dqBefore = s.decision_context!.definition.decision_question;
+    let calls = 0;
+    const turn = await runAdaptiveQuestionTurn({
+      session: s,
+      statement,
+      source_turn_id: "t_fu1_j_await",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        primaryQaModel: async () => {
+          calls += 1;
+          return jointStub({
+            statement,
+            classification: "clear_answer",
+            goal_change_target_quote: invented,
+            resolution: {
+              control_id: item.item_id,
+              control_kind: "goal_change",
+              resolution: "accept",
+              intent_certainty: "explicit",
+              evidence_summary: "must not Apply; quote ungrounded",
+            },
+          });
+        },
+      },
+    });
+    assert.equal(calls, 1);
+    assert.notEqual(turn.persist_error, "goal_change_blueprint_updated");
+    assert.equal(JSON.stringify(turn.session.decision_blueprint), bpBefore);
+    assert.equal(turn.session.decision_context!.definition.decision_question, dqBefore);
+    const next = nextPendingControlItem(turn.session.pending_intake_control!);
+    assert.ok(next);
+    assert.equal(next!.proposed_decision_target, undefined);
+    assert.equal(next!.item_id, item.item_id);
+
+    const event = turn.answer_event;
+    assert.ok(event, "AnswerEvent must be returned for audit");
+    assert.equal(event!.classification, "clear_answer");
+    const eventRej = (event!.grounding_rejections ?? []).filter(
+      (r) => r.extracted_index === GOAL_CHANGE_TARGET_QUOTE_REJECTION_INDEX,
+    );
+    assert.equal(eventRej.length, 1, "exactly one goal-quote rejection on AnswerEvent");
+    assert.equal(eventRej[0]!.reason, "source_quote_not_grounded");
+    assert.ok(
+      event!.notes.some((n) =>
+        n.includes(`grounding_rejected:source_quote_not_grounded:${GOAL_CHANGE_TARGET_QUOTE_REJECTION_INDEX}:`),
+      ),
+    );
+    const src = turn.session.intake_answer_sources?.find(
+      (r) => r.source_turn_id === "t_fu1_j_await",
+    );
+    assert.ok(src?.interpretation, "AnswerSourceRecord interpretation must exist");
+    const srcRej = (src!.interpretation!.rejections ?? []).filter(
+      (r) => r.extracted_index === GOAL_CHANGE_TARGET_QUOTE_REJECTION_INDEX,
+    );
+    assert.equal(srcRej.length, 1);
+    assert.equal(srcRej[0]!.reason, "source_quote_not_grounded");
+  });
+
+  await check("K — revise ungrounded quote with clear_answer is audited; proposal unchanged", async () => {
+    const s = sessionWithGoalPending();
+    const item = nextPendingControlItem(s.pending_intake_control!)!;
+    const oldTarget = item.proposed_decision_target;
+    const oldId = item.item_id;
+    const oldRev = item.proposal_revision ?? 1;
+    const statement = "我想改一下说法";
+    const invented = "an invented revised decision target phrase";
+    const bpBefore = JSON.stringify(s.decision_blueprint);
+    let calls = 0;
+    const turn = await runAdaptiveQuestionTurn({
+      session: s,
+      statement,
+      source_turn_id: "t_fu1_k_revise",
+      now: NOW,
+      locale: "zh",
+      test_hooks: {
+        primaryQaModel: async () => {
+          calls += 1;
+          return jointStub({
+            statement,
+            classification: "clear_answer",
+            goal_change_target_quote: invented,
+            resolution: {
+              control_id: item.item_id,
+              control_kind: "goal_change",
+              resolution: "revise",
+              intent_certainty: "explicit",
+              evidence_summary: "ungrounded revise quote",
+            },
+          });
+        },
+      },
+    });
+    assert.equal(calls, 1);
+    assert.equal(turn.persist_error, "pending_intake_control_goal_change_revise_unresolved");
+    assert.equal(JSON.stringify(turn.session.decision_blueprint), bpBefore);
+    const next = nextPendingControlItem(turn.session.pending_intake_control!);
+    assert.ok(next);
+    assert.equal(next!.item_id, oldId);
+    assert.equal(next!.proposed_decision_target, oldTarget);
+    assert.equal(next!.proposal_revision, oldRev);
+
+    const event = turn.answer_event;
+    assert.ok(event);
+    assert.equal(event!.classification, "clear_answer");
+    const eventRej = (event!.grounding_rejections ?? []).filter(
+      (r) => r.extracted_index === GOAL_CHANGE_TARGET_QUOTE_REJECTION_INDEX,
+    );
+    assert.equal(eventRej.length, 1);
+    assert.equal(eventRej[0]!.reason, "source_quote_not_grounded");
+    const src = turn.session.intake_answer_sources?.find(
+      (r) => r.source_turn_id === "t_fu1_k_revise",
+    );
+    assert.ok(src?.interpretation);
+    const srcRej = (src!.interpretation!.rejections ?? []).filter(
+      (r) => r.extracted_index === GOAL_CHANGE_TARGET_QUOTE_REJECTION_INDEX,
+    );
+    assert.equal(srcRej.length, 1);
+    assert.equal(srcRej[0]!.reason, "source_quote_not_grounded");
+  });
+
+  await check("L — Valid pending quote with clear_answer is consumed exactly", async () => {
+    // L1 awaiting_target
+    {
+      const s = sessionWithGoalPending({ proposed_target: null });
+      const item = nextPendingControlItem(s.pending_intake_control!)!;
+      const newTarget = "是否应该先稳住现有工作再考虑搬迁";
+      let calls = 0;
+      const turn = await runAdaptiveQuestionTurn({
+        session: s,
+        statement: `我补充目标：${newTarget}`,
+        source_turn_id: "t_fu1_l_await",
+        now: NOW,
+        locale: "zh",
+        test_hooks: {
+          primaryQaModel: async () => {
+            calls += 1;
+            return jointStub({
+              statement: `我补充目标：${newTarget}`,
+              classification: "clear_answer",
+              goal_change_target_quote: newTarget,
+              resolution: {
+                control_id: item.item_id,
+                control_kind: "goal_change",
+                resolution: "accept",
+                intent_certainty: "explicit",
+                evidence_summary: "extract only",
+              },
+            });
+          },
+        },
+      });
+      assert.equal(calls, 1);
+      assert.notEqual(turn.persist_error, "goal_change_blueprint_updated");
+      const next = nextPendingControlItem(turn.session.pending_intake_control!);
+      assert.ok(next);
+      assert.equal(next!.proposed_decision_target, newTarget);
+      assert.equal(turn.answer_event?.classification, "clear_answer");
+      assert.equal(
+        (turn.answer_event?.control_items ?? []).filter((i) => i.kind === "goal_change").length,
+        0,
+        "clear_answer must not mint a new goal_change control item",
+      );
+      assert.equal(
+        (turn.answer_event?.grounding_rejections ?? []).filter(
+          (r) => r.extracted_index === GOAL_CHANGE_TARGET_QUOTE_REJECTION_INDEX,
+        ).length,
+        0,
+      );
+    }
+
+    // L2 revise
+    {
+      const s = sessionWithGoalPending();
+      const item = nextPendingControlItem(s.pending_intake_control!)!;
+      const revised = "是否应该先完成现有项目再讨论搬家";
+      const bpBefore = JSON.stringify(s.decision_blueprint);
+      let calls = 0;
+      const turn = await runAdaptiveQuestionTurn({
+        session: s,
+        statement: `改成：${revised}`,
+        source_turn_id: "t_fu1_l_revise",
+        now: NOW,
+        locale: "zh",
+        test_hooks: {
+          primaryQaModel: async () => {
+            calls += 1;
+            return jointStub({
+              statement: `改成：${revised}`,
+              classification: "clear_answer",
+              goal_change_target_quote: revised,
+              resolution: {
+                control_id: item.item_id,
+                control_kind: "goal_change",
+                resolution: "revise",
+                intent_certainty: "explicit",
+                evidence_summary: "revise with clear_answer",
+              },
+            });
+          },
+        },
+      });
+      assert.equal(calls, 1);
+      assert.equal(turn.persist_error, "pending_intake_control_goal_change_revised");
+      assert.equal(JSON.stringify(turn.session.decision_blueprint), bpBefore);
+      const next = nextPendingControlItem(turn.session.pending_intake_control!);
+      assert.ok(next);
+      assert.equal(next!.proposed_decision_target, revised);
+      assert.notEqual(next!.item_id, item.item_id);
+      assert.equal(next!.proposal_revision, 2);
+      assert.equal(turn.answer_event?.classification, "clear_answer");
+      assert.equal(
+        (turn.answer_event?.control_items ?? []).filter((i) => i.kind === "goal_change").length,
+        0,
+      );
+    }
   });
 
   console.log(
-    `\nH5-R5-R2 offline Primary goal target extraction: ${passed} passed, ${failed} failed\n`,
+    `\nH5-R5-R2 (+FU1) offline Primary goal target extraction: ${passed} passed, ${failed} failed\n`,
   );
   if (failed > 0) process.exit(1);
 }
