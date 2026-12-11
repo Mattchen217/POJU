@@ -5,8 +5,8 @@
 | **Start HEAD** | `7ad890fe0341b7416cd3b7a4d98288b70f223ba6` |
 | **Production HEAD** | none (no production code change) |
 | **Tests HEAD** | `ddc868017ef8be4acd4fbbe46e439e30ca3b190b` |
-| **Docs HEAD** | `be2b12180f8f0a6b3d2c5bf64a5b793f485cae36` |
-| **Final HEAD** | `be2b12180f8f0a6b3d2c5bf64a5b793f485cae36` |
+| **Docs HEAD** | `4d63b28b1a39a813ea7de165233e6ef08af117eb` |
+| **Final HEAD** | `4d63b28b1a39a813ea7de165233e6ef08af117eb` |
 | **Branch** | `main` |
 | **main = origin/main** | true after push |
 | **Verdict** | **H5-R4 still NOT PASS** — harness verification strengthened; Live multilingual semantics still unverified |
