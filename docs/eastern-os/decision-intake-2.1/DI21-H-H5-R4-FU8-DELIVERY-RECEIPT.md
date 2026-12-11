@@ -5,8 +5,8 @@
 | **Start HEAD** | `63d07fcdd56cddf47796e9dd647ddc4515e84634` |
 | **Production HEAD** | none (no production code change) |
 | **Tests / implementation HEAD** | `f4dcd1eb48f7f9aa1570d68b5fea4c4847b27cd6` |
-| **Docs content HEAD** | _(filled after docs content commit)_ |
-| **Final HEAD (SHA-stamp tip)** | _(filled after SHA-stamp; distinguish from Docs content HEAD)_ |
+| **Docs content HEAD** | `37a79b85112cc9a1d7e90050ac5b288b439aa264` |
+| **Final HEAD (SHA-stamp tip)** | `37a79b85112cc9a1d7e90050ac5b288b439aa264` |
 | **origin/main tip** | _(filled after push)_ |
 | **Branch** | `main` |
 | **H5-R4 Code Closure** | **awaiting independent review** (not auto-PASS) |
