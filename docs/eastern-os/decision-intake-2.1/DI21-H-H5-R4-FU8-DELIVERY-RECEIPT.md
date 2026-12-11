@@ -7,7 +7,7 @@
 | **Tests / implementation HEAD** | `f4dcd1eb48f7f9aa1570d68b5fea4c4847b27cd6` |
 | **Docs content HEAD** | `37a79b85112cc9a1d7e90050ac5b288b439aa264` |
 | **Final HEAD (SHA-stamp tip)** | `1d212f3bd8c54fceab3ca3273c39785d32c4536b` |
-| **origin/main tip** | _(filled after push)_ |
+| **origin/main tip at FU8 delivery/review query** | `51cefe5d3594a11227eaa6179b771ede188b5e25` |
 | **Branch** | `main` |
 | **H5-R4 Code Closure** | **awaiting independent review** (not auto-PASS) |
 | **Live Model E2E** | **NOT RUN** / out of scope for Code Closure |

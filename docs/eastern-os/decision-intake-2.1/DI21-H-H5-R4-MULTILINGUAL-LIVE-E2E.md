@@ -13,7 +13,8 @@ The historical 57-case Live E2E plan remains below as **historical context only*
 | Field | Value |
 |-------|-------|
 | **H5-R4-FU8 Start HEAD** | `63d07fcdd56cddf47796e9dd647ddc4515e84634` |
-| **Production HEAD** | none (no production code change in R4 / FU1–FU8) |
+| **H5-R4-FU9 Start HEAD** | `51cefe5d3594a11227eaa6179b771ede188b5e25` |
+| **Production HEAD** | none (no production code change in R4 / FU1–FU9) |
 | **Branch** | `main` |
 | **H5-R4 Code Closure** | **awaiting independent review** after FU8 (not auto-PASS) |
 | **Live Model E2E** | **NOT RUN** / out of scope for Code Closure |
@@ -65,7 +66,15 @@ The historical 57-case Live E2E plan remains below as **historical context only*
 | FU5 | [`DI21-H-H5-R4-FU5-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU5-DELIVERY-RECEIPT.md) | Evidence-to-review binding + state assertion closure — independent review: ProposedWrite alignment gaps remain → **not sufficient** |
 | FU6 | [`DI21-H-H5-R4-FU6-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU6-DELIVERY-RECEIPT.md) | Production-aligned evidence assertion closure — independent review: R3 double-summarize + audit/state gaps remain → **not sufficient** |
 | FU7 | [`DI21-H-H5-R4-FU7-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU7-DELIVERY-RECEIPT.md) | R3 evidence pipeline + full write-state closure — independent review: group uniqueness / audit kinds / corrects / R2 financial fixture gaps → **not sufficient** |
-| FU8 | [`DI21-H-H5-R4-FU8-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU8-DELIVERY-RECEIPT.md) | Final Code Closure: group integrity, audit completeness, corrects_fact_ids, R2 financial asserts + acceptance boundary — **Code Closure awaiting independent review**; Live **NOT RUN** |
+| FU8 | [`DI21-H-H5-R4-FU8-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU8-DELIVERY-RECEIPT.md) | Final Code Closure: group integrity, audit completeness, corrects_fact_ids, R2 financial asserts + acceptance boundary — independent review: audit negative coverage + deterministic financial path gaps → **not sufficient** |
+| FU9 | [`DI21-H-H5-R4-FU9-DELIVERY-RECEIPT.md`](./DI21-H-H5-R4-FU9-DELIVERY-RECEIPT.md) | Audit isolated negatives + `answerEventFromPendingBind` financial mapping + docs — **Code Closure awaiting independent review**; Live **NOT RUN** |
+
+### FU8 review residue (addressed in FU9)
+
+- AnswerSourceRecord audit fail branches under-tested → isolated helper negatives for kinds/groups/locators/corrects/status/VL
+- Financial fixture only asserted via ConstraintCore construction → deterministic `answerEventFromPendingBind()` with coste/budget source statements
+- FU8 receipt origin/main tip placeholder → historical tip at FU8 review query recorded
+- Live block still read as actionable → labeled superseded historical; not Code Closure action
 
 ### FU7 review residue (addressed in FU8)
 
@@ -122,12 +131,12 @@ The historical 57-case Live E2E plan remains below as **historical context only*
 - Language review stuck at pending with no finalize path → manifest + finalize script
 - FU1 receipt Final HEAD lagged tip → FU2 Start = `7ad890fe` (true main tip after FU1)
 
-## Live block
+## Historical original Live execution restriction — superseded; not an action
 
 ```text
 openrouter_http_403: This model is not available in your region.
 ```
 
-Re-run the Live runner from a region-allowed environment; then human-edit `language-review-manifest.json` and run `scripts/finalize-di21-h-h5-r4-language-review.ts`. Do not swap models or routing to bypass geo.
+The original instruction to re-run the Live runner from a region-allowed environment, human-edit `language-review-manifest.json`, and run `scripts/finalize-di21-h-h5-r4-language-review.ts` is **historical only**. It is **not** part of current H5-R4 Code Closure acceptance and is **not** a task for FU9 or later Code Closure follow-ups. Live Model E2E remains **NOT RUN** / out of scope; do not treat this block as an actionable checklist.
 
-**STOP** — awaiting independent review. No H5-R5.
+**STOP** — Code Closure awaiting independent review. No H5-R5. No Live/model calls.
