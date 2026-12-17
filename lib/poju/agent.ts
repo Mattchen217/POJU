@@ -2153,13 +2153,18 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         }
       }
     } else {
+      // No effective formal-question plan: final content is still the composition
+      // result (natural-only / natural+readiness / natural+fail-closed note).
+      // Keep composeCollectingAssistantContent's validated natural_reply_displayed
+      // — never infer via whole-message equality (combined content ≠ natural alone).
       sessionOut = {
         ...sessionOut,
-        messages: [...messagesWithUser, assistantMessage],
+        messages: [
+          ...messagesWithUser,
+          { ...assistantMessage, content: finalContent },
+        ],
       };
-      naturalReplyDisplayed = Boolean(
-        m1NaturalReplyText && finalContent === m1NaturalReplyText,
-      );
+      naturalReplyDisplayed = Boolean(composed.natural_reply_displayed);
     }
 
     // Final content settled → shared production finalizer (auth flags + sign).

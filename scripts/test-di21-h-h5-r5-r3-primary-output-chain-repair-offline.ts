@@ -45,6 +45,7 @@ import {
   promotePendingFormalAskAuditToSent,
 } from "../lib/poju/decision-intake/collecting-assistant-finalize";
 import { invalidateOrdinaryUnsentAskPlan } from "../lib/poju/decision-intake/invalidate-unauthorized-ask-plan";
+import { localizedM1AskFailClosedNote } from "../lib/poju/decision-intake/resolve-authorized-ask-bubble";
 import { pivotChatCopy } from "../lib/poju/pivot-chat-copy";
 import {
   buildAdaptiveQuestionPlanFromPrimaryNeed,
@@ -2366,6 +2367,262 @@ async function main() {
     );
     assert.equal(last.meta?.di2_formal_ask_audit?.status, "sent");
   });
+
+  // ── FU4: Agent preserves composed natural-reply display state ────────────
+
+  const validatedNaturalPartial: PrimaryPartialSubstatus = {
+    model: "model_success",
+    natural_response: "validated",
+    understanding: "validated",
+    question_preferences: "not_required",
+    post_dc_candidate_validation: "not_required",
+    formal_ask: "not_required",
+  };
+
+  await check(
+    "FU4-A Agent readiness + natural reply → natural flag true",
+    async () => {
+      const { handleUserMessage } = await import("../lib/poju/agent");
+      const liveExpiry = "2099-01-01T00:00:00.000Z";
+      const base = { ...openSession(), expires_at: liveExpiry };
+      const u = base.decision_understanding!;
+      const summary = "Status-quo cost is the open thread for this decision.";
+      const readinessOff = {
+        ...u,
+        current_understanding: {
+          ...u.current_understanding,
+          summary,
+        },
+        readiness: {
+          ...u.readiness,
+          can_ask: false,
+          verdict: "ready_for_final_confirm" as const,
+        },
+      };
+      const signed: string[] = [];
+      const out = await handleUserMessage({
+        session: {
+          ...base,
+          adaptive_ask_plan: null,
+          decision_understanding: readinessOff,
+        },
+        userMessage: "staying costs energy day to day",
+        locale: "en",
+        __testOnlyCollectingDcTurn: {
+          session: {
+            ...base,
+            adaptive_ask_plan: null,
+            decision_understanding: readinessOff,
+          },
+          outcome: "ready_no_question",
+          ask_planned: false,
+          authorized_question: null,
+          plan: null,
+          understanding: readinessOff,
+          model_response_text: NATURAL_EN,
+          answer_event: null,
+          primary_partial: validatedNaturalPartial,
+          formal_ask_audit: null,
+          understanding_model_status: "model_success",
+        },
+        __testOnlyCollectingFinalizeSign: (_sid, content) => {
+          signed.push(content);
+          return {
+            v: 1,
+            alg: "hmac-sha256",
+            sig: `fu4_ready_${content.length}`,
+          } as AssistantHistoryAttestation;
+        },
+      });
+      const last = out.messages[out.messages.length - 1]!;
+      assert.equal(last.role, "assistant");
+      assert.ok(
+        last.content.includes(NATURAL_EN),
+        "validated natural reply must appear",
+      );
+      assert.ok(
+        last.content.includes("【理解确认】"),
+        "readiness confirmation must appear",
+      );
+      assert.notEqual(
+        last.content.trim(),
+        NATURAL_EN.trim(),
+        "combined content must not equal natural alone",
+      );
+      assert.equal(last.meta?.di2_natural_reply_displayed, true);
+      assert.equal(last.meta?.di2_authorized_ask_displayed, false);
+      assert.equal(last.meta?.m1_authorized_question, undefined);
+      assert.equal(last.meta?.m21_readiness_stop, true);
+      assert.equal(
+        last.meta?.conversation_provenance?.kind,
+        "assistant_natural_response",
+      );
+      assert.ok(last.meta?.assistant_history_attestation?.sig);
+      assert.deepEqual(signed, [last.content]);
+    },
+  );
+
+  await check(
+    "FU4-B Agent natural + fail-closed note → natural flag true",
+    async () => {
+      const { handleUserMessage } = await import("../lib/poju/agent");
+      const liveExpiry = "2099-01-01T00:00:00.000Z";
+      const base = { ...openSession(), expires_at: liveExpiry };
+      const u = base.decision_understanding!;
+      const canAskOn = {
+        ...u,
+        readiness: { ...u.readiness, can_ask: true, verdict: "continue" as const },
+      };
+      const askError = "ask_not_authorized:fu4_offline";
+      const failNote = localizedM1AskFailClosedNote("en");
+      const signed: string[] = [];
+      const out = await handleUserMessage({
+        session: {
+          ...base,
+          adaptive_ask_plan: null,
+          decision_understanding: canAskOn,
+        },
+        userMessage: "staying costs energy day to day",
+        locale: "en",
+        __testOnlyCollectingDcTurn: {
+          session: {
+            ...base,
+            adaptive_ask_plan: null,
+            decision_understanding: canAskOn,
+          },
+          outcome: "ask_authorization_rejected",
+          ask_planned: false,
+          authorized_question: null,
+          plan: null,
+          understanding: canAskOn,
+          model_response_text: NATURAL_EN,
+          ask_error: askError,
+          answer_event: null,
+          primary_partial: validatedNaturalPartial,
+          formal_ask_audit: {
+            selected_need_id: NEED_STATUS,
+            formal_question_present: true,
+            stage: "need_policy",
+            status: "rejected",
+            reason: askError,
+            assessment_status: null,
+            dc_context_version: 3,
+            blueprint_version: base.decision_blueprint!.blueprint_version,
+          },
+          understanding_model_status: "model_success",
+        },
+        __testOnlyCollectingFinalizeSign: (_sid, content) => {
+          signed.push(content);
+          return {
+            v: 1,
+            alg: "hmac-sha256",
+            sig: `fu4_fail_${content.length}`,
+          } as AssistantHistoryAttestation;
+        },
+      });
+      const last = out.messages[out.messages.length - 1]!;
+      assert.equal(last.role, "assistant");
+      assert.ok(
+        last.content.includes(NATURAL_EN),
+        "validated natural reply must appear",
+      );
+      assert.ok(
+        last.content.includes(failNote),
+        "fail-closed note must appear",
+      );
+      assert.notEqual(
+        last.content.trim(),
+        NATURAL_EN.trim(),
+        "combined content must not equal natural alone",
+      );
+      assert.equal(last.meta?.di2_natural_reply_displayed, true);
+      assert.equal(last.meta?.di2_authorized_ask_displayed, false);
+      assert.equal(last.meta?.m1_authorized_question, undefined);
+      assert.equal(
+        last.meta?.conversation_provenance?.kind,
+        "assistant_natural_response",
+      );
+      assert.ok(last.meta?.assistant_history_attestation?.sig);
+      assert.deepEqual(signed, [last.content]);
+    },
+  );
+
+  await check(
+    "FU4-C Agent natural + authorized ask keeps both display flags",
+    async () => {
+      const { handleUserMessage } = await import("../lib/poju/agent");
+      const liveExpiry = "2099-01-01T00:00:00.000Z";
+      const base = { ...openSession(), expires_at: liveExpiry };
+      const plan = base.adaptive_ask_plan!;
+      const ask = plan.question_text.trim();
+      const signed: string[] = [];
+      const out = await handleUserMessage({
+        session: base,
+        userMessage: "staying costs energy day to day",
+        locale: "en",
+        __testOnlyCollectingDcTurn: {
+          session: {
+            ...base,
+            // Clear last_sent so path is fresh attach, not already-sent re-present.
+            decision_understanding: {
+              ...base.decision_understanding!,
+              last_sent_question: null,
+            },
+          },
+          outcome: "planned",
+          ask_planned: true,
+          authorized_question: ask,
+          plan,
+          understanding: {
+            ...base.decision_understanding!,
+            last_sent_question: null,
+            next_question_plan: plan,
+          },
+          model_response_text: NATURAL_EN,
+          answer_event: null,
+          primary_partial: {
+            model: "model_success",
+            natural_response: "validated",
+            understanding: "validated",
+            question_preferences: "valid",
+            post_dc_candidate_validation: "passed",
+            formal_ask: "pending_send",
+          },
+          formal_ask_audit: {
+            selected_need_id: plan.need_ids?.[0] ?? NEED_OPTIONS,
+            formal_question_present: true,
+            stage: "scope_budget",
+            status: "pending",
+            reason: null,
+            assessment_status: "relevant_now",
+            dc_context_version: 3,
+            blueprint_version: base.decision_blueprint!.blueprint_version,
+          },
+          understanding_model_status: "model_success",
+        },
+        __testOnlyCollectingFinalizeSign: (_sid, content) => {
+          signed.push(content);
+          return {
+            v: 1,
+            alg: "hmac-sha256",
+            sig: `fu4_both_${content.length}`,
+          } as AssistantHistoryAttestation;
+        },
+      });
+      const last = out.messages[out.messages.length - 1]!;
+      assert.ok(last.content.includes(NATURAL_EN));
+      assert.ok(last.content.includes(ask));
+      assert.equal(last.meta?.di2_natural_reply_displayed, true);
+      assert.equal(last.meta?.di2_authorized_ask_displayed, true);
+      assert.equal(last.meta?.m1_authorized_question, true);
+      assert.equal(
+        last.meta?.conversation_provenance?.kind,
+        "assistant_formal_question",
+      );
+      assert.equal(last.meta?.di2_formal_ask_audit?.status, "sent");
+      assert.deepEqual(signed, [last.content]);
+    },
+  );
 
   const swAfter = sha256File("public/sw.js");
   await check("public/sw.js unchanged", () => {
