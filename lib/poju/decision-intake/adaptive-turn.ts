@@ -122,11 +122,13 @@ import type {
   AdaptiveQuestionPlan,
   AdaptiveTurnResult,
   AnswerEvent,
+  FormalAskAudit,
   IntakeControlItem,
   IntakeControlResolutionRecord,
   NeedItem,
   PendingAnswerResolution,
   PendingIntakeControl,
+  PrimaryPartialSubstatus,
   UnderstandingState,
 } from "./types";
 import {
@@ -1509,6 +1511,10 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       primary.primary_partial.natural_response === "validated"
         ? primary.salvage_response_text?.trim() || undefined
         : undefined;
+    const salvageReplies =
+      salvage && primary.salvage_suggested_replies?.length === 3
+        ? primary.salvage_suggested_replies
+        : undefined;
     return {
       ...result,
       outcome: "understanding_model_failed",
@@ -1516,12 +1522,23 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
         primary.detail ? `:${primary.detail}` : ""
       }`,
       model_response_text: salvage,
-      suggested_replies: undefined,
+      suggested_replies: salvageReplies,
       profile_hash: null,
       understanding_model_status: "model_failed",
       authorized_question: null,
       // Stage-accurate audit from parser / transport — do not invent rejected ask.
       primary_partial: primary.primary_partial,
+      formal_ask_audit: {
+        selected_need_id: null,
+        formal_question_present: false,
+        stage: "primary_path_parse",
+        status: "rejected",
+        reason: primary.reason,
+        assessment_status: null,
+        dc_context_version: result.session.decision_context?.version ?? null,
+        blueprint_version:
+          result.session.decision_blueprint?.blueprint_version ?? null,
+      },
     };
   }
   stashPrimaryOutput(primaryScope, primary.output);
@@ -1747,8 +1764,19 @@ async function continueEnrichAfterPrimary(args: {
     "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan"
   );
   const naturalValidated = true;
-  const askAuthFailed = (ask_error: string): AdaptiveTurnResult =>
-    buildAskAuthorizationRejectedResult({
+  const dcForAudit = result.session.decision_context ?? null;
+  const assessmentStatusForSelected =
+    selectedNeedId
+      ? assessmentItems.find((i) => i.need_id === selectedNeedId)?.status ?? null
+      : null;
+  const askAuthFailed = (
+    ask_error: string,
+    audit: {
+      stage: FormalAskAudit["stage"];
+      post_dc: PrimaryPartialSubstatus["post_dc_candidate_validation"];
+    },
+  ): AdaptiveTurnResult => {
+    const rejected = buildAskAuthorizationRejectedResult({
       base: result,
       session: result.session,
       understanding,
@@ -1763,10 +1791,24 @@ async function continueEnrichAfterPrimary(args: {
         natural_response: naturalValidated ? "validated" : "unavailable",
         understanding: "validated",
         question_preferences: selectedNeedId ? "valid" : "invalid",
-        post_dc_candidate_validation: "not_required",
+        post_dc_candidate_validation: audit.post_dc,
         formal_ask: "rejected",
       }),
     });
+    return {
+      ...rejected,
+      formal_ask_audit: {
+        selected_need_id: selectedNeedId,
+        formal_question_present: formalQuestion != null,
+        stage: audit.stage,
+        status: "rejected",
+        reason: ask_error.replace(/^ask_authorization_rejected:/, ""),
+        assessment_status: assessmentStatusForSelected,
+        dc_context_version: dcForAudit?.version ?? null,
+        blueprint_version: blueprint?.blueprint_version ?? null,
+      },
+    };
+  };
 
   if (!dedicatedAuthorityPlan) {
     ordinaryAsk = decideOrdinaryFormalAskAuthorization({
@@ -1778,22 +1820,30 @@ async function continueEnrichAfterPrimary(args: {
       dc: result.session.decision_context,
     });
     if (!ordinaryAsk.authorize) {
-      if (must_ask && !selectedNeedId) {
+      const attemptedSelection =
+        Boolean(selectedNeedId) || formalQuestion != null;
+      // Case A: must_ask=false and no selection → legal no-ask (continue).
+      // Case B/C: must_ask without selection, or any attempted illegal selection
+      // → never silent-discard; keep natural reply + suggested_replies.
+      if (!must_ask && !attemptedSelection) {
+        nextPlan = null;
+      } else if (must_ask && !selectedNeedId) {
         return askAuthFailed(
           "ask_authorization_rejected:must_ask_without_primary_selection",
+          { stage: "need_policy", post_dc: "not_evaluated" },
         );
-      }
-      if (must_ask) {
+      } else {
         return askAuthFailed(
           `ask_authorization_rejected:${ordinaryAsk.reason}`,
+          { stage: "need_policy", post_dc: "not_evaluated" },
         );
       }
-      nextPlan = null;
     } else {
       const dc = result.session.decision_context;
       if (!dc || !blueprint) {
         return askAuthFailed(
           "ask_authorization_rejected:missing_dc_or_blueprint",
+          { stage: "need_resolution", post_dc: "rejected" },
         );
       }
       // Authorize against LIVE post-DC DC/Blueprint identity — do not require
@@ -1809,7 +1859,10 @@ async function continueEnrichAfterPrimary(args: {
         report_information_needs_version: REPORT_INFORMATION_NEEDS_VERSION,
       });
       if (!resolved.ok) {
-        return askAuthFailed(`ask_authorization_rejected:${resolved.reason}`);
+        return askAuthFailed(`ask_authorization_rejected:${resolved.reason}`, {
+          stage: "need_resolution",
+          post_dc: "rejected",
+        });
       }
       const observe = inject?.__observe;
       if (observe) {
@@ -1849,6 +1902,7 @@ async function continueEnrichAfterPrimary(args: {
       if (!built.validation.ok) {
         return askAuthFailed(
           `ask_authorization_rejected:scope_budget_reject:${built.validation.reason_code}`,
+          { stage: "scope_budget", post_dc: "rejected" },
         );
       }
       nextPlan = bindConflictClarificationToPlan(result.session, built.plan);
@@ -1980,8 +2034,9 @@ async function continueEnrichAfterPrimary(args: {
       natural_response: "validated",
       understanding: "validated",
       question_preferences: selectedNeedId ? "valid" : "not_required",
-      post_dc_candidate_validation: "not_required",
-      formal_ask: "authorized",
+      post_dc_candidate_validation: "passed",
+      // Plan ready — final send guard (agent) upgrades to authorized/sent.
+      formal_ask: "pending_send",
     });
   } else if (nextPlan && dedicatedAuthorityPlan) {
     primary_partial = makePrimaryPartialSubstatus({
@@ -1990,7 +2045,7 @@ async function continueEnrichAfterPrimary(args: {
       understanding: "validated",
       question_preferences: "not_required",
       post_dc_candidate_validation: "not_required",
-      formal_ask: "authorized",
+      formal_ask: "pending_send",
     });
   } else {
     primary_partial = makePrimaryPartialSubstatus({
@@ -2002,6 +2057,38 @@ async function continueEnrichAfterPrimary(args: {
       formal_ask: "not_required",
     });
   }
+
+  const formal_ask_audit: FormalAskAudit =
+    nextPlan && (ordinaryAsk?.authorize || dedicatedAuthorityPlan)
+      ? {
+          selected_need_id: ordinaryAsk?.authorize
+            ? ordinaryAsk.need_id
+            : selectedNeedId,
+          formal_question_present: Boolean(
+            ordinaryAsk?.authorize
+              ? ordinaryAsk.formal_question
+              : nextPlan.question_text,
+          ),
+          stage: "scope_budget",
+          status: "pending",
+          reason: null,
+          assessment_status: assessmentStatusForSelected,
+          dc_context_version: dcForAudit?.version ?? null,
+          blueprint_version: blueprint?.blueprint_version ?? null,
+        }
+      : {
+          selected_need_id: selectedNeedId,
+          formal_question_present: formalQuestion != null,
+          stage: "not_attempted",
+          status: "not_required",
+          reason:
+            ordinaryAsk && !ordinaryAsk.authorize
+              ? ordinaryAsk.reason
+              : null,
+          assessment_status: assessmentStatusForSelected,
+          dc_context_version: dcForAudit?.version ?? null,
+          blueprint_version: blueprint?.blueprint_version ?? null,
+        };
 
   return {
     ...result,
@@ -2016,6 +2103,7 @@ async function continueEnrichAfterPrimary(args: {
     understanding_model_status: "model_success",
     outcome: nextPlan ? "planned" : "ready_no_question",
     primary_partial,
+    formal_ask_audit,
   };
 }
 type ClarificationBlock = "budget_exhausted" | "depth_exhausted";

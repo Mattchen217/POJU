@@ -9,6 +9,7 @@ import {
 import type {
   AdaptiveTurnTestHooks,
 } from "@/lib/poju/decision-intake/adaptive-turn";
+import type { FormalAskAudit } from "@/lib/poju/decision-intake/types";
 import {
   confirmUnderstandingAndFreeze,
   isDi2FinalUnderstandingSupplementTurn,
@@ -1651,7 +1652,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         sessionForLlm.locked_output_locale ||
         "zh",
     });
-    // `let`: alreadySentPlan / clarification paths may reassign bubble text.
+    // `let`: alreadySentPlan / clarification / final-send-guard paths reassign.
     let finalContent = composed.content;
     const suggested =
       m1CollectingTurn.suggested_replies?.map((r) => r.value.trim()).filter(Boolean) ?? [];
@@ -1659,21 +1660,11 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       suggested.length === 3
         ? suggested
         : undefined;
-    let m1Attestation: import("@/lib/poju/types").AssistantHistoryAttestation | undefined;
-    if (input.server_invoke) {
-      // Authoritative server turns must sign even when test shims define `window`.
-      try {
-        const { signAssistantHistoryAttestation } = await import(
-          /* webpackIgnore: true */
-          "@/lib/poju/decision-authority/server/assistant-history-attestation",
-        );
-        m1Attestation =
-          signAssistantHistoryAttestation(sessionForLlm.session_id, finalContent) ?? undefined;
-      } catch {
-        m1Attestation = undefined;
-      }
-    }
+    // Do NOT sign or stamp m1_authorized_question until final send guard settles.
+    // Provisional meta — auth flags filled after guardAndAttachAuthorizedQuestion.
     const modelReplyUsed = composed.natural_reply_displayed;
+    let authorizedAskDisplayed = false;
+    let primaryPartialForMeta = m1CollectingTurn.primary_partial;
     const collectingProvenance = composed.authorized_ask_displayed
       ? provenanceForKind("assistant_formal_question")
       : provenanceForKind("assistant_natural_response");
@@ -1693,9 +1684,6 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
                 m1CollectingTurn.understanding_model_status,
             }
           : {}),
-        ...(composed.authorized_ask_displayed
-          ? { m1_authorized_question: true as const }
-          : {}),
         ...(m1HasReadinessConfirm ? { m21_readiness_stop: true as const } : {}),
         ...(m1AskFailClosed ||
         (m1HasNaturalOnly && m1CollectingTurn.ask_error)
@@ -1708,13 +1696,15 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             }
           : {}),
         di2_natural_reply_displayed: composed.natural_reply_displayed,
-        di2_authorized_ask_displayed: composed.authorized_ask_displayed,
+        di2_authorized_ask_displayed: false,
         ...(m1CollectingTurn.primary_partial
           ? { di2_primary_partial: m1CollectingTurn.primary_partial }
           : {}),
-        ...(m1Attestation ? { assistant_history_attestation: m1Attestation } : {}),
         ...(m1CollectingTurn.profile_hash
           ? { di2_profile_hash: m1CollectingTurn.profile_hash }
+          : {}),
+        ...(m1CollectingTurn.formal_ask_audit
+          ? { di2_formal_ask_audit: m1CollectingTurn.formal_ask_audit }
           : {}),
       },
     };
@@ -1911,6 +1901,18 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         }
         if (keepClarificationAsk && guarded.block_reason !== "plan_already_sent") {
           finalContent = plan.question_text;
+          authorizedAskDisplayed = true;
+          primaryPartialForMeta = {
+            ...(primaryPartialForMeta ?? {
+              model: "model_success" as const,
+              natural_response: "validated" as const,
+              understanding: "validated" as const,
+              question_preferences: "not_required" as const,
+              post_dc_candidate_validation: "not_required" as const,
+              formal_ask: "authorized" as const,
+            }),
+            formal_ask: "authorized",
+          };
           sessionOut = {
             ...afterBlock,
             adaptive_ask_plan: plan,
@@ -1919,30 +1921,88 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
               {
                 ...assistantMessage,
                 content: finalContent,
-                meta: {
-                  ...(assistantMessage.meta ?? {}),
-                  m1_authorized_question: true as const,
-                },
               },
             ],
           };
         } else {
-        const summary =
-          m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
-          "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
-        finalContent = `【理解确认】${summary}
+          const canAskFalse =
+            m1CollectingTurn.understanding?.readiness.can_ask === false ||
+            m1CollectingTurn.session.decision_understanding?.readiness
+              .can_ask === false;
+          authorizedAskDisplayed = false;
+          primaryPartialForMeta = {
+            ...(primaryPartialForMeta ?? {
+              model: "model_success" as const,
+              natural_response: "validated" as const,
+              understanding: "validated" as const,
+              question_preferences: "not_evaluated" as const,
+              post_dc_candidate_validation: "not_evaluated" as const,
+              formal_ask: "rejected" as const,
+            }),
+            formal_ask: "rejected",
+          };
+          if (canAskFalse) {
+            const summary =
+              m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
+              "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
+            finalContent = `【理解确认】${summary}
 
 如果以上理解正确，请回复确认；如需补充，请直接说明。`;
-        sessionOut = {
-          ...afterBlock,
-          adaptive_ask_plan: null,
-          messages: [
-            ...messagesWithUser,
-            { ...assistantMessage, content: finalContent },
-          ],
-        };
+          } else if (m1NaturalReplyText) {
+            // Prefer validated natural reply; do not fake readiness sufficiency.
+            finalContent = m1NaturalReplyText;
+          } else {
+            finalContent =
+              `Ask could not be sent (${guarded.block_reason || "final_send_guard"}).`;
+          }
+          sessionOut = {
+            ...afterBlock,
+            adaptive_ask_plan: null,
+            messages: [
+              ...messagesWithUser,
+              {
+                ...assistantMessage,
+                content: finalContent,
+                meta: {
+                  ...(assistantMessage.meta ?? {}),
+                  m1_planner_blocked: true as const,
+                  m1_ask_error: guarded.block_reason || "final_send_guard",
+                  di2_authorized_ask_displayed: false,
+                  di2_primary_partial: primaryPartialForMeta,
+                  di2_formal_ask_audit: {
+                    ...(m1CollectingTurn.formal_ask_audit ?? {
+                      selected_need_id: null,
+                      formal_question_present: true,
+                      assessment_status: null,
+                      dc_context_version:
+                        m1CollectingTurn.session.decision_context?.version ??
+                        null,
+                      blueprint_version:
+                        m1CollectingTurn.session.decision_blueprint
+                          ?.blueprint_version ?? null,
+                    }),
+                    stage: "final_send_guard" as const,
+                    status: "rejected" as const,
+                    reason: guarded.block_reason || "final_send_guard",
+                  },
+                },
+              },
+            ],
+          };
         }
       } else {
+        authorizedAskDisplayed = true;
+        primaryPartialForMeta = {
+          ...(primaryPartialForMeta ?? {
+            model: "model_success" as const,
+            natural_response: "validated" as const,
+            understanding: "validated" as const,
+            question_preferences: "valid" as const,
+            post_dc_candidate_validation: "passed" as const,
+            formal_ask: "authorized" as const,
+          }),
+          formal_ask: "authorized",
+        };
         sessionOut = {
           ...guarded.session,
           messages: [
@@ -1957,6 +2017,76 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         messages: [...messagesWithUser, assistantMessage],
       };
     }
+
+    // Final content settled → stamp auth flags → sign → persist.
+    {
+      const lastIdx = sessionOut.messages.length - 1;
+      const lastMsg = sessionOut.messages[lastIdx];
+      if (lastMsg?.role === "assistant") {
+        let attestation:
+          | import("@/lib/poju/types").AssistantHistoryAttestation
+          | undefined;
+        if (input.server_invoke) {
+          try {
+            const { signAssistantHistoryAttestation } = await import(
+              /* webpackIgnore: true */
+              "@/lib/poju/decision-authority/server/assistant-history-attestation",
+            );
+            attestation =
+              signAssistantHistoryAttestation(
+                sessionForLlm.session_id,
+                lastMsg.content,
+              ) ?? undefined;
+          } catch {
+            attestation = undefined;
+          }
+        }
+        const priorAudit = (lastMsg.meta as { di2_formal_ask_audit?: FormalAskAudit } | undefined)
+          ?.di2_formal_ask_audit;
+        const nextAudit =
+          authorizedAskDisplayed && priorAudit
+            ? {
+                ...priorAudit,
+                stage: "sent" as const,
+                status: "sent" as const,
+                reason: null,
+              }
+            : priorAudit;
+        const stamped: POJUMessage = {
+          ...lastMsg,
+          meta: {
+            ...(lastMsg.meta ?? {}),
+            ...(authorizedAskDisplayed
+              ? { m1_authorized_question: true as const }
+              : { m1_authorized_question: undefined }),
+            di2_authorized_ask_displayed: authorizedAskDisplayed,
+            ...(primaryPartialForMeta
+              ? { di2_primary_partial: primaryPartialForMeta }
+              : {}),
+            ...(nextAudit ? { di2_formal_ask_audit: nextAudit } : {}),
+            ...(attestation
+              ? { assistant_history_attestation: attestation }
+              : {}),
+          },
+        };
+        // Drop undefined m1_authorized_question key when not authorized.
+        if (!authorizedAskDisplayed && stamped.meta) {
+          const { m1_authorized_question: _drop, ...rest } = stamped.meta as Record<
+            string,
+            unknown
+          > & { m1_authorized_question?: unknown };
+          stamped.meta = rest as POJUMessage["meta"];
+        }
+        sessionOut = {
+          ...sessionOut,
+          messages: [
+            ...sessionOut.messages.slice(0, lastIdx),
+            stamped,
+          ],
+        };
+      }
+    }
+
     sessionOut = stampDecisionUnderstandingBoxOnLastUser(sessionOut);
     if (input.server_invoke?.skip_delivery_pipeline) return sessionOut;
     return sessionOut;

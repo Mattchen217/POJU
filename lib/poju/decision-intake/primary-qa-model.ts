@@ -173,6 +173,12 @@ export type PrimaryQaResult =
       /** Salvage natural reply when JSON/AI/understanding failed after a valid response_text parse. */
       salvage_response_text?: string;
       /**
+       * Salvage three suggested replies when natural response validated and
+       * normalizeSuggestedReplies produced exactly 3 distinct items — even if
+       * Path / Need assessment / later structure fails.
+       */
+      salvage_suggested_replies?: SuggestedReply[];
+      /**
        * Stage-accurate audit from the parser / transport failure path.
        * Unexecuted stages stay not_evaluated; formal_ask is not_required unless
        * ask authorization actually ran (it does not on Primary fail).
@@ -411,6 +417,7 @@ export function parsePrimaryQaModelOutput(
       reason: string;
       detail?: string;
       salvage_response_text?: string;
+      salvage_suggested_replies?: SuggestedReply[];
       primary_partial: PrimaryPartialSubstatus;
     } {
   let value = raw;
@@ -453,6 +460,22 @@ export function parsePrimaryQaModelOutput(
   const earlyResponseOk = earlyValidated.ok;
   const earlyResponseText = earlyValidated.ok ? earlyValidated.text : "";
   const earlyNaturalAudit = naturalResponseAuditFromValidation(earlyValidated);
+  // Parse suggested_replies independently of Path / Need — salvage on later failure.
+  const earlyRepliesNorm = normalizeSuggestedReplies(
+    responseRawEarly.suggested_replies,
+  );
+  const earlySalvageReplies =
+    earlyResponseOk &&
+    !earlyRepliesNorm.degraded &&
+    earlyRepliesNorm.replies.length === 3
+      ? earlyRepliesNorm.replies
+      : undefined;
+  const earlySalvageFields = {
+    ...(earlyResponseOk ? { salvage_response_text: earlyResponseText } : {}),
+    ...(earlySalvageReplies
+      ? { salvage_suggested_replies: earlySalvageReplies }
+      : {}),
+  };
 
   // --- answer_interpretation ---
   let answerRaw: unknown = root.answer_interpretation;
@@ -470,7 +493,7 @@ export function parsePrimaryQaModelOutput(
       ok: false,
       reason: `answer_interpretation_${draftParsed.reason}`,
       detail: draftParsed.detail,
-      ...(earlyResponseOk ? { salvage_response_text: earlyResponseText } : {}),
+      ...earlySalvageFields,
       primary_partial: parseFailurePartial({
         natural_response: earlyNaturalAudit,
         // Understanding stage not reached yet.
@@ -489,7 +512,7 @@ export function parsePrimaryQaModelOutput(
     return {
       ok: false,
       reason: "empty_narrative",
-      ...(earlyResponseOk ? { salvage_response_text: earlyResponseText } : {}),
+      ...earlySalvageFields,
       primary_partial: parseFailurePartial({
         natural_response: earlyNaturalAudit,
         understanding: "invalid",
@@ -500,7 +523,7 @@ export function parsePrimaryQaModelOutput(
     return {
       ok: false,
       reason: "stats_summary_forbidden",
-      ...(earlyResponseOk ? { salvage_response_text: earlyResponseText } : {}),
+      ...earlySalvageFields,
       primary_partial: parseFailurePartial({
         natural_response: earlyNaturalAudit,
         understanding: "invalid",
@@ -613,7 +636,7 @@ export function parsePrimaryQaModelOutput(
     return {
       ok: false,
       reason: assessmentParsed.reason,
-      salvage_response_text: earlyResponseOk ? earlyResponseText : undefined,
+      ...earlySalvageFields,
       primary_partial: parseFailurePartial({
         natural_response: earlyNaturalAudit,
         understanding: "validated",
@@ -631,7 +654,7 @@ export function parsePrimaryQaModelOutput(
     return {
       ok: false,
       reason: pathParsed.reason,
-      salvage_response_text: earlyResponseOk ? earlyResponseText : undefined,
+      ...earlySalvageFields,
       primary_partial: parseFailurePartial({
         natural_response: earlyNaturalAudit,
         understanding: "validated",
@@ -782,6 +805,9 @@ export function parsePrimaryQaModelOutput(
         ok: false,
         reason: "intake_protection_resolution_required",
         salvage_response_text: response_text,
+        ...(earlySalvageReplies
+          ? { salvage_suggested_replies: earlySalvageReplies }
+          : {}),
         primary_partial: parseFailurePartial({
           natural_response: "validated",
           understanding: "validated",
@@ -804,6 +830,9 @@ export function parsePrimaryQaModelOutput(
           ? "intake_protection_resolution_required"
           : `intake_protection_${protectionParsed.reason}`,
         salvage_response_text: response_text,
+        ...(earlySalvageReplies
+          ? { salvage_suggested_replies: earlySalvageReplies }
+          : {}),
         primary_partial: parseFailurePartial({
           natural_response: "validated",
           understanding: "validated",
@@ -1360,12 +1389,16 @@ export async function generatePrimaryQaTurn(input: {
     detail?: string,
     salvage_response_text?: string,
     primary_partial?: PrimaryPartialSubstatus,
+    salvage_suggested_replies?: SuggestedReply[],
   ): PrimaryQaResult => ({
     ok: false,
     reason,
     detail,
     ...(salvage_response_text
       ? { salvage_response_text }
+      : {}),
+    ...(salvage_suggested_replies?.length === 3
+      ? { salvage_suggested_replies }
       : {}),
     primary_partial: primary_partial ?? primaryTransportFailurePartial(),
     profile,
@@ -1413,6 +1446,7 @@ export async function generatePrimaryQaTurn(input: {
           validated.detail,
           validated.salvage_response_text,
           validated.primary_partial,
+          validated.salvage_suggested_replies,
         );
       }
       return {
@@ -1592,6 +1626,9 @@ export async function generatePrimaryQaTurn(input: {
         detail: validated.detail,
         ...(validated.salvage_response_text
           ? { salvage_response_text: validated.salvage_response_text }
+          : {}),
+        ...(validated.salvage_suggested_replies?.length === 3
+          ? { salvage_suggested_replies: validated.salvage_suggested_replies }
           : {}),
         primary_partial: validated.primary_partial,
         profile,

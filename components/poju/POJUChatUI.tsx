@@ -218,6 +218,7 @@ import { findPendingToolInjection } from "@/lib/poju/find-pending-tool-injection
 import { getToolSuggestionResponseState } from "@/lib/poju/tool-suggestion";
 import type { POJUSessionState, POJUAction, POJUMessage, ToolName } from "@/lib/poju/types";
 import { clearDyadGateUi, consumeReplyOptionsOnSession } from "@/lib/poju/reply-options";
+import { deriveActiveComposerOptions } from "@/lib/poju/composer-options";
 import { safeRandomUUID } from "@/lib/client/safe-crypto";
 import { computeSituationContextFingerprint } from "@/lib/poju/situation-context-fingerprint";
 import { getCachedSituationAnalysis, requestSituationAnalysis } from "@/lib/llm/deepseek/situation-analysis";
@@ -4934,40 +4935,19 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   ]);
 
   const activeComposerOptions = useMemo(() => {
-    if (composerLocked || sending) return undefined;
-    if (understandingGatePending) {
-      return [understandingGateConfirmButtonLabel(sessionLang)];
-    }
-    if (deliveryConfirmPending) {
-      return [deliveryConfirmButtonLabel(sessionLang)];
-    }
-    // Skip welcome heroes — a late-seeded welcome must never steal chips from the DI2 reply.
-    const last = [...visibleMessages]
-      .reverse()
-      .find(
-        (m) =>
-          m.role === "assistant" &&
-          !m.is_rejected &&
-          !isWelcomeHeroMessage(m),
-      );
-    if (
-      !last ||
-      last.meta?.options_consumed ||
-      !Array.isArray(last.options) ||
-      last.options.length < 2
-    ) {
-      return undefined;
-    }
-    // Drop legacy "[object Object]" chips persisted before sanitize fix.
-    const cleaned = last.options
-      .map((s) => (typeof s === "string" ? s.trim() : ""))
-      .filter((s) => s.length > 0 && s !== "[object Object]");
-    // Skip-path UX (#12): after skip/collect, never re-surface collect/skip chips.
-    const locked = dyadGateChipsLocked(session.dyad_offer_status);
-    const withoutDyad = locked
-      ? cleaned.filter((o) => matchDyadGateAction(o, sessionLang) == null)
-      : cleaned;
-    return withoutDyad.length >= 2 ? withoutDyad.slice(0, 3) : undefined;
+    return deriveActiveComposerOptions({
+      visibleMessages,
+      composerLocked,
+      sending,
+      understandingGatePending,
+      deliveryConfirmPending,
+      understandingGateLabel: understandingGateConfirmButtonLabel(sessionLang),
+      deliveryConfirmLabel: deliveryConfirmButtonLabel(sessionLang),
+      dyadGateLocked: dyadGateChipsLocked(session.dyad_offer_status),
+      dyadGateMatch: (o) => matchDyadGateAction(o, sessionLang) != null,
+      isWelcomeHeroMessage: (m) =>
+        isWelcomeHeroMessage(m as Parameters<typeof isWelcomeHeroMessage>[0]),
+    });
   }, [
     visibleMessages,
     understandingGatePending,

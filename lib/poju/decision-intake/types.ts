@@ -875,13 +875,39 @@ export type PrimaryPartialSubstatus = {
     | "invalid"
     | "not_required"
     | "not_evaluated";
-  /** Independent of preference parse — membership / layer / ranked / scope-budget. */
+  /** Independent of preference parse — Need resolution / scope-budget. */
   post_dc_candidate_validation:
     | "passed"
     | "rejected"
     | "not_required"
     | "not_evaluated";
-  formal_ask: "authorized" | "rejected" | "not_required";
+  /**
+   * authorized = final send guard attached (agent may upgrade from pending_send).
+   * pending_send = plan built; not yet confirmed sent.
+   */
+  formal_ask: "authorized" | "pending_send" | "rejected" | "not_required";
+};
+
+/**
+ * Privacy-safe formal-ask gate audit (Need id + versions + reason only).
+ * Never stores formal_question text, user statements, or RealityFacts bodies.
+ */
+export type FormalAskAudit = {
+  selected_need_id: string | null;
+  formal_question_present: boolean;
+  stage:
+    | "not_attempted"
+    | "primary_path_parse"
+    | "need_policy"
+    | "need_resolution"
+    | "scope_budget"
+    | "final_send_guard"
+    | "sent";
+  status: "not_required" | "pending" | "rejected" | "sent";
+  reason: string | null;
+  assessment_status: string | null;
+  dc_context_version: number | null;
+  blueprint_version: number | null;
 };
 
 export type AdaptiveTurnResult = {
@@ -934,4 +960,6 @@ export type AdaptiveTurnResult = {
     | "model_failed";
   /** Optional DI21-G-R1 partial-success audit (never includes chart/PFA bodies). */
   primary_partial?: PrimaryPartialSubstatus;
+  /** Privacy-safe formal-ask stage / reason audit. */
+  formal_ask_audit?: FormalAskAudit;
 };

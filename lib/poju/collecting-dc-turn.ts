@@ -18,6 +18,7 @@ import type {
   AdaptiveQuestionPlan,
   AdaptiveTurnSuggestedReply,
   AnswerEvent,
+  FormalAskAudit,
   PrimaryPartialSubstatus,
   UnderstandingState,
 } from "@/lib/poju/decision-intake/types";
@@ -85,6 +86,8 @@ export type CollectingDcTurnResult = {
     | "model_failed";
   /** DI21-G-R1 partial-success audit (never includes chart/PFA bodies). */
   primary_partial?: PrimaryPartialSubstatus;
+  /** Privacy-safe formal-ask stage / reason audit. */
+  formal_ask_audit?: FormalAskAudit;
 };
 
 function mapAdaptiveOutcome(turn: {
@@ -106,6 +109,7 @@ function mapAdaptiveOutcome(turn: {
     | "model_retry_succeeded"
     | "model_failed";
   primary_partial?: PrimaryPartialSubstatus;
+  formal_ask_audit?: FormalAskAudit;
 }, initOnly: boolean): CollectingDcTurnResult {
   const session = {
     ...turn.session,
@@ -124,6 +128,7 @@ function mapAdaptiveOutcome(turn: {
     profile_hash: turn.profile_hash,
     understanding_model_status: turn.understanding_model_status,
     primary_partial: turn.primary_partial,
+    formal_ask_audit: turn.formal_ask_audit,
   };
 
   if (turn.outcome === "dc_persist_failed") {

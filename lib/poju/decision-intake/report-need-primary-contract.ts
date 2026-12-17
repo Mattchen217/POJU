@@ -67,10 +67,25 @@ export type ProjectedReportNeed = {
   fact_role_refs: Array<{ dir_id: string; fact_role: string }>;
   /** Code-authoritative applicability for always / page_07_topic_active. */
   code_applicability_active: boolean | null;
-  /** Whether this need may become a user reality ask (source + ask_policy). */
+  /**
+   * Coarse ask surface (source + ask_policy + code applicability).
+   * NOT full formal-ask authorization — use formal_selection_eligible.
+   */
   user_ask_eligible: boolean;
+  /**
+   * Structural formal-ask eligibility for this turn's DC/Blueprint
+   * (same helper as resolvePrimarySelectedNeed, without model assessment).
+   */
+  formal_selection_eligible: boolean;
+  /** When formal_selection_eligible is false — exact code block reason. */
+  formal_selection_block_reason: string | null;
   fact_summary: ProjectedReportNeedFactSummary;
 };
+
+/** Shared structural Need eligibility (projection + resolver). */
+export type PrimaryNeedSelectionEligibility =
+  | { eligible: true; need_id: string }
+  | { eligible: false; need_id: string; reason: string };
 
 /** SSOT fields Primary must receive for every need (H2-R1 complete projection). */
 export const PROJECTED_REPORT_NEED_SSOT_FIELDS = [
@@ -213,6 +228,11 @@ export function projectReportInformationNeedsForPrimary(input: {
       need.source_kind === "decision_context" &&
       need.ask_policy === "ask_if_material" &&
       code_active !== false;
+    const structural = evaluatePrimaryNeedStructuralEligibility({
+      need_id: need.need_id,
+      blueprint: input.blueprint,
+      dc: input.dc,
+    });
     return {
       need_id: need.need_id,
       // served_by_units is the sole unit list (page_segment_units was a duplicate).
@@ -236,6 +256,10 @@ export function projectReportInformationNeedsForPrimary(input: {
       })),
       code_applicability_active: code_active,
       user_ask_eligible,
+      formal_selection_eligible: structural.eligible,
+      formal_selection_block_reason: structural.eligible
+        ? null
+        : structural.reason,
       fact_summary: dirStateSummary(input.dc, need.dir_ids),
     } satisfies ProjectedReportNeed;
   });
@@ -1050,14 +1074,177 @@ export type PrimarySelectedNeedResolution =
     }
   | { ok: false; reason: string };
 
+type StructuralNeedAssociations = {
+  need: ReportInformationNeed;
+  dir_ids: string[];
+  ddr_ids: string[];
+  fact_role_codes: string[];
+  direction_id: string;
+  gate_class: "P0" | "P1" | "P2";
+};
+
+/**
+ * Structural formal-ask eligibility shared by Primary USER projection and
+ * resolvePrimarySelectedNeed. Does NOT consult model assessment status —
+ * Primary still decides relevant_now / later; server re-checks assessment
+ * separately at authorization time.
+ */
+export function evaluatePrimaryNeedStructuralEligibility(input: {
+  need_id: string;
+  blueprint: DecisionBlueprint | null | undefined;
+  dc: DecisionContext | null | undefined;
+}): PrimaryNeedSelectionEligibility {
+  const needId = input.need_id.trim();
+  if (!needId) {
+    return { eligible: false, need_id: "", reason: "missing_selected_need_id" };
+  }
+  const built = buildStructuralNeedAssociations({
+    need_id: needId,
+    blueprint: input.blueprint,
+    dc: input.dc,
+  });
+  if (!built.ok) {
+    return { eligible: false, need_id: needId, reason: built.reason };
+  }
+  return { eligible: true, need_id: needId };
+}
+
+function buildStructuralNeedAssociations(input: {
+  need_id: string;
+  blueprint: DecisionBlueprint | null | undefined;
+  dc: DecisionContext | null | undefined;
+}):
+  | { ok: true; value: StructuralNeedAssociations }
+  | { ok: false; reason: string } {
+  const needId = input.need_id.trim();
+  const need = reportInformationNeedById(needId);
+  if (!need) {
+    return { ok: false, reason: `need_not_in_ssot:${needId}` };
+  }
+  if (need.source_kind !== "decision_context") {
+    return { ok: false, reason: `need_source_kind_not_askable:${need.source_kind}` };
+  }
+  if (need.ask_policy !== "ask_if_material") {
+    return { ok: false, reason: `need_ask_policy_blocks:${need.ask_policy}` };
+  }
+  if (need.applicability === "system_derived") {
+    return { ok: false, reason: "need_system_derived_not_user_askable" };
+  }
+  if (codeApplicabilityActive(need, input.blueprint) === false) {
+    return { ok: false, reason: "need_code_applicability_inactive" };
+  }
+  if (!input.blueprint) {
+    return { ok: false, reason: "missing_blueprint" };
+  }
+  if (!need.dir_ids.length) {
+    return { ok: false, reason: "need_missing_dir_ids" };
+  }
+  if (!input.dc) {
+    return { ok: false, reason: "missing_decision_context" };
+  }
+
+  const dir_ids: string[] = [];
+  const ddr_ids: string[] = [];
+  const fact_role_codes: string[] = [];
+  const ddrSeen = new Set<string>();
+  const roleSeen = new Set<string>();
+
+  for (const dirId of need.dir_ids) {
+    if (!blueprintAllowsDir(input.blueprint, dirId)) {
+      return { ok: false, reason: `dir_out_of_blueprint:${dirId}` };
+    }
+    const eligibility = dcDirStillOpenForInvestigation(input.dc, dirId);
+    if (!eligibility.ok) {
+      return { ok: false, reason: eligibility.reason };
+    }
+    const resolvedDdr = resolveDdrIdsForDir(dirId, input.blueprint);
+    if (!resolvedDdr.length || resolvedDdr.some((id) => id.startsWith("DDR_FOR_"))) {
+      return { ok: false, reason: `ddr_mapping_invalid:${dirId}` };
+    }
+    for (const ddrId of resolvedDdr) {
+      if (!ddrSeen.has(ddrId)) {
+        ddrSeen.add(ddrId);
+        ddr_ids.push(ddrId);
+      }
+    }
+    dir_ids.push(dirId);
+  }
+
+  const refs = need.fact_role_refs;
+  if (!refs.length) {
+    return { ok: false, reason: "need_missing_fact_role_refs" };
+  }
+  for (const ref of refs) {
+    if (!need.dir_ids.includes(ref.dir_id)) {
+      return {
+        ok: false,
+        reason: `fact_role_dir_not_in_need:${ref.dir_id}/${ref.fact_role}`,
+      };
+    }
+    if (!blueprintAllowsDir(input.blueprint, ref.dir_id)) {
+      return {
+        ok: false,
+        reason: `fact_role_dir_out_of_blueprint:${ref.dir_id}`,
+      };
+    }
+    const def = dirDefinitionById(ref.dir_id);
+    if (!def?.required_fact_roles.includes(ref.fact_role)) {
+      return {
+        ok: false,
+        reason: `fact_role_not_in_catalog:${ref.dir_id}/${ref.fact_role}`,
+      };
+    }
+    const code = `v1/dir/${ref.dir_id}/role/${ref.fact_role}`;
+    if (!roleSeen.has(code)) {
+      roleSeen.add(code);
+      fact_role_codes.push(code);
+    }
+  }
+
+  for (const ddrId of need.related_ddr_ids) {
+    if (ddrId.startsWith("DDR_FOR_")) {
+      return { ok: false, reason: `ddr_placeholder:${ddrId}` };
+    }
+    if (!ddrSeen.has(ddrId)) {
+      const stillValid = dir_ids.some((dirId) =>
+        resolveDdrIdsForDir(dirId, null).includes(ddrId),
+      );
+      if (!stillValid) {
+        return { ok: false, reason: `related_ddr_unresolved:${ddrId}` };
+      }
+      return { ok: false, reason: `related_ddr_out_of_blueprint:${ddrId}` };
+    }
+  }
+
+  const primaryDir = dir_ids[0]!;
+  const direction_id = directionIdForDir(input.blueprint, primaryDir);
+  const gate_class: "P0" | "P1" | "P2" =
+    need.necessity === "required" || need.decision_materiality === "decision_critical"
+      ? "P0"
+      : need.decision_materiality === "ranking_relevant"
+        ? "P1"
+        : "P2";
+
+  return {
+    ok: true,
+    value: {
+      need,
+      dir_ids,
+      ddr_ids,
+      fact_role_codes,
+      direction_id,
+      gate_class,
+    },
+  };
+}
+
 /**
  * H5-R5-R3 — authorize the exact Primary-selected Need from SSOT + Catalog.
  * Never remaps to another Need. Never drops required associations without
  * SSOT basis. Never consults ranked / legal candidate pools.
  *
- * H5-R5-R3-FU2: inherits buildIntakeCandidatesFromDc eligibility —
- * DC DIR must exist; deprecated / known|n_a / intake-answered DIRs fail closed
- * (via isDirAnsweredForIntake; every DIR checked, not first-only).
+ * Uses evaluatePrimaryNeedStructuralEligibility / buildStructuralNeedAssociations
+ * for DC·Blueprint·DIR·DDR·FactRole checks, then model assessment status.
  */
 export function resolvePrimarySelectedNeed(input: {
   selected_need_id: string | null | undefined;
@@ -1104,7 +1291,6 @@ export function resolvePrimarySelectedNeed(input: {
       reason: `context_id_mismatch:${input.context_id}`,
     };
   }
-  // DecisionContext uses `version`; Understanding mirrors it as context_version.
   if (
     input.dc &&
     input.context_version != null &&
@@ -1116,23 +1302,18 @@ export function resolvePrimarySelectedNeed(input: {
     };
   }
 
-  const need = reportInformationNeedById(needId);
-  if (!need) {
-    return { ok: false, reason: `need_not_in_ssot:${needId}` };
+  // Structural first (SSOT / DC / Blueprint / DIR / DDR / FactRole) so exact
+  // code reasons are not masked by the assessment gate.
+  const built = buildStructuralNeedAssociations({
+    need_id: needId,
+    blueprint: input.blueprint,
+    dc: input.dc,
+  });
+  if (!built.ok) {
+    return { ok: false, reason: built.reason };
   }
-  if (need.source_kind !== "decision_context") {
-    return { ok: false, reason: `need_source_kind_not_askable:${need.source_kind}` };
-  }
-  if (need.ask_policy !== "ask_if_material") {
-    return { ok: false, reason: `need_ask_policy_blocks:${need.ask_policy}` };
-  }
-  if (need.applicability === "system_derived") {
-    return { ok: false, reason: "need_system_derived_not_user_askable" };
-  }
-  // C1: page_07 / always are code gates; model_judged is not pre-filtered here.
-  if (codeApplicabilityActive(need, input.blueprint) === false) {
-    return { ok: false, reason: "need_code_applicability_inactive" };
-  }
+
+  // Assessment gate (Primary relevance) — separate from structural eligibility.
   if (
     !needEligibleForImmediateAsk({
       need_id: needId,
@@ -1142,117 +1323,16 @@ export function resolvePrimarySelectedNeed(input: {
   ) {
     return { ok: false, reason: "selected_need_not_ask_eligible" };
   }
-  if (!input.blueprint) {
-    return { ok: false, reason: "missing_blueprint" };
-  }
-  if (!need.dir_ids.length) {
-    return { ok: false, reason: "need_missing_dir_ids" };
-  }
-  if (!input.dc) {
-    return { ok: false, reason: "missing_decision_context" };
-  }
-
-  // C2: resolve FULL required association set — reject Need if any required
-  // association fails. Do not take first-only; do not silently drop.
-  const dir_ids: string[] = [];
-  const ddr_ids: string[] = [];
-  const fact_role_codes: string[] = [];
-  const ddrSeen = new Set<string>();
-  const roleSeen = new Set<string>();
-
-  for (const dirId of need.dir_ids) {
-    if (!blueprintAllowsDir(input.blueprint, dirId)) {
-      return { ok: false, reason: `dir_out_of_blueprint:${dirId}` };
-    }
-    const eligibility = dcDirStillOpenForInvestigation(input.dc, dirId);
-    if (!eligibility.ok) {
-      return { ok: false, reason: eligibility.reason };
-    }
-    const resolvedDdr = resolveDdrIdsForDir(dirId, input.blueprint);
-    if (!resolvedDdr.length || resolvedDdr.some((id) => id.startsWith("DDR_FOR_"))) {
-      return { ok: false, reason: `ddr_mapping_invalid:${dirId}` };
-    }
-    // Every SSOT-listed related_ddr that applies to this dir must resolve;
-    // related_ddr_ids is derived from dirs — require Catalog coverage for all.
-    for (const ddrId of resolvedDdr) {
-      if (!ddrSeen.has(ddrId)) {
-        ddrSeen.add(ddrId);
-        ddr_ids.push(ddrId);
-      }
-    }
-    dir_ids.push(dirId);
-  }
-
-  // fact_role_refs are required associations for askable DC needs.
-  const refs = need.fact_role_refs;
-  if (!refs.length) {
-    return { ok: false, reason: "need_missing_fact_role_refs" };
-  }
-  for (const ref of refs) {
-    if (!need.dir_ids.includes(ref.dir_id)) {
-      return {
-        ok: false,
-        reason: `fact_role_dir_not_in_need:${ref.dir_id}/${ref.fact_role}`,
-      };
-    }
-    if (!blueprintAllowsDir(input.blueprint, ref.dir_id)) {
-      return {
-        ok: false,
-        reason: `fact_role_dir_out_of_blueprint:${ref.dir_id}`,
-      };
-    }
-    const def = dirDefinitionById(ref.dir_id);
-    if (!def?.required_fact_roles.includes(ref.fact_role)) {
-      return {
-        ok: false,
-        reason: `fact_role_not_in_catalog:${ref.dir_id}/${ref.fact_role}`,
-      };
-    }
-    const code = `v1/dir/${ref.dir_id}/role/${ref.fact_role}`;
-    if (!roleSeen.has(code)) {
-      roleSeen.add(code);
-      fact_role_codes.push(code);
-    }
-  }
-
-  // SSOT related_ddr_ids must all be present in the resolved Catalog set
-  // (or reject — never drop without optional marker; SSOT has no optional DDR).
-  for (const ddrId of need.related_ddr_ids) {
-    if (ddrId.startsWith("DDR_FOR_")) {
-      return { ok: false, reason: `ddr_placeholder:${ddrId}` };
-    }
-    if (!ddrSeen.has(ddrId)) {
-      // related_ddr may be broader than Blueprint-filtered resolve — require
-      // Blueprint allows it and Catalog maps it, else reject Need.
-      const stillValid = dir_ids.some((dirId) =>
-        resolveDdrIdsForDir(dirId, null).includes(ddrId),
-      );
-      if (!stillValid) {
-        return { ok: false, reason: `related_ddr_unresolved:${ddrId}` };
-      }
-      // Blueprint filtered it out → required association failed.
-      return { ok: false, reason: `related_ddr_out_of_blueprint:${ddrId}` };
-    }
-  }
-
-  const primaryDir = dir_ids[0]!;
-  const direction_id = directionIdForDir(input.blueprint, primaryDir);
-  const gate_class: "P0" | "P1" | "P2" =
-    need.necessity === "required" || need.decision_materiality === "decision_critical"
-      ? "P0"
-      : need.decision_materiality === "ranking_relevant"
-        ? "P1"
-        : "P2";
 
   return {
     ok: true,
-    need,
+    need: built.value.need,
     need_id: needId,
-    dir_ids,
-    ddr_ids,
-    fact_role_codes,
-    direction_id,
-    gate_class,
+    dir_ids: built.value.dir_ids,
+    ddr_ids: built.value.ddr_ids,
+    fact_role_codes: built.value.fact_role_codes,
+    direction_id: built.value.direction_id,
+    gate_class: built.value.gate_class,
     internal_candidate_id: primaryNeedInternalCandidateId(needId),
   };
 }
