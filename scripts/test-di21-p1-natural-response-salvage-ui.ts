@@ -1,13 +1,14 @@
 /**
- * DI21 P1 — Primary natural response salvage must reach chat UI.
+ * DI21 P1 / P1-FU1 — Primary natural response salvage must reach chat UI.
  *
  * Reproduces: valid response.response_text + unrelated already_sufficient
  * evidence → parser salvage → adaptive-turn → collecting-dc-turn → agent
- * assistant message. Must NOT collapse to understanding_model_failed-only bubble.
+ * assistant message → SSE complete → client session apply → visible/poju
+ * message props for PojuChat. Must NOT collapse to understanding_model_failed-only.
  *
  *   pnpm exec tsx --require ./scripts/fixtures/register-server-only.cjs scripts/test-di21-p1-natural-response-salvage-ui.ts
  *
- * Offline only — no live Provider.
+ * Offline only — no live Provider. No browser rendering (component props only).
  */
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
@@ -28,14 +29,24 @@ import {
 import { makePrimaryPartialSubstatus } from "../lib/poju/decision-intake/invalidate-unauthorized-ask-plan";
 import type { CollectingDcTurnResult } from "../lib/poju/collecting-dc-turn";
 import { runCollectingDcTurn } from "../lib/poju/collecting-dc-turn";
+import {
+  __setM1rPersistForTests,
+} from "../lib/poju/decision-intake/fresh-session-bootstrap";
 import type {
   AdaptiveQuestionPlan,
   UnderstandingState,
 } from "../lib/poju/decision-intake/types";
 import type { DecisionContext } from "../lib/poju/decision-context/types";
 import type { POJUSessionState } from "../lib/poju/types";
+import type { POJULLMResponse } from "../lib/llm/poju-llm";
 import { createInitialAgentState } from "../lib/poju/agent-state";
 import { createDefaultControlPlane } from "../lib/poju/decision-context/control-plane";
+import { pojuLlmToChatPayload } from "../lib/poju/serialize-chat-payload";
+import {
+  readSseAuthoritativeChat,
+  shouldApplyAuthoritativeSessionAfterSseDrain,
+  type AuthoritativeChatClientSuccess,
+} from "../lib/poju/session-authority/chat-client";
 import { testSessionState } from "./fixtures/intake-r6-session";
 import { installIntakeR6TestGlobals } from "./fixtures/test-browser-globals";
 import { bindClarificationCasApi } from "../lib/poju/decision-intake/clarification-cas-bridge";
@@ -145,6 +156,101 @@ function collectingSession(): POJUSessionState {
   });
 }
 
+/** Fresh session (no draft DC) → production bootstrap init_only Primary path. */
+function freshSessionNoDc(sessionId = "s_p1_fu1_fresh"): POJUSessionState {
+  const agent = createInitialAgentState({ original_question: STATEMENT });
+  agent.current_phase = "collecting_context";
+  return testSessionState(sessionId, NOW, {
+    original_question: STATEMENT,
+    agent_v2: agent,
+    decision_context: null,
+    decision_blueprint: null,
+    decision_understanding: null,
+    adaptive_ask_plan: null,
+    control_plane: createDefaultControlPlane(),
+    locked_output_locale: "en",
+    expires_at: "2099-01-01T00:00:00.000Z",
+    session_revision: 0,
+  });
+}
+
+function llmFromLastAssistant(session: POJUSessionState): POJULLMResponse {
+  const last = [...(session.messages ?? [])]
+    .reverse()
+    .find((m) => m.role === "assistant");
+  return {
+    response: last?.content ?? "",
+    model: typeof last?.meta?.llm_model === "string" ? last.meta.llm_model : "",
+    tokens_used:
+      typeof last?.meta?.tokens_used === "number" ? last.meta.tokens_used : 0,
+    user_intent: "unclear",
+    current_state: "collecting_context",
+    topic_drift_detected: false,
+    context_updates: {},
+    contains_delivery: false,
+  };
+}
+
+function sseFrame(payload: Record<string, unknown>): string {
+  return `data: ${JSON.stringify(payload)}\n\n`;
+}
+
+function streamFromFrames(frames: string[]): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  let i = 0;
+  return new ReadableStream({
+    pull(controller) {
+      if (i >= frames.length) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(encoder.encode(frames[i]!));
+      i += 1;
+    },
+  });
+}
+
+/** Mirrors POJUChatUI visibleMessages → pojuMessages content mapping (no React). */
+function visiblePojuMessageProps(session: POJUSessionState): Array<{
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+}> {
+  const visible = (session.messages ?? []).filter(
+    (m) =>
+      m.role !== "system" &&
+      !m.content.trim().startsWith("[SYSTEM:") &&
+      m.meta?.kind !== "paywall",
+  );
+  return visible.map((m) => ({
+    id: m.client_id ?? m.timestamp,
+    role: m.role as "user" | "assistant",
+    content: m.content,
+  }));
+}
+
+function unrelatedEvidenceHook(counter: { n: number }) {
+  return async (input: { session: POJUSessionState }) => {
+    counter.n += 1;
+    const facts = input.session.decision_context?.reality_facts ?? [];
+    const bare =
+      facts.find((f) => !(f.related_dir_ids && f.related_dir_ids.length)) ??
+      facts.find(
+        (f) => !(f.related_dir_ids ?? []).includes("DIR-OPT-ON-TABLE"),
+      ) ??
+      facts[0];
+    assert.ok(bare?.fact_id, "bootstrap must seed at least one RealityFact");
+    // Omit NEED_DQ already_sufficient so the first hard fail is the OPT
+    // unrelated_evidence_anchor (matches the live P1 failure class).
+    return jointPrimaryJson({
+      response_text: NATURAL,
+      decision_question_anchor: null,
+      already_sufficient_need_id: NEED_OPT,
+      already_sufficient_anchor: bare!.fact_id,
+    });
+  };
+}
+
 function narrative(): string {
   return (
     "User is comparing a stable role against a higher-scope startup move with " +
@@ -156,18 +262,28 @@ function jointPrimaryJson(opts: {
   response_text: string;
   already_sufficient_need_id?: string;
   already_sufficient_anchor?: string;
+  /** When set, replaces the default NEED_DQ already_sufficient row. */
+  decision_question_anchor?: string | null;
   selected_need_id?: string | null;
   formal_question?: string | null;
   path_broken?: boolean;
 }) {
-  const assessment = [
-    {
+  const assessment: Array<{
+    need_id: string;
+    status: string;
+    rationale: string;
+    evidence_anchors: string[];
+  }> = [];
+  if (opts.decision_question_anchor !== null) {
+    assessment.push({
       need_id: NEED_DQ,
       status: "already_sufficient",
       rationale: "Decision question stated in opening.",
-      evidence_anchors: [DQ_FACT_ID],
-    },
-  ];
+      evidence_anchors: [
+        opts.decision_question_anchor?.trim() || DQ_FACT_ID,
+      ],
+    });
+  }
   if (opts.already_sufficient_need_id && opts.already_sufficient_anchor) {
     assessment.push({
       need_id: opts.already_sufficient_need_id,
@@ -729,6 +845,193 @@ async function main() {
         false,
         "understanding_model_failed branch must not assign model_response_text: undefined",
       );
+      assert.equal(
+        /suggested_replies:\s*undefined/.test(block),
+        false,
+        "understanding_model_failed branch must not assign suggested_replies: undefined",
+      );
+    },
+  );
+
+  await check(
+    "11-FU1: real mapper→agent→SSE→visible props (no CollectingDcTurn inject)",
+    async () => {
+      const { handleUserMessage } = await import("../lib/poju/agent");
+      const note = localizedM1AskFailClosedNote("en");
+      const failOnly = localizedM1UnderstandingModelFailedBubble("en");
+      const primaryCounter = { n: 0 };
+      const base = freshSessionNoDc("s_p1_fu1_int");
+      const beforeMsgs = base.messages.length;
+
+      __setM1rPersistForTests(async (_prev, next) => ({
+        session: next,
+        committed: true,
+      }));
+      let out: POJUSessionState;
+      try {
+        out = await handleUserMessage({
+          session: base,
+          userMessage: STATEMENT,
+          locale: "en",
+          __testOnlyM1Hooks: {
+            dcCollectPersist: commitPersist(),
+            primaryQaModel: unrelatedEvidenceHook(primaryCounter),
+            // Guard: legacy free-form / dual-call paths must not fire.
+            interpretAnswerModel: async () => {
+              throw new Error("legacy interpretAnswerModel must not run");
+            },
+            understandingResponseModel: async () => {
+              throw new Error("legacy understandingResponseModel must not run");
+            },
+          },
+        });
+      } finally {
+        __setM1rPersistForTests(null);
+      }
+
+      assert.equal(primaryCounter.n, 1, "exactly one Primary model call");
+
+      const assistants = (out.messages ?? []).filter((m) => m.role === "assistant");
+      const users = (out.messages ?? []).filter(
+        (m) => m.role === "user" && !m.is_rejected,
+      );
+      assert.equal(assistants.length, 1, "exactly one assistant bubble");
+      assert.ok(users.length >= 1, "user turn persisted");
+      assert.ok(
+        out.messages.length > beforeMsgs,
+        "session gained the user+assistant turn",
+      );
+
+      const asst = assistants[0]!;
+      assert.ok(asst.content.includes(NATURAL));
+      assert.ok(asst.content.includes(note));
+      assert.notEqual(asst.content.trim(), failOnly.trim());
+      assert.equal(asst.meta?.di2_natural_reply_displayed, true);
+      assert.equal(asst.meta?.di2_authorized_ask_displayed, false);
+      assert.equal(asst.meta?.m1_skipped_generic_chat_llm, true);
+      assert.equal(asst.meta?.di2_primary_partial?.natural_response, "validated");
+      assert.match(
+        String(asst.meta?.m1_ask_error ?? ""),
+        /unrelated_evidence_anchor/,
+      );
+
+      // Failure-path side effects: no formal ask authorization / budget debit.
+      assert.equal(out.adaptive_ask_plan, null);
+      assert.equal(
+        out.decision_understanding?.last_sent_question ?? null,
+        null,
+      );
+      assert.equal(
+        out.decision_understanding?.budget.session_asked_count ?? 0,
+        0,
+      );
+      assert.equal(
+        (out.decision_understanding?.budget.remaining_hard_budget ?? 16) >= 8,
+        true,
+      );
+
+      // SSE complete payload retains assistant content + authoritative session.
+      const llm = llmFromLastAssistant(out);
+      assert.ok(llm.response.includes(NATURAL));
+      const chatPayload = pojuLlmToChatPayload(llm);
+      assert.equal(chatPayload.response, asst.content);
+
+      const revision = 1;
+      const completeEvent: Record<string, unknown> = {
+        type: "complete",
+        ...chatPayload,
+        authoritative_session: { ...out, session_revision: revision },
+        session_authority: {
+          authority: "server",
+          session_id: out.session_id,
+          revision,
+          session: { ...out, session_revision: revision },
+        },
+        session_revision: revision,
+        turn_idempotent: false,
+      };
+
+      let primaryCb: AuthoritativeChatClientSuccess | null = null;
+      const response = new Response(streamFromFrames([sseFrame(completeEvent)]), {
+        headers: { "Content-Type": "text/event-stream" },
+      });
+      const sseResult = await readSseAuthoritativeChat(response, {
+        session: base,
+        user_message: STATEMENT,
+        client_turn_id: "turn_fu1_sse",
+        expected_revision: 0,
+        locale: "en",
+        onPrimaryComplete: (s) => {
+          primaryCb = s;
+        },
+      });
+      assert.ok(primaryCb);
+      assert.equal(sseResult.response, asst.content);
+      assert.ok(sseResult.session.messages.some((m) => m.content === asst.content));
+      assert.equal(
+        shouldApplyAuthoritativeSessionAfterSseDrain({
+          aborted: false,
+          turnGeneration: 1,
+          currentGeneration: 1,
+        }),
+        true,
+      );
+
+      // Frontend visible → PojuChat message props (source-level; no browser render).
+      const applied = sseResult.session;
+      const props = visiblePojuMessageProps(applied);
+      const asstProps = props.filter((p) => p.role === "assistant");
+      assert.equal(asstProps.length, 1);
+      assert.equal(asstProps[0]!.content, asst.content);
+      assert.ok(asstProps[0]!.content.includes(NATURAL));
+      // PojuChat renders assistant via `messages[].content` → RichReadingText;
+      // browser DOM paint is not executed in this offline suite.
+      void (asstProps[0] as { content: string });
+    },
+  );
+
+  await check(
+    "12-FU1: invalid response still fail-closed (no forged salvage) end-to-end",
+    async () => {
+      const { handleUserMessage } = await import("../lib/poju/agent");
+      const primaryCounter = { n: 0 };
+      __setM1rPersistForTests(async (_prev, next) => ({
+        session: next,
+        committed: true,
+      }));
+      let out: POJUSessionState;
+      try {
+        out = await handleUserMessage({
+          session: freshSessionNoDc("s_p1_fu1_invalid"),
+          userMessage: STATEMENT,
+          locale: "en",
+          __testOnlyM1Hooks: {
+            dcCollectPersist: commitPersist(),
+            primaryQaModel: async (input) => {
+              primaryCounter.n += 1;
+              const facts = input.session.decision_context?.reality_facts ?? [];
+              const bare = facts[0];
+              assert.ok(bare?.fact_id);
+              return jointPrimaryJson({
+                response_text: '{"candidate_id":"x"}',
+                already_sufficient_need_id: NEED_OPT,
+                already_sufficient_anchor: bare!.fact_id,
+              });
+            },
+          },
+        });
+      } finally {
+        __setM1rPersistForTests(null);
+      }
+      assert.equal(primaryCounter.n, 1);
+      const asst = [...out.messages].reverse().find((m) => m.role === "assistant");
+      assert.ok(asst);
+      assert.equal(
+        asst!.content.trim(),
+        localizedM1UnderstandingModelFailedBubble("en").trim(),
+      );
+      assert.equal(out.decision_understanding?.last_sent_question ?? null, null);
+      assert.equal(out.adaptive_ask_plan, null);
     },
   );
 
@@ -738,6 +1041,9 @@ async function main() {
     .digest("hex")
     .slice(0, 12);
   console.log(`\nfixture_fingerprint=${fingerprint}`);
+  console.log(
+    `\nbrowser_rendering_executed=false (props/source-level only)`,
+  );
   console.log(
     `\nDI21 P1 salvage→UI done: ${passed} passed, ${failed} failed`,
   );
