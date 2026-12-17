@@ -4,7 +4,7 @@
 |-------|-------|
 | **Start HEAD / baseline** | `1a3c14efc2dd0338d15824ac4d80aa1e7a29e3a4` |
 | **Code SHA** | `ca4cf4c41c8e3e9be115ef19e060bf3ebb916b17` |
-| **Final docs tip** | _(filled after docs commit)_ |
+| **Final docs tip** | `3481cb9b7a25fd22917d6bc66d1bbb642f4f805e` |
 | **Branch** | `main` (direct) |
 | **Live / Luna / OpenRouter** | **0 requests** |
 | **Deploy** | **not executed** |
