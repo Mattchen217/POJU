@@ -19,6 +19,7 @@ import {
   type YongshenAnalysis,
 } from "@/lib/calculations/yongshen-heuristic";
 import { inferPatternHeuristic } from "@/lib/calculations/pattern-heuristic";
+import { resolveProfilePatternSelection } from "@/lib/calculations/pattern-authority";
 import type { UserProfile } from "@/lib/profile/types";
 
 export type ProfileStrength = "strong" | "balanced" | "weak";
@@ -288,50 +289,15 @@ export function buildProfileStructured(input: {
     tenGodsForPattern.length > 0
       ? inferPatternHeuristic({ tenGods: tenGodsForPattern, strength })
       : null;
-  // Prefer deterministic short label when diagnosis only has "日主…四柱…" scaffold.
   const diagnosisPattern = String(profile.diagnosis.patternSummary ?? "").trim();
-  const patternLooksGeneric =
-    !diagnosisPattern ||
-    /^日主/.test(diagnosisPattern) ||
-    diagnosisPattern.length < 4 ||
-    /四柱/.test(diagnosisPattern);
-  let pattern: string;
-  let pattern_authority: ProfilePatternAuthority;
-  let pattern_structure: ProfilePatternStructure | undefined;
-
-  const heuristicStructure = (): ProfilePatternStructure => ({
-    id: patternHeuristic!.id,
-    concepts: [...patternHeuristic!.concepts],
-    relation: patternHeuristic!.relation,
-    qualification: patternHeuristic!.qualification,
-    // Do not register broad parents like pillars_detail — provenance must stay precise.
-    source_fields: [
-      "structured.pattern",
-      "structured.pattern_structure",
-      "structured.strength",
-    ],
+  const {
+    pattern,
+    pattern_authority,
+    pattern_structure,
+  } = resolveProfilePatternSelection({
+    diagnosisPattern,
+    patternHeuristic,
   });
-
-  if (patternLooksGeneric) {
-    if (patternHeuristic) {
-      pattern = patternHeuristic.han;
-      pattern_authority = "heuristic";
-      pattern_structure = heuristicStructure();
-    } else {
-      pattern = diagnosisPattern || "扶抑正格";
-      pattern_authority = diagnosisPattern ? "diagnosis" : "fallback_default";
-      pattern_structure = undefined;
-    }
-  } else {
-    // Non-generic diagnosis is authoritative prose — do not attach a conflicting heuristic.
-    pattern = diagnosisPattern;
-    pattern_authority = "diagnosis";
-    if (patternHeuristic && patternHeuristic.han === diagnosisPattern) {
-      pattern_structure = heuristicStructure();
-    } else {
-      pattern_structure = undefined;
-    }
-  }
 
   const bazi_enrichment =
     pillars_detail && yongshen

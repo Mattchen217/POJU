@@ -57,7 +57,7 @@ function fixtureStructured(): ProfileStructured {
       qualification: "tendency",
       source_fields: [
         "structured.pattern",
-        "structured.pattern_structure",
+        "structured.pattern_structure.concepts",
         "structured.strength",
       ],
     },
@@ -154,13 +154,13 @@ function incidentSegments(): QaPersonalFeatureBasisSegment[] {
     {
       type: "term",
       term_id: "class_cai_xing",
-      source_fields: ["structured.pattern_structure"],
+      source_fields: ["structured.pattern_structure.concepts.0"],
     },
     { type: "text", text: " and " },
     {
       type: "term",
       term_id: "class_guan_xing",
-      source_fields: ["structured.pattern_structure"],
+      source_fields: ["structured.pattern_structure.concepts.1"],
     },
     { type: "text", text: " co-present. " },
     {
@@ -220,6 +220,8 @@ check("prompt uses basis_segments protocol; no traditional-source marking mandat
   assert.ok(en.includes("allowed_term_manifest"));
   assert.ok(en.includes("semantic_interpretation"));
   assert.ok(en.includes("禁止出现任何汉字"));
+  assert.ok(en.includes("closed_set_only"));
+  assert.ok(en.includes("禁止把 ziwei_closed_set 当作本轮 available 依据性结论的来源"));
   assert.ok(!en.includes("保留代码术语表可识别的规范传统源词原形"));
   const src = readFileSync(
     join(process.cwd(), "lib/poju/decision-intake/qa-personal-feature-analysis.ts"),

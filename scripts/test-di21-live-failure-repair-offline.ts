@@ -557,7 +557,7 @@ const r3Structured: ProfileStructured = {
     qualification: "tendency",
     source_fields: [
       "structured.pattern",
-      "structured.pattern_structure",
+      "structured.pattern_structure.concepts",
       "structured.strength",
     ],
   },
@@ -622,13 +622,13 @@ check("财官同现 split into atomic SSOT term segments — no compound slug", 
       {
         type: "term",
         term_id: "class_cai_xing",
-        source_fields: ["structured.pattern_structure"],
+        source_fields: ["structured.pattern_structure.concepts.0"],
       },
       { type: "text", text: " and " },
       {
         type: "term",
         term_id: "class_guan_xing",
-        source_fields: ["structured.pattern_structure"],
+        source_fields: ["structured.pattern_structure.concepts.1"],
       },
       { type: "text", text: " appear together." },
     ],
@@ -661,13 +661,13 @@ for (const loc of ["en", "es", "fr", "de", "zh"] as const) {
         {
           type: "term",
           term_id: "class_cai_xing",
-          source_fields: ["structured.pattern_structure"],
+          source_fields: ["structured.pattern_structure.concepts.0"],
         },
         { type: "text", text: loc === "zh" ? "与" : " and " },
         {
           type: "term",
           term_id: "class_guan_xing",
-          source_fields: ["structured.pattern_structure"],
+          source_fields: ["structured.pattern_structure.concepts.1"],
         },
         {
           type: "text",

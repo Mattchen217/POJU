@@ -18,10 +18,15 @@ export { getLifeStage, getLifeStageI18nKey } from "./chang-sheng";
 export { computeYongshenAnalysis, yongshenToDiagnosisElements } from "./yongshen-heuristic";
 export { inferPatternHeuristic } from "./pattern-heuristic";
 export {
+  resolveProfilePatternSelection,
+  isGenericDiagnosisPattern,
+} from "./pattern-authority";
+export {
   buildPartnerArchetypeHints,
   formatPartnerArchetypeHintsForInventory,
 } from "./partner-archetype-hints";
 export type { PatternHeuristic } from "./pattern-heuristic";
+export type { ResolvedProfilePattern } from "./pattern-authority";
 export type { PartnerArchetypeHint } from "./partner-archetype-hints";
 export type { YongshenAnalysis } from "./yongshen-heuristic";
 export type { BaziEnrichment, ProfileStructured, PillarDetail } from "./build-profile-structured";
