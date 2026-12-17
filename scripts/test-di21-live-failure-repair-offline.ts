@@ -32,7 +32,10 @@ import {
 } from "../lib/poju/decision-intake/qa-personal-feature-analysis-prompt";
 import { normalizeSuggestedReplies } from "../lib/poju/decision-intake/understanding-response-model";
 import {
+  buildPrimaryPayloadDiagRecord,
+  createPrimaryPayloadCorrelationId,
   finalizePrimaryUserAuditAfterCompaction,
+  measurePrimaryUserPayloadSizes,
   validatePrimaryNaturalResponse,
 } from "../lib/poju/decision-intake/primary-qa-model";
 import { PRIMARY_QA_DEVELOPER_PROMPT } from "../lib/poju/decision-intake/primary-qa-developer-prompt";
@@ -362,18 +365,31 @@ check("post-compaction audit is what the guard uses (soft-limit false reject)", 
 
   // Synthetic short developer prompt so soft-limit sits between pre/post USER.
   const synthPrompt = "PRIMARY_DEV_SYNTH";
-  const preEst = estimateTokensFromChars(synthPrompt.length + preText.length);
-  const postEst = estimateTokensFromChars(synthPrompt.length + postText.length);
-  const softLimit = Math.floor((preEst + postEst) / 2);
-  assert.ok(preEst > softLimit, `pre ${preEst} should exceed soft ${softLimit}`);
-  assert.ok(postEst <= softLimit, `post ${postEst} should be under soft ${softLimit}`);
+  const metrics = measurePrimaryUserPayloadSizes({
+    preCompactionUserText: preText,
+    postCompactionUserText: postText,
+    developerPrompt: synthPrompt,
+  });
+  const softLimit = Math.floor(
+    (metrics.pre_compaction_estimated_input_tokens +
+      metrics.post_compaction_estimated_input_tokens) /
+      2,
+  );
+  assert.ok(
+    metrics.pre_compaction_estimated_input_tokens > softLimit,
+    `pre ${metrics.pre_compaction_estimated_input_tokens} should exceed soft ${softLimit}`,
+  );
+  assert.ok(
+    metrics.post_compaction_estimated_input_tokens <= softLimit,
+    `post ${metrics.post_compaction_estimated_input_tokens} should be under soft ${softLimit}`,
+  );
 
-  const preAudit: UnderstandingInputAudit = {
+  const seedAudit: UnderstandingInputAudit = {
     parts: [],
     total_chars: synthPrompt.length + preText.length,
     total_bytes: synthPrompt.length + preText.length,
-    estimated_tokens: preEst,
-    user_payload_estimated_tokens: estimateTokensFromChars(preText.length),
+    estimated_tokens: metrics.pre_compaction_estimated_input_tokens,
+    user_payload_estimated_tokens: metrics.pre_compaction_user_estimated_tokens,
     history_message_count: 1,
     reality_fact_count: 0,
     understood_item_count: 0,
@@ -382,22 +398,142 @@ check("post-compaction audit is what the guard uses (soft-limit false reject)", 
     context_window_exceeded: true,
     context_window_soft_limit_tokens: softLimit,
   };
-  const finalized = finalizePrimaryUserAuditAfterCompaction({
+  const audit = finalizePrimaryUserAuditAfterCompaction({
     compactedUserText: postText,
     developerPrompt: synthPrompt,
-    preCompactionAudit: preAudit,
+    softLimitTokens: softLimit,
+    seedAudit,
   });
-  assert.equal(finalized.pre_compaction.context_window_exceeded, true);
-  assert.equal(finalized.pre_compaction.estimated_tokens, preEst);
-  assert.equal(finalized.audit.context_window_exceeded, false);
-  assert.equal(finalized.audit.estimated_tokens, postEst);
+  assert.equal(audit.context_window_exceeded, false);
+  assert.equal(
+    audit.estimated_tokens,
+    metrics.post_compaction_estimated_input_tokens,
+  );
   assert.ok(
-    finalized.audit.estimated_tokens !==
-      finalized.pre_compaction.estimated_tokens,
+    audit.estimated_tokens !== metrics.pre_compaction_estimated_input_tokens,
   );
   // Production soft limit unchanged; real guard uses finalize after compact.
   assert.equal(UNDERSTANDING_CONTEXT_WINDOW_TOKEN_SOFT_LIMIT, 180_000);
   assert.ok(PRIMARY_QA_DEVELOPER_PROMPT.includes("USER 字段引用指针"));
+});
+
+console.log("\n== R2 diagnostic accuracy ==");
+check("pre-compaction USER is after Primary-specific fields, not Understanding-only", () => {
+  const understandingProjection = {
+    language: "en",
+    current_user_message: { text: "hello world decision essay pad".repeat(5) },
+    conversation_history: [{ role: "user", content: "hi" }],
+  };
+  // Simulate attach order in buildPrimaryUserPayload (after strip, before compact).
+  const primaryReady = {
+    ...understandingProjection,
+    answer_interpretation_context: { decision_question: "q", authorized: true },
+    pending_control_context: { requires_pending_control_resolution: false },
+    pending_answer_context: { requires_pending_answer_resolution: false },
+    intake_protection_context: { streak: 0 },
+    topic_classification_context: { catalog_ok: true },
+    conflict_clarification_context: { requires_conflict_clarification: false },
+  };
+  const understandingOnlyText = JSON.stringify(understandingProjection);
+  const preCompactionUserText = JSON.stringify(primaryReady);
+  assert.ok(preCompactionUserText.length > understandingOnlyText.length);
+  assert.ok(preCompactionUserText.includes("pending_control_context"));
+  assert.ok(preCompactionUserText.includes("intake_protection_context"));
+  assert.ok(preCompactionUserText.includes("topic_classification_context"));
+  assert.ok(preCompactionUserText.includes("conflict_clarification_context"));
+  assert.ok(preCompactionUserText.includes("answer_interpretation_context"));
+
+  const postCompactionUserText = JSON.stringify(
+    compactPrimaryUserObject(primaryReady),
+  );
+  const metrics = measurePrimaryUserPayloadSizes({
+    preCompactionUserText,
+    postCompactionUserText,
+    developerPrompt: PRIMARY_QA_DEVELOPER_PROMPT,
+  });
+  assert.equal(metrics.pre_compaction_user_chars, preCompactionUserText.length);
+  assert.equal(metrics.post_compaction_user_chars, postCompactionUserText.length);
+  assert.equal(
+    metrics.developer_prompt_chars,
+    PRIMARY_QA_DEVELOPER_PROMPT.length,
+  );
+  // USER char counts exclude developer prompt; input estimate includes both.
+  assert.ok(metrics.developer_prompt_chars > 0);
+  assert.ok(
+    metrics.pre_compaction_estimated_input_tokens >
+      metrics.pre_compaction_user_estimated_tokens,
+  );
+  assert.equal(
+    metrics.pre_compaction_estimated_input_tokens,
+    estimateTokensFromChars(
+      metrics.developer_prompt_chars + metrics.pre_compaction_user_chars,
+    ),
+  );
+  assert.equal(
+    metrics.post_compaction_estimated_input_tokens,
+    estimateTokensFromChars(
+      metrics.developer_prompt_chars + metrics.post_compaction_user_chars,
+    ),
+  );
+  // Same developer prompt in both estimates.
+  assert.equal(
+    metrics.pre_compaction_estimated_input_tokens -
+      metrics.pre_compaction_user_estimated_tokens,
+    metrics.post_compaction_estimated_input_tokens -
+      metrics.post_compaction_user_estimated_tokens,
+  );
+});
+
+check("pre/post diag records share one correlation; no raw USER content", () => {
+  const correlation = createPrimaryPayloadCorrelationId();
+  assert.ok(correlation.length >= 8);
+  const metrics = measurePrimaryUserPayloadSizes({
+    preCompactionUserText: '{"a":1,"pending_control_context":{}}',
+    postCompactionUserText: '{"a":1}',
+    developerPrompt: "DEV",
+  });
+  const pre = buildPrimaryPayloadDiagRecord({
+    phase: "pre_invoke",
+    correlation,
+    locale: "en",
+    metrics,
+    need_count: 51,
+  });
+  const post = buildPrimaryPayloadDiagRecord({
+    phase: "post_invoke",
+    correlation,
+    metrics,
+    provider_prompt_tokens: 120000,
+    completion_tokens: 8000,
+    reasoning_tokens: 8000,
+    finish_reason: "stop",
+  });
+  const err = buildPrimaryPayloadDiagRecord({
+    phase: "invoke_error",
+    correlation,
+    metrics,
+    error_kind: "openrouter_failed",
+  });
+  assert.equal(pre.correlation, correlation);
+  assert.equal(post.correlation, correlation);
+  assert.equal(err.correlation, correlation);
+  assert.equal(pre.pre_compaction_user_chars, metrics.pre_compaction_user_chars);
+  assert.equal(post.post_compaction_user_chars, metrics.post_compaction_user_chars);
+  assert.equal(pre.estimated_input_tokens_are_local_char4, true);
+  // Provider usage separate from local estimates.
+  assert.equal(post.provider_prompt_tokens, 120000);
+  assert.equal(post.completion_tokens, 8000);
+  assert.equal(post.reasoning_tokens, 8000);
+  assert.ok(post.provider_prompt_tokens !== post.post_compaction_estimated_input_tokens);
+  for (const rec of [pre, post, err]) {
+    assert.ok(!("pre_compaction_user_text" in rec));
+    assert.ok(!("user_text" in rec));
+    assert.ok(!("prompt" in rec));
+    assert.ok(!("messages" in rec));
+    assert.ok(!("personal_profile" in rec));
+    const serialized = JSON.stringify(rec);
+    assert.ok(!serialized.includes("pending_control_context"));
+  }
 });
 
 console.log("\n== R3 PFA compositional terminology ==");

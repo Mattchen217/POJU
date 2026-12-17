@@ -963,6 +963,212 @@ export function applyPrimaryQaToUnderstandingState(
   };
 }
 
+function utf8ByteLength(text: string): number {
+  if (typeof TextEncoder !== "undefined") {
+    return new TextEncoder().encode(text).length;
+  }
+  return text.length;
+}
+
+/** Local char/4 size pair for one Primary USER serialization + developer prompt. */
+export type PrimaryUserPayloadSizeMetrics = {
+  developer_prompt_chars: number;
+  developer_prompt_bytes: number;
+  /** Exact serialized Primary USER before compactPrimaryUserObject. */
+  pre_compaction_user_chars: number;
+  pre_compaction_user_bytes: number;
+  /** Exact serialized Primary USER after compaction (what is sent). */
+  post_compaction_user_chars: number;
+  post_compaction_user_bytes: number;
+  /** Local estimate: developer + pre USER. Not provider prompt_tokens. */
+  pre_compaction_estimated_input_tokens: number;
+  /** Local estimate: developer + post USER. Not provider prompt_tokens. */
+  post_compaction_estimated_input_tokens: number;
+  pre_compaction_user_estimated_tokens: number;
+  post_compaction_user_estimated_tokens: number;
+};
+
+/**
+ * Measure pre/post Primary USER sizes with the same developer prompt + estimator.
+ * USER char counts exclude the developer prompt.
+ */
+export function measurePrimaryUserPayloadSizes(input: {
+  preCompactionUserText: string;
+  postCompactionUserText: string;
+  developerPrompt: string;
+}): PrimaryUserPayloadSizeMetrics {
+  const developer_prompt_chars = input.developerPrompt.length;
+  const developer_prompt_bytes = utf8ByteLength(input.developerPrompt);
+  const pre_compaction_user_chars = input.preCompactionUserText.length;
+  const pre_compaction_user_bytes = utf8ByteLength(input.preCompactionUserText);
+  const post_compaction_user_chars = input.postCompactionUserText.length;
+  const post_compaction_user_bytes = utf8ByteLength(input.postCompactionUserText);
+  const pre_compaction_user_estimated_tokens = estimateTokensFromChars(
+    pre_compaction_user_chars,
+  );
+  const post_compaction_user_estimated_tokens = estimateTokensFromChars(
+    post_compaction_user_chars,
+  );
+  return {
+    developer_prompt_chars,
+    developer_prompt_bytes,
+    pre_compaction_user_chars,
+    pre_compaction_user_bytes,
+    post_compaction_user_chars,
+    post_compaction_user_bytes,
+    pre_compaction_estimated_input_tokens: estimateTokensFromChars(
+      developer_prompt_chars + pre_compaction_user_chars,
+    ),
+    post_compaction_estimated_input_tokens: estimateTokensFromChars(
+      developer_prompt_chars + post_compaction_user_chars,
+    ),
+    pre_compaction_user_estimated_tokens,
+    post_compaction_user_estimated_tokens,
+  };
+}
+
+/**
+ * Build context-window audit from the **final** compacted USER + developer prompt.
+ * Guard must use this, not pre-compaction.
+ */
+export function finalizePrimaryUserAuditAfterCompaction(input: {
+  compactedUserText: string;
+  developerPrompt: string;
+  softLimitTokens: number;
+  /** Non-size seed fields (history/need counts) from the Understanding build. */
+  seedAudit: UnderstandingInputAudit;
+}): UnderstandingInputAudit {
+  const systemChars = input.developerPrompt.length;
+  const systemBytes = utf8ByteLength(input.developerPrompt);
+  const userChars = input.compactedUserText.length;
+  const userBytes = utf8ByteLength(input.compactedUserText);
+  const estimated_tokens = estimateTokensFromChars(systemChars + userChars);
+  const user_payload_estimated_tokens = estimateTokensFromChars(userChars);
+  return {
+    ...input.seedAudit,
+    parts: [
+      {
+        part: "system:primary_qa_developer",
+        chars: systemChars,
+        bytes: systemBytes,
+        record_count: null,
+        estimated_tokens: estimateTokensFromChars(systemChars),
+      },
+      {
+        part: "user_json",
+        chars: userChars,
+        bytes: userBytes,
+        record_count: null,
+        estimated_tokens: user_payload_estimated_tokens,
+      },
+    ],
+    total_chars: systemChars + userChars,
+    total_bytes: systemBytes + userBytes,
+    estimated_tokens,
+    user_payload_estimated_tokens,
+    context_window_exceeded: estimated_tokens > input.softLimitTokens,
+    context_window_soft_limit_tokens: input.softLimitTokens,
+  };
+}
+
+/** Opaque, non-identifying correlation for one Primary invoke (pre/post/error). */
+export function createPrimaryPayloadCorrelationId(): string {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    return crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+  }
+  return `p${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** Privacy-safe diagnostic payload — never includes raw USER/prompt text. */
+export function buildPrimaryPayloadDiagRecord(input: {
+  phase: "pre_invoke" | "post_invoke" | "invoke_error";
+  correlation: string;
+  locale?: string;
+  init_only?: boolean;
+  metrics?: PrimaryUserPayloadSizeMetrics | null;
+  audit?: UnderstandingInputAudit | null;
+  section_char_sizes?: Record<string, number> | null;
+  need_count?: number | null;
+  conversation_history_message_count?: number | null;
+  has_personal_profile?: boolean | null;
+  parse_ok?: boolean | null;
+  parse_reason?: string | null;
+  salvage_response_chars?: number | null;
+  content_chars?: number | null;
+  finish_reason?: string | null;
+  provider_prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  cached_tokens?: number | null;
+  generation_id?: string | null;
+  tokens_used_total?: number | null;
+  error_kind?: string | null;
+}): Record<string, unknown> {
+  const m = input.metrics;
+  const out: Record<string, unknown> = {
+    phase: input.phase,
+    correlation: input.correlation,
+  };
+  if (input.locale !== undefined) out.locale = input.locale;
+  if (input.init_only !== undefined) out.init_only = input.init_only;
+  if (m) {
+    out.pre_compaction_user_chars = m.pre_compaction_user_chars;
+    out.pre_compaction_user_bytes = m.pre_compaction_user_bytes;
+    out.post_compaction_user_chars = m.post_compaction_user_chars;
+    out.post_compaction_user_bytes = m.post_compaction_user_bytes;
+    out.pre_compaction_estimated_input_tokens =
+      m.pre_compaction_estimated_input_tokens;
+    out.post_compaction_estimated_input_tokens =
+      m.post_compaction_estimated_input_tokens;
+    out.developer_prompt_chars = m.developer_prompt_chars;
+    // Explicit labels: these are local estimates, not provider usage.
+    out.estimated_input_tokens_are_local_char4 = true;
+  }
+  if (input.audit) {
+    out.context_window_exceeded = input.audit.context_window_exceeded;
+    out.context_window_soft_limit_tokens =
+      input.audit.context_window_soft_limit_tokens;
+    out.final_estimated_input_tokens = input.audit.estimated_tokens;
+    out.final_user_payload_estimated_tokens =
+      input.audit.user_payload_estimated_tokens;
+  }
+  if (input.section_char_sizes !== undefined) {
+    out.section_char_sizes = input.section_char_sizes;
+  }
+  if (input.need_count !== undefined) out.need_count = input.need_count;
+  if (input.conversation_history_message_count !== undefined) {
+    out.conversation_history_message_count =
+      input.conversation_history_message_count;
+  }
+  if (input.has_personal_profile !== undefined) {
+    out.has_personal_profile = input.has_personal_profile;
+  }
+  if (input.parse_ok !== undefined) out.parse_ok = input.parse_ok;
+  if (input.parse_reason !== undefined) out.parse_reason = input.parse_reason;
+  if (input.salvage_response_chars !== undefined) {
+    out.salvage_response_chars = input.salvage_response_chars;
+  }
+  if (input.content_chars !== undefined) out.content_chars = input.content_chars;
+  if (input.finish_reason !== undefined) out.finish_reason = input.finish_reason;
+  // Provider usage — separate from local estimates.
+  if (input.provider_prompt_tokens !== undefined) {
+    out.provider_prompt_tokens = input.provider_prompt_tokens;
+  }
+  if (input.completion_tokens !== undefined) {
+    out.completion_tokens = input.completion_tokens;
+  }
+  if (input.reasoning_tokens !== undefined) {
+    out.reasoning_tokens = input.reasoning_tokens;
+  }
+  if (input.cached_tokens !== undefined) out.cached_tokens = input.cached_tokens;
+  if (input.generation_id !== undefined) out.generation_id = input.generation_id;
+  if (input.tokens_used_total !== undefined) {
+    out.tokens_used_total = input.tokens_used_total;
+  }
+  if (input.error_kind !== undefined) out.error_kind = input.error_kind;
+  return out;
+}
+
 function buildPrimaryUserPayload(input: {
   locale: string;
   init_only: boolean;
@@ -976,12 +1182,9 @@ function buildPrimaryUserPayload(input: {
 }): {
   text: string;
   audit: UnderstandingInputAudit;
-  pre_compaction: {
-    estimated_tokens: number;
-    total_chars: number;
-    user_payload_estimated_tokens: number;
-    context_window_exceeded: boolean;
-  };
+  metrics: PrimaryUserPayloadSizeMetrics;
+  /** Exact Primary USER JSON immediately before compact (not Understanding projection). */
+  pre_compaction_user_text: string;
 } {
   const stub = emptyPrimaryProfileStub();
   const payload = buildUnderstandingUserPayload({
@@ -1036,86 +1239,28 @@ function buildPrimaryUserPayload(input: {
   parsed.conflict_clarification_context = buildConflictClarificationContextPayload(
     input.session,
   );
+
+  // Real pre-compaction Primary USER = after all Primary fields attached, before compact.
+  const pre_compaction_user_text = JSON.stringify(parsed);
   const compacted = compactPrimaryUserObject(parsed);
   const text = JSON.stringify(compacted);
-  const finalized = finalizePrimaryUserAuditAfterCompaction({
+  const softLimit = payload.audit.context_window_soft_limit_tokens;
+  const metrics = measurePrimaryUserPayloadSizes({
+    preCompactionUserText: pre_compaction_user_text,
+    postCompactionUserText: text,
+    developerPrompt: PRIMARY_QA_DEVELOPER_PROMPT,
+  });
+  const audit = finalizePrimaryUserAuditAfterCompaction({
     compactedUserText: text,
     developerPrompt: PRIMARY_QA_DEVELOPER_PROMPT,
-    preCompactionAudit: payload.audit,
+    softLimitTokens: softLimit,
+    seedAudit: payload.audit,
   });
   return {
     text,
-    audit: finalized.audit,
-    pre_compaction: finalized.pre_compaction,
-  };
-}
-
-/**
- * Recompute context-window audit from the **final** compacted USER text +
- * actual Primary developer prompt. Guard must use this, not pre-compaction.
- * Exported for offline regression of ordering / soft-limit false rejects.
- */
-export function finalizePrimaryUserAuditAfterCompaction(input: {
-  compactedUserText: string;
-  developerPrompt: string;
-  preCompactionAudit: UnderstandingInputAudit;
-}): {
-  audit: UnderstandingInputAudit;
-  pre_compaction: {
-    estimated_tokens: number;
-    total_chars: number;
-    user_payload_estimated_tokens: number;
-    context_window_exceeded: boolean;
-  };
-} {
-  const softLimit = input.preCompactionAudit.context_window_soft_limit_tokens;
-  const systemText = input.developerPrompt;
-  const systemChars = systemText.length;
-  const systemBytes =
-    typeof TextEncoder !== "undefined"
-      ? new TextEncoder().encode(systemText).length
-      : systemChars;
-  const userChars = input.compactedUserText.length;
-  const userBytes =
-    typeof TextEncoder !== "undefined"
-      ? new TextEncoder().encode(input.compactedUserText).length
-      : userChars;
-  const estimated_tokens = estimateTokensFromChars(systemChars + userChars);
-  const user_payload_estimated_tokens = estimateTokensFromChars(userChars);
-  const audit: UnderstandingInputAudit = {
-    ...input.preCompactionAudit,
-    parts: [
-      {
-        part: "system:primary_qa_developer",
-        chars: systemChars,
-        bytes: systemBytes,
-        record_count: null,
-        estimated_tokens: estimateTokensFromChars(systemChars),
-      },
-      {
-        part: "user_json",
-        chars: userChars,
-        bytes: userBytes,
-        record_count: null,
-        estimated_tokens: user_payload_estimated_tokens,
-      },
-    ],
-    total_chars: systemChars + userChars,
-    total_bytes: systemBytes + userBytes,
-    estimated_tokens,
-    user_payload_estimated_tokens,
-    context_window_exceeded: estimated_tokens > softLimit,
-    context_window_soft_limit_tokens: softLimit,
-  };
-  return {
     audit,
-    pre_compaction: {
-      estimated_tokens: input.preCompactionAudit.estimated_tokens,
-      total_chars: input.preCompactionAudit.total_chars,
-      user_payload_estimated_tokens:
-        input.preCompactionAudit.user_payload_estimated_tokens,
-      context_window_exceeded: input.preCompactionAudit.context_window_exceeded,
-    },
+    metrics,
+    pre_compaction_user_text,
   };
 }
 
@@ -1128,12 +1273,27 @@ function logPrimaryQaPayloadDiagnostics(
   data: Record<string, unknown>,
 ): void {
   if (!primaryPayloadDiagEnabled()) return;
+  // Refuse accidental raw content keys.
+  const banned = [
+    "user_text",
+    "user_content",
+    "prompt",
+    "messages",
+    "pre_compaction_user_text",
+    "personal_profile",
+    "birth",
+  ];
+  for (const key of banned) {
+    if (Object.prototype.hasOwnProperty.call(data, key)) {
+      delete data[key];
+    }
+  }
   console.info(
     JSON.stringify({
       event: "di21_primary_qa_payload_diag",
       ...data,
       note:
-        "estimated_* fields are local char/4 stand-ins, not provider token counts",
+        "estimated_* / *_estimated_input_tokens are local char/4 stand-ins, not provider token counts",
     }),
   );
 }
@@ -1291,6 +1451,8 @@ export async function generatePrimaryQaTurn(input: {
     source_turn_id: input.source_turn_id ?? null,
     answer_interpretation_context,
   });
+  // One opaque correlation for this Primary invocation (pre / post / error).
+  const correlation = createPrimaryPayloadCorrelationId();
   {
     const finalParsed = (() => {
       try {
@@ -1299,60 +1461,47 @@ export async function generatePrimaryQaTurn(input: {
         return null;
       }
     })();
-    const correlation =
-      typeof crypto !== "undefined" && "randomUUID" in crypto
-        ? crypto.randomUUID().slice(0, 8)
-        : `p${Date.now().toString(36)}`;
-    logPrimaryQaPayloadDiagnostics({
-      phase: "pre_invoke",
-      correlation,
-      locale,
-      init_only,
-      final_user_chars: payloadBuild.text.length,
-      final_user_bytes:
-        typeof TextEncoder !== "undefined"
-          ? new TextEncoder().encode(payloadBuild.text).length
-          : payloadBuild.text.length,
-      final_estimated_input_tokens: payloadBuild.audit.estimated_tokens,
-      final_user_payload_estimated_tokens:
-        payloadBuild.audit.user_payload_estimated_tokens,
-      pre_compaction_user_chars: payloadBuild.pre_compaction.total_chars,
-      pre_compaction_estimated_tokens:
-        payloadBuild.pre_compaction.estimated_tokens,
-      pre_compaction_context_window_exceeded:
-        payloadBuild.pre_compaction.context_window_exceeded,
-      context_window_exceeded: payloadBuild.audit.context_window_exceeded,
-      context_window_soft_limit_tokens:
-        payloadBuild.audit.context_window_soft_limit_tokens,
-      section_char_sizes: finalParsed
-        ? primaryUserSectionCharCounts(finalParsed)
-        : null,
-      need_count: Array.isArray(
-        (finalParsed?.report_information_needs as { needs?: unknown[] } | undefined)
-          ?.needs,
-      )
-        ? (finalParsed!.report_information_needs as { needs: unknown[] }).needs
-            .length
-        : null,
-      conversation_history_message_count: Array.isArray(
-        finalParsed?.conversation_history,
-      )
-        ? (finalParsed!.conversation_history as unknown[]).length
-        : null,
-      has_personal_profile: Object.prototype.hasOwnProperty.call(
-        finalParsed ?? {},
-        "personal_profile",
-      ),
-    });
+    logPrimaryQaPayloadDiagnostics(
+      buildPrimaryPayloadDiagRecord({
+        phase: "pre_invoke",
+        correlation,
+        locale,
+        init_only,
+        metrics: payloadBuild.metrics,
+        audit: payloadBuild.audit,
+        section_char_sizes: finalParsed
+          ? primaryUserSectionCharCounts(finalParsed)
+          : null,
+        need_count: Array.isArray(
+          (
+            finalParsed?.report_information_needs as
+              | { needs?: unknown[] }
+              | undefined
+          )?.needs,
+        )
+          ? (finalParsed!.report_information_needs as { needs: unknown[] })
+              .needs.length
+          : null,
+        conversation_history_message_count: Array.isArray(
+          finalParsed?.conversation_history,
+        )
+          ? (finalParsed!.conversation_history as unknown[]).length
+          : null,
+        has_personal_profile: Object.prototype.hasOwnProperty.call(
+          finalParsed ?? {},
+          "personal_profile",
+        ),
+      }),
+    );
   }
   if (payloadBuild.audit.context_window_exceeded) {
     return fail(
       "context_window_exceeded",
       `estimated_tokens=${payloadBuild.audit.estimated_tokens}` +
-        `;pre_compaction_estimated_tokens=${payloadBuild.pre_compaction.estimated_tokens}`,
+        `;pre_compaction_estimated_input_tokens=${payloadBuild.metrics.pre_compaction_estimated_input_tokens}` +
+        `;post_compaction_estimated_input_tokens=${payloadBuild.metrics.post_compaction_estimated_input_tokens}`,
     );
   }
-
 
   // Prove Primary USER has no chart
   if (
@@ -1412,26 +1561,28 @@ export async function generatePrimaryQaTurn(input: {
             generation_id?: string | null;
           }
         | undefined;
-      logPrimaryQaPayloadDiagnostics({
-        phase: "post_invoke",
-        locale,
-        parse_ok: validated.ok,
-        parse_reason: validated.ok ? null : validated.reason,
-        salvage_response_chars: validated.ok
-          ? 0
-          : (validated.salvage_response_text?.length ?? 0),
-        content_chars: content.length,
-        finish_reason: luna.finish_reason ?? null,
-        provider_prompt_tokens: dbg?.prompt_tokens ?? null,
-        completion_tokens: dbg?.completion_tokens ?? null,
-        reasoning_tokens: dbg?.reasoning_tokens ?? null,
-        cached_tokens: dbg?.cached_tokens ?? null,
-        generation_id: dbg?.generation_id ?? null,
-        tokens_used_total: luna.tokens_used ?? null,
-        final_estimated_input_tokens: payloadBuild.audit.estimated_tokens,
-        pre_compaction_estimated_tokens:
-          payloadBuild.pre_compaction.estimated_tokens,
-      });
+      logPrimaryQaPayloadDiagnostics(
+        buildPrimaryPayloadDiagRecord({
+          phase: "post_invoke",
+          correlation,
+          locale,
+          metrics: payloadBuild.metrics,
+          audit: payloadBuild.audit,
+          parse_ok: validated.ok,
+          parse_reason: validated.ok ? null : validated.reason,
+          salvage_response_chars: validated.ok
+            ? 0
+            : (validated.salvage_response_text?.length ?? 0),
+          content_chars: content.length,
+          finish_reason: luna.finish_reason ?? null,
+          provider_prompt_tokens: dbg?.prompt_tokens ?? null,
+          completion_tokens: dbg?.completion_tokens ?? null,
+          reasoning_tokens: dbg?.reasoning_tokens ?? null,
+          cached_tokens: dbg?.cached_tokens ?? null,
+          generation_id: dbg?.generation_id ?? null,
+          tokens_used_total: luna.tokens_used ?? null,
+        }),
+      );
     }
     if (!validated.ok) {
       return {
@@ -1458,6 +1609,16 @@ export async function generatePrimaryQaTurn(input: {
       answer_interpretation_context,
     };
   } catch (e) {
+    logPrimaryQaPayloadDiagnostics(
+      buildPrimaryPayloadDiagRecord({
+        phase: "invoke_error",
+        correlation,
+        locale,
+        metrics: payloadBuild.metrics,
+        audit: payloadBuild.audit,
+        error_kind: "openrouter_failed",
+      }),
+    );
     return fail(
       "openrouter_failed",
       e instanceof Error ? e.message : String(e),
