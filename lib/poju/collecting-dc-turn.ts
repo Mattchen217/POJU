@@ -205,6 +205,9 @@ function mapAdaptiveOutcome(turn: {
     };
   }
   if (turn.outcome === "understanding_model_failed") {
+    // Keep independently validated Primary salvage (common.model_response_text).
+    // Wiping it forced agent into understanding_model_failed-only UI even when
+    // validatePrimaryNaturalResponse had already passed. Formal ask stays null.
     return {
       session,
       outcome: "understanding_model_failed",
@@ -213,8 +216,6 @@ function mapAdaptiveOutcome(turn: {
       ...common,
       ask_error: turn.ask_error ?? "understanding_model_failed",
       authorized_question: null,
-      model_response_text: undefined,
-      suggested_replies: undefined,
     };
   }
   if (turn.outcome === "ask_authorization_rejected") {
