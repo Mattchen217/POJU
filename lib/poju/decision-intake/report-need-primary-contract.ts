@@ -414,19 +414,62 @@ export function validateAlreadySufficientAnchors(input: {
   return { ok: true, anchors: accepted };
 }
 
+/**
+ * Per-Need parse diagnostic when an assessment row is omitted or conservatively
+ * degraded. Does not fail the whole Primary parse (H5-R5-R3-FU5).
+ */
+export type ReportNeedAssessmentParseDiagnostic = {
+  need_id: string;
+  reason: string;
+};
+
+function degradeAssessmentToInsufficientEvidence(input: {
+  need_id: string;
+  rationale: string;
+  reason: string;
+  diagnostics: ReportNeedAssessmentParseDiagnostic[];
+}): ReportNeedAssessmentItem {
+  input.diagnostics.push({ need_id: input.need_id, reason: input.reason });
+  return {
+    need_id: input.need_id,
+    status: "insufficient_evidence",
+    rationale: input.rationale,
+  };
+}
+
+/**
+ * Parse Primary `report_need_assessment`.
+ *
+ * Top-level / SSOT-boundary failures stay fail-closed (`ok: false`):
+ * - not an array
+ * - need_id not in SSOT
+ *
+ * Item-level faults for a recognizable SSOT Need are localized (FU5):
+ * invalid already_sufficient evidence, illegal status, always-override ban,
+ * missing conditional condition, and duplicates degrade or omit that Need
+ * only — siblings and the rest of Primary output stay intact.
+ * Invalid already_sufficient never remains `already_sufficient`.
+ */
 export function parseReportNeedAssessment(
   raw: unknown,
   ssotNeedIds: ReadonlySet<string>,
   evidence?: EvidenceAnchorContext,
-): { ok: true; items: ReportNeedAssessmentItem[] } | { ok: false; reason: string } {
+):
+  | {
+      ok: true;
+      items: ReportNeedAssessmentItem[];
+      diagnostics: ReportNeedAssessmentParseDiagnostic[];
+    }
+  | { ok: false; reason: string } {
   if (raw == null) {
-    return { ok: true, items: [] };
+    return { ok: true, items: [], diagnostics: [] };
   }
   if (!Array.isArray(raw)) {
     return { ok: false, reason: "report_need_assessment_not_array" };
   }
   const seen = new Set<string>();
   const items: ReportNeedAssessmentItem[] = [];
+  const diagnostics: ReportNeedAssessmentParseDiagnostic[] = [];
   for (const row of raw) {
     if (!row || typeof row !== "object") continue;
     const o = row as Record<string, unknown>;
@@ -435,40 +478,87 @@ export function parseReportNeedAssessment(
     if (!ssotNeedIds.has(need_id)) {
       return { ok: false, reason: `illegal_need_id:${need_id}` };
     }
+    const rationale =
+      asString(o.rationale, 400) || asString(o.reason, 400);
+
     if (seen.has(need_id)) {
-      return { ok: false, reason: `duplicate_need_assessment:${need_id}` };
+      // Neither the first nor later duplicate row may stay authoritative.
+      const priorIdx = items.findIndex((i) => i.need_id === need_id);
+      if (priorIdx >= 0) items.splice(priorIdx, 1);
+      items.push(
+        degradeAssessmentToInsufficientEvidence({
+          need_id,
+          rationale: rationale || "duplicate_need_assessment",
+          reason: `duplicate_need_assessment:${need_id}`,
+          diagnostics,
+        }),
+      );
+      continue;
     }
-    const status = asString(o.status, 40) as ReportNeedAssessmentStatus;
+
+    const statusRaw = asString(o.status, 40);
     if (
       !REPORT_NEED_ASSESSMENT_STATUSES.includes(
-        status as ReportNeedAssessmentStatus,
+        statusRaw as ReportNeedAssessmentStatus,
       )
     ) {
-      return { ok: false, reason: `illegal_assessment_status:${need_id}` };
+      seen.add(need_id);
+      items.push(
+        degradeAssessmentToInsufficientEvidence({
+          need_id,
+          rationale,
+          reason: `illegal_assessment_status:${need_id}`,
+          diagnostics,
+        }),
+      );
+      continue;
     }
+    const status = statusRaw as ReportNeedAssessmentStatus;
     const need = reportInformationNeedById(need_id);
     if (need?.applicability === "always" && status === "not_relevant") {
-      return { ok: false, reason: `cannot_override_always:${need_id}` };
+      seen.add(need_id);
+      items.push(
+        degradeAssessmentToInsufficientEvidence({
+          need_id,
+          rationale,
+          reason: `cannot_override_always:${need_id}`,
+          diagnostics,
+        }),
+      );
+      continue;
     }
+
     seen.add(need_id);
-    const item: ReportNeedAssessmentItem = {
-      need_id,
-      status,
-      rationale: asString(o.rationale, 400) || asString(o.reason, 400),
-    };
     const condition = asString(o.condition, 240);
-    if (condition) item.condition = condition;
     const anchors = asStringArray(
       o.evidence_anchors ?? o.evidence_fact_ids,
       12,
       80,
     );
-    if (status === "conditional" && !item.condition) {
-      return { ok: false, reason: `conditional_missing_condition:${need_id}` };
+
+    if (status === "conditional" && !condition) {
+      items.push(
+        degradeAssessmentToInsufficientEvidence({
+          need_id,
+          rationale,
+          reason: `conditional_missing_condition:${need_id}`,
+          diagnostics,
+        }),
+      );
+      continue;
     }
+
     if (status === "already_sufficient") {
       if (!need) {
-        return { ok: false, reason: `already_sufficient_unknown_need:${need_id}` };
+        items.push(
+          degradeAssessmentToInsufficientEvidence({
+            need_id,
+            rationale,
+            reason: `already_sufficient_unknown_need:${need_id}`,
+            diagnostics,
+          }),
+        );
+        continue;
       }
       const ev = evidence ?? { fact_dir_ids: new Map() };
       const validated = validateAlreadySufficientAnchors({
@@ -477,19 +567,40 @@ export function parseReportNeedAssessment(
         evidence: ev,
       });
       if (!validated.ok) {
-        return {
-          ok: false,
-          reason: `${validated.reason}:${need_id}`,
-        };
+        items.push(
+          degradeAssessmentToInsufficientEvidence({
+            need_id,
+            rationale,
+            reason: `${validated.reason}:${need_id}`,
+            diagnostics,
+          }),
+        );
+        continue;
       }
-      item.evidence_anchors = validated.anchors;
-    } else if (anchors.length) {
+      const item: ReportNeedAssessmentItem = {
+        need_id,
+        status,
+        rationale,
+        evidence_anchors: validated.anchors,
+      };
+      if (condition) item.condition = condition;
+      items.push(item);
+      continue;
+    }
+
+    const item: ReportNeedAssessmentItem = {
+      need_id,
+      status,
+      rationale,
+    };
+    if (condition) item.condition = condition;
+    if (anchors.length) {
       // Non-sufficient statuses may carry optional anchors without hard validation.
       item.evidence_anchors = anchors;
     }
     items.push(item);
   }
-  return { ok: true, items };
+  return { ok: true, items, diagnostics };
 }
 
 const ASK_BLOCKING_ASSESSMENT = new Set<ReportNeedAssessmentStatus>([

@@ -577,7 +577,16 @@ function main() {
       ],
       ssotIds(),
     );
-    assert.equal(banned.ok, false);
+    // FU5: item-level always-override ban degrades locally; does not fail parse.
+    assert.equal(banned.ok, true);
+    if (!banned.ok) return;
+    assert.equal(banned.items.length, 1);
+    assert.equal(banned.items[0]!.status, "insufficient_evidence");
+    assert.ok(
+      banned.diagnostics.some((d) =>
+        d.reason.startsWith("cannot_override_always:"),
+      ),
+    );
 
     const statuses = [
       "relevant_now",
@@ -664,7 +673,17 @@ function main() {
       ],
       ssotIds(),
     );
-    assert.equal(dup.ok, false);
+    // FU5: duplicate → neither row authoritative; one insufficient_evidence.
+    assert.equal(dup.ok, true);
+    if (!dup.ok) return;
+    assert.equal(dup.items.length, 1);
+    assert.equal(dup.items[0]!.need_id, NEED_PRIORITIES);
+    assert.equal(dup.items[0]!.status, "insufficient_evidence");
+    assert.ok(
+      dup.diagnostics.some(
+        (d) => d.reason === `duplicate_need_assessment:${NEED_PRIORITIES}`,
+      ),
+    );
 
     const conditionalMissing = parseReportNeedAssessment(
       [
@@ -676,7 +695,15 @@ function main() {
       ],
       ssotIds(),
     );
-    assert.equal(conditionalMissing.ok, false);
+    assert.equal(conditionalMissing.ok, true);
+    if (!conditionalMissing.ok) return;
+    assert.equal(conditionalMissing.items[0]!.status, "insufficient_evidence");
+    assert.ok(
+      conditionalMissing.diagnostics.some(
+        (d) =>
+          d.reason === `conditional_missing_condition:${NEED_PRIORITIES}`,
+      ),
+    );
 
     // Store as derived understanding — not RealityFacts
     const understanding = emptyUnderstanding();
@@ -1712,7 +1739,16 @@ function main() {
       ssotIds(),
       buildEvidenceAnchorContext(minimalSession().decision_context),
     );
-    assert.equal(unknownAnchor.ok, false);
+    // FU5: unknown anchor degrades that Need only.
+    assert.equal(unknownAnchor.ok, true);
+    if (!unknownAnchor.ok) return;
+    assert.equal(unknownAnchor.items[0]!.status, "insufficient_evidence");
+    assert.equal(unknownAnchor.items[0]!.evidence_anchors, undefined);
+    assert.ok(
+      unknownAnchor.diagnostics.some((d) =>
+        d.reason.startsWith("unknown_evidence_anchor:ghost:"),
+      ),
+    );
   });
 
   // --- H2-R2: final ask / Investigation Path consistency ---

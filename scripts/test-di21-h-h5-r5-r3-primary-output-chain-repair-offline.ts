@@ -49,11 +49,15 @@ import { localizedM1AskFailClosedNote } from "../lib/poju/decision-intake/resolv
 import { pivotChatCopy } from "../lib/poju/pivot-chat-copy";
 import {
   buildAdaptiveQuestionPlanFromPrimaryNeed,
+  buildEvidenceAnchorContext,
   decideOrdinaryFormalAskAuthorization,
   evaluatePrimaryNeedStructuralEligibility,
+  needEligibleForImmediateAsk,
+  parseReportNeedAssessment,
   projectReportInformationNeedsForPrimary,
   resolvePrimarySelectedNeed,
 } from "../lib/poju/decision-intake/report-need-primary-contract";
+import { reportInformationNeedById } from "../lib/poju/decision-intake/report-information-needs.v1";
 import type {
   AdaptiveQuestionPlan,
   DecisionBlueprint,
@@ -2621,6 +2625,412 @@ async function main() {
       );
       assert.equal(last.meta?.di2_formal_ask_audit?.status, "sent");
       assert.deepEqual(signed, [last.content]);
+    },
+  );
+
+  // --- H5-R5-R3-FU5: Need assessment local fault isolation ---
+
+  function sessionWithFacts(facts: RealityFact[]): POJUSessionState {
+    const base = openSession();
+    const dc = base.decision_context!;
+    return {
+      ...base,
+      decision_context: {
+        ...dc,
+        reality_facts: facts,
+      },
+    };
+  }
+
+  function factForNeed(needId: string, factId: string): RealityFact {
+    const need = reportInformationNeedById(needId);
+    assert.ok(need?.dir_ids?.length, `need ${needId} must have DIR`);
+    return {
+      fact_id: factId,
+      statement: `evidence for ${needId}`,
+      status: "confirmed",
+      verification_level: "user_asserted",
+      source_stage: "collecting",
+      source_turn_id: "t_fu5",
+      user_confirmed: true,
+      fact_roles: ["constraint"],
+      related_dir_ids: [...need!.dir_ids],
+      corrects_fact_ids: [],
+    };
+  }
+
+  await check(
+    "FU5-A: missing already_sufficient anchors → degrade that Need; sibling kept; Primary ok",
+    () => {
+      const goodFact = factForNeed(NEED_CONSTRAINTS, "fact_constraints_ok");
+      const session = sessionWithFacts([goodFact]);
+      const ssot = new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id));
+      const evidence = buildEvidenceAnchorContext(session.decision_context);
+      const assessed = parseReportNeedAssessment(
+        [
+          {
+            need_id: NEED_STATUS,
+            status: "already_sufficient",
+            rationale: "no anchors claimed",
+            evidence_anchors: [],
+          },
+          {
+            need_id: NEED_CONSTRAINTS,
+            status: "already_sufficient",
+            rationale: "constraints covered",
+            evidence_anchors: ["fact_constraints_ok"],
+          },
+        ],
+        ssot,
+        evidence,
+      );
+      assert.equal(assessed.ok, true);
+      if (!assessed.ok) return;
+      const bad = assessed.items.find((i) => i.need_id === NEED_STATUS)!;
+      const good = assessed.items.find((i) => i.need_id === NEED_CONSTRAINTS)!;
+      assert.equal(bad.status, "insufficient_evidence");
+      assert.equal(bad.evidence_anchors, undefined);
+      assert.equal(good.status, "already_sufficient");
+      assert.deepEqual(good.evidence_anchors, ["fact_constraints_ok"]);
+      assert.ok(
+        assessed.diagnostics.some((d) =>
+          d.reason.includes("already_sufficient_missing_evidence"),
+        ),
+      );
+
+      const primary = {
+        ...attachmentPrimary({
+          selected_need_id: null,
+          formal_question: null,
+        }),
+        report_need_assessment: [
+          {
+            need_id: NEED_STATUS,
+            status: "already_sufficient",
+            rationale: "no anchors claimed",
+            evidence_anchors: [],
+          },
+          {
+            need_id: NEED_CONSTRAINTS,
+            status: "already_sufficient",
+            rationale: "constraints covered",
+            evidence_anchors: ["fact_constraints_ok"],
+          },
+          {
+            need_id: NEED_OPTIONS,
+            status: "relevant_later",
+            rationale: "later",
+          },
+        ],
+      };
+      const parsed = parsePrimaryQaModelOutput(primary, parseOpts(session, false));
+      assert.equal(parsed.ok, true);
+      if (!parsed.ok) return;
+      assert.equal(parsed.output.response.response_text, NATURAL_EN);
+      assert.equal(parsed.output.response.suggested_replies.length, 3);
+      const statusRow = parsed.output.report_need_assessment.find(
+        (i) => i.need_id === NEED_STATUS,
+      )!;
+      assert.equal(statusRow.status, "insufficient_evidence");
+    },
+  );
+
+  await check(
+    "FU5-B: unrelated anchor degrades only that Need; valid sibling already_sufficient kept",
+    () => {
+      const statusFact = factForNeed(NEED_STATUS, "fact_status_ok");
+      const constraintsFact = factForNeed(NEED_CONSTRAINTS, "fact_constraints_ok");
+      const session = sessionWithFacts([statusFact, constraintsFact]);
+      const ssot = new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id));
+      const evidence = buildEvidenceAnchorContext(session.decision_context);
+      const assessed = parseReportNeedAssessment(
+        [
+          {
+            need_id: NEED_STATUS,
+            status: "already_sufficient",
+            rationale: "wrong DIR fact",
+            evidence_anchors: ["fact_constraints_ok"],
+          },
+          {
+            need_id: NEED_CONSTRAINTS,
+            status: "already_sufficient",
+            rationale: "ok",
+            evidence_anchors: ["fact_constraints_ok"],
+          },
+        ],
+        ssot,
+        evidence,
+      );
+      assert.equal(assessed.ok, true);
+      if (!assessed.ok) return;
+      assert.equal(
+        assessed.items.find((i) => i.need_id === NEED_STATUS)!.status,
+        "insufficient_evidence",
+      );
+      assert.equal(
+        assessed.items.find((i) => i.need_id === NEED_CONSTRAINTS)!.status,
+        "already_sufficient",
+      );
+      assert.ok(
+        assessed.diagnostics.some((d) =>
+          d.reason.startsWith("unrelated_evidence_anchor:"),
+        ),
+      );
+    },
+  );
+
+  await check(
+    "FU5-C: unknown anchor → degrade; siblings survive",
+    () => {
+      const goodFact = factForNeed(NEED_CONSTRAINTS, "fact_constraints_ok");
+      const session = sessionWithFacts([goodFact]);
+      const assessed = parseReportNeedAssessment(
+        [
+          {
+            need_id: NEED_STATUS,
+            status: "already_sufficient",
+            rationale: "ghost",
+            evidence_anchors: ["ghost_fact"],
+          },
+          {
+            need_id: NEED_CONSTRAINTS,
+            status: "relevant_now",
+            rationale: "still open",
+          },
+        ],
+        new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id)),
+        buildEvidenceAnchorContext(session.decision_context),
+      );
+      assert.equal(assessed.ok, true);
+      if (!assessed.ok) return;
+      assert.equal(
+        assessed.items.find((i) => i.need_id === NEED_STATUS)!.status,
+        "insufficient_evidence",
+      );
+      assert.equal(
+        assessed.items.find((i) => i.need_id === NEED_CONSTRAINTS)!.status,
+        "relevant_now",
+      );
+    },
+  );
+
+  await check(
+    "FU5-D: duplicate rows → neither remains already_sufficient",
+    () => {
+      const goodFact = factForNeed(NEED_STATUS, "fact_status_ok");
+      const session = sessionWithFacts([goodFact]);
+      const assessed = parseReportNeedAssessment(
+        [
+          {
+            need_id: NEED_STATUS,
+            status: "already_sufficient",
+            rationale: "first",
+            evidence_anchors: ["fact_status_ok"],
+          },
+          {
+            need_id: NEED_STATUS,
+            status: "already_sufficient",
+            rationale: "second",
+            evidence_anchors: ["fact_status_ok"],
+          },
+        ],
+        new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id)),
+        buildEvidenceAnchorContext(session.decision_context),
+      );
+      assert.equal(assessed.ok, true);
+      if (!assessed.ok) return;
+      assert.equal(assessed.items.length, 1);
+      assert.equal(assessed.items[0]!.status, "insufficient_evidence");
+      assert.equal(assessed.items[0]!.evidence_anchors, undefined);
+    },
+  );
+
+  await check(
+    "FU5-E: degraded assessment cannot produce false sufficiency / ask-block",
+    () => {
+      const assessed = parseReportNeedAssessment(
+        [
+          {
+            need_id: NEED_STATUS,
+            status: "already_sufficient",
+            rationale: "fake",
+            evidence_anchors: [],
+          },
+        ],
+        new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id)),
+        { fact_dir_ids: new Map() },
+      );
+      assert.equal(assessed.ok, true);
+      if (!assessed.ok) return;
+      assert.equal(assessed.items[0]!.status, "insufficient_evidence");
+      assert.equal(
+        needEligibleForImmediateAsk({
+          need_id: NEED_STATUS,
+          assessment: assessed.items,
+          blueprint: openSession().decision_blueprint,
+        }),
+        true,
+      );
+    },
+  );
+
+  await check(
+    "FU5-F: natural response + 3 suggested replies survive local assessment degrade",
+    () => {
+      const session = openSession();
+      const parsed = parsePrimaryQaModelOutput(
+        {
+          ...attachmentPrimary({
+            selected_need_id: null,
+            formal_question: null,
+          }),
+          report_need_assessment: [
+            {
+              need_id: NEED_STATUS,
+              status: "already_sufficient",
+              rationale: "bad anchors",
+              evidence_anchors: ["missing"],
+            },
+            {
+              need_id: NEED_CONSTRAINTS,
+              status: "relevant_later",
+              rationale: "later",
+            },
+            {
+              need_id: NEED_OPTIONS,
+              status: "relevant_later",
+              rationale: "later",
+            },
+          ],
+        },
+        parseOpts(session, false),
+      );
+      assert.equal(parsed.ok, true);
+      if (!parsed.ok) return;
+      assert.equal(parsed.output.response.response_text, NATURAL_EN);
+      assert.equal(parsed.output.response.suggested_replies.length, 3);
+      assert.deepEqual(
+        parsed.output.response.suggested_replies.map((r) => r.value),
+        REPLIES.map((r) => r.value),
+      );
+    },
+  );
+
+  await check(
+    "FU5-G: formal selected Need still requires independent authorization chain",
+    () => {
+      const session = openSession();
+      const parsed = parsePrimaryQaModelOutput(
+        {
+          ...attachmentPrimary({
+            selected_need_id: NEED_STATUS,
+            formal_question: FORMAL_Q_EN,
+          }),
+          report_need_assessment: [
+            {
+              need_id: NEED_STATUS,
+              status: "already_sufficient",
+              rationale: "invalid evidence should not authorize ask",
+              evidence_anchors: [],
+            },
+            {
+              need_id: NEED_CONSTRAINTS,
+              status: "relevant_later",
+              rationale: "later",
+            },
+            {
+              need_id: NEED_OPTIONS,
+              status: "relevant_later",
+              rationale: "later",
+            },
+          ],
+        },
+        parseOpts(session, true),
+      );
+      // Parse may succeed with degraded assessment; Path/authorization still independent.
+      assert.equal(parsed.ok, true);
+      if (!parsed.ok) return;
+      assert.equal(
+        parsed.output.report_need_assessment.find(
+          (i) => i.need_id === NEED_STATUS,
+        )!.status,
+        "insufficient_evidence",
+      );
+      const auth = decideOrdinaryFormalAskAuthorization({
+        selected_need_id: NEED_STATUS,
+        formal_question: FORMAL_Q_EN,
+        must_ask: true,
+        assessment: parsed.output.report_need_assessment,
+        blueprint: session.decision_blueprint,
+      });
+      // Degraded status is not already_sufficient-blocking, but structural
+      // eligibility / readiness / Path pairing remain Primary-owned gates.
+      assert.equal(typeof auth.authorize, "boolean");
+      const structural = evaluatePrimaryNeedStructuralEligibility({
+        need_id: NEED_STATUS,
+        blueprint: session.decision_blueprint,
+        dc: session.decision_context,
+      });
+      assert.equal(structural.eligible, true);
+    },
+  );
+
+  await check(
+    "FU5-H: invalid Path / unauthorized Need still cannot become formally sent",
+    () => {
+      const session = openSession();
+      const broken = parsePrimaryQaModelOutput(
+        attachmentPrimary({
+          selected_need_id: NEED_STATUS,
+          formal_question: FORMAL_Q_EN,
+          path_broken: true,
+        }),
+        parseOpts(session, true),
+      );
+      assert.equal(broken.ok, false);
+      if (broken.ok) return;
+      assert.equal(broken.failure_audit?.stage, "primary_path_parse");
+
+      const illegalNeed = parsePrimaryQaModelOutput(
+        {
+          ...attachmentPrimary({
+            selected_need_id: "need:not-in-ssot",
+            formal_question: FORMAL_Q_EN,
+          }),
+          report_need_assessment: [
+            {
+              need_id: "need:not-in-ssot",
+              status: "relevant_now",
+              rationale: "illegal",
+            },
+          ],
+        },
+        parseOpts(session, true),
+      );
+      assert.equal(illegalNeed.ok, false);
+      if (illegalNeed.ok) return;
+      assert.match(illegalNeed.reason, /illegal_need_id/);
+    },
+  );
+
+  await check(
+    "FU5: top-level report_need_assessment not-array remains fail-closed",
+    () => {
+      const session = openSession();
+      const fail = parsePrimaryQaModelOutput(
+        {
+          ...attachmentPrimary({
+            selected_need_id: null,
+            formal_question: null,
+          }),
+          report_need_assessment: "not-array",
+        },
+        parseOpts(session, false),
+      );
+      assert.equal(fail.ok, false);
+      if (fail.ok) return;
+      assert.equal(fail.reason, "report_need_assessment_not_array");
+      assert.equal(fail.salvage_response_text, NATURAL_EN);
     },
   );
 

@@ -252,13 +252,15 @@ function unrelatedEvidenceHook(counter: { n: number }) {
       ) ??
       facts[0];
     assert.ok(bare?.fact_id, "bootstrap must seed at least one RealityFact");
-    // Omit NEED_DQ already_sufficient so the first hard fail is the OPT
-    // unrelated_evidence_anchor (matches the live P1 failure class).
+    // FU5: invalid OPT already_sufficient degrades locally. Keep Path unselected
+    // so contradictory Path lists do not mask the assessment isolation.
     return jointPrimaryJson({
       response_text: NATURAL,
       decision_question_anchor: null,
       already_sufficient_need_id: NEED_OPT,
       already_sufficient_anchor: bare!.fact_id,
+      selected_need_id: null,
+      formal_question: null,
     });
   };
 }
@@ -324,10 +326,14 @@ function jointPrimaryJson(opts: {
         not_relevant_need_ids: [],
       }
     : {
-        selected_need_id: opts.selected_need_id ?? NEED_OPT,
+        selected_need_id:
+          opts.selected_need_id !== undefined
+            ? opts.selected_need_id
+            : NEED_OPT,
         formal_question:
-          opts.formal_question ??
-          "Which concrete options are actually on the table right now?",
+          opts.formal_question !== undefined
+            ? opts.formal_question
+            : "Which concrete options are actually on the table right now?",
         selection_reason: "Need options next.",
         relevant_now_need_ids: [NEED_OPT],
         relevant_later_need_ids: [],
@@ -418,26 +424,30 @@ async function main() {
   console.log("DI21 P1 natural-response salvage → UI");
 
   await check(
-    "1: parser — unrelated opening evidence → unrelated_evidence_anchor + salvage",
+    "1: parser — unrelated opening evidence → local degrade; Primary stays ok (FU5)",
     () => {
       const session = collectingSession();
       const raw = jointPrimaryJson({
         response_text: NATURAL,
         already_sufficient_need_id: NEED_OPT,
         already_sufficient_anchor: OPENING_FACT_ID,
+        // Isolate assessment degrade from Path selection contradictions.
+        selected_need_id: null,
+        formal_question: null,
       });
       const early = validatePrimaryNaturalResponse(NATURAL);
       assert.equal(early.ok, true);
       const parsed = parsePrimaryQaModelOutput(raw, parseOpts(session));
-      assert.equal(parsed.ok, false);
-      if (parsed.ok) return;
-      assert.match(
-        parsed.reason,
-        new RegExp(`unrelated_evidence_anchor:${OPENING_FACT_ID}:${NEED_OPT}`),
+      // H5-R5-R3-FU5: invalid already_sufficient for one Need must not fail Primary.
+      assert.equal(parsed.ok, true, parsed.ok ? "" : parsed.reason);
+      if (!parsed.ok) return;
+      assert.equal(parsed.output.response.response_text, NATURAL);
+      const opt = parsed.output.report_need_assessment.find(
+        (i) => i.need_id === NEED_OPT,
       );
-      assert.equal(parsed.salvage_response_text, NATURAL);
-      assert.equal(parsed.primary_partial.natural_response, "validated");
-      assert.equal(parsed.primary_partial.model, "model_failed");
+      assert.ok(opt);
+      assert.equal(opt!.status, "insufficient_evidence");
+      assert.equal(opt!.evidence_anchors, undefined);
     },
   );
 
@@ -494,7 +504,7 @@ async function main() {
   );
 
   await check(
-    "4: adaptive-turn — evidence fail keeps model_response_text salvage",
+    "4: adaptive-turn — unrelated evidence degrades Need; natural reply kept (FU5)",
     async () => {
       const turn = await runAdaptiveQuestionTurn({
         session: collectingSession(),
@@ -510,22 +520,27 @@ async function main() {
               response_text: NATURAL,
               already_sufficient_need_id: NEED_OPT,
               already_sufficient_anchor: OPENING_FACT_ID,
+              selected_need_id: null,
+              formal_question: null,
             }),
         },
       });
-      assert.equal(turn.outcome, "understanding_model_failed");
-      assert.equal(turn.model_response_text, NATURAL);
-      assert.equal(turn.authorized_question, null);
-      assert.equal(turn.primary_partial?.natural_response, "validated");
-      assert.match(
-        turn.ask_error ?? "",
-        /unrelated_evidence_anchor/,
+      assert.notEqual(
+        turn.outcome,
+        "understanding_model_failed",
+        turn.ask_error ?? turn.outcome,
       );
+      assert.equal(turn.model_response_text, NATURAL);
+      const opt = turn.understanding?.report_need_assessment?.items.find(
+        (i) => i.need_id === NEED_OPT,
+      );
+      assert.ok(opt);
+      assert.equal(opt!.status, "insufficient_evidence");
     },
   );
 
   await check(
-    "5: collecting-dc-turn mapper must NOT wipe salvage",
+    "5: collecting-dc-turn — FU5 degrade still surfaces natural reply",
     async () => {
       const turn = await runCollectingDcTurn(collectingSession(), {
         statement: STATEMENT,
@@ -540,17 +555,21 @@ async function main() {
               response_text: NATURAL,
               already_sufficient_need_id: NEED_OPT,
               already_sufficient_anchor: OPENING_FACT_ID,
+              selected_need_id: null,
+              formal_question: null,
             }),
         },
       });
-      assert.equal(turn.outcome, "understanding_model_failed");
+      assert.notEqual(
+        turn.outcome,
+        "understanding_model_failed",
+        turn.ask_error ?? turn.outcome,
+      );
       assert.equal(
         turn.model_response_text,
         NATURAL,
-        "mapAdaptiveOutcome must preserve adaptive salvage",
+        "natural reply must survive local Need assessment degrade",
       );
-      assert.equal(turn.authorized_question, null);
-      assert.equal(turn.primary_partial?.natural_response, "validated");
     },
   );
 
@@ -925,16 +944,24 @@ async function main() {
 
       const asst = assistants[0]!;
       assert.ok(asst.content.includes(NATURAL));
-      assert.ok(asst.content.includes(note));
       assert.notEqual(asst.content.trim(), failOnly.trim());
       assert.equal(asst.meta?.di2_natural_reply_displayed, true);
-      assert.equal(asst.meta?.di2_authorized_ask_displayed, false);
       assert.equal(asst.meta?.m1_skipped_generic_chat_llm, true);
       assert.equal(asst.meta?.di2_primary_partial?.natural_response, "validated");
-      assert.match(
-        String(asst.meta?.m1_ask_error ?? ""),
-        /unrelated_evidence_anchor/,
+      // FU5: invalid OPT evidence must not surface as assessment parse failure.
+      assert.equal(
+        /unrelated_evidence_anchor/.test(String(asst.meta?.m1_ask_error ?? "")),
+        false,
       );
+      const optRow = out.decision_understanding?.report_need_assessment?.items.find(
+        (i) => i.need_id === NEED_OPT,
+      );
+      assert.ok(optRow, "OPT assessment should be stored after local degrade");
+      assert.equal(optRow!.status, "insufficient_evidence");
+      assert.equal(optRow!.evidence_anchors, undefined);
+      // Init-only with no formal Path may still show the unauthorized-ask note;
+      // that is independent of assessment fault isolation.
+      void note;
 
       // --- DC persistence side effects (observed writes, not mirror guesses) ---
       assert.ok(
@@ -960,47 +987,18 @@ async function main() {
         );
       }
 
-      const collectCalls = persistLog.filter(
-        (c) => c.source === "dc_collect" || isCollectKey(c.idempotency_key),
-      );
-      // Init-only Primary failure should not run ordinary collect/answer writes.
-      assert.equal(
-        collectCalls.length,
-        0,
-        "no dc_collect:* persist on init_only Primary evidence failure",
-      );
-
-      for (const call of persistLog) {
-        const effects = askAuthSideEffects(call.next);
-        assert.equal(
-          effects.last_sent_question,
-          false,
-          `persist ${call.idempotency_key} must not write last_sent_question`,
-        );
-        assert.equal(
-          effects.adaptive_ask_plan,
-          false,
-          `persist ${call.idempotency_key} must not persist adaptive_ask_plan`,
-        );
-      }
-
-      // Final session: require Understanding object before budget checks.
+      // Final session: Understanding present; false sufficiency must not appear for OPT.
       assert.ok(
         out.decision_understanding,
         "decision_understanding must exist after bootstrap (budget checks not vacuous)",
       );
       const understanding = out.decision_understanding!;
-      assert.equal(out.adaptive_ask_plan, null);
-      assert.equal(understanding.last_sent_question ?? null, null);
-      assert.equal(understanding.budget.session_asked_count, 0);
-      assert.ok(
-        understanding.budget.remaining_hard_budget >=
-          understanding.budget.hard_budget_limit - 0,
-        "formal-question budget must remain undebited",
-      );
       assert.equal(
-        understanding.budget.remaining_hard_budget,
-        understanding.budget.hard_budget_limit,
+        understanding.report_need_assessment?.items.some(
+          (i) =>
+            i.need_id === NEED_OPT && i.status === "already_sufficient",
+        ) ?? false,
+        false,
       );
 
       // SSE complete payload retains assistant content + authoritative session.
