@@ -12,7 +12,7 @@ Stopped after P2. Did not start P3 (`basis_text` terminology) or P4 (Primary USE
 |---|---|
 | Baseline `origin/main` | `b7afd82a2a14de2d9fa268b697625f615de2c391` |
 | Implementation commit | `363a514b59426983e67ef619b5d37e8968beebf0` |
-| Final `origin/main` | `8032e5d07105679bc5e4f301958137f5b790036e` |
+| Final `origin/main` | `09e984fdb0e7a3e49f3297180be149f696074858` |
 
 ## Changed files (this delivery only)
 
