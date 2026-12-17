@@ -61,9 +61,13 @@ export type PfaTurnProjection = {
   formal_decision_goal: string;
   intake_stage: string | null;
   current_question: string | PfaUserFieldRef;
-  user_utterance: string;
+  /** Full utterance, or ref to formal_decision_goal when exact + net-positive. */
+  user_utterance: string | PfaUserFieldRef;
   reality_background_readonly: PfaRealityBackgroundReadonly;
 };
+
+/** Canonical dilemma body path inside the same PFA USER JSON. */
+export const PFA_FORMAL_DECISION_GOAL_REF = "turn.formal_decision_goal";
 
 const STATEMENT_BODIES_REF_PREFIX =
   "turn.reality_background_readonly.statement_bodies.";
@@ -73,6 +77,53 @@ function utf8Bytes(text: string): number {
     return new TextEncoder().encode(text).length;
   }
   return text.length;
+}
+
+function formalDecisionGoalRef(): PfaUserFieldRef {
+  return { ref: PFA_FORMAL_DECISION_GOAL_REF };
+}
+
+/**
+ * UTF-8 JSON byte savings of replacing `plain` with
+ * `{ "ref": "turn.formal_decision_goal" }`. May be negative for short strings.
+ */
+export function measureDilemmaFieldRefNetSavings(plain: string): number {
+  return (
+    utf8Bytes(JSON.stringify(plain)) -
+    utf8Bytes(JSON.stringify(formalDecisionGoalRef()))
+  );
+}
+
+/**
+ * Exact-text dilemma dedupe: keep role field, share body only when identical to
+ * canonical goal AND ref JSON is strictly smaller than the plain string JSON.
+ */
+export function maybeRefFormalDecisionGoal(
+  plain: string,
+  goal: string,
+): string | PfaUserFieldRef {
+  if (!plain || !goal || plain !== goal) return plain;
+  if (measureDilemmaFieldRefNetSavings(plain) > 0) {
+    return formalDecisionGoalRef();
+  }
+  return plain;
+}
+
+function isFormalDecisionGoalRef(value: unknown): value is PfaUserFieldRef {
+  return (
+    Boolean(value) &&
+    typeof value === "object" &&
+    (value as PfaUserFieldRef).ref === PFA_FORMAL_DECISION_GOAL_REF
+  );
+}
+
+function dilemmaFieldPlainValue(
+  field: unknown,
+  goal: string,
+): string {
+  if (typeof field === "string") return field;
+  if (isFormalDecisionGoalRef(field)) return goal;
+  return "";
 }
 
 function modelInputSlice(original: string): string {
@@ -287,18 +338,14 @@ export function buildPfaTurnProjection(input: {
   const goal = input.formal_decision_goal.trim();
   const question = input.current_question.trim();
   const utterance = input.user_utterance;
-  const current_question: string | PfaUserFieldRef =
-    question.length > 0 && goal.length > 0 && question === goal
-      ? { ref: "turn.formal_decision_goal" }
-      : question;
 
   return {
     source_turn_id: input.source_turn_id,
     attempt_id: input.attempt_id,
     formal_decision_goal: goal,
     intake_stage: input.intake_stage,
-    current_question,
-    user_utterance: utterance,
+    current_question: maybeRefFormalDecisionGoal(question, goal),
+    user_utterance: maybeRefFormalDecisionGoal(utterance, goal),
     reality_background_readonly: buildPfaRealityBackgroundReadonly(
       input.session,
     ),
@@ -318,14 +365,31 @@ export function buildPfaRealityBackgroundReadonly(
   return decision.background;
 }
 
+export type PfaDilemmaFieldSavings = {
+  /** Raw UTF-8 bytes of the duplicated plain text (goal body), 0 if not a goal dup. */
+  text_bytes: number;
+  /** Actual JSON UTF-8 savings vs keeping the plain string; 0 if not using ref. */
+  net_savings_bytes: number;
+  uses_ref: boolean;
+};
+
 export type PfaUserPayloadSizeReport = {
   total_chars: number;
   total_bytes: number;
   top_level_chars: Record<string, number>;
   top_level_bytes: Record<string, number>;
   personal_profile_layer_chars: Record<string, number>;
+  dilemma_current_question: PfaDilemmaFieldSavings;
+  dilemma_user_utterance: PfaDilemmaFieldSavings;
+  /** Sum of per-field text_bytes for fields that match goal (ref or inline dup). */
   dilemma_duplicate_text_bytes: number;
+  /** Sum of per-field net_savings_bytes (adopted refs only). */
   dilemma_duplicate_net_savings_bytes: number;
+  /**
+   * Full turn JSON with dilemma fields inlined − compact turn JSON (UTF-8).
+   * Must equal dilemma_duplicate_net_savings_bytes.
+   */
+  dilemma_turn_net_savings_bytes: number;
   /** @deprecated Prefer dilemma_duplicate_text_bytes. */
   exact_duplicate_dilemma_bytes: number;
   /**
@@ -336,6 +400,46 @@ export type PfaUserPayloadSizeReport = {
   /** Incremental full-object savings per adopted owner; sum === total. */
   shared_statement_body_group_savings_bytes: Record<string, number>;
 };
+
+function measureDilemmaFieldSavings(
+  field: unknown,
+  goal: string,
+): PfaDilemmaFieldSavings {
+  if (!goal) {
+    return { text_bytes: 0, net_savings_bytes: 0, uses_ref: false };
+  }
+  if (isFormalDecisionGoalRef(field)) {
+    const net = measureDilemmaFieldRefNetSavings(goal);
+    return {
+      text_bytes: utf8Bytes(goal),
+      net_savings_bytes: net,
+      uses_ref: true,
+    };
+  }
+  if (typeof field === "string" && field === goal) {
+    return {
+      text_bytes: utf8Bytes(goal),
+      net_savings_bytes: 0,
+      uses_ref: false,
+    };
+  }
+  return { text_bytes: 0, net_savings_bytes: 0, uses_ref: false };
+}
+
+/** Turn copy with dilemma refs expanded to plain goal strings (facts unchanged). */
+export function buildInlinedDilemmaTurnForSizeCompare(
+  turn: Record<string, unknown>,
+): Record<string, unknown> {
+  const goal =
+    typeof turn.formal_decision_goal === "string"
+      ? turn.formal_decision_goal
+      : "";
+  return {
+    ...turn,
+    current_question: dilemmaFieldPlainValue(turn.current_question, goal),
+    user_utterance: dilemmaFieldPlainValue(turn.user_utterance, goal),
+  };
+}
 
 export function resolvePfaUserFieldRef(
   userObject: Record<string, unknown>,
@@ -372,13 +476,15 @@ export function collectPfaUserRefs(
       ? (userObject.turn as Record<string, unknown>)
       : null;
   if (!turn) return refs;
-  const q = turn.current_question;
-  if (
-    q &&
-    typeof q === "object" &&
-    typeof (q as PfaUserFieldRef).ref === "string"
-  ) {
-    refs.push((q as PfaUserFieldRef).ref);
+  for (const key of ["current_question", "user_utterance"] as const) {
+    const field = turn[key];
+    if (
+      field &&
+      typeof field === "object" &&
+      typeof (field as PfaUserFieldRef).ref === "string"
+    ) {
+      refs.push((field as PfaUserFieldRef).ref);
+    }
   }
   const bg = turn.reality_background_readonly as
     | PfaRealityBackgroundReadonly
@@ -502,26 +608,23 @@ export function measurePfaUserPayloadSizes(
     typeof turn.formal_decision_goal === "string"
       ? turn.formal_decision_goal
       : "";
-  const question = turn.current_question;
 
-  let dilemma_duplicate_text_bytes = 0;
-  let dilemma_duplicate_net_savings_bytes = 0;
-  if (
-    question &&
-    typeof question === "object" &&
-    (question as PfaUserFieldRef).ref === "turn.formal_decision_goal"
-  ) {
-    const refJson = JSON.stringify(question);
-    const inlineJson = JSON.stringify(goal);
-    dilemma_duplicate_text_bytes = utf8Bytes(goal);
-    dilemma_duplicate_net_savings_bytes = Math.max(
-      0,
-      utf8Bytes(inlineJson) - utf8Bytes(refJson),
-    );
-  } else if (typeof question === "string" && question === goal && goal) {
-    dilemma_duplicate_text_bytes = utf8Bytes(goal);
-    dilemma_duplicate_net_savings_bytes = 0;
-  }
+  const dilemma_current_question = measureDilemmaFieldSavings(
+    turn.current_question,
+    goal,
+  );
+  const dilemma_user_utterance = measureDilemmaFieldSavings(
+    turn.user_utterance,
+    goal,
+  );
+  const dilemma_duplicate_text_bytes =
+    dilemma_current_question.text_bytes + dilemma_user_utterance.text_bytes;
+  const dilemma_duplicate_net_savings_bytes =
+    dilemma_current_question.net_savings_bytes +
+    dilemma_user_utterance.net_savings_bytes;
+  const dilemma_turn_net_savings_bytes =
+    utf8Bytes(JSON.stringify(buildInlinedDilemmaTurnForSizeCompare(turn))) -
+    utf8Bytes(JSON.stringify(turn));
 
   const bg = turn.reality_background_readonly as
     | PfaRealityBackgroundReadonly
@@ -553,8 +656,11 @@ export function measurePfaUserPayloadSizes(
     top_level_chars,
     top_level_bytes,
     personal_profile_layer_chars,
+    dilemma_current_question,
+    dilemma_user_utterance,
     dilemma_duplicate_text_bytes,
     dilemma_duplicate_net_savings_bytes,
+    dilemma_turn_net_savings_bytes,
     exact_duplicate_dilemma_bytes: dilemma_duplicate_text_bytes,
     shared_statement_body_savings_bytes,
     shared_statement_body_group_savings_bytes,

@@ -262,12 +262,16 @@ export {
   QA_PERSONAL_FEATURE_ANALYSIS_TIMEOUT_MS,
 } from "./qa-personal-feature-analysis";
 export {
+  buildInlinedDilemmaTurnForSizeCompare,
   buildInlinedRealityBackgroundForSizeCompare,
   buildLegacyPfaTurnForSizeCompare,
   buildPfaRealityBackgroundReadonly,
   collectPfaUserRefs,
   decidePfaStatementSharing,
+  maybeRefFormalDecisionGoal,
+  measureDilemmaFieldRefNetSavings,
   measureStatementShareGroupNetSavings,
+  PFA_FORMAL_DECISION_GOAL_REF,
   PFA_REALITY_STATEMENT_MODEL_SLICE,
   replayGroupSavingsFromBackground,
   serializePfaRealityBackgroundReadonly,

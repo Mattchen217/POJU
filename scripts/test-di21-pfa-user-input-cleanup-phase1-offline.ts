@@ -1,9 +1,11 @@
 /**
- * DI21 — PFA USER input cleanup Phase-1 / FU1+FU2 (offline).
+ * DI21 — PFA USER input cleanup Phase-1 / FU1–FU4 (offline).
  *
  * FU1: real asserts, full-text share key, ref contract, pillar boundaries.
  * FU2/FU3: full-object share gating; omit empty statement_bodies; production
  * four_pillars_authority = pillars_detail | profile_bazi_fallback only.
+ * FU4: dilemma field exact dedupe (current_question + user_utterance) with
+ * net-positive JSON gate; per-field size diagnostics.
  *
  * No Live model, no deploy, no Primary payload changes.
  *
@@ -26,12 +28,15 @@ import { pojuTermBySlug } from "@/lib/glossary/pojulife-terms";
 import type { RealityFact } from "@/lib/poju/decision-context/types";
 import type { PersonalProfileContext } from "@/lib/poju/decision-intake/personal-profile-context";
 import {
+  buildInlinedDilemmaTurnForSizeCompare,
   buildInlinedRealityBackgroundForSizeCompare,
   buildLegacyPfaTurnForSizeCompare,
   buildPfaTurnProjection,
   collectPfaUserRefs,
   decidePfaStatementSharing,
+  measureDilemmaFieldRefNetSavings,
   measurePfaUserPayloadSizes,
+  PFA_FORMAL_DECISION_GOAL_REF,
   PFA_REALITY_STATEMENT_MODEL_SLICE,
   replayGroupSavingsFromBackground,
   serializePfaRealityBackgroundReadonly,
@@ -322,7 +327,7 @@ function assertBgPresent(
   assert.equal(bg.present, true);
 }
 
-console.log("\n=== PFA USER input cleanup Phase-1 FU1–FU3 (offline) ===\n");
+console.log("\n=== PFA USER input cleanup Phase-1 FU1–FU4 (offline) ===\n");
 
 // --- Pillar authority ---
 
@@ -461,7 +466,8 @@ check("P5. no chart / no detail → explicit profile_bazi_fallback + unavailable
 
 // --- Dilemma + Fact sharing ---
 
-check("D1. dilemma: full goal + utterance; current_question refs when exact dup", () => {
+check("D1. dilemma: exact dup + net>0 → question and utterance both ref goal", () => {
+  assert.ok(measureDilemmaFieldRefNetSavings(DILEMMA) > 0);
   const session = makeSession({ goal: DILEMMA, facts: [] });
   const turn = buildPfaTurnProjection({
     session,
@@ -472,11 +478,10 @@ check("D1. dilemma: full goal + utterance; current_question refs when exact dup"
     attempt_id: "a1",
     intake_stage: "collecting",
   });
+  const goalRef: PfaUserFieldRef = { ref: PFA_FORMAL_DECISION_GOAL_REF };
   assert.equal(turn.formal_decision_goal, DILEMMA);
-  assert.equal(turn.user_utterance, DILEMMA);
-  assert.deepEqual(turn.current_question, {
-    ref: "turn.formal_decision_goal",
-  });
+  assert.deepEqual(turn.current_question, goalRef);
+  assert.deepEqual(turn.user_utterance, goalRef);
 
   const distinctQ = "What is the real deadline?";
   const turn2 = buildPfaTurnProjection({
@@ -800,6 +805,8 @@ check("R2. developer prompt ref contract matches USER shape keys", () => {
   assert.match(prompt, /不得编造/);
   assert.match(prompt, /160/);
   assert.match(prompt, /allowed_term_manifest/);
+  assert.match(prompt, /user_utterance/);
+  assert.match(prompt, /canonical source/);
 });
 
 // --- Profile layers (real asserts) ---
@@ -963,8 +970,23 @@ check("S1. size report: dilemma gross vs net; exact reality_bg JSON delta", () =
   const before = measurePfaUserPayloadSizes(legacy);
   const after = measurePfaUserPayloadSizes(payload.user_object);
 
-  assert.equal(after.dilemma_duplicate_text_bytes, Buffer.byteLength(DILEMMA, "utf8"));
-  assert.ok(after.dilemma_duplicate_net_savings_bytes > 0);
+  const dilemmaBytes = Buffer.byteLength(DILEMMA, "utf8");
+  assert.equal(after.dilemma_duplicate_text_bytes, dilemmaBytes * 2);
+  assert.equal(after.dilemma_current_question.uses_ref, true);
+  assert.equal(after.dilemma_user_utterance.uses_ref, true);
+  assert.equal(after.dilemma_current_question.text_bytes, dilemmaBytes);
+  assert.equal(after.dilemma_user_utterance.text_bytes, dilemmaBytes);
+  assert.ok(after.dilemma_current_question.net_savings_bytes > 0);
+  assert.ok(after.dilemma_user_utterance.net_savings_bytes > 0);
+  assert.equal(
+    after.dilemma_duplicate_net_savings_bytes,
+    after.dilemma_current_question.net_savings_bytes +
+      after.dilemma_user_utterance.net_savings_bytes,
+  );
+  assert.equal(
+    after.dilemma_duplicate_net_savings_bytes,
+    after.dilemma_turn_net_savings_bytes,
+  );
   assert.ok(
     after.dilemma_duplicate_net_savings_bytes <
       after.dilemma_duplicate_text_bytes,
@@ -994,6 +1016,8 @@ check("S1. size report: dilemma gross vs net; exact reality_bg JSON delta", () =
     `    bytes legacy=${before.total_bytes} compact=${after.total_bytes} ` +
       `dilemma_text=${after.dilemma_duplicate_text_bytes} ` +
       `dilemma_net=${after.dilemma_duplicate_net_savings_bytes} ` +
+      `q_net=${after.dilemma_current_question.net_savings_bytes} ` +
+      `u_net=${after.dilemma_user_utterance.net_savings_bytes} ` +
       `fact_net=${after.shared_statement_body_savings_bytes} ` +
       `groups=${JSON.stringify(after.shared_statement_body_group_savings_bytes)}`,
   );
@@ -1097,22 +1121,38 @@ check("FU3-4. long fact_id blocks share; JSON escapes/non-ASCII still exact", ()
   const decision = decidePfaStatementSharing({ facts, constraint_count: 0 });
   assert.equal(decision.total_savings_bytes, 0);
   assert.equal(decision.background.statement_bodies, undefined);
+  assert.equal(
+    Buffer.byteLength(
+      serializePfaRealityBackgroundReadonly(decision.background),
+      "utf8",
+    ),
+    Buffer.byteLength(
+      JSON.stringify(
+        buildInlinedRealityBackgroundForSizeCompare(decision.background),
+      ),
+      "utf8",
+    ),
+  );
+
+  // Short ids + long escaped body: must share; group sum === full-object delta.
+  const longBody = `${text}${"Y".repeat(140)}`;
   const escaped = [
-    makeFact({ fact_id: "e1", statement: `${text}${"Y".repeat(140)}` }),
-    makeFact({ fact_id: "e2", statement: `${text}${"Y".repeat(140)}` }),
+    makeFact({ fact_id: "e1", statement: longBody }),
+    makeFact({ fact_id: "e2", statement: longBody }),
+    makeFact({ fact_id: "e3", statement: longBody }),
   ];
   const d2 = decidePfaStatementSharing({ facts: escaped, constraint_count: 0 });
-  if (d2.total_savings_bytes > 0) {
-    const sum = Object.values(d2.group_savings_bytes).reduce((a, b) => a + b, 0);
-    assert.equal(sum, d2.total_savings_bytes);
-    const bg = d2.background;
-    const delta =
-      Buffer.byteLength(
-        JSON.stringify(buildInlinedRealityBackgroundForSizeCompare(bg)),
-        "utf8",
-      ) - Buffer.byteLength(serializePfaRealityBackgroundReadonly(bg), "utf8");
-    assert.equal(delta, d2.total_savings_bytes);
-  }
+  assert.ok(d2.total_savings_bytes > 0);
+  assert.ok(d2.background.statement_bodies?.e1);
+  const sum = Object.values(d2.group_savings_bytes).reduce((a, b) => a + b, 0);
+  assert.equal(sum, d2.total_savings_bytes);
+  const bg = d2.background;
+  const delta =
+    Buffer.byteLength(
+      JSON.stringify(buildInlinedRealityBackgroundForSizeCompare(bg)),
+      "utf8",
+    ) - Buffer.byteLength(serializePfaRealityBackgroundReadonly(bg), "utf8");
+  assert.equal(delta, d2.total_savings_bytes);
 });
 
 check("FU3-5. mixed short+long: short omitted from bodies; long may share", () => {
@@ -1263,6 +1303,165 @@ check("FU3-8. prompt: fallback + omit empty bodies + two authority values", () =
   assert.equal(prompt.includes("chart_zhuwei_detail"), false);
   assert.match(prompt, /省略/);
   assert.match(prompt, /reality_fact_included_count/);
+});
+
+// --- FU4 dilemma exact dedupe ---
+
+const GOAL_REF: PfaUserFieldRef = { ref: PFA_FORMAL_DECISION_GOAL_REF };
+
+check("FU4-1. three identical long fields: q+u ref; body once; turn net equals sum", () => {
+  assert.ok(measureDilemmaFieldRefNetSavings(DILEMMA) > 0);
+  const structured = reconcileStructuredFourPillars(fixtureStructuredConflict());
+  const payload = buildQaPersonalFeatureUserPayload({
+    locale: "en",
+    profile: makeProfileContext(structured),
+    session: makeSession({ goal: DILEMMA, facts: [] }),
+    user_statement: DILEMMA,
+    current_question: DILEMMA,
+    source_turn_id: "t1",
+    attempt_id: "a1",
+  });
+  const turn = payload.user_object.turn as Record<string, unknown>;
+  assert.equal(turn.formal_decision_goal, DILEMMA);
+  assert.deepEqual(turn.current_question, GOAL_REF);
+  assert.deepEqual(turn.user_utterance, GOAL_REF);
+  const turnJson = JSON.stringify(turn);
+  const needle = "I am stuck between staying at my current job";
+  assert.equal(
+    (turnJson.match(new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g")) || [])
+      .length,
+    1,
+    "dilemma body must serialize once",
+  );
+  const refs = collectPfaUserRefs(payload.user_object);
+  assert.equal(
+    refs.filter((r) => r === PFA_FORMAL_DECISION_GOAL_REF).length,
+    2,
+  );
+  for (const ref of refs) {
+    assert.equal(
+      resolvePfaUserFieldRef(payload.user_object, ref),
+      DILEMMA,
+    );
+  }
+  const sizes = measurePfaUserPayloadSizes(payload.user_object);
+  assert.equal(sizes.dilemma_current_question.uses_ref, true);
+  assert.equal(sizes.dilemma_user_utterance.uses_ref, true);
+  assert.equal(
+    sizes.dilemma_duplicate_net_savings_bytes,
+    sizes.dilemma_turn_net_savings_bytes,
+  );
+  const expectedTurnNet =
+    Buffer.byteLength(
+      JSON.stringify(buildInlinedDilemmaTurnForSizeCompare(turn)),
+      "utf8",
+    ) - Buffer.byteLength(JSON.stringify(turn), "utf8");
+  assert.equal(sizes.dilemma_turn_net_savings_bytes, expectedTurnNet);
+  console.log(
+    `    FU4-1 turn compact example keys q/u=ref; ` +
+      `q_net=${sizes.dilemma_current_question.net_savings_bytes} ` +
+      `u_net=${sizes.dilemma_user_utterance.net_savings_bytes} ` +
+      `sum=${sizes.dilemma_duplicate_net_savings_bytes}`,
+  );
+});
+
+check("FU4-2. only utterance matches goal → only utterance refs", () => {
+  const q = "What is the real deadline?";
+  const turn = buildPfaTurnProjection({
+    session: makeSession({ goal: DILEMMA, facts: [] }),
+    formal_decision_goal: DILEMMA,
+    current_question: q,
+    user_utterance: DILEMMA,
+    source_turn_id: "t",
+    attempt_id: "a",
+    intake_stage: "collecting",
+  });
+  assert.equal(turn.current_question, q);
+  assert.deepEqual(turn.user_utterance, GOAL_REF);
+  const sizes = measurePfaUserPayloadSizes({ language: "en", turn });
+  assert.equal(sizes.dilemma_current_question.uses_ref, false);
+  assert.equal(sizes.dilemma_user_utterance.uses_ref, true);
+  assert.equal(
+    sizes.dilemma_duplicate_net_savings_bytes,
+    sizes.dilemma_user_utterance.net_savings_bytes,
+  );
+  assert.equal(
+    sizes.dilemma_duplicate_net_savings_bytes,
+    sizes.dilemma_turn_net_savings_bytes,
+  );
+});
+
+check("FU4-3. only current_question matches goal → only question refs", () => {
+  const u = "deadline is Friday and I am unsure";
+  const turn = buildPfaTurnProjection({
+    session: makeSession({ goal: DILEMMA, facts: [] }),
+    formal_decision_goal: DILEMMA,
+    current_question: DILEMMA,
+    user_utterance: u,
+    source_turn_id: "t",
+    attempt_id: "a",
+    intake_stage: "collecting",
+  });
+  assert.deepEqual(turn.current_question, GOAL_REF);
+  assert.equal(turn.user_utterance, u);
+  const sizes = measurePfaUserPayloadSizes({ language: "en", turn });
+  assert.equal(sizes.dilemma_current_question.uses_ref, true);
+  assert.equal(sizes.dilemma_user_utterance.uses_ref, false);
+  assert.equal(
+    sizes.dilemma_duplicate_net_savings_bytes,
+    sizes.dilemma_current_question.net_savings_bytes,
+  );
+  assert.equal(
+    sizes.dilemma_duplicate_net_savings_bytes,
+    sizes.dilemma_turn_net_savings_bytes,
+  );
+});
+
+check("FU4-4. short identical strings stay inline (ref would grow bytes)", () => {
+  const short = "q";
+  assert.ok(measureDilemmaFieldRefNetSavings(short) < 0);
+  const turn = buildPfaTurnProjection({
+    session: makeSession({ goal: short, facts: [] }),
+    formal_decision_goal: short,
+    current_question: short,
+    user_utterance: short,
+    source_turn_id: "t",
+    attempt_id: "a",
+    intake_stage: "collecting",
+  });
+  assert.equal(turn.formal_decision_goal, short);
+  assert.equal(turn.current_question, short);
+  assert.equal(turn.user_utterance, short);
+  const sizes = measurePfaUserPayloadSizes({ language: "en", turn });
+  assert.equal(sizes.dilemma_current_question.uses_ref, false);
+  assert.equal(sizes.dilemma_user_utterance.uses_ref, false);
+  assert.equal(sizes.dilemma_duplicate_net_savings_bytes, 0);
+  assert.equal(sizes.dilemma_turn_net_savings_bytes, 0);
+  assert.equal(sizes.dilemma_duplicate_text_bytes, Buffer.byteLength(short, "utf8") * 2);
+});
+
+check("FU4-5. prefix-same but not exact: no ref", () => {
+  const prefix = DILEMMA.slice(0, 40);
+  const turn = buildPfaTurnProjection({
+    session: makeSession({ goal: DILEMMA, facts: [] }),
+    formal_decision_goal: DILEMMA,
+    current_question: prefix,
+    user_utterance: `${DILEMMA}!`,
+    source_turn_id: "t",
+    attempt_id: "a",
+    intake_stage: "collecting",
+  });
+  assert.equal(turn.current_question, prefix);
+  assert.equal(turn.user_utterance, `${DILEMMA}!`);
+});
+
+check("FU4-6. prompt documents utterance ref + independent roles", () => {
+  const prompt = buildQaPersonalFeatureAnalysisDeveloperPrompt("en");
+  assert.match(prompt, /user_utterance/);
+  assert.match(prompt, /canonical source/);
+  assert.match(prompt, /不共享业务角色|语义角色始终独立/);
+  assert.match(prompt, /不得把三者视为同一个业务字段/);
+  assert.match(prompt, /净节省严格为正/);
 });
 
 console.log(`\n=== Result: ${passed} passed, ${failed} failed ===\n`);
