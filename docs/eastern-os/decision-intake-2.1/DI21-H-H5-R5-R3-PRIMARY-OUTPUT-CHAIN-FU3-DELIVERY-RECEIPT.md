@@ -4,8 +4,8 @@
 |-------|-------|
 | **Start HEAD / baseline** | `a27fef6db684173728fbf8110b909d3b4c8e949d` (`origin/main` tip at start) |
 | **FU2 code SHA** | `5c8a020b6814e74db1d7893d03ec0429b897a640` |
-| **Code SHA (this FU3)** | *(filled after commit)* |
-| **Final HEAD / `origin/main` tip** | *(filled after push)* |
+| **Code SHA (this FU3)** | `0593389d0bbf538e4beb883160a4539abdde0653` |
+| **Final HEAD / `origin/main` tip** | `0593389d0bbf538e4beb883160a4539abdde0653` (docs annotate may advance tip) |
 | **Branch** | `main` (direct) |
 | **Live / Luna / OpenRouter** | **0 requests** |
 | **Deploy** | **not executed** |
