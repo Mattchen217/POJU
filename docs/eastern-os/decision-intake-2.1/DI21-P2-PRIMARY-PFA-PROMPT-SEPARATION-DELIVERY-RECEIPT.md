@@ -13,10 +13,10 @@ Stopped after P2-FU1. Did not start P3 (`basis_text` terminology) or P4 (Primary
 | Original P2 baseline | `b7afd82a2a14de2d9fa268b697625f615de2c391` |
 | P2 implementation | `363a514b59426983e67ef619b5d37e8968beebf0` |
 | P2-FU1 baseline (`origin/main` at FU1 start) | `589da84e96705990265e022c4a7f7a863cf2c7a4` |
-| P2-FU1 implementation | `beb107588656d7dc3090ee8f48874f6f334d89b6` |
-| Final `origin/main` | `beb107588656d7dc3090ee8f48874f6f334d89b6` |
+| P2-FU1 implementation | `58e1922ea09a738cd704fcac95f5aa05c28865a8` |
+| Final `origin/main` | `58e1922ea09a738cd704fcac95f5aa05c28865a8` |
 
-> Git cannot embed a commit’s own SHA inside that same commit’s tree. If a later docs-only annotation exists, `git rev-parse origin/main` is authoritative for tip; the Final row above names the P2-FU1 delivery commit.
+> A commit cannot contain its own SHA. The Final row names the P2-FU1 delivery tip at push time (`58e1922e…`). Any later docs-only annotation tip is reported in the chat delivery note; `git rev-parse origin/main` remains authoritative.
 
 ## Changed files
 
