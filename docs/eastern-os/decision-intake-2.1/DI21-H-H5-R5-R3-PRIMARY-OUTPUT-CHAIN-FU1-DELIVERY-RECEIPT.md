@@ -4,8 +4,8 @@
 |-------|-------|
 | **Start HEAD / baseline** | `d67ac2409dca594d81eae49e56474e1d29fb83f9` |
 | **Prior implementation** | `4d589dfff4013531f12ed35e6e3d3626b5f9e090` |
-| **Code SHA (this FU1)** | TBD at commit |
-| **Final HEAD / `origin/main` tip** | TBD after push |
+| **Code SHA (this FU1)** | `184a6ee3a9514c5ff882501d2622e6919e648394` |
+| **Final HEAD / `origin/main` tip** | `184a6ee3a9514c5ff882501d2622e6919e648394` (may advance one docs annotate) |
 | **Branch** | `main` (direct) |
 | **Live / Luna / OpenRouter** | **0 requests** |
 | **Deploy** | **not executed** |
