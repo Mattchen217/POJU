@@ -6,7 +6,7 @@
 | **Branch** | `main` |
 | **Start SHA** | `0e7f032214c44f4ccf2e906489a471174a8b1710` |
 | **Code SHA** | `6914c9bcc5c9d31107bc43f8a534317061881fbe` |
-| **Final docs tip** | _(set in docs commit)_ |
+| **Final docs tip** | `9791acc9e5f7342a7259d1eed3aebe52fcf43e7c` |
 | **Scope** | FU4 — 困境三字段精确去重（`current_question` + `user_utterance` 可 ref goal）+ 净节省门控 + 分字段字节诊断；强化 FU3-4 |
 | **Primary / high / Live / Deploy / sw.js** | **均未改** |
 
