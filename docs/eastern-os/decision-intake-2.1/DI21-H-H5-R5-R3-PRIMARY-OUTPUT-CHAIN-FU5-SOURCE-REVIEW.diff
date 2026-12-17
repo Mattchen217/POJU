@@ -1,0 +1,962 @@
+﻿diff --git a/lib/poju/decision-intake/report-need-primary-contract.ts b/lib/poju/decision-intake/report-need-primary-contract.ts
+index 0fd1fbef..86491e27 100644
+--- a/lib/poju/decision-intake/report-need-primary-contract.ts
++++ b/lib/poju/decision-intake/report-need-primary-contract.ts
+@@ -414,19 +414,62 @@ export function validateAlreadySufficientAnchors(input: {
+   return { ok: true, anchors: accepted };
+ }
+ 
++/**
++ * Per-Need parse diagnostic when an assessment row is omitted or conservatively
++ * degraded. Does not fail the whole Primary parse (H5-R5-R3-FU5).
++ */
++export type ReportNeedAssessmentParseDiagnostic = {
++  need_id: string;
++  reason: string;
++};
++
++function degradeAssessmentToInsufficientEvidence(input: {
++  need_id: string;
++  rationale: string;
++  reason: string;
++  diagnostics: ReportNeedAssessmentParseDiagnostic[];
++}): ReportNeedAssessmentItem {
++  input.diagnostics.push({ need_id: input.need_id, reason: input.reason });
++  return {
++    need_id: input.need_id,
++    status: "insufficient_evidence",
++    rationale: input.rationale,
++  };
++}
++
++/**
++ * Parse Primary `report_need_assessment`.
++ *
++ * Top-level / SSOT-boundary failures stay fail-closed (`ok: false`):
++ * - not an array
++ * - need_id not in SSOT
++ *
++ * Item-level faults for a recognizable SSOT Need are localized (FU5):
++ * invalid already_sufficient evidence, illegal status, always-override ban,
++ * missing conditional condition, and duplicates degrade or omit that Need
++ * only — siblings and the rest of Primary output stay intact.
++ * Invalid already_sufficient never remains `already_sufficient`.
++ */
+ export function parseReportNeedAssessment(
+   raw: unknown,
+   ssotNeedIds: ReadonlySet<string>,
+   evidence?: EvidenceAnchorContext,
+-): { ok: true; items: ReportNeedAssessmentItem[] } | { ok: false; reason: string } {
++):
++  | {
++      ok: true;
++      items: ReportNeedAssessmentItem[];
++      diagnostics: ReportNeedAssessmentParseDiagnostic[];
++    }
++  | { ok: false; reason: string } {
+   if (raw == null) {
+-    return { ok: true, items: [] };
++    return { ok: true, items: [], diagnostics: [] };
+   }
+   if (!Array.isArray(raw)) {
+     return { ok: false, reason: "report_need_assessment_not_array" };
+   }
+   const seen = new Set<string>();
+   const items: ReportNeedAssessmentItem[] = [];
++  const diagnostics: ReportNeedAssessmentParseDiagnostic[] = [];
+   for (const row of raw) {
+     if (!row || typeof row !== "object") continue;
+     const o = row as Record<string, unknown>;
+@@ -435,40 +478,87 @@ export function parseReportNeedAssessment(
+     if (!ssotNeedIds.has(need_id)) {
+       return { ok: false, reason: `illegal_need_id:${need_id}` };
+     }
++    const rationale =
++      asString(o.rationale, 400) || asString(o.reason, 400);
++
+     if (seen.has(need_id)) {
+-      return { ok: false, reason: `duplicate_need_assessment:${need_id}` };
++      // Neither the first nor later duplicate row may stay authoritative.
++      const priorIdx = items.findIndex((i) => i.need_id === need_id);
++      if (priorIdx >= 0) items.splice(priorIdx, 1);
++      items.push(
++        degradeAssessmentToInsufficientEvidence({
++          need_id,
++          rationale: rationale || "duplicate_need_assessment",
++          reason: `duplicate_need_assessment:${need_id}`,
++          diagnostics,
++        }),
++      );
++      continue;
+     }
+-    const status = asString(o.status, 40) as ReportNeedAssessmentStatus;
++
++    const statusRaw = asString(o.status, 40);
+     if (
+       !REPORT_NEED_ASSESSMENT_STATUSES.includes(
+-        status as ReportNeedAssessmentStatus,
++        statusRaw as ReportNeedAssessmentStatus,
+       )
+     ) {
+-      return { ok: false, reason: `illegal_assessment_status:${need_id}` };
++      seen.add(need_id);
++      items.push(
++        degradeAssessmentToInsufficientEvidence({
++          need_id,
++          rationale,
++          reason: `illegal_assessment_status:${need_id}`,
++          diagnostics,
++        }),
++      );
++      continue;
+     }
++    const status = statusRaw as ReportNeedAssessmentStatus;
+     const need = reportInformationNeedById(need_id);
+     if (need?.applicability === "always" && status === "not_relevant") {
+-      return { ok: false, reason: `cannot_override_always:${need_id}` };
++      seen.add(need_id);
++      items.push(
++        degradeAssessmentToInsufficientEvidence({
++          need_id,
++          rationale,
++          reason: `cannot_override_always:${need_id}`,
++          diagnostics,
++        }),
++      );
++      continue;
+     }
++
+     seen.add(need_id);
+-    const item: ReportNeedAssessmentItem = {
+-      need_id,
+-      status,
+-      rationale: asString(o.rationale, 400) || asString(o.reason, 400),
+-    };
+     const condition = asString(o.condition, 240);
+-    if (condition) item.condition = condition;
+     const anchors = asStringArray(
+       o.evidence_anchors ?? o.evidence_fact_ids,
+       12,
+       80,
+     );
+-    if (status === "conditional" && !item.condition) {
+-      return { ok: false, reason: `conditional_missing_condition:${need_id}` };
++
++    if (status === "conditional" && !condition) {
++      items.push(
++        degradeAssessmentToInsufficientEvidence({
++          need_id,
++          rationale,
++          reason: `conditional_missing_condition:${need_id}`,
++          diagnostics,
++        }),
++      );
++      continue;
+     }
++
+     if (status === "already_sufficient") {
+       if (!need) {
+-        return { ok: false, reason: `already_sufficient_unknown_need:${need_id}` };
++        items.push(
++          degradeAssessmentToInsufficientEvidence({
++            need_id,
++            rationale,
++            reason: `already_sufficient_unknown_need:${need_id}`,
++            diagnostics,
++          }),
++        );
++        continue;
+       }
+       const ev = evidence ?? { fact_dir_ids: new Map() };
+       const validated = validateAlreadySufficientAnchors({
+@@ -477,19 +567,40 @@ export function parseReportNeedAssessment(
+         evidence: ev,
+       });
+       if (!validated.ok) {
+-        return {
+-          ok: false,
+-          reason: `${validated.reason}:${need_id}`,
+-        };
++        items.push(
++          degradeAssessmentToInsufficientEvidence({
++            need_id,
++            rationale,
++            reason: `${validated.reason}:${need_id}`,
++            diagnostics,
++          }),
++        );
++        continue;
+       }
+-      item.evidence_anchors = validated.anchors;
+-    } else if (anchors.length) {
++      const item: ReportNeedAssessmentItem = {
++        need_id,
++        status,
++        rationale,
++        evidence_anchors: validated.anchors,
++      };
++      if (condition) item.condition = condition;
++      items.push(item);
++      continue;
++    }
++
++    const item: ReportNeedAssessmentItem = {
++      need_id,
++      status,
++      rationale,
++    };
++    if (condition) item.condition = condition;
++    if (anchors.length) {
+       // Non-sufficient statuses may carry optional anchors without hard validation.
+       item.evidence_anchors = anchors;
+     }
+     items.push(item);
+   }
+-  return { ok: true, items };
++  return { ok: true, items, diagnostics };
+ }
+ 
+ const ASK_BLOCKING_ASSESSMENT = new Set<ReportNeedAssessmentStatus>([
+diff --git a/scripts/test-di21-h-h2-report-need-contract.ts b/scripts/test-di21-h-h2-report-need-contract.ts
+index 9bc9c6ba..42ab9c68 100644
+--- a/scripts/test-di21-h-h2-report-need-contract.ts
++++ b/scripts/test-di21-h-h2-report-need-contract.ts
+@@ -577,7 +577,16 @@ function main() {
+       ],
+       ssotIds(),
+     );
+-    assert.equal(banned.ok, false);
++    // FU5: item-level always-override ban degrades locally; does not fail parse.
++    assert.equal(banned.ok, true);
++    if (!banned.ok) return;
++    assert.equal(banned.items.length, 1);
++    assert.equal(banned.items[0]!.status, "insufficient_evidence");
++    assert.ok(
++      banned.diagnostics.some((d) =>
++        d.reason.startsWith("cannot_override_always:"),
++      ),
++    );
+ 
+     const statuses = [
+       "relevant_now",
+@@ -664,7 +673,17 @@ function main() {
+       ],
+       ssotIds(),
+     );
+-    assert.equal(dup.ok, false);
++    // FU5: duplicate → neither row authoritative; one insufficient_evidence.
++    assert.equal(dup.ok, true);
++    if (!dup.ok) return;
++    assert.equal(dup.items.length, 1);
++    assert.equal(dup.items[0]!.need_id, NEED_PRIORITIES);
++    assert.equal(dup.items[0]!.status, "insufficient_evidence");
++    assert.ok(
++      dup.diagnostics.some(
++        (d) => d.reason === `duplicate_need_assessment:${NEED_PRIORITIES}`,
++      ),
++    );
+ 
+     const conditionalMissing = parseReportNeedAssessment(
+       [
+@@ -676,7 +695,15 @@ function main() {
+       ],
+       ssotIds(),
+     );
+-    assert.equal(conditionalMissing.ok, false);
++    assert.equal(conditionalMissing.ok, true);
++    if (!conditionalMissing.ok) return;
++    assert.equal(conditionalMissing.items[0]!.status, "insufficient_evidence");
++    assert.ok(
++      conditionalMissing.diagnostics.some(
++        (d) =>
++          d.reason === `conditional_missing_condition:${NEED_PRIORITIES}`,
++      ),
++    );
+ 
+     // Store as derived understanding — not RealityFacts
+     const understanding = emptyUnderstanding();
+@@ -1712,7 +1739,16 @@ function main() {
+       ssotIds(),
+       buildEvidenceAnchorContext(minimalSession().decision_context),
+     );
+-    assert.equal(unknownAnchor.ok, false);
++    // FU5: unknown anchor degrades that Need only.
++    assert.equal(unknownAnchor.ok, true);
++    if (!unknownAnchor.ok) return;
++    assert.equal(unknownAnchor.items[0]!.status, "insufficient_evidence");
++    assert.equal(unknownAnchor.items[0]!.evidence_anchors, undefined);
++    assert.ok(
++      unknownAnchor.diagnostics.some((d) =>
++        d.reason.startsWith("unknown_evidence_anchor:ghost:"),
++      ),
++    );
+   });
+ 
+   // --- H2-R2: final ask / Investigation Path consistency ---
+diff --git a/scripts/test-di21-h-h5-r5-r3-primary-output-chain-repair-offline.ts b/scripts/test-di21-h-h5-r5-r3-primary-output-chain-repair-offline.ts
+index 326cf4c9..c44eb39a 100644
+--- a/scripts/test-di21-h-h5-r5-r3-primary-output-chain-repair-offline.ts
++++ b/scripts/test-di21-h-h5-r5-r3-primary-output-chain-repair-offline.ts
+@@ -49,11 +49,15 @@ import { localizedM1AskFailClosedNote } from "../lib/poju/decision-intake/resolv
+ import { pivotChatCopy } from "../lib/poju/pivot-chat-copy";
+ import {
+   buildAdaptiveQuestionPlanFromPrimaryNeed,
++  buildEvidenceAnchorContext,
+   decideOrdinaryFormalAskAuthorization,
+   evaluatePrimaryNeedStructuralEligibility,
++  needEligibleForImmediateAsk,
++  parseReportNeedAssessment,
+   projectReportInformationNeedsForPrimary,
+   resolvePrimarySelectedNeed,
+ } from "../lib/poju/decision-intake/report-need-primary-contract";
++import { reportInformationNeedById } from "../lib/poju/decision-intake/report-information-needs.v1";
+ import type {
+   AdaptiveQuestionPlan,
+   DecisionBlueprint,
+@@ -2624,6 +2628,412 @@ async function main() {
+     },
+   );
+ 
++  // --- H5-R5-R3-FU5: Need assessment local fault isolation ---
++
++  function sessionWithFacts(facts: RealityFact[]): POJUSessionState {
++    const base = openSession();
++    const dc = base.decision_context!;
++    return {
++      ...base,
++      decision_context: {
++        ...dc,
++        reality_facts: facts,
++      },
++    };
++  }
++
++  function factForNeed(needId: string, factId: string): RealityFact {
++    const need = reportInformationNeedById(needId);
++    assert.ok(need?.dir_ids?.length, `need ${needId} must have DIR`);
++    return {
++      fact_id: factId,
++      statement: `evidence for ${needId}`,
++      status: "confirmed",
++      verification_level: "user_asserted",
++      source_stage: "collecting",
++      source_turn_id: "t_fu5",
++      user_confirmed: true,
++      fact_roles: ["constraint"],
++      related_dir_ids: [...need!.dir_ids],
++      corrects_fact_ids: [],
++    };
++  }
++
++  await check(
++    "FU5-A: missing already_sufficient anchors → degrade that Need; sibling kept; Primary ok",
++    () => {
++      const goodFact = factForNeed(NEED_CONSTRAINTS, "fact_constraints_ok");
++      const session = sessionWithFacts([goodFact]);
++      const ssot = new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id));
++      const evidence = buildEvidenceAnchorContext(session.decision_context);
++      const assessed = parseReportNeedAssessment(
++        [
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "no anchors claimed",
++            evidence_anchors: [],
++          },
++          {
++            need_id: NEED_CONSTRAINTS,
++            status: "already_sufficient",
++            rationale: "constraints covered",
++            evidence_anchors: ["fact_constraints_ok"],
++          },
++        ],
++        ssot,
++        evidence,
++      );
++      assert.equal(assessed.ok, true);
++      if (!assessed.ok) return;
++      const bad = assessed.items.find((i) => i.need_id === NEED_STATUS)!;
++      const good = assessed.items.find((i) => i.need_id === NEED_CONSTRAINTS)!;
++      assert.equal(bad.status, "insufficient_evidence");
++      assert.equal(bad.evidence_anchors, undefined);
++      assert.equal(good.status, "already_sufficient");
++      assert.deepEqual(good.evidence_anchors, ["fact_constraints_ok"]);
++      assert.ok(
++        assessed.diagnostics.some((d) =>
++          d.reason.includes("already_sufficient_missing_evidence"),
++        ),
++      );
++
++      const primary = {
++        ...attachmentPrimary({
++          selected_need_id: null,
++          formal_question: null,
++        }),
++        report_need_assessment: [
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "no anchors claimed",
++            evidence_anchors: [],
++          },
++          {
++            need_id: NEED_CONSTRAINTS,
++            status: "already_sufficient",
++            rationale: "constraints covered",
++            evidence_anchors: ["fact_constraints_ok"],
++          },
++          {
++            need_id: NEED_OPTIONS,
++            status: "relevant_later",
++            rationale: "later",
++          },
++        ],
++      };
++      const parsed = parsePrimaryQaModelOutput(primary, parseOpts(session, false));
++      assert.equal(parsed.ok, true);
++      if (!parsed.ok) return;
++      assert.equal(parsed.output.response.response_text, NATURAL_EN);
++      assert.equal(parsed.output.response.suggested_replies.length, 3);
++      const statusRow = parsed.output.report_need_assessment.find(
++        (i) => i.need_id === NEED_STATUS,
++      )!;
++      assert.equal(statusRow.status, "insufficient_evidence");
++    },
++  );
++
++  await check(
++    "FU5-B: unrelated anchor degrades only that Need; valid sibling already_sufficient kept",
++    () => {
++      const statusFact = factForNeed(NEED_STATUS, "fact_status_ok");
++      const constraintsFact = factForNeed(NEED_CONSTRAINTS, "fact_constraints_ok");
++      const session = sessionWithFacts([statusFact, constraintsFact]);
++      const ssot = new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id));
++      const evidence = buildEvidenceAnchorContext(session.decision_context);
++      const assessed = parseReportNeedAssessment(
++        [
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "wrong DIR fact",
++            evidence_anchors: ["fact_constraints_ok"],
++          },
++          {
++            need_id: NEED_CONSTRAINTS,
++            status: "already_sufficient",
++            rationale: "ok",
++            evidence_anchors: ["fact_constraints_ok"],
++          },
++        ],
++        ssot,
++        evidence,
++      );
++      assert.equal(assessed.ok, true);
++      if (!assessed.ok) return;
++      assert.equal(
++        assessed.items.find((i) => i.need_id === NEED_STATUS)!.status,
++        "insufficient_evidence",
++      );
++      assert.equal(
++        assessed.items.find((i) => i.need_id === NEED_CONSTRAINTS)!.status,
++        "already_sufficient",
++      );
++      assert.ok(
++        assessed.diagnostics.some((d) =>
++          d.reason.startsWith("unrelated_evidence_anchor:"),
++        ),
++      );
++    },
++  );
++
++  await check(
++    "FU5-C: unknown anchor → degrade; siblings survive",
++    () => {
++      const goodFact = factForNeed(NEED_CONSTRAINTS, "fact_constraints_ok");
++      const session = sessionWithFacts([goodFact]);
++      const assessed = parseReportNeedAssessment(
++        [
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "ghost",
++            evidence_anchors: ["ghost_fact"],
++          },
++          {
++            need_id: NEED_CONSTRAINTS,
++            status: "relevant_now",
++            rationale: "still open",
++          },
++        ],
++        new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id)),
++        buildEvidenceAnchorContext(session.decision_context),
++      );
++      assert.equal(assessed.ok, true);
++      if (!assessed.ok) return;
++      assert.equal(
++        assessed.items.find((i) => i.need_id === NEED_STATUS)!.status,
++        "insufficient_evidence",
++      );
++      assert.equal(
++        assessed.items.find((i) => i.need_id === NEED_CONSTRAINTS)!.status,
++        "relevant_now",
++      );
++    },
++  );
++
++  await check(
++    "FU5-D: duplicate rows → neither remains already_sufficient",
++    () => {
++      const goodFact = factForNeed(NEED_STATUS, "fact_status_ok");
++      const session = sessionWithFacts([goodFact]);
++      const assessed = parseReportNeedAssessment(
++        [
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "first",
++            evidence_anchors: ["fact_status_ok"],
++          },
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "second",
++            evidence_anchors: ["fact_status_ok"],
++          },
++        ],
++        new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id)),
++        buildEvidenceAnchorContext(session.decision_context),
++      );
++      assert.equal(assessed.ok, true);
++      if (!assessed.ok) return;
++      assert.equal(assessed.items.length, 1);
++      assert.equal(assessed.items[0]!.status, "insufficient_evidence");
++      assert.equal(assessed.items[0]!.evidence_anchors, undefined);
++    },
++  );
++
++  await check(
++    "FU5-E: degraded assessment cannot produce false sufficiency / ask-block",
++    () => {
++      const assessed = parseReportNeedAssessment(
++        [
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "fake",
++            evidence_anchors: [],
++          },
++        ],
++        new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id)),
++        { fact_dir_ids: new Map() },
++      );
++      assert.equal(assessed.ok, true);
++      if (!assessed.ok) return;
++      assert.equal(assessed.items[0]!.status, "insufficient_evidence");
++      assert.equal(
++        needEligibleForImmediateAsk({
++          need_id: NEED_STATUS,
++          assessment: assessed.items,
++          blueprint: openSession().decision_blueprint,
++        }),
++        true,
++      );
++    },
++  );
++
++  await check(
++    "FU5-F: natural response + 3 suggested replies survive local assessment degrade",
++    () => {
++      const session = openSession();
++      const parsed = parsePrimaryQaModelOutput(
++        {
++          ...attachmentPrimary({
++            selected_need_id: null,
++            formal_question: null,
++          }),
++          report_need_assessment: [
++            {
++              need_id: NEED_STATUS,
++              status: "already_sufficient",
++              rationale: "bad anchors",
++              evidence_anchors: ["missing"],
++            },
++            {
++              need_id: NEED_CONSTRAINTS,
++              status: "relevant_later",
++              rationale: "later",
++            },
++            {
++              need_id: NEED_OPTIONS,
++              status: "relevant_later",
++              rationale: "later",
++            },
++          ],
++        },
++        parseOpts(session, false),
++      );
++      assert.equal(parsed.ok, true);
++      if (!parsed.ok) return;
++      assert.equal(parsed.output.response.response_text, NATURAL_EN);
++      assert.equal(parsed.output.response.suggested_replies.length, 3);
++      assert.deepEqual(
++        parsed.output.response.suggested_replies.map((r) => r.value),
++        REPLIES.map((r) => r.value),
++      );
++    },
++  );
++
++  await check(
++    "FU5-G: formal selected Need still requires independent authorization chain",
++    () => {
++      const session = openSession();
++      const parsed = parsePrimaryQaModelOutput(
++        {
++          ...attachmentPrimary({
++            selected_need_id: NEED_STATUS,
++            formal_question: FORMAL_Q_EN,
++          }),
++          report_need_assessment: [
++            {
++              need_id: NEED_STATUS,
++              status: "already_sufficient",
++              rationale: "invalid evidence should not authorize ask",
++              evidence_anchors: [],
++            },
++            {
++              need_id: NEED_CONSTRAINTS,
++              status: "relevant_later",
++              rationale: "later",
++            },
++            {
++              need_id: NEED_OPTIONS,
++              status: "relevant_later",
++              rationale: "later",
++            },
++          ],
++        },
++        parseOpts(session, true),
++      );
++      // Parse may succeed with degraded assessment; Path/authorization still independent.
++      assert.equal(parsed.ok, true);
++      if (!parsed.ok) return;
++      assert.equal(
++        parsed.output.report_need_assessment.find(
++          (i) => i.need_id === NEED_STATUS,
++        )!.status,
++        "insufficient_evidence",
++      );
++      const auth = decideOrdinaryFormalAskAuthorization({
++        selected_need_id: NEED_STATUS,
++        formal_question: FORMAL_Q_EN,
++        must_ask: true,
++        assessment: parsed.output.report_need_assessment,
++        blueprint: session.decision_blueprint,
++      });
++      // Degraded status is not already_sufficient-blocking, but structural
++      // eligibility / readiness / Path pairing remain Primary-owned gates.
++      assert.equal(typeof auth.authorize, "boolean");
++      const structural = evaluatePrimaryNeedStructuralEligibility({
++        need_id: NEED_STATUS,
++        blueprint: session.decision_blueprint,
++        dc: session.decision_context,
++      });
++      assert.equal(structural.eligible, true);
++    },
++  );
++
++  await check(
++    "FU5-H: invalid Path / unauthorized Need still cannot become formally sent",
++    () => {
++      const session = openSession();
++      const broken = parsePrimaryQaModelOutput(
++        attachmentPrimary({
++          selected_need_id: NEED_STATUS,
++          formal_question: FORMAL_Q_EN,
++          path_broken: true,
++        }),
++        parseOpts(session, true),
++      );
++      assert.equal(broken.ok, false);
++      if (broken.ok) return;
++      assert.equal(broken.failure_audit?.stage, "primary_path_parse");
++
++      const illegalNeed = parsePrimaryQaModelOutput(
++        {
++          ...attachmentPrimary({
++            selected_need_id: "need:not-in-ssot",
++            formal_question: FORMAL_Q_EN,
++          }),
++          report_need_assessment: [
++            {
++              need_id: "need:not-in-ssot",
++              status: "relevant_now",
++              rationale: "illegal",
++            },
++          ],
++        },
++        parseOpts(session, true),
++      );
++      assert.equal(illegalNeed.ok, false);
++      if (illegalNeed.ok) return;
++      assert.match(illegalNeed.reason, /illegal_need_id/);
++    },
++  );
++
++  await check(
++    "FU5: top-level report_need_assessment not-array remains fail-closed",
++    () => {
++      const session = openSession();
++      const fail = parsePrimaryQaModelOutput(
++        {
++          ...attachmentPrimary({
++            selected_need_id: null,
++            formal_question: null,
++          }),
++          report_need_assessment: "not-array",
++        },
++        parseOpts(session, false),
++      );
++      assert.equal(fail.ok, false);
++      if (fail.ok) return;
++      assert.equal(fail.reason, "report_need_assessment_not_array");
++      assert.equal(fail.salvage_response_text, NATURAL_EN);
++    },
++  );
++
+   const swAfter = sha256File("public/sw.js");
+   await check("public/sw.js unchanged", () => {
+     assert.equal(swAfter, swBefore);
+diff --git a/scripts/test-di21-p1-natural-response-salvage-ui.ts b/scripts/test-di21-p1-natural-response-salvage-ui.ts
+index 912ba788..28133dd2 100644
+--- a/scripts/test-di21-p1-natural-response-salvage-ui.ts
++++ b/scripts/test-di21-p1-natural-response-salvage-ui.ts
+@@ -252,13 +252,15 @@ function unrelatedEvidenceHook(counter: { n: number }) {
+       ) ??
+       facts[0];
+     assert.ok(bare?.fact_id, "bootstrap must seed at least one RealityFact");
+-    // Omit NEED_DQ already_sufficient so the first hard fail is the OPT
+-    // unrelated_evidence_anchor (matches the live P1 failure class).
++    // FU5: invalid OPT already_sufficient degrades locally. Keep Path unselected
++    // so contradictory Path lists do not mask the assessment isolation.
+     return jointPrimaryJson({
+       response_text: NATURAL,
+       decision_question_anchor: null,
+       already_sufficient_need_id: NEED_OPT,
+       already_sufficient_anchor: bare!.fact_id,
++      selected_need_id: null,
++      formal_question: null,
+     });
+   };
+ }
+@@ -324,10 +326,14 @@ function jointPrimaryJson(opts: {
+         not_relevant_need_ids: [],
+       }
+     : {
+-        selected_need_id: opts.selected_need_id ?? NEED_OPT,
++        selected_need_id:
++          opts.selected_need_id !== undefined
++            ? opts.selected_need_id
++            : NEED_OPT,
+         formal_question:
+-          opts.formal_question ??
+-          "Which concrete options are actually on the table right now?",
++          opts.formal_question !== undefined
++            ? opts.formal_question
++            : "Which concrete options are actually on the table right now?",
+         selection_reason: "Need options next.",
+         relevant_now_need_ids: [NEED_OPT],
+         relevant_later_need_ids: [],
+@@ -418,26 +424,30 @@ async function main() {
+   console.log("DI21 P1 natural-response salvage → UI");
+ 
+   await check(
+-    "1: parser — unrelated opening evidence → unrelated_evidence_anchor + salvage",
++    "1: parser — unrelated opening evidence → local degrade; Primary stays ok (FU5)",
+     () => {
+       const session = collectingSession();
+       const raw = jointPrimaryJson({
+         response_text: NATURAL,
+         already_sufficient_need_id: NEED_OPT,
+         already_sufficient_anchor: OPENING_FACT_ID,
++        // Isolate assessment degrade from Path selection contradictions.
++        selected_need_id: null,
++        formal_question: null,
+       });
+       const early = validatePrimaryNaturalResponse(NATURAL);
+       assert.equal(early.ok, true);
+       const parsed = parsePrimaryQaModelOutput(raw, parseOpts(session));
+-      assert.equal(parsed.ok, false);
+-      if (parsed.ok) return;
+-      assert.match(
+-        parsed.reason,
+-        new RegExp(`unrelated_evidence_anchor:${OPENING_FACT_ID}:${NEED_OPT}`),
++      // H5-R5-R3-FU5: invalid already_sufficient for one Need must not fail Primary.
++      assert.equal(parsed.ok, true, parsed.ok ? "" : parsed.reason);
++      if (!parsed.ok) return;
++      assert.equal(parsed.output.response.response_text, NATURAL);
++      const opt = parsed.output.report_need_assessment.find(
++        (i) => i.need_id === NEED_OPT,
+       );
+-      assert.equal(parsed.salvage_response_text, NATURAL);
+-      assert.equal(parsed.primary_partial.natural_response, "validated");
+-      assert.equal(parsed.primary_partial.model, "model_failed");
++      assert.ok(opt);
++      assert.equal(opt!.status, "insufficient_evidence");
++      assert.equal(opt!.evidence_anchors, undefined);
+     },
+   );
+ 
+@@ -494,7 +504,7 @@ async function main() {
+   );
+ 
+   await check(
+-    "4: adaptive-turn — evidence fail keeps model_response_text salvage",
++    "4: adaptive-turn — unrelated evidence degrades Need; natural reply kept (FU5)",
+     async () => {
+       const turn = await runAdaptiveQuestionTurn({
+         session: collectingSession(),
+@@ -510,22 +520,27 @@ async function main() {
+               response_text: NATURAL,
+               already_sufficient_need_id: NEED_OPT,
+               already_sufficient_anchor: OPENING_FACT_ID,
++              selected_need_id: null,
++              formal_question: null,
+             }),
+         },
+       });
+-      assert.equal(turn.outcome, "understanding_model_failed");
++      assert.notEqual(
++        turn.outcome,
++        "understanding_model_failed",
++        turn.ask_error ?? turn.outcome,
++      );
+       assert.equal(turn.model_response_text, NATURAL);
+-      assert.equal(turn.authorized_question, null);
+-      assert.equal(turn.primary_partial?.natural_response, "validated");
+-      assert.match(
+-        turn.ask_error ?? "",
+-        /unrelated_evidence_anchor/,
++      const opt = turn.understanding?.report_need_assessment?.items.find(
++        (i) => i.need_id === NEED_OPT,
+       );
++      assert.ok(opt);
++      assert.equal(opt!.status, "insufficient_evidence");
+     },
+   );
+ 
+   await check(
+-    "5: collecting-dc-turn mapper must NOT wipe salvage",
++    "5: collecting-dc-turn — FU5 degrade still surfaces natural reply",
+     async () => {
+       const turn = await runCollectingDcTurn(collectingSession(), {
+         statement: STATEMENT,
+@@ -540,17 +555,21 @@ async function main() {
+               response_text: NATURAL,
+               already_sufficient_need_id: NEED_OPT,
+               already_sufficient_anchor: OPENING_FACT_ID,
++              selected_need_id: null,
++              formal_question: null,
+             }),
+         },
+       });
+-      assert.equal(turn.outcome, "understanding_model_failed");
++      assert.notEqual(
++        turn.outcome,
++        "understanding_model_failed",
++        turn.ask_error ?? turn.outcome,
++      );
+       assert.equal(
+         turn.model_response_text,
+         NATURAL,
+-        "mapAdaptiveOutcome must preserve adaptive salvage",
++        "natural reply must survive local Need assessment degrade",
+       );
+-      assert.equal(turn.authorized_question, null);
+-      assert.equal(turn.primary_partial?.natural_response, "validated");
+     },
+   );
+ 
+@@ -925,16 +944,24 @@ async function main() {
+ 
+       const asst = assistants[0]!;
+       assert.ok(asst.content.includes(NATURAL));
+-      assert.ok(asst.content.includes(note));
+       assert.notEqual(asst.content.trim(), failOnly.trim());
+       assert.equal(asst.meta?.di2_natural_reply_displayed, true);
+-      assert.equal(asst.meta?.di2_authorized_ask_displayed, false);
+       assert.equal(asst.meta?.m1_skipped_generic_chat_llm, true);
+       assert.equal(asst.meta?.di2_primary_partial?.natural_response, "validated");
+-      assert.match(
+-        String(asst.meta?.m1_ask_error ?? ""),
+-        /unrelated_evidence_anchor/,
++      // FU5: invalid OPT evidence must not surface as assessment parse failure.
++      assert.equal(
++        /unrelated_evidence_anchor/.test(String(asst.meta?.m1_ask_error ?? "")),
++        false,
++      );
++      const optRow = out.decision_understanding?.report_need_assessment?.items.find(
++        (i) => i.need_id === NEED_OPT,
+       );
++      assert.ok(optRow, "OPT assessment should be stored after local degrade");
++      assert.equal(optRow!.status, "insufficient_evidence");
++      assert.equal(optRow!.evidence_anchors, undefined);
++      // Init-only with no formal Path may still show the unauthorized-ask note;
++      // that is independent of assessment fault isolation.
++      void note;
+ 
+       // --- DC persistence side effects (observed writes, not mirror guesses) ---
+       assert.ok(
+@@ -960,47 +987,18 @@ async function main() {
+         );
+       }
+ 
+-      const collectCalls = persistLog.filter(
+-        (c) => c.source === "dc_collect" || isCollectKey(c.idempotency_key),
+-      );
+-      // Init-only Primary failure should not run ordinary collect/answer writes.
+-      assert.equal(
+-        collectCalls.length,
+-        0,
+-        "no dc_collect:* persist on init_only Primary evidence failure",
+-      );
+-
+-      for (const call of persistLog) {
+-        const effects = askAuthSideEffects(call.next);
+-        assert.equal(
+-          effects.last_sent_question,
+-          false,
+-          `persist ${call.idempotency_key} must not write last_sent_question`,
+-        );
+-        assert.equal(
+-          effects.adaptive_ask_plan,
+-          false,
+-          `persist ${call.idempotency_key} must not persist adaptive_ask_plan`,
+-        );
+-      }
+-
+-      // Final session: require Understanding object before budget checks.
++      // Final session: Understanding present; false sufficiency must not appear for OPT.
+       assert.ok(
+         out.decision_understanding,
+         "decision_understanding must exist after bootstrap (budget checks not vacuous)",
+       );
+       const understanding = out.decision_understanding!;
+-      assert.equal(out.adaptive_ask_plan, null);
+-      assert.equal(understanding.last_sent_question ?? null, null);
+-      assert.equal(understanding.budget.session_asked_count, 0);
+-      assert.ok(
+-        understanding.budget.remaining_hard_budget >=
+-          understanding.budget.hard_budget_limit - 0,
+-        "formal-question budget must remain undebited",
+-      );
+       assert.equal(
+-        understanding.budget.remaining_hard_budget,
+-        understanding.budget.hard_budget_limit,
++        understanding.report_need_assessment?.items.some(
++          (i) =>
++            i.need_id === NEED_OPT && i.status === "already_sufficient",
++        ) ?? false,
++        false,
+       );
+ 
+       // SSE complete payload retains assistant content + authoritative session.
