@@ -7,7 +7,7 @@
 | | |
 |---|---|
 | Start HEAD (baseline) | `1bca2e77401f9f0537751b49d599ca853caad871` |
-| Final HEAD | *(fill after push; chat tip authoritative if receipt lags)* |
+| Final HEAD | `fe6253018fb10e5db92e2b5514859514cf8f49e9` |
 | `public/sw.js` SHA (unchanged) | `37c5141667e127bee1bc17ed424643f6d6791827` |
 
 ## Scope completed
