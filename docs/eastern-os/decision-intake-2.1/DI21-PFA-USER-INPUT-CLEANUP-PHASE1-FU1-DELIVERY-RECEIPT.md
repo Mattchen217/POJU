@@ -1,11 +1,11 @@
-# DI21 PFA USER 输入清理 — Phase 1 FU1 交付回执
+﻿# DI21 PFA USER 输入清理 — Phase 1 FU1 交付回执
 
 | Field | Value |
 |-------|-------|
 | **Repository** | Mattchen217/POJU |
 | **Branch** | `main` |
 | **Start SHA** | `990cb4a1dc353f6206a53a1cacbdc74d72033959`（origin/main tip at FU1 start） |
-| **Code SHA** | _(filled after commit)_ |
+| **Code SHA** | `a971b74515a5b64b113624d14f4998dda978cabd` |
 | **Final HEAD** | _(filled after docs stamp)_ |
 | **Scope** | Independent Review FU1 — 测试有效性 / Fact 全文去重语义 / ref 合同 / 体积诊断 / 四柱边界 |
 | **Primary Q&A** | **未改** |
