@@ -12,7 +12,10 @@ import {
   writePendingLangSwitch,
 } from "@/lib/poju/pending-lang-switch";
 import { writeLastPojuWorkspaceSessionId } from "@/lib/poju/workspace-last-session";
-import { isCenterChatReportDump } from "@/lib/poju/center-chat-transcript";
+import {
+  filterVisibleChatMessages,
+  sessionToPojuChatMessages,
+} from "@/lib/poju/chat-transcript-messages";
 import { yieldToBrowserPaint } from "@/lib/utils/yield-to-paint";
 import PojuChat from "@/components/poju/PojuChat";
 import { QuietGpuGuard } from "@/components/spline/QuietGpuGuard";
@@ -1232,23 +1235,10 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   );
 
   const di2SessionActive = isDecisionIntakeV2Session(displaySession);
+  // Same SSOT as PojuChat props — see sessionToPojuChatMessages / filterVisibleChatMessages.
   const visibleMessages = useMemo(
-    () =>
-      displaySession.messages.filter(
-        (m) =>
-          m.role !== "system" &&
-          !m.content.trim().startsWith("[SYSTEM:") &&
-          m.meta?.kind !== "paywall" &&
-          !isCenterChatReportDump(m) &&
-          // DI2 transcript must not show legacy Segment-2 spine bubbles (你卡在哪里…).
-          !(
-            di2SessionActive &&
-            (m.meta?.segment2_analysis ||
-              m.meta?.segment2_bridge_question ||
-              m.meta?.segment2_agenda_bridge_failed)
-          ),
-      ),
-    [displaySession.messages, di2SessionActive],
+    () => filterVisibleChatMessages(session),
+    [session],
   );
   const paywallOpen = isPreviewSession(session) && hasPaywallMessage(session);
   const initialScrollPosition = useMemo(
@@ -4564,40 +4554,15 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     [personalFeatureRetryBusyId, session],
   );
 
-  const pojuMessages = useMemo(() => {
-    // Delivery page: empty transcript — book owns the center.
-    if (deliveryPageActive) return [];
-    const list = visibleMessages
-      // Baseline opens as vault modal on first entry — never a center chat bubble.
-      .filter((m) => !isEnergyMatrixMessage(m))
-      // Welcome is pinned in scrollHeader — never a bubble after user/AI turns.
-      .filter((m) => !isWelcomeHeroMessage(m))
-      .map((m) => ({
-        id: m.client_id ?? m.timestamp,
-        role: m.role as "user" | "assistant",
-        content: m.content,
-        editable: m.role === "user" && !m.is_rejected,
-        // Call B agenda: do not yank scroll while user is still reading Call A.
-        suppressScrollAnchor: Boolean(m.meta?.segment2_bridge_question),
-      }));
-    if (paintPendingUser) {
-      const already = list.some(
-        (m) =>
-          m.id === paintPendingUser.id ||
-          (m.role === "user" && m.content.trim() === paintPendingUser.content.trim()),
-      );
-      if (!already) {
-        list.push({
-          id: paintPendingUser.id,
-          role: "user" as const,
-          content: paintPendingUser.content,
-          editable: false,
-          suppressScrollAnchor: false,
-        });
-      }
-    }
-    return list;
-  }, [visibleMessages, deliveryPageActive, paintPendingUser]);
+  const pojuMessages = useMemo(
+    () =>
+      sessionToPojuChatMessages({
+        session,
+        deliveryPageActive,
+        paintPendingUser,
+      }),
+    [session, deliveryPageActive, paintPendingUser],
+  );
 
   const { messageSlots, bareMessageSlotIds, messageFooters, messageFollowUps, messageFollowUpActionsText, messageAfterUser } =
     useMemo(() => {
