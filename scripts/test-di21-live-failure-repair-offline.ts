@@ -23,13 +23,14 @@ import {
   PRIMARY_USER_ESSAY_REF,
 } from "../lib/poju/decision-intake/primary-qa-user-compact";
 import {
-  composeCaiGuanAppearTogetherMarked,
-  markQaPersonalFeatureBasisText,
+  composeBasisFromSegments,
   visibleSoftLabelsFromMarkedBasis,
 } from "../lib/poju/decision-intake/qa-personal-feature-analysis";
 import {
   buildQaPersonalFeatureAnalysisDeveloperPrompt,
 } from "../lib/poju/decision-intake/qa-personal-feature-analysis-prompt";
+import { buildPfaSemanticProjection } from "../lib/poju/decision-intake/pfa-semantic-projection";
+import type { ProfileStructured } from "../lib/calculations/build-profile-structured";
 import { normalizeSuggestedReplies } from "../lib/poju/decision-intake/understanding-response-model";
 import {
   buildPrimaryPayloadDiagRecord,
@@ -536,68 +537,182 @@ check("pre/post diag records share one correlation; no raw USER content", () => 
   }
 });
 
-console.log("\n== R3 PFA compositional terminology ==");
-check("PFA prompt follows locale", () => {
+console.log("\n== R3 PFA structured term segments ==");
+check("PFA prompt follows locale + segments protocol", () => {
   const en = buildQaPersonalFeatureAnalysisDeveloperPrompt("en");
   assert.ok(en.includes("USER.language / turn locale = en"));
+  assert.ok(en.includes("basis_segments"));
+  assert.ok(en.includes("allowed_term_manifest"));
   assert.ok(!en.includes('locale: "zh"'));
 });
 
-check("财官同现 composed from atomic SSOT terms — no compound slug", () => {
-  const composed = composeCaiGuanAppearTogetherMarked("en");
-  assert.ok(composed);
-  assert.ok(/⟦t:class_cai_xing\|/.test(composed!));
-  assert.ok(/⟦t:class_guan_xing\|/.test(composed!));
-  assert.ok(!/cai_guan_co_presence/.test(composed!));
-  const soft = visibleSoftLabelsFromMarkedBasis(composed!);
+const r3Structured: ProfileStructured = {
+  day_master: "丙火日主",
+  pattern: "财官同现倾向",
+  pattern_structure: {
+    id: "caiguan_shuangxian",
+    concepts: ["class_cai_xing", "class_guan_xing"],
+    relation: "co_presence",
+    qualification: "tendency",
+    source_fields: [
+      "structured.pattern",
+      "structured.pattern_structure",
+      "structured.pillars_detail",
+      "structured.strength",
+    ],
+  },
+  yong_shen: "water",
+  xi_shen: ["metal"],
+  ji_shen: ["fire"],
+  strength: "balanced",
+  four_pillars: { year: "甲子", month: "丙寅", day: "丙午", hour: "庚戌" },
+  pillars_detail: {
+    year: {
+      ganzhi: "甲子",
+      stem: "甲",
+      branch: "子",
+      ten_god: "偏财",
+      hidden_stems: [],
+      shen_sha: [],
+    },
+    month: {
+      ganzhi: "丙寅",
+      stem: "丙",
+      branch: "寅",
+      ten_god: "比肩",
+      hidden_stems: [],
+      shen_sha: [],
+    },
+    day: {
+      ganzhi: "丙午",
+      stem: "丙",
+      branch: "午",
+      ten_god: "日主",
+      hidden_stems: [],
+      shen_sha: [],
+    },
+    hour: {
+      ganzhi: "庚戌",
+      stem: "庚",
+      branch: "戌",
+      ten_god: "正官",
+      hidden_stems: [],
+      shen_sha: [],
+    },
+  },
+  da_yun: [{ ganzhi: "壬辰", start_age: 32, start_year: 2023 }],
+  data_availability: {
+    pillars_detail: true,
+    da_yun: true,
+    bazi_enrichment: false,
+  },
+};
+
+check("财官同现 split into atomic SSOT term segments — no compound slug", () => {
+  const proj = buildPfaSemanticProjection({
+    structured: r3Structured,
+    locale: "en",
+  });
+  const allowed = new Map(
+    proj.allowed_term_manifest.map((t) => [t.term_id, t] as const),
+  );
+  const composed = composeBasisFromSegments({
+    segments: [
+      { type: "text", text: "Records " },
+      {
+        type: "term",
+        term_id: "class_cai_xing",
+        source_fields: ["structured.pattern_structure"],
+      },
+      { type: "text", text: " and " },
+      {
+        type: "term",
+        term_id: "class_guan_xing",
+        source_fields: ["structured.pattern_structure"],
+      },
+      { type: "text", text: " appear together." },
+    ],
+    locale: "en",
+    allowed,
+  });
+  assert.equal(composed.ok, true);
+  if (!composed.ok) return;
+  assert.ok(/⟦t:class_cai_xing\|/.test(composed.basis_text_marked));
+  assert.ok(/⟦t:class_guan_xing\|/.test(composed.basis_text_marked));
+  assert.ok(!/cai_guan_co_presence/.test(composed.basis_text_marked));
+  const soft = visibleSoftLabelsFromMarkedBasis(composed.basis_text_marked);
   assert.ok(soft.includes(termOf("class_cai_xing", "en")!));
   assert.ok(soft.includes(termOf("class_guan_xing", "en")!));
   assert.ok(/appear together/i.test(soft));
 });
 
-const INCIDENT =
-  "The profile marks the 丙 day master as balanced and records a 财官同现 tendency. " +
-  "辛 is identified as 正财 in the year pillar, while the month branch 申 contains 庚 and 壬, " +
-  "traditionally read as linking material outcomes and resources with responsibility and pressure. " +
-  "The current 33–42 壬辰 decade brings 壬, read in relation to 丙 as 七杀; traditionally, this places " +
-  "emphasis on handling demanding responsibilities and clarifying authority.";
-
 for (const loc of ["en", "es", "fr", "de", "zh"] as const) {
-  check(`incident basis final soft render · ${loc}`, () => {
-    const mark = markQaPersonalFeatureBasisText(INCIDENT, loc);
-    assert.equal(mark.ok, true, mark.ok ? "ok" : mark.reason);
-    if (!mark.ok) return;
-    const marked = mark.marked;
+  check(`incident segments final soft render · ${loc}`, () => {
+    const proj = buildPfaSemanticProjection({
+      structured: r3Structured,
+      locale: loc,
+    });
+    const allowed = new Map(
+      proj.allowed_term_manifest.map((t) => [t.term_id, t] as const),
+    );
+    const composed = composeBasisFromSegments({
+      segments: [
+        { type: "text", text: loc === "zh" ? "记录" : "Records " },
+        {
+          type: "term",
+          term_id: "class_cai_xing",
+          source_fields: ["structured.pattern_structure"],
+        },
+        { type: "text", text: loc === "zh" ? "与" : " and " },
+        {
+          type: "term",
+          term_id: "class_guan_xing",
+          source_fields: ["structured.pattern_structure"],
+        },
+        {
+          type: "text",
+          text:
+            loc === "zh"
+              ? "同现；"
+              : loc === "es"
+                ? " aparecen juntos; "
+                : loc === "fr"
+                  ? " apparaissent ensemble; "
+                  : loc === "de"
+                    ? " erscheinen gemeinsam; "
+                    : " appear together; ",
+        },
+        {
+          type: "term",
+          term_id: "yong_shen",
+          source_fields: ["structured.yong_shen"],
+        },
+        { type: "text", text: loc === "zh" ? "取" : " → " },
+        {
+          type: "term",
+          term_id: "water",
+          source_fields: ["structured.yong_shen"],
+        },
+        { type: "text", text: "." },
+      ],
+      locale: loc,
+      allowed,
+    });
+    assert.equal(composed.ok, true, composed.ok ? "ok" : composed.reason);
+    if (!composed.ok) return;
+    const marked = composed.basis_text_marked;
     assert.ok(!/cai_guan_co_presence/.test(marked), "no compound slug");
     assert.ok(/⟦t:class_cai_xing\|/.test(marked), "cai atomic");
     assert.ok(/⟦t:class_guan_xing\|/.test(marked), "guan atomic");
-    assert.ok(/⟦t:zheng_cai\|/.test(marked) || /⟦t:cai_xing\|/.test(marked), "正财");
-    assert.ok(/⟦t:qi_sha\|/.test(marked), "七杀");
-    // Whole pillar 壬辰 via sexagenary / bare ganzhi path
-    assert.ok(
-      /⟦t:[^⟧]*壬辰/.test(marked) === false
-        ? /⟦t:bare_ganzhi\|/.test(marked) || !marked.includes("壬辰")
-        : true,
-      "壬辰 should be marked or absent as raw",
-    );
-    assert.ok(!marked.includes("壬辰") || /⟦t:[^⟧]*⟧/.test(marked));
-    const withoutMarkers = marked.replace(/⟦[^⟧]*⟧/g, "");
+    assert.ok(/⟦t:water\|/.test(marked), "water element");
     if (loc !== "zh") {
-      assert.ok(!withoutMarkers.includes("财官同现"), "no raw 财官同现");
-      assert.ok(!/(?<![a-zA-Z])丙(?![a-zA-Z])/.test(withoutMarkers) || !withoutMarkers.includes("丙"));
-      assert.ok(!withoutMarkers.includes("丙"), "no bare 丙");
-      assert.ok(!withoutMarkers.includes("辛"), "no bare 辛");
-      assert.ok(!withoutMarkers.includes("申"), "no bare 申");
-      assert.ok(!withoutMarkers.includes("庚"), "no bare 庚");
-      assert.ok(!withoutMarkers.includes("壬"), "no bare 壬");
-      assert.ok(!withoutMarkers.includes("正财"), "no bare 正财");
-      assert.ok(!withoutMarkers.includes("七杀"), "no bare 七杀");
-      assert.ok(!withoutMarkers.includes("壬辰"), "no bare 壬辰");
+      assert.ok(!/[\u3400-\u9FFF]/.test(composed.basis_text), "no Han in plain basis");
     }
     const soft = visibleSoftLabelsFromMarkedBasis(marked);
     if (loc === "en") {
       assert.ok(soft.includes("Resource-Hub"));
       assert.ok(soft.includes("OrderHub"));
+      assert.ok(soft.includes("Water"));
       assert.ok(/appear together/i.test(soft));
     }
     if (loc === "es") {

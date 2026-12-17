@@ -53,8 +53,8 @@ function main(): void {
   assert("『需养』被判空", !/\|需养\|需养⟧/.test(lazy));
   assert("回落到 SSOT 定义", lazy.includes("内在能量敏感内敛"));
 
-  const wrongSoft = rewriteMarkersWithSsotSoft("⟦t:yong_shen|润流⟧", "zh");
-  assert("抄错别人的软译也被判空", !wrongSoft.includes("|润流⟧"));
+  const wrongSoft = rewriteMarkersWithSsotSoft("⟦t:yong_shen|水⟧", "zh");
+  assert("抄错别人的软译也被判空", !wrongSoft.includes("|水⟧"));
   assert("锚元回落 SSOT", wrongSoft.includes("最能带来内在平衡与支持"));
 
   // ④ 真白话不许被误杀

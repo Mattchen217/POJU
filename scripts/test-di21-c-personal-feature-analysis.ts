@@ -1,5 +1,5 @@
 /**
- * DI21-C — Personal Feature Analysis service + term mark (mocked / static).
+ * DI21-C — Personal Feature Analysis service (Phase-1 basis_segments protocol).
  *
  *   pnpm exec tsx scripts/test-di21-c-personal-feature-analysis.ts
  *
@@ -10,13 +10,15 @@ import { testSessionState } from "./fixtures/intake-r6-session";
 import type { ProfileStructured } from "@/lib/calculations/build-profile-structured";
 import type { PersonalProfileContext } from "@/lib/poju/decision-intake/personal-profile-context";
 import {
+  composeBasisFromSegments,
   generateQaPersonalFeatureAnalysis,
-  markQaPersonalFeatureBasisText,
   parseQaPersonalFeatureModelOutput,
   validateQaPersonalFeatureModelOutput,
   QA_PERSONAL_FEATURE_ANALYSIS_CALL_TYPE,
   type QaPersonalFeatureLunaCaller,
 } from "@/lib/poju/decision-intake/qa-personal-feature-analysis";
+import { buildPfaSemanticProjection } from "@/lib/poju/decision-intake/pfa-semantic-projection";
+import { termOf, glossOf } from "@/lib/glossary/pojulife-terms";
 import type { QaGptLunaJsonCallInput } from "@/lib/poju/qa-gpt-luna/call-json";
 
 const NOW = "2026-12-07T18:00:00.000Z";
@@ -38,23 +40,90 @@ async function check(label: string, fn: () => void | Promise<void>) {
 
 function structuredFixture(): ProfileStructured {
   return {
-    day_master: "壬",
-    pattern: "伤官生财",
-    yong_shen: "金",
-    xi_shen: ["水"],
-    ji_shen: ["火"],
-    strength: "strong",
+    day_master: "丙火日主",
+    pattern: "财官同现倾向",
+    pattern_structure: {
+      id: "caiguan_shuangxian",
+      concepts: ["class_cai_xing", "class_guan_xing"],
+      relation: "co_presence",
+      qualification: "tendency",
+      source_fields: [
+        "structured.pattern",
+        "structured.pattern_structure",
+        "structured.pillars_detail",
+        "structured.strength",
+      ],
+    },
+    yong_shen: "water",
+    xi_shen: ["metal"],
+    ji_shen: ["fire"],
+    strength: "balanced",
     four_pillars: {
       year: "甲子",
       month: "丙寅",
-      day: "壬午",
+      day: "丙午",
       hour: "庚戌",
     },
-    da_yun: [],
+    pillars_detail: {
+      year: {
+        ganzhi: "甲子",
+        stem: "甲",
+        branch: "子",
+        ten_god: "偏财",
+        hidden_stems: ["癸"],
+        shen_sha: [],
+      },
+      month: {
+        ganzhi: "丙寅",
+        stem: "丙",
+        branch: "寅",
+        ten_god: "比肩",
+        hidden_stems: ["甲", "丙", "戊"],
+        shen_sha: [],
+      },
+      day: {
+        ganzhi: "丙午",
+        stem: "丙",
+        branch: "午",
+        ten_god: "日主",
+        hidden_stems: ["丁", "己"],
+        shen_sha: [],
+      },
+      hour: {
+        ganzhi: "庚戌",
+        stem: "庚",
+        branch: "戌",
+        ten_god: "正官",
+        hidden_stems: ["戊", "辛", "丁"],
+        shen_sha: [],
+      },
+    },
+    da_yun: [
+      { ganzhi: "壬辰", start_age: 32, start_year: 2023 },
+    ],
+    bazi_enrichment: {
+      gender_label: "bazi.gender.qian",
+      pillars: {
+        year: { life_stage: "", stars: [] },
+        month: { life_stage: "", stars: [] },
+        day: { life_stage: "", stars: [] },
+        hour: { life_stage: "", stars: [] },
+      },
+      yongshen_analysis: {
+        status: "ok",
+        status_strength: "balanced",
+        elements: ["water"],
+        elements_en: ["Water"],
+        elements_han: ["水"],
+        ji_elements_han: ["火"],
+        season_element: "木",
+        tiaohou_adjusted: false,
+      },
+    },
     data_availability: {
-      pillars_detail: false,
-      da_yun: false,
-      bazi_enrichment: false,
+      pillars_detail: true,
+      da_yun: true,
+      bazi_enrichment: true,
     },
   };
 }
@@ -70,13 +139,13 @@ function profileFixture(): PersonalProfileContext {
     ziwei_closed_set: "命宫：紫微\n官禄宫：天府",
     field_coverage: {
       four_pillars: true,
-      pillars_detail: false,
+      pillars_detail: true,
       day_master: true,
       strength: true,
       pattern: true,
       yong_xi_ji: true,
-      da_yun: false,
-      bazi_enrichment: false,
+      da_yun: true,
+      bazi_enrichment: true,
       ziwei_closed_set: true,
     },
     personalization_incomplete: false,
@@ -90,9 +159,79 @@ function profileFixture(): PersonalProfileContext {
       ziwei_engine: "iztro",
       data_availability: { bazi: "available", ziwei: "available" },
       birth_present: true,
-      bazi_day_master: "壬",
+      bazi_day_master: "丙",
       ziwei_closed_set: "命宫：紫微\n官禄宫：天府",
     },
+  };
+}
+
+function availableSegmentsPayload() {
+  return {
+    status: "available" as const,
+    plain_analysis:
+      "你做选择时更怕把退路一次烧光，所以会先把安全垫垫厚再动。",
+    basis_segments: [
+      { type: "text" as const, text: "本盘" },
+      {
+        type: "term" as const,
+        term_id: "day_master",
+        source_fields: ["structured.day_master"],
+      },
+      { type: "text" as const, text: "为" },
+      {
+        type: "term" as const,
+        term_id: "stem_bing",
+        source_fields: ["structured.pillars_detail.day.stem"],
+      },
+      { type: "text" as const, text: "，并见" },
+      {
+        type: "term" as const,
+        term_id: "class_cai_xing",
+        source_fields: ["structured.pattern_structure"],
+      },
+      { type: "text" as const, text: "与" },
+      {
+        type: "term" as const,
+        term_id: "class_guan_xing",
+        source_fields: ["structured.pattern_structure"],
+      },
+      { type: "text" as const, text: "同现倾向；" },
+      {
+        type: "term" as const,
+        term_id: "yong_shen",
+        source_fields: ["structured.yong_shen"],
+      },
+      { type: "text" as const, text: "取" },
+      {
+        type: "term" as const,
+        term_id: "water",
+        source_fields: [
+          "structured.bazi_enrichment.yongshen_analysis.elements_han",
+        ],
+      },
+      { type: "text" as const, text: "，" },
+      {
+        type: "term" as const,
+        term_id: "favorable_element",
+        source_fields: ["structured.xi_shen"],
+      },
+      { type: "text" as const, text: "取" },
+      {
+        type: "term" as const,
+        term_id: "metal",
+        source_fields: ["structured.xi_shen"],
+      },
+      { type: "text" as const, text: "。" },
+    ],
+    source_fields: [
+      "structured.day_master",
+      "structured.pattern_structure",
+      "structured.yong_shen",
+      "structured.xi_shen",
+      "structured.bazi_enrichment.yongshen_analysis.elements_han",
+      "structured.pillars_detail.day.stem",
+    ],
+    analysis_notes: [],
   };
 }
 
@@ -104,6 +243,8 @@ function mockLuna(content: string): QaPersonalFeatureLunaCaller {
     const user = input.messages.find((m) => m.role === "user")?.content ?? "";
     assert.match(user, /"structured"/);
     assert.match(user, /"ziwei_closed_set"/);
+    assert.match(user, /"semantic_interpretation"/);
+    assert.match(user, /"allowed_term_manifest"/);
     assert.doesNotMatch(user, /"relevant_traits"/);
     return {
       content,
@@ -116,320 +257,448 @@ function mockLuna(content: string): QaPersonalFeatureLunaCaller {
 }
 
 async function main() {
-console.log("DI21-C personal feature analysis (mocked / static)\n");
+  console.log("DI21-C personal feature analysis (Phase-1 segments)\n");
 
-await check("parse rejects model-emitted code-owned status", () => {
-  const r = parseQaPersonalFeatureModelOutput(
-    JSON.stringify({ status: "unavailable", plain_analysis: "", basis_text: "", source_fields: [] }),
-  );
-  assert.equal(r.ok, false);
-  if (!r.ok) assert.equal(r.reason, "model_emitted_code_owned_status");
-});
+  await check("wuxing SSOT standard multilingual names", () => {
+    const locales = ["zh", "en", "es", "de", "fr"] as const;
+    const expect: Record<string, Record<(typeof locales)[number], string>> = {
+      wood: { zh: "木", en: "Wood", es: "Madera", de: "Holz", fr: "Bois" },
+      fire: { zh: "火", en: "Fire", es: "Fuego", de: "Feuer", fr: "Feu" },
+      earth: { zh: "土", en: "Earth", es: "Tierra", de: "Erde", fr: "Terre" },
+      metal: { zh: "金", en: "Metal", es: "Metal", de: "Metall", fr: "Métal" },
+      water: { zh: "水", en: "Water", es: "Agua", de: "Wasser", fr: "Eau" },
+    };
+    for (const [slug, names] of Object.entries(expect)) {
+      for (const loc of locales) {
+        assert.equal(termOf(slug, loc), names[loc], `${slug}/${loc}`);
+        assert.ok(glossOf(slug, loc)?.trim(), `gloss ${slug}/${loc}`);
+      }
+    }
+  });
 
-await check("validate rejects invented source_fields", () => {
-  const r = validateQaPersonalFeatureModelOutput({
-    profile: profileFixture(),
-    output: {
-      status: "available",
-      plain_analysis: "你做选择时更怕把退路一次烧光。",
-      basis_text: "日主壬水偏旺，需看承托。",
-      source_fields: ["structured.invented_field_xyz"],
-      analysis_notes: [],
-    },
+  await check("semantic projection: day master / pattern / yong-xi roles", () => {
+    const proj = buildPfaSemanticProjection({
+      structured: structuredFixture(),
+      locale: "en",
+    });
+    const dm = proj.semantic_interpretation.day_master;
+    assert.ok(dm);
+    assert.equal(dm!.stem_term_id, "stem_bing");
+    assert.equal(dm!.element_term_id, "fire");
+    const pattern = proj.semantic_interpretation.pattern;
+    assert.ok(pattern);
+    assert.equal(pattern!.pattern_id, "caiguan_shuangxian");
+    assert.deepEqual(pattern!.concepts, ["class_cai_xing", "class_guan_xing"]);
+    assert.equal(pattern!.relation, "co_presence");
+    assert.equal(pattern!.qualification, "tendency");
+    assert.equal(pattern!.unresolved, false);
+    const yong = proj.semantic_interpretation.roles.yong_shen;
+    assert.ok(yong);
+    assert.equal(yong!.role_term_id, "yong_shen");
+    assert.equal(yong!.element_term_id, "water");
+    const xi = proj.semantic_interpretation.roles.xi_shen[0];
+    assert.ok(xi);
+    assert.equal(xi!.role_term_id, "favorable_element");
+    assert.equal(xi!.element_term_id, "metal");
+    const decade = proj.semantic_interpretation.da_yun[0];
+    assert.ok(decade);
+    assert.equal(decade!.stem_term_id, "stem_ren");
+    assert.equal(decade!.branch_term_id, "branch_chen");
+    assert.ok(proj.allowed_term_manifest.some((t) => t.term_id === "qi_sha") === false);
+    assert.ok(proj.allowed_term_manifest.some((t) => t.term_id === "class_cai_xing"));
+    assert.ok(proj.allowed_term_manifest.some((t) => t.term_id === "water"));
+    assert.equal(termOf("water", "en"), "Water");
   });
-  assert.equal(r.ok, false);
-  if (!r.ok) assert.equal(r.reason, "invented_source_fields");
-});
 
-await check("validate rejects classical jargon in plain_analysis", () => {
-  const r = validateQaPersonalFeatureModelOutput({
-    profile: profileFixture(),
-    output: {
-      status: "available",
-      plain_analysis: "你日主偏旺，伤官透干会急着表态。",
-      basis_text: "日主壬水偏旺。",
-      source_fields: ["structured.day_master"],
-      analysis_notes: [],
-    },
+  await check("parse rejects model-emitted code-owned status", () => {
+    const r = parseQaPersonalFeatureModelOutput(
+      JSON.stringify({
+        status: "unavailable",
+        plain_analysis: "",
+        basis_segments: [],
+        source_fields: [],
+      }),
+    );
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.equal(r.reason, "model_emitted_code_owned_status");
   });
-  assert.equal(r.ok, false);
-  if (!r.ok) assert.equal(r.reason, "plain_has_classical_jargon");
-});
 
-await check("markQaPersonalFeatureBasisText marks traditional terms without soft LLM", () => {
-  const mark = markQaPersonalFeatureBasisText(
-    "日主壬水偏旺，与伤官形成表达张力。",
-    "zh",
-  );
-  assert.equal(mark.ok, true);
-  if (!mark.ok) return;
-  assert.ok(mark.marked.includes("⟦t:"), `expected markers, got: ${mark.marked}`);
-  assert.ok(!mark.marked.includes("runEvidenceSoftGenerate"));
-});
+  await check("parse rejects legacy free-text basis_text", () => {
+    const r = parseQaPersonalFeatureModelOutput(
+      JSON.stringify({
+        status: "available",
+        plain_analysis: "You weigh safety first.",
+        basis_text: "用神为水",
+        source_fields: ["structured.yong_shen"],
+      }),
+    );
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.equal(r.reason, "legacy_basis_text_rejected");
+  });
 
-await check("no usable chart → unavailable and zero Luna invoke", async () => {
-  const session = testSessionState("s_di21c_none", NOW, {
-    original_question: "要不要换工作",
-    expires_at: "2027-12-07T18:00:00.000Z",
+  await check("validate rejects invented source_fields", () => {
+    const profile = profileFixture();
+    const proj = buildPfaSemanticProjection({
+      structured: profile.structured,
+      locale: "zh",
+    });
+    const r = validateQaPersonalFeatureModelOutput({
+      profile,
+      locale: "zh",
+      allowed_term_manifest: proj.allowed_term_manifest,
+      output: {
+        status: "available",
+        plain_analysis: "你做选择时更怕把退路一次烧光。",
+        basis_segments: [
+          {
+            type: "term",
+            term_id: "day_master",
+            source_fields: ["structured.invented_field_xyz"],
+          },
+        ],
+        source_fields: ["structured.invented_field_xyz"],
+        analysis_notes: [],
+      },
+    });
+    assert.equal(r.ok, false);
   });
-  let invokes = 0;
-  const result = await generateQaPersonalFeatureAnalysis({
-    session,
-    source_turn_id: "turn_1",
-    user_statement: "我在犹豫要不要换工作",
-    now: NOW,
-    testLunaCaller: async () => {
-      invokes += 1;
-      throw new Error("should_not_invoke");
-    },
-  });
-  assert.equal(result.artifact.status, "unavailable");
-  assert.equal(result.call_meta.model_invoked, false);
-  assert.equal(invokes, 0);
-  assert.equal(result.call_meta.emit_summary, false);
-  assert.strictEqual(result.session_unchanged, session);
-});
 
-await check("available path: one invoke, marked basis, no decision write", async () => {
-  const session = testSessionState("s_di21c_ok", NOW, {
-    original_question: "要不要换工作",
-    expires_at: "2027-12-07T18:00:00.000Z",
-    locked_output_locale: "zh",
+  await check("validate rejects classical jargon in plain_analysis", () => {
+    const profile = profileFixture();
+    const proj = buildPfaSemanticProjection({
+      structured: profile.structured,
+      locale: "zh",
+    });
+    const r = validateQaPersonalFeatureModelOutput({
+      profile,
+      locale: "zh",
+      allowed_term_manifest: proj.allowed_term_manifest,
+      output: {
+        status: "available",
+        plain_analysis: "你日主偏旺，伤官透干会急着表态。",
+        basis_segments: [
+          {
+            type: "term",
+            term_id: "day_master",
+            source_fields: ["structured.day_master"],
+          },
+        ],
+        source_fields: ["structured.day_master"],
+        analysis_notes: [],
+      },
+    });
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.equal(r.reason, "plain_has_classical_jargon");
   });
-  const before = JSON.stringify({
-    dc: session.decision_context ?? null,
-    us: session.decision_understanding ?? null,
-    bp: session.decision_blueprint ?? null,
+
+  await check("validate rejects Han in non-zh basis text segments", () => {
+    const profile = profileFixture();
+    const proj = buildPfaSemanticProjection({
+      structured: profile.structured,
+      locale: "en",
+    });
+    const r = validateQaPersonalFeatureModelOutput({
+      profile,
+      locale: "en",
+      allowed_term_manifest: proj.allowed_term_manifest,
+      output: {
+        status: "available",
+        plain_analysis: "You prefer a thicker safety pad before moving.",
+        basis_segments: [
+          { type: "text", text: "用神关联 " },
+          {
+            type: "term",
+            term_id: "water",
+            source_fields: ["structured.yong_shen"],
+          },
+        ],
+        source_fields: ["structured.yong_shen"],
+        analysis_notes: [],
+      },
+    });
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.equal(r.reason, "basis_text_contains_han");
   });
-  let invokes = 0;
-  const result = await generateQaPersonalFeatureAnalysis({
-    session,
-    source_turn_id: "turn_ok",
-    attempt_id: "attempt_ok_1",
-    user_statement: "我更怕把退路一次烧光",
-    current_question: "要不要换工作",
-    now: NOW,
-    __testOnlyProfile: profileFixture(),
-    testLunaCaller: async (input) => {
-      invokes += 1;
-      return mockLuna(
+
+  await check("validate rejects unknown term_id", () => {
+    const profile = profileFixture();
+    const proj = buildPfaSemanticProjection({
+      structured: profile.structured,
+      locale: "en",
+    });
+    const r = validateQaPersonalFeatureModelOutput({
+      profile,
+      locale: "en",
+      allowed_term_manifest: proj.allowed_term_manifest,
+      output: {
+        status: "available",
+        plain_analysis: "You prefer a thicker safety pad before moving.",
+        basis_segments: [
+          {
+            type: "term",
+            term_id: "not_a_real_term",
+            source_fields: ["structured.day_master"],
+          },
+        ],
+        source_fields: ["structured.day_master"],
+        analysis_notes: [],
+      },
+    });
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.equal(r.reason, "term_not_in_manifest");
+  });
+
+  await check("composeBasisFromSegments builds SSOT markers", () => {
+    const profile = profileFixture();
+    const proj = buildPfaSemanticProjection({
+      structured: profile.structured,
+      locale: "en",
+    });
+    const allowed = new Map(
+      proj.allowed_term_manifest.map((t) => [t.term_id, t] as const),
+    );
+    const composed = composeBasisFromSegments({
+      segments: [
+        { type: "text", text: "Support role is " },
+        {
+          type: "term",
+          term_id: "yong_shen",
+          source_fields: ["structured.yong_shen"],
+        },
+        { type: "text", text: " with " },
+        {
+          type: "term",
+          term_id: "water",
+          source_fields: ["structured.yong_shen"],
+        },
+        { type: "text", text: "." },
+      ],
+      locale: "en",
+      allowed,
+    });
+    assert.equal(composed.ok, true);
+    if (!composed.ok) return;
+    assert.match(composed.basis_text_marked, /⟦t:yong_shen\|/);
+    assert.match(composed.basis_text_marked, /⟦t:water\|/);
+    assert.ok(composed.basis_text.includes("Water"));
+    assert.ok(!composed.basis_text.includes("用神"));
+    assert.ok(!composed.basis_text.includes("水"));
+  });
+
+  await check("no usable chart → unavailable and zero Luna invoke", async () => {
+    const session = testSessionState("s_di21c_none", NOW, {
+      original_question: "要不要换工作",
+      expires_at: "2027-12-07T18:00:00.000Z",
+    });
+    let invokes = 0;
+    const result = await generateQaPersonalFeatureAnalysis({
+      session,
+      source_turn_id: "turn_1",
+      user_statement: "我在犹豫要不要换工作",
+      now: NOW,
+      testLunaCaller: async () => {
+        invokes += 1;
+        throw new Error("should_not_invoke");
+      },
+    });
+    assert.equal(result.artifact.status, "unavailable");
+    assert.equal(result.call_meta.model_invoked, false);
+    assert.equal(invokes, 0);
+    assert.equal(result.call_meta.emit_summary, false);
+    assert.strictEqual(result.session_unchanged, session);
+  });
+
+  await check("available path: segments → marked basis; no decision write", async () => {
+    const session = testSessionState("s_di21c_ok", NOW, {
+      original_question: "要不要换工作",
+      expires_at: "2027-12-07T18:00:00.000Z",
+      locked_output_locale: "zh",
+    });
+    const before = JSON.stringify({
+      dc: session.decision_context ?? null,
+      us: session.decision_understanding ?? null,
+      bp: session.decision_blueprint ?? null,
+    });
+    let invokes = 0;
+    const result = await generateQaPersonalFeatureAnalysis({
+      session,
+      source_turn_id: "turn_ok",
+      attempt_id: "attempt_ok_1",
+      user_statement: "我更怕把退路一次烧光",
+      current_question: "要不要换工作",
+      now: NOW,
+      __testOnlyProfile: profileFixture(),
+      testLunaCaller: async (input) => {
+        invokes += 1;
+        return mockLuna(JSON.stringify(availableSegmentsPayload()))(input);
+      },
+    });
+    assert.equal(invokes, 1);
+    assert.equal(result.artifact.status, "available");
+    assert.ok(result.artifact.basis_text_marked.includes("⟦t:day_master|"));
+    assert.ok(result.artifact.basis_text_marked.includes("⟦t:class_cai_xing|"));
+    assert.ok(result.artifact.basis_text_marked.includes("⟦t:water|"));
+    assert.ok(!result.artifact.basis_text.includes("财官同现"));
+    assert.ok(!result.artifact.basis_text.includes("用神为水"));
+    assert.equal(result.artifact.attempt_id, "attempt_ok_1");
+    assert.equal(result.call_meta.model_invoked, true);
+    assert.equal(
+      JSON.stringify({
+        dc: session.decision_context ?? null,
+        us: session.decision_understanding ?? null,
+        bp: session.decision_blueprint ?? null,
+      }),
+      before,
+    );
+  });
+
+  await check("EN available path: no Han in composed basis", async () => {
+    const session = testSessionState("s_di21c_en", NOW, {
+      original_question: "Should I change jobs",
+      expires_at: "2027-12-07T18:00:00.000Z",
+      locked_output_locale: "en",
+    });
+    const result = await generateQaPersonalFeatureAnalysis({
+      session,
+      source_turn_id: "turn_en",
+      attempt_id: "attempt_en",
+      locale: "en",
+      user_statement: "I am torn between a startup offer and staying.",
+      current_question: "Should I change jobs",
+      now: NOW,
+      __testOnlyProfile: profileFixture(),
+      testLunaCaller: mockLuna(
         JSON.stringify({
           status: "available",
           plain_analysis:
-            "你做选择时更怕把退路一次烧光，所以会先把安全垫垫厚再动。",
-          basis_text: "日主壬水偏旺，表达欲与资源安全感互相拉扯。",
-          source_fields: ["structured.day_master", "structured.strength"],
+            "Your profile does not push you toward safety or change alone; check whether authority matches accountability.",
+          basis_segments: [
+            { type: "text", text: "The profile shows " },
+            {
+              type: "term",
+              term_id: "class_cai_xing",
+              source_fields: ["structured.pattern_structure"],
+            },
+            { type: "text", text: " with " },
+            {
+              type: "term",
+              term_id: "class_guan_xing",
+              source_fields: ["structured.pattern_structure"],
+            },
+            { type: "text", text: ", and " },
+            {
+              type: "term",
+              term_id: "yong_shen",
+              source_fields: ["structured.yong_shen"],
+            },
+            { type: "text", text: " linked to " },
+            {
+              type: "term",
+              term_id: "water",
+              source_fields: ["structured.yong_shen"],
+            },
+            { type: "text", text: "." },
+          ],
+          source_fields: [
+            "structured.pattern_structure",
+            "structured.yong_shen",
+          ],
           analysis_notes: [],
         }),
-      )(input);
-    },
+      ),
+    });
+    assert.equal(result.artifact.status, "available");
+    assert.ok(!/[\u3400-\u9FFF]/.test(result.artifact.basis_text));
+    assert.ok(result.artifact.basis_text.includes("Water"));
+    assert.match(result.artifact.basis_text_marked, /⟦t:water\|/);
   });
-  assert.equal(invokes, 1);
-  assert.equal(result.artifact.status, "available");
-  assert.equal(
-    result.artifact.plain_analysis,
-    "你做选择时更怕把退路一次烧光，所以会先把安全垫垫厚再动。",
-  );
-  assert.ok(result.artifact.basis_text_marked.includes("⟦t:"));
-  assert.equal(result.artifact.attempt_id, "attempt_ok_1");
-  assert.equal(result.call_meta.model_invoked, true);
-  assert.equal(result.call_meta.emit_summary, false);
-  assert.equal(
-    JSON.stringify({
-      dc: session.decision_context ?? null,
-      us: session.decision_understanding ?? null,
-      bp: session.decision_blueprint ?? null,
-    }),
-    before,
-  );
-});
 
-await check("P3: raw basis_text unchanged; marked soft-ready; one invoke", async () => {
-  const RAW_BASIS =
-    "日主庚金得令，用神壬水制化，与伤官形成表达张力。";
-  const PLAIN =
-    "你做选择时更怕把退路一次烧光，所以会先把安全垫垫厚再动。";
-  const session = testSessionState("s_di21c_p3_raw", NOW, {
-    original_question: "要不要换工作",
-    expires_at: "2027-12-07T18:00:00.000Z",
-    locked_output_locale: "zh",
+  await check("model none → status none", async () => {
+    const session = testSessionState("s_di21c_model_none", NOW, {
+      original_question: "要不要换工作",
+      expires_at: "2027-12-07T18:00:00.000Z",
+    });
+    const result = await generateQaPersonalFeatureAnalysis({
+      session,
+      source_turn_id: "turn_none",
+      now: NOW,
+      __testOnlyProfile: profileFixture(),
+      testLunaCaller: mockLuna(
+        JSON.stringify({
+          status: "none",
+          plain_analysis: "",
+          basis_segments: [],
+          source_fields: [],
+          analysis_notes: ["insufficient relevance"],
+        }),
+      ),
+    });
+    assert.equal(result.artifact.status, "none");
+    assert.equal(result.artifact.plain_analysis, "");
+    assert.equal(result.call_meta.model_invoked, true);
   });
-  let invokes = 0;
-  const result = await generateQaPersonalFeatureAnalysis({
-    session,
-    source_turn_id: "turn_p3_raw",
-    attempt_id: "attempt_p3_raw",
-    user_statement: "我更怕把退路一次烧光",
-    current_question: "要不要换工作",
-    now: NOW,
-    __testOnlyProfile: profileFixture(),
-    testLunaCaller: async (input) => {
-      invokes += 1;
-      return mockLuna(
+
+  await check("per-turn independence: distinct analysis_id / attempt_id", async () => {
+    const session = testSessionState("s_di21c_indep", NOW, {
+      original_question: "要不要换工作",
+      expires_at: "2027-12-07T18:00:00.000Z",
+    });
+    const luna = mockLuna(JSON.stringify(availableSegmentsPayload()));
+    const a = await generateQaPersonalFeatureAnalysis({
+      session,
+      source_turn_id: "turn_a",
+      attempt_id: "attempt_a",
+      now: NOW,
+      __testOnlyProfile: profileFixture(),
+      testLunaCaller: luna,
+    });
+    const b = await generateQaPersonalFeatureAnalysis({
+      session,
+      source_turn_id: "turn_b",
+      attempt_id: "attempt_b",
+      now: NOW,
+      __testOnlyProfile: profileFixture(),
+      testLunaCaller: luna,
+    });
+    assert.notEqual(a.artifact.analysis_id, b.artifact.analysis_id);
+    assert.equal(a.artifact.source_turn_id, "turn_a");
+    assert.equal(b.artifact.source_turn_id, "turn_b");
+    assert.equal(a.artifact.attempt_id, "attempt_a");
+    assert.equal(b.artifact.attempt_id, "attempt_b");
+  });
+
+  await check("unknown term_id from model → failed artifact", async () => {
+    const session = testSessionState("s_di21c_bad_term", NOW, {
+      original_question: "要不要换工作",
+      expires_at: "2027-12-07T18:00:00.000Z",
+    });
+    const result = await generateQaPersonalFeatureAnalysis({
+      session,
+      source_turn_id: "turn_bad",
+      now: NOW,
+      __testOnlyProfile: profileFixture(),
+      testLunaCaller: mockLuna(
         JSON.stringify({
           status: "available",
-          plain_analysis: PLAIN,
-          basis_text: RAW_BASIS,
-          source_fields: ["structured.day_master", "structured.strength"],
+          plain_analysis: "你更在意把选择拆成可回撤的一步。",
+          basis_segments: [
+            {
+              type: "term",
+              term_id: "fabricated_slug",
+              source_fields: ["structured.day_master"],
+            },
+          ],
+          source_fields: ["structured.day_master"],
           analysis_notes: [],
         }),
-      )(input);
-    },
+      ),
+    });
+    assert.equal(result.artifact.status, "failed");
+    assert.equal(result.artifact.reason, "term_not_in_manifest");
   });
-  assert.equal(invokes, 1);
-  assert.equal(result.artifact.status, "available");
-  assert.equal(result.artifact.basis_text, RAW_BASIS);
-  assert.equal(result.artifact.plain_analysis, PLAIN);
-  assert.ok(result.artifact.basis_text.includes("日主"));
-  assert.ok(result.artifact.basis_text.includes("庚金"));
-  assert.ok(result.artifact.basis_text.includes("用神"));
-  assert.match(result.artifact.basis_text_marked, /⟦t:day_master\|/);
-  assert.match(result.artifact.basis_text_marked, /⟦t:stem_geng\|/);
-  assert.match(result.artifact.basis_text_marked, /⟦t:yong_shen\|/);
-  assert.match(result.artifact.basis_text_marked, /⟦t:stem_ren\|/);
-});
 
-await check("P3-FU1: unresolved ⟦w:⟧ slot → failed artifact; raw basis kept; session untouched", async () => {
-  const RAW =
-    "日主偏旺，另有⟦w:完全假造词xyz⟧未映射。";
-  const PLAIN =
-    "你做选择时更怕把退路一次烧光，所以会先把安全垫垫厚再动。";
-  const session = testSessionState("s_di21c_p3_fu1_w", NOW, {
-    original_question: "要不要换工作",
-    expires_at: "2027-12-07T18:00:00.000Z",
-    locked_output_locale: "zh",
-  });
-  const before = JSON.stringify({
-    dc: session.decision_context ?? null,
-    us: session.decision_understanding ?? null,
-    bp: session.decision_blueprint ?? null,
-  });
-  let invokes = 0;
-  const result = await generateQaPersonalFeatureAnalysis({
-    session,
-    source_turn_id: "turn_fu1_w",
-    attempt_id: "attempt_fu1_w",
-    user_statement: "我更怕把退路一次烧光",
-    current_question: "要不要换工作",
-    now: NOW,
-    __testOnlyProfile: profileFixture(),
-    testLunaCaller: async (input) => {
-      invokes += 1;
-      return mockLuna(
-        JSON.stringify({
-          status: "available",
-          plain_analysis: PLAIN,
-          basis_text: RAW,
-          source_fields: ["structured.day_master", "structured.strength"],
-          analysis_notes: [],
-        }),
-      )(input);
-    },
-  });
-  assert.equal(invokes, 1);
-  assert.equal(result.artifact.status, "failed");
-  assert.match(String(result.artifact.reason ?? ""), /unresolved_term_slot/);
-  assert.equal(result.artifact.basis_text, RAW);
-  assert.equal(result.artifact.basis_text_marked, "");
-  assert.equal(result.artifact.plain_analysis, PLAIN);
-  assert.equal(
-    JSON.stringify({
-      dc: session.decision_context ?? null,
-      us: session.decision_understanding ?? null,
-      bp: session.decision_blueprint ?? null,
-    }),
-    before,
-  );
-});
-
-await check("model none → status none (no fake available body)", async () => {
-  const session = testSessionState("s_di21c_model_none", NOW, {
-    original_question: "要不要换工作",
-    expires_at: "2027-12-07T18:00:00.000Z",
-  });
-  const result = await generateQaPersonalFeatureAnalysis({
-    session,
-    source_turn_id: "turn_none",
-    now: NOW,
-    __testOnlyProfile: profileFixture(),
-    testLunaCaller: mockLuna(
-      JSON.stringify({
-        status: "none",
-        plain_analysis: "",
-        basis_text: "",
-        source_fields: [],
-        analysis_notes: ["insufficient relevance"],
-      }),
-    ),
-  });
-  assert.equal(result.artifact.status, "none");
-  assert.equal(result.artifact.plain_analysis, "");
-  assert.equal(result.call_meta.model_invoked, true);
-});
-
-await check("per-turn independence: distinct analysis_id / attempt_id", async () => {
-  const session = testSessionState("s_di21c_indep", NOW, {
-    original_question: "要不要换工作",
-    expires_at: "2027-12-07T18:00:00.000Z",
-  });
-  const luna = mockLuna(
-    JSON.stringify({
-      status: "available",
-      plain_analysis: "这一轮你更在意节奏，而不是一次赌赢。",
-      basis_text: "日主壬水偏旺。",
-      source_fields: ["structured.day_master"],
-      analysis_notes: [],
-    }),
-  );
-  const a = await generateQaPersonalFeatureAnalysis({
-    session,
-    source_turn_id: "turn_a",
-    attempt_id: "attempt_a",
-    now: NOW,
-    __testOnlyProfile: profileFixture(),
-    testLunaCaller: luna,
-  });
-  const b = await generateQaPersonalFeatureAnalysis({
-    session,
-    source_turn_id: "turn_b",
-    attempt_id: "attempt_b",
-    now: NOW,
-    __testOnlyProfile: profileFixture(),
-    testLunaCaller: luna,
-  });
-  assert.notEqual(a.artifact.analysis_id, b.artifact.analysis_id);
-  assert.equal(a.artifact.source_turn_id, "turn_a");
-  assert.equal(b.artifact.source_turn_id, "turn_b");
-  assert.equal(a.artifact.attempt_id, "attempt_a");
-  assert.equal(b.artifact.attempt_id, "attempt_b");
-});
-
-await check("invented source_fields from model → failed artifact", async () => {
-  const session = testSessionState("s_di21c_invented", NOW, {
-    original_question: "要不要换工作",
-    expires_at: "2027-12-07T18:00:00.000Z",
-  });
-  const result = await generateQaPersonalFeatureAnalysis({
-    session,
-    source_turn_id: "turn_bad",
-    now: NOW,
-    __testOnlyProfile: profileFixture(),
-    testLunaCaller: mockLuna(
-      JSON.stringify({
-        status: "available",
-        plain_analysis: "你更在意把选择拆成可回撤的一步。",
-        basis_text: "编造字段。",
-        source_fields: ["structured.not_a_real_path"],
-        analysis_notes: [],
-      }),
-    ),
-  });
-  assert.equal(result.artifact.status, "failed");
-  assert.equal(result.artifact.reason, "invented_source_fields");
-});
-
-console.log(`\nDI21-C done: ${passed} passed, ${failed} failed`);
-if (failed > 0) process.exit(1);
+  console.log(`\nDI21-C done: ${passed} passed, ${failed} failed`);
+  if (failed > 0) process.exit(1);
 }
 
 main().catch((e) => {

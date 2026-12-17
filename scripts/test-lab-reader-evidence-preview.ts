@@ -121,7 +121,7 @@ assert.equal(direct.includes("【交汇】"), false);
   );
 
   const mCai = encodeTermMarker("zw_resource_flow_field", "资源流转域");
-  const mTu = encodeTermMarker("earth", "承托");
+  const mTu = encodeTermMarker("earth", "土");
   const echoPlain = toSoftTranslatedPlainText(`${mCai}资源流转${mTu}偏薄`, "zh");
   assert.equal(
     echoPlain.includes("资源流转域资源流转"),

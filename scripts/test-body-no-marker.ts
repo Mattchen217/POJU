@@ -2,7 +2,7 @@
  * 正文零标记 · 守卫
  *   pnpm exec tsx scripts/test-body-no-marker.ts
  *
- * 守 2026-07-19：模型在正文打了 ⟦t:fire|⟧ → 空槽 → 裸标记穿透 / 降成"发散"不通顺。
+ * 守 2026-07-19：模型在正文打了 ⟦t:fire|⟧ → 空槽 → 裸标记穿透 / 降成"火"不通顺。
  * 守 2026-07-19：白话「平衡」被审计当裸术语 → repair 死循环。
  */
 import fs from "node:fs";
@@ -24,10 +24,10 @@ function main(): void {
   const rendered = prepareBodyTextForGlossaryRender(body, "zh");
   assert("正文无裸 marker", !rendered.includes("⟦t:"));
   assert("正文无残留 t:fire", !rendered.includes("t:fire"));
-  assert("空槽不降成软译发散", !rendered.includes("发散"));
+  assert("空槽不降成软译火/发散突兀词", !rendered.includes("发散") && !/一团被安置在陶罐里的火/.test(rendered));
 
   // ② 带白话原字的 3-slot 标记 → 保留白话（兼容老格式）
-  const withPlain = "你像一团 ⟦t:fire|发散|温暖扩散⟧ 的能量。";
+  const withPlain = "你像一团 ⟦t:fire|火|温暖扩散⟧ 的能量。";
   const r2 = prepareBodyTextForGlossaryRender(withPlain, "zh");
   assert("3-slot 保留白话原字", !r2.includes("⟦t:") && r2.includes("温暖扩散"));
 

@@ -55,9 +55,20 @@ export type ProfileDataAvailability = {
   bazi_enrichment: boolean;
 };
 
+/** Structured pattern semantics retained from inferPatternHeuristic (PFA Phase-1). */
+export type ProfilePatternStructure = {
+  id: string;
+  concepts: string[];
+  relation: string;
+  qualification: string | null;
+  source_fields: string[];
+};
+
 export type ProfileStructured = {
   day_master: string;
   pattern: string;
+  /** When local heuristic produced the pattern label — concept/relation IDs (not Chinese parse). */
+  pattern_structure?: ProfilePatternStructure;
   yong_shen: string;
   xi_shen: string[];
   ji_shen: string[];
@@ -276,6 +287,20 @@ export function buildProfileStructured(input: {
   const pattern = patternLooksGeneric
     ? (patternHeuristic?.han ?? (diagnosisPattern || "扶抑正格"))
     : diagnosisPattern;
+  const pattern_structure: ProfilePatternStructure | undefined = patternHeuristic
+    ? {
+        id: patternHeuristic.id,
+        concepts: [...patternHeuristic.concepts],
+        relation: patternHeuristic.relation,
+        qualification: patternHeuristic.qualification,
+        source_fields: [
+          "structured.pattern",
+          "structured.pattern_structure",
+          "structured.pillars_detail",
+          "structured.strength",
+        ],
+      }
+    : undefined;
 
   const bazi_enrichment =
     pillars_detail && yongshen
@@ -296,6 +321,7 @@ export function buildProfileStructured(input: {
   return {
     day_master: profile.diagnosis.dayMaster,
     pattern,
+    ...(pattern_structure ? { pattern_structure } : {}),
     yong_shen: favorable[0] ?? profile.diagnosis.dayMaster,
     xi_shen: favorable.length > 1 ? favorable.slice(1) : favorable,
     ji_shen: challenging,

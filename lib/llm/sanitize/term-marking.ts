@@ -1631,11 +1631,11 @@ const SOFT_PLAIN_CLASSICAL_BRIDGES: ReadonlyArray<{ raw: string; rewrite: string
 ].sort((a, b) => b.raw.length - a.raw.length);
 
 const WUXING_SOFT_ZH: Readonly<Record<string, string>> = {
-  木: "舒展",
-  火: "发散",
-  土: "承托",
-  金: "精练",
-  水: "润流",
+  木: "木",
+  火: "火",
+  土: "土",
+  金: "金",
+  水: "水",
 };
 
 let _ssotSoftLabelsZhCache: string[] | null = null;

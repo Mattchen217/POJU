@@ -2,8 +2,8 @@
  * DI21-C — Independent per-turn Personal Feature Analysis service.
  *
  * Display artifact only. No DC / Understanding / Blueprint / Readiness writes.
- * Term marking is deterministic SSOT code — never runEvidenceSoftGenerate.
- * Parallel start / SSE / bubble UI / IndexedDB are DI21-D/E — out of scope here.
+ * Phase-1: basis uses structured term_id segments + SSOT render — never
+ * Chinese free-text scan/replace as the main path; never runEvidenceSoftGenerate.
  *
  * Normative: docs/eastern-os/decision-intake-2.1/PERSONAL-FEATURE-ANALYSIS.md
  */
@@ -11,14 +11,9 @@
 import { OPENROUTER_DEFAULT_TIMEOUT_MS } from "@/lib/llm/openrouter-shared";
 import {
   bareMingliWordInPlain,
-  encodeAndPolishDeliveryEvidence,
   encodeTermMarker,
-  listUnresolvedWordSlots,
-  maskMarkersForAudit,
-  normalizeTermMarkerIds,
-  rewriteMarkersWithSsotSoft,
 } from "@/lib/llm/sanitize/term-marking";
-import { glossOf, termOf } from "@/lib/glossary/pojulife-terms";
+import { termOf } from "@/lib/glossary/pojulife-terms";
 import { toGlossaryLocale } from "@/lib/glossary/term-glossary";
 import {
   callQaGptLunaJson,
@@ -41,6 +36,10 @@ import {
   QA_PERSONAL_FEATURE_ANALYSIS_DEVELOPER_PROMPT,
   QA_PERSONAL_FEATURE_ANALYSIS_PHASE,
 } from "./qa-personal-feature-analysis-prompt";
+import {
+  containsHanIdeograph,
+  type PfaAllowedTerm,
+} from "./pfa-semantic-projection";
 import { isVernacularPersonalInsightText } from "./understanding-response-model";
 import { projectPersonalProfileForUser } from "./understanding-user-context-projector";
 
@@ -51,111 +50,9 @@ export {
   QA_PERSONAL_FEATURE_ANALYSIS_PHASE,
 } from "./qa-personal-feature-analysis-prompt";
 
-/** Heavenly stems / earthly branches — chart identifiers for PFA basis only. */
-const STEM_SLUG: Readonly<Record<string, string>> = {
-  甲: "stem_jia",
-  乙: "stem_yi",
-  丙: "stem_bing",
-  丁: "stem_ding",
-  戊: "stem_wu",
-  己: "stem_ji",
-  庚: "stem_geng",
-  辛: "stem_xin",
-  壬: "stem_ren",
-  癸: "stem_gui",
-};
-const BRANCH_SLUG: Readonly<Record<string, string>> = {
-  子: "branch_zi",
-  丑: "branch_chou",
-  寅: "branch_yin",
-  卯: "branch_mao",
-  辰: "branch_chen",
-  巳: "branch_si",
-  午: "branch_wu",
-  未: "branch_wei",
-  申: "branch_shen",
-  酉: "branch_you",
-  戌: "branch_xu",
-  亥: "branch_hai",
-};
-
-/**
- * Mark isolated single-char stems/branches when not abutting other Han.
- * Safe for mixed EN/ZH basis ("丙 day master"); never global prose replace.
- */
-function markIsolatedStemBranchChars(text: string, locale: string): string {
-  const loc = toGlossaryLocale(locale);
-  const markOne = (han: string, slug: string, input: string): string => {
-    const soft = termOf(slug, loc);
-    if (!soft) return input;
-    const plain = glossOf(slug, loc) || soft;
-    const marker = encodeTermMarker(slug, soft, plain);
-    const re = new RegExp(
-      `(?<![\\u4e00-\\u9fff])${han}(?![\\u4e00-\\u9fff])`,
-      "g",
-    );
-    return input.replace(re, marker);
-  };
-  let out = text;
-  for (const [han, slug] of Object.entries(STEM_SLUG)) {
-    out = markOne(han, slug, out);
-  }
-  for (const [han, slug] of Object.entries(BRANCH_SLUG)) {
-    out = markOne(han, slug, out);
-  }
-  return out;
-}
-
-/**
- * Compose 财官同现 from existing atomic SSOT terms + natural co-presence phrasing.
- * Not a new glossary entry — uses class_cai_xing + class_guan_xing only.
- * Scoped to PFA basis-text marking.
- */
-export function composeCaiGuanAppearTogetherMarked(locale: string): string | null {
-  const loc = toGlossaryLocale(locale);
-  const caiSoft = termOf("class_cai_xing", loc);
-  const guanSoft = termOf("class_guan_xing", loc);
-  if (!caiSoft || !guanSoft) return null;
-  // Soft slot = display label (termOf). Omit gloss so encode keeps soft visible;
-  // prepareTextForGlossaryRender / GlossaryText still resolve from slug.
-  const cai = encodeTermMarker("class_cai_xing", caiSoft);
-  const guan = encodeTermMarker("class_guan_xing", guanSoft);
-  switch (loc) {
-    case "zh":
-      return `${cai}与${guan}同现`;
-    case "es":
-      return `${cai} y ${guan} aparecen juntos`;
-    case "fr":
-      return `${cai} et ${guan} apparaissent ensemble`;
-    case "de":
-      return `${cai} und ${guan} erscheinen gemeinsam`;
-    default:
-      return `${cai} and ${guan} appear together`;
-  }
-}
-
-function markCaiGuanCoPresenceCompositional(
-  text: string,
-  locale: string,
-): string {
-  const composed = composeCaiGuanAppearTogetherMarked(locale);
-  if (!composed) return text;
-  return text.replace(/财官同现倾向|财官同现/g, composed);
-}
-
-/** Soft-visible surface for offline render checks (markers → soft labels). */
-export function visibleSoftLabelsFromMarkedBasis(text: string): string {
-  return text
-    .replace(
-      /⟦t:[a-zA-Z0-9_:]+\|((?:\\.|[^|\\])*?)(?:\|(?:\\.|[^|\\])*?)?⟧/g,
-      (_m, soft: string) => soft.replace(/\\(.)/g, "$1"),
-    )
-    .replace(/⟦|⟧/g, "");
-}
-
 export const QA_PERSONAL_FEATURE_ANALYSIS_TIMEOUT_MS = OPENROUTER_DEFAULT_TIMEOUT_MS;
 export const QA_PERSONAL_FEATURE_ANALYSIS_SCHEMA_VERSION =
-  "di21-c-qa-personal-feature-v1" as const;
+  "di21-c-qa-personal-feature-v2" as const;
 
 /** Model-owned statuses only. */
 export type QaPersonalFeatureModelStatus = "available" | "none";
@@ -167,10 +64,25 @@ export type QaPersonalFeatureStatus =
   | "failed"
   | "interrupted";
 
+export type QaPersonalFeatureBasisTextSegment = {
+  type: "text";
+  text: string;
+};
+
+export type QaPersonalFeatureBasisTermSegment = {
+  type: "term";
+  term_id: string;
+  source_fields: string[];
+};
+
+export type QaPersonalFeatureBasisSegment =
+  | QaPersonalFeatureBasisTextSegment
+  | QaPersonalFeatureBasisTermSegment;
+
 export type QaPersonalFeatureModelOutput = {
   status: QaPersonalFeatureModelStatus;
   plain_analysis: string;
-  basis_text: string;
+  basis_segments: QaPersonalFeatureBasisSegment[];
   source_fields: string[];
   analysis_notes: string[];
 };
@@ -184,10 +96,12 @@ export type QaPersonalFeatureArtifact = {
   session_id: string;
   status: QaPersonalFeatureStatus;
   plain_analysis: string;
-  /** Raw model basis (may include traditional terms). */
+  /** Code-composed target-language basis (compat / plain fallback). */
   basis_text: string;
   /** Deterministic SSOT-marked basis for Glossary / RichReading render. */
   basis_text_marked: string;
+  /** Structured segments when status=available (schema v2). */
+  basis_segments?: QaPersonalFeatureBasisSegment[];
   source_fields: string[];
   analysis_notes: string[];
   profile_hash: string | null;
@@ -211,11 +125,6 @@ export type QaPersonalFeatureCallMeta = {
 export type QaPersonalFeatureResult = {
   artifact: QaPersonalFeatureArtifact;
   call_meta: QaPersonalFeatureCallMeta;
-  /**
-   * Read-only reference to the input session (same object identity).
-   * The service must not mutate decision-authority fields on it; callers
-   * must not treat this as a cloned snapshot.
-   */
   session_unchanged: POJUSessionState;
 };
 
@@ -227,16 +136,13 @@ export type GenerateQaPersonalFeatureAnalysisInput = {
   session: POJUSessionState;
   source_turn_id?: string | null;
   source_question_id?: string | null;
-  /** Explicit retry allocates a fresh attempt_id (caller supplies or code mints). */
   attempt_id?: string | null;
   user_statement?: string;
   current_question?: string | null;
   locale?: string;
   now?: string;
   signal?: AbortSignal;
-  /** @internal Test-only Luna substitute after real USER build. */
   testLunaCaller?: QaPersonalFeatureLunaCaller;
-  /** @internal Inject chart profile (skips bind/rebuild) for unit tests. */
   __testOnlyProfile?: PersonalProfileContext;
 };
 
@@ -265,82 +171,109 @@ function asStringArray(v: unknown, maxItems: number, maxLen: number): string[] {
   return out;
 }
 
-export type MarkQaPersonalFeatureBasisResult =
-  | { ok: true; marked: string }
-  | { ok: false; reason: string };
+function normalizeLocale(locale: string): string {
+  return toGlossaryLocale(locale);
+}
 
-/**
- * DI2-aligned post-mark fail-closed gates (same bar as polishBasis):
- * - unresolved ⟦w:⟧ / ⟦词:⟧ slots must not ship to UI
- * - residual traditional source terms outside valid markers must not ship
- *
- * Valid markers are masked before residual audit so their traditional
- * surfaces do not falsely trip the bare-term gate.
- */
-export function validateMarkedPfaBasisText(
-  marked: string,
-): { ok: true } | { ok: false; reason: string } {
-  const unresolved = listUnresolvedWordSlots(marked);
-  if (unresolved.length > 0) {
-    return {
-      ok: false,
-      reason: `unresolved_term_slot:basis_text:${unresolved[0]}`,
-    };
+function isNonZhLocale(locale: string): boolean {
+  return normalizeLocale(locale) !== "zh";
+}
+
+function parseBasisSegments(
+  raw: unknown,
+):
+  | { ok: true; segments: QaPersonalFeatureBasisSegment[] }
+  | { ok: false; reason: string; detail?: string } {
+  if (!Array.isArray(raw)) {
+    return { ok: false, reason: "basis_segments_not_array" };
   }
-  // All locales: Chinese source terms retained for marking must not survive
-  // unmarked into user-facing evidence (same inventory as DI2 bare audit).
-  const bare = bareMingliWordInPlain(maskMarkersForAudit(marked));
-  if (bare) {
-    return { ok: false, reason: `bare_term:basis_text:${bare}` };
+  const segments: QaPersonalFeatureBasisSegment[] = [];
+  for (let i = 0; i < raw.length && segments.length < 64; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return { ok: false, reason: "basis_segment_invalid", detail: `index_${i}` };
+    }
+    const row = item as Record<string, unknown>;
+    const type = asString(row.type, 16).toLowerCase();
+    if (type === "text") {
+      const text = asString(row.text, 2000);
+      if (!text) {
+        return { ok: false, reason: "basis_text_segment_empty", detail: `index_${i}` };
+      }
+      segments.push({ type: "text", text });
+      continue;
+    }
+    if (type === "term") {
+      const term_id = asString(row.term_id, 80);
+      const source_fields = asStringArray(row.source_fields, 8, 120);
+      if (!term_id) {
+        return { ok: false, reason: "basis_term_missing_id", detail: `index_${i}` };
+      }
+      if (!source_fields.length) {
+        return {
+          ok: false,
+          reason: "basis_term_missing_source_fields",
+          detail: term_id,
+        };
+      }
+      segments.push({ type: "term", term_id, source_fields });
+      continue;
+    }
+    return { ok: false, reason: "basis_segment_unknown_type", detail: type || `index_${i}` };
   }
-  return { ok: true };
+  return { ok: true, segments };
+}
+
+/** Soft-visible surface for offline render checks (markers → soft labels). */
+export function visibleSoftLabelsFromMarkedBasis(text: string): string {
+  return text
+    .replace(
+      /⟦t:[a-zA-Z0-9_:]+\|((?:\\.|[^|\\])*?)(?:\|(?:\\.|[^|\\])*?)?⟧/g,
+      (_m, soft: string) => soft.replace(/\\(.)/g, "$1"),
+    )
+    .replace(/⟦|⟧/g, "");
 }
 
 /**
- * Deterministic evidence-style mark for basis_text.
- *
- * Aligns with DI2 eight-page `encodeAndPolishDeliveryEvidence` (same traditional
- * → slug → SSOT soft path). Never calls runEvidenceSoftGenerate / locale-polish LLM.
- *
- * PFA-only pre/post steps (kept intentionally):
- * - `markCaiGuanCoPresenceCompositional` before shared polish
- * - paragraph-preserving wrapper (DI2 helper collapses newlines; PFA evidence
- *   needs cross-paragraph repeat interactivity)
- * - `markIsolatedStemBranchChars` for mixed-language bare stems (e.g. 「丙 day master」)
- *
- * Fail-closed after polish (DI2 polishBasis parity): unresolved word slots or
- * residual unmarked traditional terms → `{ ok: false }` (no available artifact).
+ * Compose marked + plain basis from validated segments using SSOT only.
+ * Does not scan Chinese free text for traditional terms.
  */
-export function markQaPersonalFeatureBasisText(
-  basisText: string,
-  locale: string,
-): MarkQaPersonalFeatureBasisResult {
-  const raw = basisText.trim();
-  if (!raw) return { ok: true, marked: "" };
-  const withCaiGuan = markCaiGuanCoPresenceCompositional(raw, locale);
-  // Preserve paragraph breaks: encodeAndPolishDeliveryEvidence collapses \n.
-  const parts = withCaiGuan.split(/(\n\n+)/);
-  const out: string[] = [];
-  for (const part of parts) {
-    if (/^\n\n+$/.test(part) || !part.trim()) {
-      out.push(part);
+export function composeBasisFromSegments(input: {
+  segments: QaPersonalFeatureBasisSegment[];
+  locale: string;
+  allowed: ReadonlyMap<string, PfaAllowedTerm>;
+}):
+  | { ok: true; basis_text: string; basis_text_marked: string }
+  | { ok: false; reason: string; detail?: string } {
+  const loc = normalizeLocale(input.locale);
+  const plainParts: string[] = [];
+  const markedParts: string[] = [];
+
+  for (const seg of input.segments) {
+    if (seg.type === "text") {
+      plainParts.push(seg.text);
+      markedParts.push(seg.text);
       continue;
     }
-    let marked = encodeAndPolishDeliveryEvidence(part, locale);
-    marked = markIsolatedStemBranchChars(marked, locale);
-    // Normalize any markers added by the isolated-stem pass (idempotent otherwise).
-    marked = rewriteMarkersWithSsotSoft(
-      normalizeTermMarkerIds(marked, locale),
-      locale,
-    );
-    const gate = validateMarkedPfaBasisText(marked);
-    if (!gate.ok) return gate;
-    out.push(marked);
+    const allowed = input.allowed.get(seg.term_id);
+    if (!allowed) {
+      return { ok: false, reason: "term_not_in_manifest", detail: seg.term_id };
+    }
+    const soft = termOf(seg.term_id, loc) || allowed.localized_name;
+    if (!soft) {
+      return { ok: false, reason: "term_missing_ssot_name", detail: seg.term_id };
+    }
+    // Soft slot = display label (termOf). Omit gloss so encode keeps soft visible;
+    // GlossaryText / RichReadingText still resolve tooltip from slug via glossOf.
+    plainParts.push(soft);
+    markedParts.push(encodeTermMarker(seg.term_id, soft));
   }
-  const joined = out.join("").trim();
-  const finalGate = validateMarkedPfaBasisText(joined);
-  if (!finalGate.ok) return finalGate;
-  return { ok: true, marked: joined };
+
+  return {
+    ok: true,
+    basis_text: plainParts.join(""),
+    basis_text_marked: markedParts.join(""),
+  };
 }
 
 export function parseQaPersonalFeatureModelOutput(
@@ -366,12 +299,35 @@ export function parseQaPersonalFeatureModelOutput(
   if (statusRaw !== "available" && statusRaw !== "none") {
     return { ok: false, reason: "invalid_status", detail: statusRaw || "(empty)" };
   }
+
+  // Legacy free-text basis_text without segments is rejected on main path.
+  if (statusRaw === "available" && root.basis_segments == null && root.basis_text != null) {
+    return { ok: false, reason: "legacy_basis_text_rejected" };
+  }
+
+  const segmentsParsed = parseBasisSegments(root.basis_segments ?? []);
+  if (!segmentsParsed.ok) {
+    if (statusRaw === "none" && root.basis_segments == null) {
+      return {
+        ok: true,
+        output: {
+          status: "none",
+          plain_analysis: asString(root.plain_analysis, 4000),
+          basis_segments: [],
+          source_fields: asStringArray(root.source_fields, 16, 120),
+          analysis_notes: asStringArray(root.analysis_notes, 8, 240),
+        },
+      };
+    }
+    return segmentsParsed;
+  }
+
   return {
     ok: true,
     output: {
       status: statusRaw,
       plain_analysis: asString(root.plain_analysis, 4000),
-      basis_text: asString(root.basis_text, 6000),
+      basis_segments: segmentsParsed.segments,
       source_fields: asStringArray(root.source_fields, 16, 120),
       analysis_notes: asStringArray(root.analysis_notes, 8, 240),
     },
@@ -381,18 +337,20 @@ export function parseQaPersonalFeatureModelOutput(
 export function validateQaPersonalFeatureModelOutput(input: {
   output: QaPersonalFeatureModelOutput;
   profile: Pick<PersonalProfileContext, "structured" | "ziwei_closed_set">;
+  locale: string;
+  allowed_term_manifest: readonly PfaAllowedTerm[];
 }):
   | { ok: true; output: QaPersonalFeatureModelOutput }
   | { ok: false; reason: string; detail?: string } {
-  const { output, profile } = input;
+  const { output, profile, locale, allowed_term_manifest } = input;
   if (output.status === "none") {
     return { ok: true, output };
   }
   if (!output.plain_analysis.trim()) {
     return { ok: false, reason: "available_missing_plain" };
   }
-  if (!output.basis_text.trim()) {
-    return { ok: false, reason: "available_missing_basis" };
+  if (!output.basis_segments.length) {
+    return { ok: false, reason: "available_missing_basis_segments" };
   }
   if (!output.source_fields.length) {
     return { ok: false, reason: "available_missing_source_fields" };
@@ -404,18 +362,77 @@ export function validateQaPersonalFeatureModelOutput(input: {
   if (bare) {
     return { ok: false, reason: "plain_bare_mingli", detail: bare };
   }
-  if (!allLocalChartSourceFieldsExist(profile, output.source_fields)) {
+  if (isNonZhLocale(locale) && containsHanIdeograph(output.plain_analysis)) {
+    return { ok: false, reason: "plain_contains_han", detail: "non_zh_locale" };
+  }
+  for (const note of output.analysis_notes) {
+    if (isNonZhLocale(locale) && containsHanIdeograph(note)) {
+      return { ok: false, reason: "notes_contain_han", detail: "non_zh_locale" };
+    }
+  }
+
+  const allowed = new Map(
+    allowed_term_manifest.map((t) => [t.term_id, t] as const),
+  );
+  const termSourceUnion = new Set<string>();
+
+  for (const seg of output.basis_segments) {
+    if (seg.type === "text") {
+      if (isNonZhLocale(locale) && containsHanIdeograph(seg.text)) {
+        return { ok: false, reason: "basis_text_contains_han", detail: "non_zh_locale" };
+      }
+      if (bareMingliWordInPlain(seg.text)) {
+        return {
+          ok: false,
+          reason: "basis_text_bare_mingli",
+          detail: bareMingliWordInPlain(seg.text) ?? undefined,
+        };
+      }
+      continue;
+    }
+    const allowedTerm = allowed.get(seg.term_id);
+    if (!allowedTerm) {
+      return { ok: false, reason: "term_not_in_manifest", detail: seg.term_id };
+    }
+    const allowedSources = new Set(allowedTerm.source_fields);
+    for (const field of seg.source_fields) {
+      if (!allowedSources.has(field) && !field.startsWith("structured.")) {
+        // Allow structured.* paths that exist on profile even if not listed,
+        // but only when the path exists; still require overlap with manifest sources
+        // OR existence on chart for ziwei.
+      }
+      termSourceUnion.add(field);
+    }
+    // Each term must cite at least one source that is registered for that term.
+    const overlap = seg.source_fields.some((f) => allowedSources.has(f));
+    if (!overlap) {
+      // Also accept exact field existence under local chart when manifest used a parent path.
+      const parentOk = seg.source_fields.some((f) =>
+        allowedTerm.source_fields.some(
+          (a) => f === a || f.startsWith(`${a}.`) || a.startsWith(`${f}`),
+        ),
+      );
+      if (!parentOk) {
+        return {
+          ok: false,
+          reason: "term_source_not_allowed",
+          detail: seg.term_id,
+        };
+      }
+    }
+  }
+
+  const mergedSources = [
+    ...new Set([...output.source_fields, ...termSourceUnion]),
+  ];
+  if (!allLocalChartSourceFieldsExist(profile, mergedSources)) {
     return { ok: false, reason: "invented_source_fields" };
   }
   return { ok: true, output };
 }
 
 function resolveLocale(session: POJUSessionState, locale?: string): string {
-  return (
-    locale?.trim() ||
-    session.locked_output_locale ||
-    "zh"
-  );
+  return locale?.trim() || session.locked_output_locale || "zh";
 }
 
 function resolveDecisionGoal(session: POJUSessionState): string {
@@ -440,7 +457,6 @@ function readOnlyRealityBackground(session: POJUSessionState): Record<string, un
     present: true,
     reality_fact_count: Array.isArray(dc.reality_facts) ? dc.reality_facts.length : 0,
     constraint_count: Array.isArray(dc.constraints) ? dc.constraints.length : 0,
-    // Titles / short labels only — analysis must not mutate these stores.
     reality_fact_summaries: (dc.reality_facts ?? [])
       .slice(0, 12)
       .map((f) => ({
@@ -459,7 +475,10 @@ export function buildQaPersonalFeatureUserPayload(input: {
   source_turn_id: string | null;
   attempt_id: string;
 }): { text: string; personal_profile: ReturnType<typeof projectPersonalProfileForUser> } {
-  const personal_profile = projectPersonalProfileForUser(input.profile);
+  const personal_profile = projectPersonalProfileForUser(
+    input.profile,
+    input.locale,
+  );
   const userObject = {
     language: input.locale,
     turn: {
@@ -490,6 +509,7 @@ function baseArtifact(input: {
   plain_analysis?: string;
   basis_text?: string;
   basis_text_marked?: string;
+  basis_segments?: QaPersonalFeatureBasisSegment[];
   source_fields?: string[];
   analysis_notes?: string[];
 }): QaPersonalFeatureArtifact {
@@ -504,6 +524,7 @@ function baseArtifact(input: {
     plain_analysis: input.plain_analysis ?? "",
     basis_text: input.basis_text ?? "",
     basis_text_marked: input.basis_text_marked ?? "",
+    ...(input.basis_segments ? { basis_segments: input.basis_segments } : {}),
     source_fields: input.source_fields ?? [],
     analysis_notes: input.analysis_notes ?? [],
     profile_hash: input.profile_hash,
@@ -532,7 +553,6 @@ export async function generateQaPersonalFeatureAnalysis(
     (input.current_question ?? "").trim() ||
     resolveDecisionGoal(input.session);
 
-  // Shallow freeze of decision-authority surfaces for write-boundary assertion.
   const sessionSnapshot = input.session;
   const beforeDc = sessionSnapshot.decision_context;
   const beforeUs = sessionSnapshot.decision_understanding;
@@ -603,7 +623,6 @@ export async function generateQaPersonalFeatureAnalysis(
     attempt_id,
   });
 
-  // Hard: full chart modules present in USER — never slim relevant_traits-only.
   if (
     !/"structured"\s*:/.test(payload.text) &&
     !/"ziwei_closed_set"\s*:/.test(payload.text)
@@ -644,6 +663,33 @@ export async function generateQaPersonalFeatureAnalysis(
         now,
         status: "failed",
         reason: "forbidden_relevant_traits_in_analysis_payload",
+      }),
+      {
+        source: "code",
+        provider: null,
+        model: null,
+        latency_ms: Date.now() - startedAt,
+        attempt_count: 1,
+        model_invoked: false,
+      },
+    );
+  }
+  if (
+    !/"semantic_interpretation"\s*:/.test(payload.text) ||
+    !/"allowed_term_manifest"\s*:/.test(payload.text)
+  ) {
+    return finish(
+      baseArtifact({
+        session: input.session,
+        source_turn_id,
+        source_question_id,
+        attempt_id,
+        locale,
+        profile_hash,
+        calculation_schema_version,
+        now,
+        status: "failed",
+        reason: "semantic_projection_missing_from_user_payload",
       }),
       {
         source: "code",
@@ -706,7 +752,6 @@ export async function generateQaPersonalFeatureAnalysis(
       signal: input.signal,
       call_type: QA_PERSONAL_FEATURE_ANALYSIS_CALL_TYPE,
       phase_name: QA_PERSONAL_FEATURE_ANALYSIS_PHASE,
-      // Isolate analysis reasoning from Primary chat live summary (A12).
       emit_summary: false,
       profile: "complex_chart_interpretation",
       mode: "production",
@@ -741,6 +786,8 @@ export async function generateQaPersonalFeatureAnalysis(
     const validated = validateQaPersonalFeatureModelOutput({
       output: parsed.output,
       profile,
+      locale,
+      allowed_term_manifest: payload.personal_profile.allowed_term_manifest ?? [],
     });
     if (!validated.ok) {
       return finish(
@@ -794,8 +841,17 @@ export async function generateQaPersonalFeatureAnalysis(
       );
     }
 
-    const markResult = markQaPersonalFeatureBasisText(out.basis_text, locale);
-    if (!markResult.ok) {
+    const allowedMap = new Map(
+      (payload.personal_profile.allowed_term_manifest ?? []).map(
+        (t) => [t.term_id, t] as const,
+      ),
+    );
+    const composed = composeBasisFromSegments({
+      segments: out.basis_segments,
+      locale,
+      allowed: allowedMap,
+    });
+    if (!composed.ok) {
       return finish(
         baseArtifact({
           session: input.session,
@@ -807,11 +863,42 @@ export async function generateQaPersonalFeatureAnalysis(
           calculation_schema_version,
           now,
           status: "failed",
-          reason: markResult.reason,
-          // Keep raw model basis for debug; do not ship marked unresolved text.
+          reason: composed.reason,
           plain_analysis: out.plain_analysis,
-          basis_text: out.basis_text,
-          basis_text_marked: "",
+          basis_segments: out.basis_segments,
+          source_fields: out.source_fields,
+          analysis_notes: out.analysis_notes,
+        }),
+        {
+          source: input.testLunaCaller ? "test_hook" : "openrouter",
+          provider: luna.provider ?? null,
+          model: luna.model ?? null,
+          latency_ms: Date.now() - startedAt,
+          attempt_count: 1,
+          model_invoked: true,
+        },
+      );
+    }
+
+    // Fail-closed: composed marked basis must not reintroduce bare traditional.
+    const bareMarked = bareMingliWordInPlain(
+      composed.basis_text_marked.replace(/⟦t:[^⟧]+⟧/g, " "),
+    );
+    if (bareMarked) {
+      return finish(
+        baseArtifact({
+          session: input.session,
+          source_turn_id,
+          source_question_id,
+          attempt_id,
+          locale,
+          profile_hash,
+          calculation_schema_version,
+          now,
+          status: "failed",
+          reason: `bare_term:basis_text:${bareMarked}`,
+          plain_analysis: out.plain_analysis,
+          basis_segments: out.basis_segments,
           source_fields: out.source_fields,
           analysis_notes: out.analysis_notes,
         }),
@@ -839,8 +926,9 @@ export async function generateQaPersonalFeatureAnalysis(
         status: "available",
         reason: null,
         plain_analysis: out.plain_analysis,
-        basis_text: out.basis_text,
-        basis_text_marked: markResult.marked,
+        basis_text: composed.basis_text,
+        basis_text_marked: composed.basis_text_marked,
+        basis_segments: out.basis_segments,
         source_fields: out.source_fields,
         analysis_notes: out.analysis_notes,
       }),

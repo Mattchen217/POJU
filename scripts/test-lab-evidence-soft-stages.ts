@@ -241,14 +241,14 @@ async function main() {
     // Prefix soft-echo after marker (polish leftover 资源流转)
     const { encodeTermMarker } = await import("@/lib/llm/sanitize/term-marking");
     const mCai = encodeTermMarker("zw_resource_flow_field", "资源流转域");
-    const mTu = encodeTermMarker("earth", "承托");
+    const mTu = encodeTermMarker("earth", "土");
     const echoSoft = toSoftTranslatedPlainText(`${mCai}资源流转${mTu}偏薄`, "zh");
     assert.equal(
       echoSoft.includes("资源流转域资源流转"),
       false,
       `no prefix echo jam: ${echoSoft}`,
     );
-    assert.ok(echoSoft.includes("资源流转域") && echoSoft.includes("承托"), echoSoft);
+    assert.ok(echoSoft.includes("资源流转域") && echoSoft.includes("土"), echoSoft);
 
     // Verifiable-anchor bare trad after soft parents
     const anchors = toSoftTranslatedPlainText(
@@ -262,7 +262,7 @@ async function main() {
     assert.equal(anchors.includes("月令"), false, `no bare 月令: ${anchors}`);
     assert.ok(anchors.includes("本元") && anchors.includes("刚锋"), anchors);
     assert.ok(anchors.includes("月纲") && anchors.includes("初照"), anchors);
-    assert.ok(anchors.includes("借舒展"), `用木→借舒展: ${anchors}`);
+    assert.ok(anchors.includes("借木"), `用木→借木: ${anchors}`);
   }
 
   // EN locale_polish must be REAL LLM (not table-swap-only identity of mark)

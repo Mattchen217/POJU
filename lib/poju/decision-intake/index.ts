@@ -253,12 +253,16 @@ export {
   generateQaPersonalFeatureAnalysis,
   parseQaPersonalFeatureModelOutput,
   validateQaPersonalFeatureModelOutput,
-  markQaPersonalFeatureBasisText,
+  composeBasisFromSegments,
   buildQaPersonalFeatureUserPayload,
   QA_PERSONAL_FEATURE_ANALYSIS_CALL_TYPE,
   QA_PERSONAL_FEATURE_ANALYSIS_SCHEMA_VERSION,
   QA_PERSONAL_FEATURE_ANALYSIS_TIMEOUT_MS,
 } from "./qa-personal-feature-analysis";
+export {
+  buildPfaSemanticProjection,
+  containsHanIdeograph,
+} from "./pfa-semantic-projection";
 export {
   buildQaPersonalFeatureAnalysisDeveloperPrompt,
   QA_PERSONAL_FEATURE_ANALYSIS_DEVELOPER_PROMPT,

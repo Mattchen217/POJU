@@ -17,6 +17,11 @@ import type {
 } from "@/lib/poju/decision-intake/types";
 import type { POJUSessionState } from "@/lib/poju/types";
 import {
+  buildPfaSemanticProjection,
+  type PfaAllowedTerm,
+  type PfaSemanticInterpretation,
+} from "@/lib/poju/decision-intake/pfa-semantic-projection";
+import {
   resolveMessageProvenance,
   shouldOmitHistoryContentForPrimary,
   type ConversationProvenance,
@@ -77,6 +82,13 @@ export type ProjectedPersonalProfile = {
   structured: PersonalProfileContext["structured"];
   /** Full local Ziwei closed-set text. */
   ziwei_closed_set: string | null;
+  /**
+   * Code-owned semantic split of chart concepts / elements / relations.
+   * Prefer this over re-parsing Chinese connective prose in structured.*.
+   */
+  semantic_interpretation?: PfaSemanticInterpretation;
+  /** Turn whitelist of SSOT term_ids the model may reference. */
+  allowed_term_manifest?: PfaAllowedTerm[];
 };
 
 export type ProjectedTurnControl = {
@@ -310,6 +322,7 @@ export function projectLegalCandidatesNeutral(
  */
 export function projectPersonalProfileForUser(
   profile: PersonalProfileContext,
+  locale = "en",
 ): ProjectedPersonalProfile {
   const structured = profile.structured
     ? losslessClone(profile.structured)
@@ -332,6 +345,7 @@ export function projectPersonalProfileForUser(
   } else {
     status = "none";
   }
+  const projection = buildPfaSemanticProjection({ structured, locale });
   return {
     status,
     profile_hash: profile.profile_hash,
@@ -340,6 +354,8 @@ export function projectPersonalProfileForUser(
     field_coverage: { ...profile.field_coverage },
     structured,
     ziwei_closed_set,
+    semantic_interpretation: projection.semantic_interpretation,
+    allowed_term_manifest: projection.allowed_term_manifest,
   };
 }
 
@@ -445,7 +461,10 @@ export function projectUnderstandingUserContext(input: {
       ? losslessClone(input.session.decision_context)
       : null,
     understanding_state: losslessClone(input.understanding),
-    personal_profile: projectPersonalProfileForUser(input.profile),
+    personal_profile: projectPersonalProfileForUser(
+      input.profile,
+      input.locale,
+    ),
   };
 
   if (forPrimary) {
