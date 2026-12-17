@@ -115,6 +115,15 @@ export type ReportNeedAssessmentItem = {
   evidence_anchors?: string[];
 };
 
+/**
+ * Per-Need parse diagnostic when an assessment row is conservatively degraded.
+ * Internal only — never user-visible / never RealityFacts (H5-R5-R3-FU5).
+ */
+export type ReportNeedAssessmentParseDiagnostic = {
+  need_id: string;
+  reason: string;
+};
+
 export type InvestigationPathModelOutput = {
   current_focus: string;
   /** Primary-owned Need selection (exact SSOT need_id). */
@@ -155,6 +164,11 @@ export type StoredReportNeedAssessment = {
   blueprint_version: number;
   assessed_at: string;
   items: ReportNeedAssessmentItem[];
+  /**
+   * Internal parse diagnostics for localized Need assessment degradations
+   * (H5-R5-R3-FU5 / FU5-FU1). Never user-visible; never RealityFacts.
+   */
+  diagnostics?: ReportNeedAssessmentParseDiagnostic[];
 };
 
 export type StoredInvestigationPath = InvestigationPathModelOutput & {
@@ -383,9 +397,57 @@ export function buildEvidenceAnchorContext(
   return { fact_dir_ids };
 }
 
+/** Max evidence anchor count for already_sufficient (strict; no silent truncate). */
+export const REPORT_NEED_EVIDENCE_ANCHOR_MAX_ITEMS = 12;
+/** Max evidence anchor string length (strict; no silent truncate). */
+export const REPORT_NEED_EVIDENCE_ANCHOR_MAX_LEN = 80;
+
+/**
+ * Strict structural parse of the raw already_sufficient anchor field.
+ * Does **not** filter, trim, or truncate members — any malformed member fails.
+ */
+export function parseStrictAlreadySufficientAnchorList(
+  rawAnchors: unknown,
+): { ok: true; anchors: string[] } | { ok: false; reason: string } {
+  if (rawAnchors == null) {
+    return { ok: false, reason: "already_sufficient_missing_evidence" };
+  }
+  if (!Array.isArray(rawAnchors)) {
+    return { ok: false, reason: "already_sufficient_anchors_not_array" };
+  }
+  if (rawAnchors.length === 0) {
+    return { ok: false, reason: "already_sufficient_missing_evidence" };
+  }
+  if (rawAnchors.length > REPORT_NEED_EVIDENCE_ANCHOR_MAX_ITEMS) {
+    return { ok: false, reason: "already_sufficient_anchors_too_many" };
+  }
+  const anchors: string[] = [];
+  for (let i = 0; i < rawAnchors.length; i += 1) {
+    const item = rawAnchors[i];
+    if (typeof item !== "string") {
+      return { ok: false, reason: `already_sufficient_anchor_not_string:${i}` };
+    }
+    if (item.length === 0) {
+      return { ok: false, reason: `already_sufficient_anchor_empty:${i}` };
+    }
+    if (item.length > REPORT_NEED_EVIDENCE_ANCHOR_MAX_LEN) {
+      return { ok: false, reason: `already_sufficient_anchor_too_long:${i}` };
+    }
+    // Reject surrounding whitespace / trim-altering strings — no silent trim.
+    if (item.trim() !== item) {
+      return {
+        ok: false,
+        reason: `already_sufficient_anchor_invalid_string:${i}`,
+      };
+    }
+    anchors.push(item);
+  }
+  return { ok: true, anchors };
+}
+
 /**
  * Validate already_sufficient anchors against current DC facts + need DIRs.
- * Does not mutate RealityFacts.
+ * Does not mutate RealityFacts. Callers must pass a strictly-parsed list.
  */
 export function validateAlreadySufficientAnchors(input: {
   need: ReportInformationNeed;
@@ -414,15 +476,6 @@ export function validateAlreadySufficientAnchors(input: {
   return { ok: true, anchors: accepted };
 }
 
-/**
- * Per-Need parse diagnostic when an assessment row is omitted or conservatively
- * degraded. Does not fail the whole Primary parse (H5-R5-R3-FU5).
- */
-export type ReportNeedAssessmentParseDiagnostic = {
-  need_id: string;
-  reason: string;
-};
-
 function degradeAssessmentToInsufficientEvidence(input: {
   need_id: string;
   rationale: string;
@@ -440,14 +493,14 @@ function degradeAssessmentToInsufficientEvidence(input: {
 /**
  * Parse Primary `report_need_assessment`.
  *
- * Top-level / SSOT-boundary failures stay fail-closed (`ok: false`):
+ * Top-level / SSOT-boundary / unidentifiable-row failures stay fail-closed:
  * - not an array
+ * - malformed row (non-object / missing / empty / non-string need_id)
  * - need_id not in SSOT
  *
  * Item-level faults for a recognizable SSOT Need are localized (FU5):
- * invalid already_sufficient evidence, illegal status, always-override ban,
- * missing conditional condition, and duplicates degrade or omit that Need
- * only — siblings and the rest of Primary output stay intact.
+ * invalid already_sufficient evidence (strict raw list), illegal status,
+ * always-override ban, missing conditional condition, and duplicates.
  * Invalid already_sufficient never remains `already_sufficient`.
  */
 export function parseReportNeedAssessment(
@@ -471,10 +524,23 @@ export function parseReportNeedAssessment(
   const items: ReportNeedAssessmentItem[] = [];
   const diagnostics: ReportNeedAssessmentParseDiagnostic[] = [];
   for (const row of raw) {
-    if (!row || typeof row !== "object") continue;
+    if (row == null || typeof row !== "object" || Array.isArray(row)) {
+      return { ok: false, reason: "report_need_assessment_malformed_row" };
+    }
     const o = row as Record<string, unknown>;
-    const need_id = asString(o.need_id, 120);
-    if (!need_id) continue;
+    if (!("need_id" in o) || o.need_id == null) {
+      return { ok: false, reason: "report_need_assessment_missing_need_id" };
+    }
+    if (typeof o.need_id !== "string") {
+      return { ok: false, reason: "report_need_assessment_need_id_not_string" };
+    }
+    const need_id = o.need_id.trim();
+    if (!need_id) {
+      return { ok: false, reason: "report_need_assessment_empty_need_id" };
+    }
+    if (need_id.length > 120) {
+      return { ok: false, reason: "report_need_assessment_need_id_too_long" };
+    }
     if (!ssotNeedIds.has(need_id)) {
       return { ok: false, reason: `illegal_need_id:${need_id}` };
     }
@@ -530,11 +596,6 @@ export function parseReportNeedAssessment(
 
     seen.add(need_id);
     const condition = asString(o.condition, 240);
-    const anchors = asStringArray(
-      o.evidence_anchors ?? o.evidence_fact_ids,
-      12,
-      80,
-    );
 
     if (status === "conditional" && !condition) {
       items.push(
@@ -560,10 +621,25 @@ export function parseReportNeedAssessment(
         );
         continue;
       }
+      // Prefer evidence_anchors when present (incl. invalid forms); else fact_ids.
+      const rawAnchorField =
+        "evidence_anchors" in o ? o.evidence_anchors : o.evidence_fact_ids;
+      const strictList = parseStrictAlreadySufficientAnchorList(rawAnchorField);
+      if (!strictList.ok) {
+        items.push(
+          degradeAssessmentToInsufficientEvidence({
+            need_id,
+            rationale,
+            reason: `${strictList.reason}:${need_id}`,
+            diagnostics,
+          }),
+        );
+        continue;
+      }
       const ev = evidence ?? { fact_dir_ids: new Map() };
       const validated = validateAlreadySufficientAnchors({
         need,
-        anchors,
+        anchors: strictList.anchors,
         evidence: ev,
       });
       if (!validated.ok) {
@@ -594,9 +670,14 @@ export function parseReportNeedAssessment(
       rationale,
     };
     if (condition) item.condition = condition;
-    if (anchors.length) {
+    const optionalAnchors = asStringArray(
+      o.evidence_anchors ?? o.evidence_fact_ids,
+      REPORT_NEED_EVIDENCE_ANCHOR_MAX_ITEMS,
+      REPORT_NEED_EVIDENCE_ANCHOR_MAX_LEN,
+    );
+    if (optionalAnchors.length) {
       // Non-sufficient statuses may carry optional anchors without hard validation.
-      item.evidence_anchors = anchors;
+      item.evidence_anchors = optionalAnchors;
     }
     items.push(item);
   }
@@ -1569,7 +1650,15 @@ export function storeReportNeedAssessment(input: {
   items: ReportNeedAssessmentItem[];
   understanding: UnderstandingState;
   now: string;
+  diagnostics?: readonly ReportNeedAssessmentParseDiagnostic[];
 }): StoredReportNeedAssessment {
+  const diagnostics =
+    input.diagnostics && input.diagnostics.length > 0
+      ? input.diagnostics.map((d) => ({
+          need_id: d.need_id,
+          reason: d.reason,
+        }))
+      : undefined;
   return {
     report_information_needs_version: REPORT_INFORMATION_NEEDS_VERSION,
     context_id: input.understanding.context_id,
@@ -1577,6 +1666,7 @@ export function storeReportNeedAssessment(input: {
     blueprint_version: input.understanding.blueprint_version,
     assessed_at: input.now,
     items: input.items,
+    ...(diagnostics ? { diagnostics } : {}),
   };
 }
 

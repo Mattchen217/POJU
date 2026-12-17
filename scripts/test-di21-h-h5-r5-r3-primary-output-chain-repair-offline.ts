@@ -32,6 +32,7 @@ import {
 import { bindClarificationCasApi } from "../lib/poju/decision-intake/clarification-cas-bridge";
 import { PRIMARY_QA_DEVELOPER_PROMPT } from "../lib/poju/decision-intake/primary-qa-developer-prompt";
 import {
+  applyPrimaryQaToUnderstandingState,
   parsePrimaryQaModelOutput,
   peekInvestigationPathSelection,
 } from "../lib/poju/decision-intake/primary-qa-model";
@@ -54,7 +55,10 @@ import {
   evaluatePrimaryNeedStructuralEligibility,
   needEligibleForImmediateAsk,
   parseReportNeedAssessment,
+  parseStrictAlreadySufficientAnchorList,
   projectReportInformationNeedsForPrimary,
+  REPORT_NEED_EVIDENCE_ANCHOR_MAX_ITEMS,
+  REPORT_NEED_EVIDENCE_ANCHOR_MAX_LEN,
   resolvePrimarySelectedNeed,
 } from "../lib/poju/decision-intake/report-need-primary-contract";
 import { reportInformationNeedById } from "../lib/poju/decision-intake/report-information-needs.v1";
@@ -3031,6 +3035,272 @@ async function main() {
       if (fail.ok) return;
       assert.equal(fail.reason, "report_need_assessment_not_array");
       assert.equal(fail.salvage_response_text, NATURAL_EN);
+    },
+  );
+
+  // --- H5-R5-R3-FU5-FU1: strict anchors + diagnostics delivery + malformed rows ---
+
+  await check(
+    "FU5-FU1-A: strict raw anchors — valid only passes; mixed/oversize degrade",
+    () => {
+      const goodFact = factForNeed(NEED_STATUS, "fact_status_ok");
+      const session = sessionWithFacts([goodFact]);
+      const ssot = new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id));
+      const evidence = buildEvidenceAnchorContext(session.decision_context);
+
+      const valid = parseReportNeedAssessment(
+        [
+          {
+            need_id: NEED_STATUS,
+            status: "already_sufficient",
+            rationale: "ok",
+            evidence_anchors: ["fact_status_ok"],
+          },
+        ],
+        ssot,
+        evidence,
+      );
+      assert.equal(valid.ok, true);
+      if (!valid.ok) return;
+      assert.equal(valid.items[0]!.status, "already_sufficient");
+
+      const withNumber = parseReportNeedAssessment(
+        [
+          {
+            need_id: NEED_STATUS,
+            status: "already_sufficient",
+            rationale: "mixed",
+            evidence_anchors: ["fact_status_ok", 123],
+          },
+        ],
+        ssot,
+        evidence,
+      );
+      assert.equal(withNumber.ok, true);
+      if (!withNumber.ok) return;
+      assert.equal(withNumber.items[0]!.status, "insufficient_evidence");
+      assert.equal(withNumber.items[0]!.evidence_anchors, undefined);
+      assert.ok(
+        withNumber.diagnostics.some((d) =>
+          d.reason.includes("already_sufficient_anchor_not_string"),
+        ),
+      );
+
+      const withEmpty = parseReportNeedAssessment(
+        [
+          {
+            need_id: NEED_STATUS,
+            status: "already_sufficient",
+            rationale: "empty member",
+            evidence_anchors: ["fact_status_ok", ""],
+          },
+        ],
+        ssot,
+        evidence,
+      );
+      assert.equal(withEmpty.ok, true);
+      if (!withEmpty.ok) return;
+      assert.equal(withEmpty.items[0]!.status, "insufficient_evidence");
+
+      const twelveOk = Array.from(
+        { length: REPORT_NEED_EVIDENCE_ANCHOR_MAX_ITEMS },
+        (_, i) => {
+          const id = `fact_pad_${i}`;
+          return id;
+        },
+      );
+      // First 12 valid fact ids mapped to STATUS DIR + invalid 13th.
+      const manyFacts: RealityFact[] = twelveOk.map((id) =>
+        factForNeed(NEED_STATUS, id),
+      );
+      const sessionMany = sessionWithFacts(manyFacts);
+      const with13 = parseReportNeedAssessment(
+        [
+          {
+            need_id: NEED_STATUS,
+            status: "already_sufficient",
+            rationale: "too many",
+            evidence_anchors: [...twelveOk, "fact_overflow"],
+          },
+        ],
+        ssot,
+        buildEvidenceAnchorContext(sessionMany.decision_context),
+      );
+      assert.equal(with13.ok, true);
+      if (!with13.ok) return;
+      assert.equal(with13.items[0]!.status, "insufficient_evidence");
+      assert.ok(
+        with13.diagnostics.some((d) =>
+          d.reason.includes("already_sufficient_anchors_too_many"),
+        ),
+      );
+
+      const overlong = "x".repeat(REPORT_NEED_EVIDENCE_ANCHOR_MAX_LEN + 1);
+      const longMember = parseReportNeedAssessment(
+        [
+          {
+            need_id: NEED_STATUS,
+            status: "already_sufficient",
+            rationale: "long",
+            evidence_anchors: [overlong],
+          },
+        ],
+        ssot,
+        evidence,
+      );
+      assert.equal(longMember.ok, true);
+      if (!longMember.ok) return;
+      assert.equal(longMember.items[0]!.status, "insufficient_evidence");
+
+      const notArray = parseStrictAlreadySufficientAnchorList({
+        fact_id: "x",
+      });
+      assert.equal(notArray.ok, false);
+      if (notArray.ok) return;
+      assert.equal(notArray.reason, "already_sufficient_anchors_not_array");
+    },
+  );
+
+  await check(
+    "FU5-FU1-B: diagnostics survive Primary parse → apply → Understanding store",
+    () => {
+      const goodFact = factForNeed(NEED_CONSTRAINTS, "fact_constraints_ok");
+      const session = sessionWithFacts([goodFact]);
+      const parsed = parsePrimaryQaModelOutput(
+        {
+          ...attachmentPrimary({
+            selected_need_id: null,
+            formal_question: null,
+          }),
+          report_need_assessment: [
+            {
+              need_id: NEED_STATUS,
+              status: "already_sufficient",
+              rationale: "bad list",
+              evidence_anchors: ["fact_constraints_ok", 99],
+            },
+            {
+              need_id: NEED_CONSTRAINTS,
+              status: "already_sufficient",
+              rationale: "ok",
+              evidence_anchors: ["fact_constraints_ok"],
+            },
+            {
+              need_id: NEED_OPTIONS,
+              status: "relevant_later",
+              rationale: "later",
+            },
+          ],
+        },
+        parseOpts(session, false),
+      );
+      assert.equal(parsed.ok, true);
+      if (!parsed.ok) return;
+      assert.ok(parsed.output.report_need_assessment_diagnostics.length >= 1);
+      assert.ok(
+        parsed.output.report_need_assessment_diagnostics.some(
+          (d) =>
+            d.need_id === NEED_STATUS &&
+            d.reason.includes("already_sufficient_anchor_not_string"),
+        ),
+      );
+      assert.equal(parsed.output.response.response_text, NATURAL_EN);
+      assert.equal(
+        parsed.output.report_need_assessment.find(
+          (i) => i.need_id === NEED_CONSTRAINTS,
+        )!.status,
+        "already_sufficient",
+      );
+
+      const understanding = session.decision_understanding!;
+      const applied = applyPrimaryQaToUnderstandingState(
+        understanding,
+        null,
+        parsed.output,
+        "Should I leave my job?",
+        NOW,
+      );
+      const stored = applied.understanding.report_need_assessment;
+      assert.ok(stored);
+      assert.ok(stored!.diagnostics);
+      assert.ok(
+        stored!.diagnostics!.some(
+          (d) =>
+            d.need_id === NEED_STATUS &&
+            d.reason.includes("already_sufficient_anchor_not_string"),
+        ),
+      );
+      assert.equal(
+        stored!.items.find((i) => i.need_id === NEED_STATUS)!.status,
+        "insufficient_evidence",
+      );
+    },
+  );
+
+  await check(
+    "FU5-FU1-C: malformed assessment rows fail-closed; salvage natural replies",
+    () => {
+      const session = openSession();
+      const cases: Array<{ label: string; rows: unknown; reason: RegExp }> = [
+        { label: "null", rows: [null], reason: /malformed_row/ },
+        { label: "primitive", rows: ["x"], reason: /malformed_row/ },
+        { label: "array-row", rows: [[]], reason: /malformed_row/ },
+        {
+          label: "missing need_id",
+          rows: [{ status: "relevant_now", rationale: "x" }],
+          reason: /missing_need_id/,
+        },
+        {
+          label: "empty need_id",
+          rows: [{ need_id: "  ", status: "relevant_now", rationale: "x" }],
+          reason: /empty_need_id/,
+        },
+        {
+          label: "non-string need_id",
+          rows: [{ need_id: 12, status: "relevant_now", rationale: "x" }],
+          reason: /need_id_not_string/,
+        },
+        {
+          label: "unknown ssot",
+          rows: [
+            {
+              need_id: "need:not-real",
+              status: "relevant_now",
+              rationale: "x",
+            },
+          ],
+          reason: /illegal_need_id/,
+        },
+        {
+          label: "mixed malformed + valid",
+          rows: [
+            {
+              need_id: NEED_STATUS,
+              status: "relevant_now",
+              rationale: "ok",
+            },
+            null,
+          ],
+          reason: /malformed_row/,
+        },
+      ];
+      for (const c of cases) {
+        const fail = parsePrimaryQaModelOutput(
+          {
+            ...attachmentPrimary({
+              selected_need_id: null,
+              formal_question: null,
+            }),
+            report_need_assessment: c.rows,
+          },
+          parseOpts(session, false),
+        );
+        assert.equal(fail.ok, false, c.label);
+        if (fail.ok) return;
+        assert.match(fail.reason, c.reason, c.label);
+        assert.equal(fail.salvage_response_text, NATURAL_EN, c.label);
+        assert.equal(fail.salvage_suggested_replies?.length, 3, c.label);
+      }
     },
   );
 

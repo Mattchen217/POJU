@@ -122,6 +122,11 @@ export type PrimaryQaModelOutput = {
   };
   question_preferences: PrimaryQaQuestionPreference[];
   report_need_assessment: import("./report-need-primary-contract").ReportNeedAssessmentItem[];
+  /**
+   * Internal localized Need-assessment diagnostics (FU5 / FU5-FU1).
+   * Not user-visible; persisted on StoredReportNeedAssessment.
+   */
+  report_need_assessment_diagnostics: import("./report-need-primary-contract").ReportNeedAssessmentParseDiagnostic[];
   investigation_path: import("./report-need-primary-contract").InvestigationPathModelOutput;
   response: {
     response_text: string;
@@ -1011,6 +1016,7 @@ export function parsePrimaryQaModelOutput(
       },
       question_preferences: preferences,
       report_need_assessment: assessmentParsed.items,
+      report_need_assessment_diagnostics: assessmentParsed.diagnostics,
       investigation_path,
       response: {
         response_text,
@@ -1091,6 +1097,7 @@ export function applyPrimaryQaToUnderstandingState(
       ...applied.understanding,
       report_need_assessment: storeReportNeedAssessment({
         items: output.report_need_assessment,
+        diagnostics: output.report_need_assessment_diagnostics,
         understanding: applied.understanding,
         now,
       }),
