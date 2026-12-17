@@ -16,7 +16,9 @@ Stopped after P2-FU2. Did not start P3 (`basis_text` terminology) or P4 (Primary
 | P2-FU1 implementation | `58e1922ea09a738cd704fcac95f5aa05c28865a8` |
 | P2-FU2 baseline (`origin/main` at FU2 start) | `2bf8a0aff1aa20fbbe692988c15a39bf432af478` |
 | P2-FU2 implementation | `211ee8215e5f449b00948ff14dbe58c63f777fb5` |
-| Final `origin/main` | _(set after push; authoritative via `git rev-parse origin/main`)_ |
+| Final `origin/main` | `1ca0a3baa58d7be4e8568cbe4313acfd86b33a8c` |
+
+> A commit cannot embed its own SHA. Final names the tip after the FU2 delivery SHA annotation. Verify with `git rev-parse origin/main`.
 
 ## Changed files (P2-FU2)
 
