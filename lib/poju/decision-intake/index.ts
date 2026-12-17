@@ -194,6 +194,7 @@ export {
 export {
   PRIMARY_QA_DEVELOPER_PROMPT,
   PRIMARY_AGENT_WORK_PROTOCOL_MARKER,
+  buildPrimaryQaDeveloperPrompt,
 } from "./primary-qa-developer-prompt";
 export {
   authorizePendingControlResolution,

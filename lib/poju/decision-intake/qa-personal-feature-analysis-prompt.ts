@@ -1,9 +1,14 @@
 /**
- * DI21-C — Personal Feature Analysis developer prompt.
- * Shared Eastern OS core persona + PFA-only duties; no Lab case phrase tables.
+ * DI21-C — Personal Feature Analysis developer prompt (DI21 P2).
+ *
+ * Assembled only from:
+ * - PFA-specific persona foundation (retains full Eastern knowledge corpus)
+ * - Role-neutral shared fragments (via PFA foundation)
+ * - PFA analysis protocol + schema/validation
+ * - Locale-specific collecting expression contract
  */
 
-import { EASTERN_OS_CORE_PERSONA } from "@/lib/llm/prompts/eastern-os-core-persona";
+import { EASTERN_OS_PFA_PERSONA_FOUNDATION } from "@/lib/llm/prompts/eastern-os-core-persona";
 import { buildUserFacingExpressionContractBlock } from "@/lib/llm/prompts/user-facing-expression-contract";
 
 export const QA_PERSONAL_FEATURE_ANALYSIS_CALL_TYPE =
@@ -31,7 +36,7 @@ export function buildQaPersonalFeatureAnalysisDeveloperPrompt(
 ): string {
   const loc = normalizePfaLocale(locale);
   return [
-    EASTERN_OS_CORE_PERSONA,
+    EASTERN_OS_PFA_PERSONA_FOUNDATION,
     "",
     "## 本轮任务角色 · Personal Feature Analysis（职责隔离 · 硬）",
     "你是 Eastern OS 的个人特征分析顾问，负责基于当前用户真实的本地计算个人图谱，完成针对本轮问题的独立结构分析。",

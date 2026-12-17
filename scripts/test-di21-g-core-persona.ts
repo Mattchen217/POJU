@@ -1,12 +1,25 @@
 /**
- * DI21-G G1 — Eastern OS core persona SSOT shared by Primary + PFA.
+ * DI21-G / DI21-P2 — Eastern OS persona foundations (role-separated).
  *
  *   pnpm exec tsx scripts/test-di21-g-core-persona.ts
  */
 import assert from "node:assert/strict";
-import { EASTERN_OS_CORE_PERSONA } from "../lib/llm/prompts/eastern-os-core-persona";
-import { PRIMARY_QA_DEVELOPER_PROMPT } from "../lib/poju/decision-intake/primary-qa-developer-prompt";
-import { QA_PERSONAL_FEATURE_ANALYSIS_DEVELOPER_PROMPT } from "../lib/poju/decision-intake/qa-personal-feature-analysis-prompt";
+import {
+  EASTERN_KNOWLEDGE_SECTION_MARKER,
+  EASTERN_OS_CORE_PERSONA,
+  EASTERN_OS_CORE_PERSONA_EASTERN_KNOWLEDGE,
+  EASTERN_OS_PFA_PERSONA_FOUNDATION,
+  EASTERN_OS_PRIMARY_PERSONA_FOUNDATION,
+  EASTERN_OS_ROLE_NEUTRAL_SHARED,
+} from "../lib/llm/prompts/eastern-os-core-persona";
+import {
+  PRIMARY_QA_DEVELOPER_PROMPT,
+  buildPrimaryQaDeveloperPrompt,
+} from "../lib/poju/decision-intake/primary-qa-developer-prompt";
+import {
+  QA_PERSONAL_FEATURE_ANALYSIS_DEVELOPER_PROMPT,
+  buildQaPersonalFeatureAnalysisDeveloperPrompt,
+} from "../lib/poju/decision-intake/qa-personal-feature-analysis-prompt";
 
 let passed = 0;
 let failed = 0;
@@ -24,14 +37,11 @@ function check(label: string, fn: () => void) {
 }
 
 function main() {
-  console.log("DI21-G core persona");
+  console.log("DI21-G / P2 core persona (role-separated)");
 
-  check("SSOT has product identity Eastern OS", () => {
+  check("legacy CORE_PERSONA retains eastern knowledge inventory", () => {
     assert.match(EASTERN_OS_CORE_PERSONA, /Eastern OS/);
     assert.match(EASTERN_OS_CORE_PERSONA, /个性化决策辅助系统/);
-  });
-
-  check("SSOT has eastern knowledge inventory", () => {
     for (const k of [
       "八字",
       "阴阳",
@@ -46,20 +56,61 @@ function main() {
     }
   });
 
-  check("SSOT has modern knowledge inventory", () => {
+  check("role-neutral shared has modern knowledge + no EASTERN_KNOWLEDGE marker", () => {
     for (const k of ["心理学", "行为科学", "决策科学", "组织行为"]) {
-      assert.ok(EASTERN_OS_CORE_PERSONA.includes(k), `missing ${k}`);
+      assert.ok(EASTERN_OS_ROLE_NEUTRAL_SHARED.includes(k), `missing ${k}`);
     }
+    assert.equal(
+      EASTERN_OS_ROLE_NEUTRAL_SHARED.includes(EASTERN_KNOWLEDGE_SECTION_MARKER),
+      false,
+    );
+    assert.equal(
+      EASTERN_OS_ROLE_NEUTRAL_SHARED.includes(
+        EASTERN_OS_CORE_PERSONA_EASTERN_KNOWLEDGE,
+      ),
+      false,
+    );
   });
 
-  check("SSOT has epistemic boundaries", () => {
-    assert.match(EASTERN_OS_CORE_PERSONA, /不得宣称八字、五行、紫微斗数已经被现代科学验证/);
-    assert.match(EASTERN_OS_CORE_PERSONA, /不是用来给命理体系背书/);
+  check("PFA foundation retains eastern knowledge + epistemic", () => {
+    assert.ok(
+      EASTERN_OS_PFA_PERSONA_FOUNDATION.includes(EASTERN_KNOWLEDGE_SECTION_MARKER),
+    );
+    assert.ok(
+      EASTERN_OS_PFA_PERSONA_FOUNDATION.includes(
+        EASTERN_OS_CORE_PERSONA_EASTERN_KNOWLEDGE,
+      ),
+    );
+    assert.match(
+      EASTERN_OS_PFA_PERSONA_FOUNDATION,
+      /不得宣称八字、五行、紫微斗数已经被现代科学验证/,
+    );
+    assert.match(EASTERN_OS_PFA_PERSONA_FOUNDATION, /不是用来给命理体系背书/);
+  });
+
+  check("Primary foundation excludes eastern knowledge corpus", () => {
+    assert.equal(
+      EASTERN_OS_PRIMARY_PERSONA_FOUNDATION.includes(
+        EASTERN_KNOWLEDGE_SECTION_MARKER,
+      ),
+      false,
+    );
+    assert.equal(
+      EASTERN_OS_PRIMARY_PERSONA_FOUNDATION.includes(
+        EASTERN_OS_CORE_PERSONA_EASTERN_KNOWLEDGE,
+      ),
+      false,
+    );
+    assert.match(
+      EASTERN_OS_PRIMARY_PERSONA_FOUNDATION,
+      /PRIMARY_CHART_ANALYSIS_PROHIBITION/,
+    );
   });
 
   check("SSOT + final prompts include professional service boundaries", () => {
     for (const [label, prompt] of [
-      ["SSOT", EASTERN_OS_CORE_PERSONA],
+      ["Primary foundation", EASTERN_OS_PRIMARY_PERSONA_FOUNDATION],
+      ["PFA foundation", EASTERN_OS_PFA_PERSONA_FOUNDATION],
       ["Primary", PRIMARY_QA_DEVELOPER_PROMPT],
       ["PFA", QA_PERSONAL_FEATURE_ANALYSIS_DEVELOPER_PROMPT],
     ] as const) {
@@ -71,18 +122,35 @@ function main() {
     }
   });
 
-  check("SSOT has advisor personality", () => {
-    assert.match(EASTERN_OS_CORE_PERSONA, /高级决策顾问/);
-    assert.match(EASTERN_OS_CORE_PERSONA, /判断力/);
+  check("SSOT has advisor personality (via role-neutral)", () => {
+    assert.match(EASTERN_OS_ROLE_NEUTRAL_SHARED, /高级决策顾问/);
+    assert.match(EASTERN_OS_ROLE_NEUTRAL_SHARED, /判断力/);
   });
 
-  check("Primary embeds the same SSOT string", () => {
-    assert.ok(PRIMARY_QA_DEVELOPER_PROMPT.includes(EASTERN_OS_CORE_PERSONA));
-  });
-
-  check("PFA embeds the same SSOT string", () => {
+  check("Primary embeds Primary foundation, not full PFA knowledge", () => {
     assert.ok(
-      QA_PERSONAL_FEATURE_ANALYSIS_DEVELOPER_PROMPT.includes(EASTERN_OS_CORE_PERSONA),
+      PRIMARY_QA_DEVELOPER_PROMPT.includes(EASTERN_OS_PRIMARY_PERSONA_FOUNDATION),
+    );
+    assert.equal(
+      PRIMARY_QA_DEVELOPER_PROMPT.includes(EASTERN_KNOWLEDGE_SECTION_MARKER),
+      false,
+    );
+    assert.equal(
+      PRIMARY_QA_DEVELOPER_PROMPT.includes(EASTERN_OS_CORE_PERSONA),
+      false,
+    );
+  });
+
+  check("PFA embeds PFA foundation with full eastern knowledge", () => {
+    assert.ok(
+      QA_PERSONAL_FEATURE_ANALYSIS_DEVELOPER_PROMPT.includes(
+        EASTERN_OS_PFA_PERSONA_FOUNDATION,
+      ),
+    );
+    assert.ok(
+      QA_PERSONAL_FEATURE_ANALYSIS_DEVELOPER_PROMPT.includes(
+        EASTERN_KNOWLEDGE_SECTION_MARKER,
+      ),
     );
   });
 
@@ -143,7 +211,20 @@ function main() {
     );
   });
 
-  console.log(`\nDI21-G core persona done: ${passed} passed, ${failed} failed`);
+  check("locale builders are not frozen at module init", () => {
+    const zh = buildPrimaryQaDeveloperPrompt("zh");
+    const en = buildPrimaryQaDeveloperPrompt("en");
+    assert.equal(zh, PRIMARY_QA_DEVELOPER_PROMPT);
+    assert.notEqual(zh, en);
+    assert.match(zh, /locale = zh/);
+    assert.match(en, /locale = en/);
+    const pfaZh = buildQaPersonalFeatureAnalysisDeveloperPrompt("zh");
+    const pfaEn = buildQaPersonalFeatureAnalysisDeveloperPrompt("en");
+    assert.equal(pfaZh, QA_PERSONAL_FEATURE_ANALYSIS_DEVELOPER_PROMPT);
+    assert.notEqual(pfaZh, pfaEn);
+  });
+
+  console.log(`\nDI21-G / P2 core persona done: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }
 

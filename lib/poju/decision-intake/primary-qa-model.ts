@@ -18,7 +18,7 @@ import {
   parseAndValidateModelAnswerDraft,
   type ModelInterpretationContext,
 } from "./answer-interpretation-model";
-import { PRIMARY_QA_DEVELOPER_PROMPT } from "./primary-qa-developer-prompt";
+import { buildPrimaryQaDeveloperPrompt } from "./primary-qa-developer-prompt";
 import type { PersonalProfileContext } from "./personal-profile-context";
 import {
   buildPendingControlContextPayload,
@@ -1183,8 +1183,10 @@ function buildPrimaryUserPayload(input: {
   text: string;
   audit: UnderstandingInputAudit;
   metrics: PrimaryUserPayloadSizeMetrics;
+  developerPrompt: string;
 } {
   const stub = emptyPrimaryProfileStub();
+  const developerPrompt = buildPrimaryQaDeveloperPrompt(input.locale);
   const payload = buildUnderstandingUserPayload({
     locale: input.locale,
     init_only: input.init_only,
@@ -1197,7 +1199,7 @@ function buildPrimaryUserPayload(input: {
     source_turn_id: input.source_turn_id ?? null,
     omit_legal_candidates_for_primary: true,
     system_prompt_parts: [
-      { key: "primary_qa_developer", text: PRIMARY_QA_DEVELOPER_PROMPT },
+      { key: "primary_qa_developer", text: developerPrompt },
     ],
   });
   // Strip chart / PPI from USER — Primary must not receive chart or analysis body.
@@ -1247,11 +1249,11 @@ function buildPrimaryUserPayload(input: {
   const metrics = measurePrimaryUserPayloadSizes({
     preCompactionUserText: pre_compaction_user_text,
     postCompactionUserText: text,
-    developerPrompt: PRIMARY_QA_DEVELOPER_PROMPT,
+    developerPrompt,
   });
   const audit = finalizePrimaryUserAuditAfterCompaction({
     compactedUserText: text,
-    developerPrompt: PRIMARY_QA_DEVELOPER_PROMPT,
+    developerPrompt,
     softLimitTokens: softLimit,
     seedAudit: payload.audit,
   });
@@ -1259,6 +1261,7 @@ function buildPrimaryUserPayload(input: {
     text,
     audit,
     metrics,
+    developerPrompt,
   };
 }
 
@@ -1519,7 +1522,7 @@ export async function generatePrimaryQaTurn(input: {
     const lunaCaller = input.testLunaCaller ?? callQaGptLunaJson;
     const luna = await lunaCaller({
       messages: [
-        { role: "system", content: PRIMARY_QA_DEVELOPER_PROMPT },
+        { role: "system", content: payloadBuild.developerPrompt },
         { role: "user", content: payloadBuild.text },
       ],
       max_output_tokens: mapQaMaxOutputTokens(

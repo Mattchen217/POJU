@@ -373,7 +373,11 @@ function jointStub(pending_answer_resolution: unknown) {
     question_preferences: [],
     response: {
       response_text: "我先确认你对这条信息的态度，再继续调查。",
-      suggested_replies: [],
+      suggested_replies: [
+        { label: "确认", value: "是的，就是这个意思" },
+        { label: "不确定", value: "我还不太确定" },
+        { label: "跳过", value: "先跳过这一项" },
+      ],
     },
     pending_control_resolution: null,
     pending_answer_resolution,

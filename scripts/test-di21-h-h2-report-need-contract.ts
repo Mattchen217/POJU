@@ -341,7 +341,11 @@ function jointPayload(opts: {
     })),
     response: {
       response_text: opts.response_text,
-      suggested_replies: [],
+      suggested_replies: [
+        { label: "继续", value: "我们继续往下聊" },
+        { label: "补充", value: "我再补充一点背景" },
+        { label: "不确定", value: "这一点我还不确定" },
+      ],
     },
     pending_control_resolution: null,
     pending_answer_resolution: null,

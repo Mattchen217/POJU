@@ -299,7 +299,11 @@ function jointStub(resolution: unknown) {
     question_preferences: [],
     response: {
       response_text: "我先确认你对主题范围调整的态度，再继续调查。",
-      suggested_replies: [],
+      suggested_replies: [
+        { label: "接受", value: "我接受这个提议" },
+        { label: "拒绝", value: "我不接受这个提议" },
+        { label: "再想想", value: "我还需要再想想" },
+      ],
     },
     pending_control_resolution: resolution,
     pending_answer_resolution: null,
@@ -323,13 +327,13 @@ async function main() {
     assert.match(PRIMARY_QA_DEVELOPER_PROMPT, /Agent 工作协议/);
   });
 
-  await check("all Primary QA Luna calls use the same developer prompt (static)", () => {
+  await check("all Primary QA Luna calls use locale-assembled developer prompt", () => {
     const modelSrc = readFileSync(
       join(process.cwd(), "lib/poju/decision-intake/primary-qa-model.ts"),
       "utf8",
     );
-    assert.match(modelSrc, /PRIMARY_QA_DEVELOPER_PROMPT/);
-    assert.match(modelSrc, /role: "system", content: PRIMARY_QA_DEVELOPER_PROMPT/);
+    assert.match(modelSrc, /buildPrimaryQaDeveloperPrompt/);
+    assert.match(modelSrc, /role: "system", content: payloadBuild\.developerPrompt/);
     assert.match(modelSrc, /pending_control_context/);
     const callTypeHits = modelSrc.match(/PRIMARY_QA_CALL_TYPE/g) ?? [];
     assert.ok(callTypeHits.length >= 1);
