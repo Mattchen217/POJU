@@ -219,11 +219,46 @@ function enrichPillarsWithBaziFields(
   return enriched;
 }
 
+/** Where `four_pillars` ganzhi strings were taken from (never mixed across sources). */
+export type FourPillarsAuthoritySource =
+  | "pillars_detail"
+  | "chart_zhuwei_detail"
+  | "profile_bazi_fallback";
+
+function chartZhuweiComplete(
+  chart?: GetBaziChartOutput,
+): Record<string, { 干支?: string } | undefined> | null {
+  const raw = chart?.八字?.柱位详细 as
+    | Record<string, { 干支?: string } | undefined>
+    | undefined;
+  if (
+    raw?.年柱?.干支 &&
+    raw?.月柱?.干支 &&
+    raw?.日柱?.干支 &&
+    raw?.时柱?.干支
+  ) {
+    return raw;
+  }
+  return null;
+}
+
 /**
  * Authority for ganzhi strings: chart `柱位详细` → `pillars_detail.*.ganzhi`.
  * Never prefer a possibly-stale `profile.bazi` when detail is present — that
  * split caused four_pillars.hour vs pillars_detail.hour conflicts (e.g. 壬辰 vs 癸巳).
+ *
+ * Partial chart pillars are **not** mixed with profile.bazi: either all four
+ * come from one complete chart/detail source, or all four fall back to profile.bazi.
  */
+export function resolveFourPillarsAuthoritySource(input: {
+  pillars_detail?: ProfileStructured["pillars_detail"];
+  chart?: GetBaziChartOutput;
+}): FourPillarsAuthoritySource {
+  if (input.pillars_detail) return "pillars_detail";
+  if (chartZhuweiComplete(input.chart)) return "chart_zhuwei_detail";
+  return "profile_bazi_fallback";
+}
+
 export function fourPillarsFromChartAuthority(input: {
   pillars_detail?: ProfileStructured["pillars_detail"];
   chart?: GetBaziChartOutput;
@@ -237,20 +272,13 @@ export function fourPillarsFromChartAuthority(input: {
       hour: input.pillars_detail.hour.ganzhi,
     };
   }
-  const raw = input.chart?.八字?.柱位详细 as
-    | Record<string, { 干支?: string } | undefined>
-    | undefined;
-  if (
-    raw?.年柱?.干支 &&
-    raw?.月柱?.干支 &&
-    raw?.日柱?.干支 &&
-    raw?.时柱?.干支
-  ) {
+  const raw = chartZhuweiComplete(input.chart);
+  if (raw) {
     return {
-      year: raw.年柱.干支,
-      month: raw.月柱.干支,
-      day: raw.日柱.干支,
-      hour: raw.时柱.干支,
+      year: raw.年柱!.干支!,
+      month: raw.月柱!.干支!,
+      day: raw.日柱!.干支!,
+      hour: raw.时柱!.干支!,
     };
   }
   return {

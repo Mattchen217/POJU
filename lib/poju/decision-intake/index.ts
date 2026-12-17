@@ -264,6 +264,8 @@ export {
 export {
   buildLegacyPfaTurnForSizeCompare,
   buildPfaRealityBackgroundReadonly,
+  collectPfaUserRefs,
+  PFA_REALITY_STATEMENT_MODEL_SLICE,
   resolvePfaUserFieldRef,
 } from "./pfa-user-turn-payload";
 export {
