@@ -1,28 +1,42 @@
 /**
- * DI21 P2 — True separation of Primary vs PFA assembled production prompts.
+ * DI21 P2 / P2-FU1 / P2-FU2 — Primary vs PFA assembled production prompt separation.
  *
  * Asserts final assembled strings from production builders — not import-graph only.
  *
  *   pnpm exec tsx scripts/test-di21-p2-primary-pfa-prompt-separation.ts
  */
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   EASTERN_KNOWLEDGE_SECTION_MARKER,
   EASTERN_OS_CORE_PERSONA,
   EASTERN_OS_CORE_PERSONA_EASTERN_KNOWLEDGE,
   EASTERN_OS_CORE_PERSONA_PRODUCT_MISSION,
   EASTERN_OS_LEGACY_COMBINED_MISSION_CONTAMINATION,
+  EASTERN_OS_PFA_ANALYSIS_STANCE,
+  EASTERN_OS_PFA_ANALYSIS_STANCE_MARKER,
+  EASTERN_OS_PFA_EXPRESSION_REQUIREMENTS,
+  EASTERN_OS_PFA_EXPRESSION_REQUIREMENTS_MARKER,
   EASTERN_OS_PFA_PERSONA_FOUNDATION_MARKER,
   EASTERN_OS_PFA_PRODUCT_MISSION,
   EASTERN_OS_PFA_PRODUCT_MISSION_MARKER,
+  EASTERN_OS_PFA_ROLE_IDENTITY,
+  EASTERN_OS_PFA_ROLE_IDENTITY_MARKER,
+  EASTERN_OS_PRIMARY_ADVISOR_PERSONALITY,
+  EASTERN_OS_PRIMARY_ADVISOR_PERSONALITY_MARKER,
+  EASTERN_OS_PRIMARY_CONVERSATION_PRINCIPLES,
+  EASTERN_OS_PRIMARY_CONVERSATION_PRINCIPLES_MARKER,
   EASTERN_OS_PRIMARY_PERSONA_FOUNDATION_MARKER,
   EASTERN_OS_PRIMARY_PRODUCT_MISSION,
   EASTERN_OS_PRIMARY_PRODUCT_MISSION_MARKER,
+  EASTERN_OS_PRIMARY_ROLE_IDENTITY,
+  EASTERN_OS_PRIMARY_ROLE_IDENTITY_MARKER,
+  EASTERN_OS_PRIMARY_TURN_PROGRESS_CONTAMINATION,
   EASTERN_OS_ROLE_NEUTRAL_SHARED,
   EASTERN_OS_ROLE_NEUTRAL_SHARED_MARKER,
+  EASTERN_OS_SENIOR_DECISION_ADVISOR_IDENTITY,
 } from "../lib/llm/prompts/eastern-os-core-persona";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import {
   PRIMARY_AGENT_WORK_PROTOCOL_MARKER,
   buildPrimaryQaDeveloperPrompt,
@@ -95,6 +109,21 @@ function main() {
     assert.match(primaryZh, /个人命盘结构分析/);
   });
 
+  check("Primary: senior decision-advisor identity + conversation mode", () => {
+    assert.ok(primaryZh.includes(EASTERN_OS_PRIMARY_ROLE_IDENTITY_MARKER));
+    assert.ok(primaryZh.includes(EASTERN_OS_PRIMARY_ROLE_IDENTITY));
+    assert.ok(primaryZh.includes(EASTERN_OS_SENIOR_DECISION_ADVISOR_IDENTITY));
+    assert.ok(primaryZh.includes(EASTERN_OS_PRIMARY_ADVISOR_PERSONALITY_MARKER));
+    assert.ok(primaryZh.includes(EASTERN_OS_PRIMARY_ADVISOR_PERSONALITY));
+    assert.ok(
+      primaryZh.includes(EASTERN_OS_PRIMARY_CONVERSATION_PRINCIPLES_MARKER),
+    );
+    assert.ok(primaryZh.includes(EASTERN_OS_PRIMARY_CONVERSATION_PRINCIPLES));
+    assert.ok(
+      primaryZh.includes(EASTERN_OS_PRIMARY_TURN_PROGRESS_CONTAMINATION),
+    );
+  });
+
   check("Primary: Agent work protocol mounted", () => {
     assert.ok(primaryZh.includes(PRIMARY_AGENT_WORK_PROTOCOL_MARKER));
     assert.match(primaryZh, /Agent 工作协议/);
@@ -133,24 +162,30 @@ function main() {
     );
   });
 
-  check("Primary: does not import full PFA foundation marker", () => {
+  check("Primary: does not import PFA identity / stance as own role", () => {
     assert.equal(
       primaryZh.includes(EASTERN_OS_PFA_PERSONA_FOUNDATION_MARKER),
       false,
     );
+    assert.equal(primaryZh.includes(EASTERN_OS_PFA_ROLE_IDENTITY_MARKER), false);
+    assert.equal(primaryZh.includes(EASTERN_OS_PFA_ROLE_IDENTITY), false);
+    assert.equal(
+      primaryZh.includes(EASTERN_OS_PFA_ANALYSIS_STANCE_MARKER),
+      false,
+    );
+    assert.equal(primaryZh.includes(EASTERN_OS_PFA_ANALYSIS_STANCE), false);
+    assert.equal(
+      primaryZh.includes(EASTERN_OS_PFA_EXPRESSION_REQUIREMENTS_MARKER),
+      false,
+    );
   });
 
-  check("Primary: retains role-neutral shared material", () => {
+  check("Primary: retains product-level shared material", () => {
     assert.ok(primaryZh.includes(EASTERN_OS_ROLE_NEUTRAL_SHARED_MARKER));
     assert.ok(primaryZh.includes(EASTERN_OS_ROLE_NEUTRAL_SHARED));
     assert.match(primaryZh, /Eastern OS/);
     assert.match(primaryZh, /心理学/);
-    // Shared personality must not claim this role holds the full metaphysical corpus.
     assert.doesNotMatch(primaryZh, /具有深厚东方传统知识/);
-    assert.match(
-      primaryZh,
-      /不等于本角色自动承担完整个人命理分析职责/,
-    );
   });
 
   check("Primary: no combined legacy mission / no PFA mission", () => {
@@ -173,7 +208,6 @@ function main() {
     assert.match(primaryZh, /本会话输出语言 \/ locale = zh/);
     assert.match(primaryEn, /本会话输出语言 \/ locale = en/);
     assert.match(primaryEs, /本会话输出语言 \/ locale = es/);
-    // Same builder called twice with same locale is stable.
     assert.equal(buildPrimaryQaDeveloperPrompt("en"), primaryEn);
     assert.equal(buildPrimaryQaDeveloperPrompt("zh"), primaryZh);
   });
@@ -204,9 +238,20 @@ function main() {
 
   // ── PFA ──────────────────────────────────────────────────────────────────
 
-  check("PFA: personal feature analysis mission", () => {
+  check("PFA: personal feature analysis identity + stance", () => {
     assert.match(pfaZh, /个人特征分析顾问|个人特征分析模块/);
     assert.ok(pfaZh.includes(EASTERN_OS_PFA_PERSONA_FOUNDATION_MARKER));
+    assert.ok(pfaZh.includes(EASTERN_OS_PFA_ROLE_IDENTITY_MARKER));
+    assert.ok(pfaZh.includes(EASTERN_OS_PFA_ROLE_IDENTITY));
+    assert.ok(pfaZh.includes(EASTERN_OS_PFA_ANALYSIS_STANCE_MARKER));
+    assert.ok(pfaZh.includes(EASTERN_OS_PFA_ANALYSIS_STANCE));
+    assert.ok(pfaZh.includes(EASTERN_OS_PFA_EXPRESSION_REQUIREMENTS_MARKER));
+    assert.ok(pfaZh.includes(EASTERN_OS_PFA_EXPRESSION_REQUIREMENTS));
+    assert.match(pfaZh, /不是决策调查顾问/);
+    assert.match(pfaZh, /不是多轮决策对话顾问/);
+  });
+
+  check("PFA: personal feature analysis mission", () => {
     assert.ok(pfaZh.includes(EASTERN_OS_PFA_PRODUCT_MISSION_MARKER));
     assert.ok(pfaZh.includes(EASTERN_OS_PFA_PRODUCT_MISSION));
     assert.match(pfaZh, /完整本地命盘|完整 BaZi structured|完整的本地计算个人图谱/);
@@ -247,6 +292,30 @@ function main() {
     assert.equal(buildQaPersonalFeatureAnalysisDeveloperPrompt("en"), pfaEn);
   });
 
+  check("PFA: no Primary advisor identity / conversation-agent mode", () => {
+    assert.equal(
+      pfaZh.includes(EASTERN_OS_SENIOR_DECISION_ADVISOR_IDENTITY),
+      false,
+      "PFA must not inherit senior decision-advisor identity",
+    );
+    assert.equal(
+      pfaZh.includes(EASTERN_OS_PRIMARY_ADVISOR_PERSONALITY_MARKER),
+      false,
+    );
+    assert.equal(
+      pfaZh.includes(EASTERN_OS_PRIMARY_CONVERSATION_PRINCIPLES_MARKER),
+      false,
+    );
+    assert.equal(
+      pfaZh.includes(EASTERN_OS_PRIMARY_TURN_PROGRESS_CONTAMINATION),
+      false,
+    );
+    assert.equal(
+      pfaZh.includes(EASTERN_OS_PRIMARY_ROLE_IDENTITY_MARKER),
+      false,
+    );
+  });
+
   check("PFA: does not import Primary investigation workflow", () => {
     for (const phrase of PRIMARY_ONLY_WORKFLOW_PHRASES) {
       assert.equal(
@@ -271,7 +340,7 @@ function main() {
     assert.equal(pfaZh.includes(EASTERN_OS_PRIMARY_PRODUCT_MISSION), false);
   });
 
-  check("PFA: no combined legacy mission; retains role-neutral shared", () => {
+  check("PFA: no combined legacy mission; retains product-level shared", () => {
     assert.equal(
       pfaZh.includes(EASTERN_OS_LEGACY_COMBINED_MISSION_CONTAMINATION),
       false,
@@ -282,24 +351,49 @@ function main() {
     assert.doesNotMatch(pfaZh, /具有深厚东方传统知识/);
   });
 
-  // ── Cross-role ───────────────────────────────────────────────────────────
+  // ── Cross-role / shared ──────────────────────────────────────────────────
 
-  check("cross-role: Primary has no PFA knowledge; PFA has no Primary workflow", () => {
-    assert.equal(primaryZh.includes(EASTERN_KNOWLEDGE_SECTION_MARKER), false);
-    assert.ok(pfaZh.includes(EASTERN_KNOWLEDGE_SECTION_MARKER));
-    assert.ok(primaryZh.includes(PRIMARY_AGENT_WORK_PROTOCOL_MARKER));
-    assert.equal(pfaZh.includes(PRIMARY_AGENT_WORK_PROTOCOL_MARKER), false);
-  });
-
-  check("cross-role: role-specific missions isolated; shared has no mission", () => {
-    assert.ok(primaryZh.includes(EASTERN_OS_PRIMARY_PRODUCT_MISSION_MARKER));
-    assert.ok(pfaZh.includes(EASTERN_OS_PFA_PRODUCT_MISSION_MARKER));
+  check("shared: product identity only; no role identity or advisor persona", () => {
+    assert.ok(
+      EASTERN_OS_ROLE_NEUTRAL_SHARED.includes(EASTERN_OS_ROLE_NEUTRAL_SHARED_MARKER),
+    );
+    assert.match(EASTERN_OS_ROLE_NEUTRAL_SHARED, /产品身份 · 产品层|个性化决策辅助产品/);
     assert.equal(
-      primaryZh.includes(EASTERN_OS_PFA_PRODUCT_MISSION_MARKER),
+      EASTERN_OS_ROLE_NEUTRAL_SHARED.includes(
+        EASTERN_OS_SENIOR_DECISION_ADVISOR_IDENTITY,
+      ),
       false,
     );
     assert.equal(
-      pfaZh.includes(EASTERN_OS_PRIMARY_PRODUCT_MISSION_MARKER),
+      EASTERN_OS_ROLE_NEUTRAL_SHARED.includes(
+        EASTERN_OS_PRIMARY_ROLE_IDENTITY_MARKER,
+      ),
+      false,
+    );
+    assert.equal(
+      EASTERN_OS_ROLE_NEUTRAL_SHARED.includes(EASTERN_OS_PFA_ROLE_IDENTITY_MARKER),
+      false,
+    );
+    assert.equal(
+      EASTERN_OS_ROLE_NEUTRAL_SHARED.includes(
+        EASTERN_OS_PRIMARY_ADVISOR_PERSONALITY_MARKER,
+      ),
+      false,
+    );
+    assert.equal(
+      EASTERN_OS_ROLE_NEUTRAL_SHARED.includes(
+        EASTERN_OS_PRIMARY_CONVERSATION_PRINCIPLES_MARKER,
+      ),
+      false,
+    );
+    assert.equal(
+      EASTERN_OS_ROLE_NEUTRAL_SHARED.includes(
+        EASTERN_OS_PRIMARY_TURN_PROGRESS_CONTAMINATION,
+      ),
+      false,
+    );
+    assert.equal(
+      EASTERN_OS_ROLE_NEUTRAL_SHARED.includes(EASTERN_KNOWLEDGE_SECTION_MARKER),
       false,
     );
     assert.equal(
@@ -314,10 +408,34 @@ function main() {
       ),
       false,
     );
+  });
+
+  check("cross-role: Primary has no PFA knowledge; PFA has no Primary workflow", () => {
+    assert.equal(primaryZh.includes(EASTERN_KNOWLEDGE_SECTION_MARKER), false);
+    assert.ok(pfaZh.includes(EASTERN_KNOWLEDGE_SECTION_MARKER));
+    assert.ok(primaryZh.includes(PRIMARY_AGENT_WORK_PROTOCOL_MARKER));
+    assert.equal(pfaZh.includes(PRIMARY_AGENT_WORK_PROTOCOL_MARKER), false);
+  });
+
+  check("cross-role: role-specific missions and identities isolated", () => {
+    assert.ok(primaryZh.includes(EASTERN_OS_PRIMARY_PRODUCT_MISSION_MARKER));
+    assert.ok(pfaZh.includes(EASTERN_OS_PFA_PRODUCT_MISSION_MARKER));
+    assert.ok(primaryZh.includes(EASTERN_OS_PRIMARY_ROLE_IDENTITY_MARKER));
+    assert.ok(pfaZh.includes(EASTERN_OS_PFA_ROLE_IDENTITY_MARKER));
     assert.equal(
-      EASTERN_OS_ROLE_NEUTRAL_SHARED.includes(
-        EASTERN_OS_LEGACY_COMBINED_MISSION_CONTAMINATION,
-      ),
+      primaryZh.includes(EASTERN_OS_PFA_PRODUCT_MISSION_MARKER),
+      false,
+    );
+    assert.equal(
+      pfaZh.includes(EASTERN_OS_PRIMARY_PRODUCT_MISSION_MARKER),
+      false,
+    );
+    assert.equal(
+      primaryZh.includes(EASTERN_OS_PFA_ROLE_IDENTITY_MARKER),
+      false,
+    );
+    assert.equal(
+      pfaZh.includes(EASTERN_OS_PRIMARY_ROLE_IDENTITY_MARKER),
       false,
     );
     assert.ok(primaryZh.includes(EASTERN_OS_ROLE_NEUTRAL_SHARED));
@@ -335,7 +453,6 @@ function main() {
     );
     assert.ok(pfaZh.includes(EASTERN_OS_CORE_PERSONA_EASTERN_KNOWLEDGE));
     assert.equal(primaryZh.includes(EASTERN_OS_CORE_PERSONA), false);
-    // Deprecated CORE still contains legacy combined mission for offline audits only.
     assert.ok(
       EASTERN_OS_CORE_PERSONA.includes(
         EASTERN_OS_LEGACY_COMBINED_MISSION_CONTAMINATION,

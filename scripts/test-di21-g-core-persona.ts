@@ -11,9 +11,14 @@ import {
   EASTERN_OS_LEGACY_COMBINED_MISSION_CONTAMINATION,
   EASTERN_OS_PFA_PERSONA_FOUNDATION,
   EASTERN_OS_PFA_PRODUCT_MISSION_MARKER,
+  EASTERN_OS_PFA_ROLE_IDENTITY_MARKER,
+  EASTERN_OS_PRIMARY_ADVISOR_PERSONALITY_MARKER,
+  EASTERN_OS_PRIMARY_CONVERSATION_PRINCIPLES_MARKER,
   EASTERN_OS_PRIMARY_PERSONA_FOUNDATION,
   EASTERN_OS_PRIMARY_PRODUCT_MISSION_MARKER,
+  EASTERN_OS_PRIMARY_ROLE_IDENTITY_MARKER,
   EASTERN_OS_ROLE_NEUTRAL_SHARED,
+  EASTERN_OS_SENIOR_DECISION_ADVISOR_IDENTITY,
 } from "../lib/llm/prompts/eastern-os-core-persona";
 import {
   PRIMARY_QA_DEVELOPER_PROMPT,
@@ -44,7 +49,7 @@ function main() {
 
   check("legacy CORE_PERSONA retains eastern knowledge inventory", () => {
     assert.match(EASTERN_OS_CORE_PERSONA, /Eastern OS/);
-    assert.match(EASTERN_OS_CORE_PERSONA, /个性化决策辅助系统/);
+    assert.match(EASTERN_OS_CORE_PERSONA, /个性化决策辅助产品|个性化决策辅助系统/);
     for (const k of [
       "八字",
       "阴阳",
@@ -59,10 +64,15 @@ function main() {
     }
   });
 
-  check("role-neutral shared has modern knowledge + no EASTERN_KNOWLEDGE marker", () => {
-    for (const k of ["心理学", "行为科学", "决策科学", "组织行为"]) {
+  check("role-neutral shared has supporting modern knowledge only", () => {
+    for (const k of ["心理学", "行为科学"]) {
       assert.ok(EASTERN_OS_ROLE_NEUTRAL_SHARED.includes(k), `missing ${k}`);
     }
+    // Decision/org execution knowledge is Primary-only (P2-FU2).
+    assert.equal(EASTERN_OS_ROLE_NEUTRAL_SHARED.includes("决策科学"), false);
+    assert.equal(EASTERN_OS_ROLE_NEUTRAL_SHARED.includes("组织行为"), false);
+    assert.ok(EASTERN_OS_PRIMARY_PERSONA_FOUNDATION.includes("决策科学"));
+    assert.ok(EASTERN_OS_PRIMARY_PERSONA_FOUNDATION.includes("组织行为"));
     assert.equal(
       EASTERN_OS_ROLE_NEUTRAL_SHARED.includes(EASTERN_KNOWLEDGE_SECTION_MARKER),
       false,
@@ -70,6 +80,12 @@ function main() {
     assert.equal(
       EASTERN_OS_ROLE_NEUTRAL_SHARED.includes(
         EASTERN_OS_CORE_PERSONA_EASTERN_KNOWLEDGE,
+      ),
+      false,
+    );
+    assert.equal(
+      EASTERN_OS_ROLE_NEUTRAL_SHARED.includes(
+        EASTERN_OS_SENIOR_DECISION_ADVISOR_IDENTITY,
       ),
       false,
     );
@@ -169,9 +185,44 @@ function main() {
     }
   });
 
-  check("SSOT has advisor personality (via role-neutral)", () => {
-    assert.match(EASTERN_OS_ROLE_NEUTRAL_SHARED, /高级决策顾问/);
-    assert.match(EASTERN_OS_ROLE_NEUTRAL_SHARED, /判断力/);
+  check("P2-FU2: Primary has advisor identity; shared does not", () => {
+    assert.ok(
+      EASTERN_OS_PRIMARY_PERSONA_FOUNDATION.includes(
+        EASTERN_OS_PRIMARY_ROLE_IDENTITY_MARKER,
+      ),
+    );
+    assert.ok(
+      EASTERN_OS_PRIMARY_PERSONA_FOUNDATION.includes(
+        EASTERN_OS_PRIMARY_ADVISOR_PERSONALITY_MARKER,
+      ),
+    );
+    assert.ok(
+      EASTERN_OS_PRIMARY_PERSONA_FOUNDATION.includes(
+        EASTERN_OS_PRIMARY_CONVERSATION_PRINCIPLES_MARKER,
+      ),
+    );
+    assert.ok(
+      EASTERN_OS_PRIMARY_PERSONA_FOUNDATION.includes(
+        EASTERN_OS_SENIOR_DECISION_ADVISOR_IDENTITY,
+      ),
+    );
+    assert.ok(
+      EASTERN_OS_PFA_PERSONA_FOUNDATION.includes(
+        EASTERN_OS_PFA_ROLE_IDENTITY_MARKER,
+      ),
+    );
+    assert.equal(
+      EASTERN_OS_PFA_PERSONA_FOUNDATION.includes(
+        EASTERN_OS_SENIOR_DECISION_ADVISOR_IDENTITY,
+      ),
+      false,
+    );
+    assert.equal(
+      EASTERN_OS_PFA_PERSONA_FOUNDATION.includes(
+        EASTERN_OS_PRIMARY_CONVERSATION_PRINCIPLES_MARKER,
+      ),
+      false,
+    );
   });
 
   check("Primary embeds Primary foundation, not full PFA knowledge", () => {
