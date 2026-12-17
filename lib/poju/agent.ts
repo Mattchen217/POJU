@@ -10,7 +10,10 @@ import type {
   AdaptiveTurnTestHooks,
 } from "@/lib/poju/decision-intake/adaptive-turn";
 import type { FormalAskAudit } from "@/lib/poju/decision-intake/types";
-import { finalizeCollectingAssistantMessage } from "@/lib/poju/decision-intake/collecting-assistant-finalize";
+import {
+  finalizeCollectingAssistantTurn,
+  type CollectingAssistantSigner,
+} from "@/lib/poju/decision-intake/collecting-assistant-finalize";
 import { invalidateOrdinaryUnsentAskPlan } from "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan";
 import {
   confirmUnderstandingAndFreeze,
@@ -177,6 +180,11 @@ export interface HandleInput {
    * turn result so final-bubble authorization paths can be asserted directly.
    */
   __testOnlyCollectingDcTurn?: CollectingDcTurnResult;
+  /**
+   * @internal Test-only: inject Assistant History Attestation signer so Agent
+   * early-return / success finalization can be asserted offline without live HMAC.
+   */
+  __testOnlyCollectingFinalizeSign?: CollectingAssistantSigner;
 }
 
 export type ActionUpdateInput = {
@@ -1285,11 +1293,21 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             m1CollectingTurn.outcome,
             m1CollectingTurn.ask_error,
           );
-          return withSessionProfileFlags({
-            ...sessionForLlm,
-            ...m1AuditFields(m1CollectingTurn.session, sessionForLlm),
-            messages: [...messagesWithUser, failAssistant],
-            last_interaction_at: nowPre,
+          return finalizeCollectingAssistantTurn({
+            session: withSessionProfileFlags({
+              ...sessionForLlm,
+              ...m1AuditFields(m1CollectingTurn.session, sessionForLlm),
+              messages: [...messagesWithUser, failAssistant],
+              last_interaction_at: nowPre,
+            }),
+            session_id: sessionForLlm.session_id,
+            authorized_ask_displayed: false,
+            natural_reply_displayed: false,
+            primary_partial: m1CollectingTurn.primary_partial ?? null,
+            formal_ask_audit: m1CollectingTurn.formal_ask_audit ?? null,
+            mark_audit_sent: false,
+            attempt_server_sign: Boolean(input.server_invoke),
+            sign: input.__testOnlyCollectingFinalizeSign,
           });
         }
         if (
@@ -1319,11 +1337,21 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             m1CollectingTurn.outcome,
             m1CollectingTurn.persist_error,
           );
-          return withSessionProfileFlags({
-            ...sessionForLlm,
-            ...m1AuditFields(m1CollectingTurn.session, sessionForLlm),
-            messages: [...messagesWithUser, failAssistant],
-            last_interaction_at: nowPre,
+          return finalizeCollectingAssistantTurn({
+            session: withSessionProfileFlags({
+              ...sessionForLlm,
+              ...m1AuditFields(m1CollectingTurn.session, sessionForLlm),
+              messages: [...messagesWithUser, failAssistant],
+              last_interaction_at: nowPre,
+            }),
+            session_id: sessionForLlm.session_id,
+            authorized_ask_displayed: false,
+            natural_reply_displayed: false,
+            primary_partial: m1CollectingTurn.primary_partial ?? null,
+            formal_ask_audit: m1CollectingTurn.formal_ask_audit ?? null,
+            mark_audit_sent: false,
+            attempt_server_sign: Boolean(input.server_invoke),
+            sign: input.__testOnlyCollectingFinalizeSign,
           });
         }
         // M2.3-R2-FU3: also fail-closed when Understanding could not be built
@@ -1407,32 +1435,42 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             "[agent] M1 planner_blocked (nonterminal; no confirm / no free-ask)",
             blockReason,
           );
-          return withSessionProfileFlags({
-            ...blockedSession,
-            messages: [...messagesWithUser, blockAssistant],
-            last_interaction_at: nowPre,
-            decision_context:
-              m1CollectingTurn.session.decision_context ??
-              blockedSession.decision_context,
-            decision_blueprint:
-              m1CollectingTurn.session.decision_blueprint ??
-              blockedSession.decision_blueprint,
-            decision_understanding:
-              m1CollectingTurn.session.decision_understanding ??
-              blockedSession.decision_understanding,
-            adaptive_ask_plan: null,
-            intake_ask_plan:
-              m1CollectingTurn.session.intake_ask_plan ??
-              blockedSession.intake_ask_plan,
-            pending_answer_resolution:
-              m1CollectingTurn.session.pending_answer_resolution !== undefined
-                ? m1CollectingTurn.session.pending_answer_resolution
-                : blockedSession.pending_answer_resolution,
-            pending_intake_control:
-              m1CollectingTurn.session.pending_intake_control !== undefined
-                ? m1CollectingTurn.session.pending_intake_control
-                : blockedSession.pending_intake_control,
-            ...m1AuditFields(m1CollectingTurn.session, blockedSession),
+          return finalizeCollectingAssistantTurn({
+            session: withSessionProfileFlags({
+              ...blockedSession,
+              messages: [...messagesWithUser, blockAssistant],
+              last_interaction_at: nowPre,
+              decision_context:
+                m1CollectingTurn.session.decision_context ??
+                blockedSession.decision_context,
+              decision_blueprint:
+                m1CollectingTurn.session.decision_blueprint ??
+                blockedSession.decision_blueprint,
+              decision_understanding:
+                m1CollectingTurn.session.decision_understanding ??
+                blockedSession.decision_understanding,
+              adaptive_ask_plan: null,
+              intake_ask_plan:
+                m1CollectingTurn.session.intake_ask_plan ??
+                blockedSession.intake_ask_plan,
+              pending_answer_resolution:
+                m1CollectingTurn.session.pending_answer_resolution !== undefined
+                  ? m1CollectingTurn.session.pending_answer_resolution
+                  : blockedSession.pending_answer_resolution,
+              pending_intake_control:
+                m1CollectingTurn.session.pending_intake_control !== undefined
+                  ? m1CollectingTurn.session.pending_intake_control
+                  : blockedSession.pending_intake_control,
+              ...m1AuditFields(m1CollectingTurn.session, blockedSession),
+            }),
+            session_id: sessionForLlm.session_id,
+            authorized_ask_displayed: false,
+            natural_reply_displayed: false,
+            primary_partial: m1CollectingTurn.primary_partial ?? null,
+            formal_ask_audit: m1CollectingTurn.formal_ask_audit ?? null,
+            mark_audit_sent: false,
+            attempt_server_sign: Boolean(input.server_invoke),
+            sign: input.__testOnlyCollectingFinalizeSign,
           });
         }
         // Every M1 answer turn ends in an authorized question, a readiness stop,
@@ -1463,11 +1501,21 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             },
           };
           console.warn("[agent] M1 turn without authorized question (fail-closed)", noPlanReason);
-          return withSessionProfileFlags({
-            ...m1CollectingTurn.session,
-            messages: [...messagesWithUser, noPlanAssistant],
-            last_interaction_at: nowPre,
-            adaptive_ask_plan: null,
+          return finalizeCollectingAssistantTurn({
+            session: withSessionProfileFlags({
+              ...m1CollectingTurn.session,
+              messages: [...messagesWithUser, noPlanAssistant],
+              last_interaction_at: nowPre,
+              adaptive_ask_plan: null,
+            }),
+            session_id: sessionForLlm.session_id,
+            authorized_ask_displayed: false,
+            natural_reply_displayed: false,
+            primary_partial: m1CollectingTurn.primary_partial ?? null,
+            formal_ask_audit: m1CollectingTurn.formal_ask_audit ?? null,
+            mark_audit_sent: false,
+            attempt_server_sign: Boolean(input.server_invoke),
+            sign: input.__testOnlyCollectingFinalizeSign,
           });
         }
         // Adopt DC + understanding + plan into the Session the LLM sees.
@@ -1543,18 +1591,30 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           | "intake_continued",
       },
     };
-    return stampDecisionUnderstandingBoxOnLastUser(
-      withSessionProfileFlags({
+    const protectSession = await finalizeCollectingAssistantTurn({
+      session: withSessionProfileFlags({
         ...m1CollectingTurn.session,
         messages: [...messagesWithUser, protectAssistant],
         last_interaction_at: nowProtect,
         decision_context: m1CollectingTurn.session.decision_context,
         decision_blueprint: m1CollectingTurn.session.decision_blueprint,
         decision_understanding: m1CollectingTurn.session.decision_understanding,
-        adaptive_ask_plan: m1CollectingTurn.session.adaptive_ask_plan ?? m1CollectingTurn.plan ?? null,
+        adaptive_ask_plan:
+          m1CollectingTurn.session.adaptive_ask_plan ??
+          m1CollectingTurn.plan ??
+          null,
         ...m1AuditFields(m1CollectingTurn.session, sessionForLlm),
       }),
-    );
+      session_id: sessionForLlm.session_id,
+      authorized_ask_displayed: false,
+      natural_reply_displayed: false,
+      primary_partial: m1CollectingTurn.primary_partial ?? null,
+      formal_ask_audit: m1CollectingTurn.formal_ask_audit ?? null,
+      mark_audit_sent: false,
+      attempt_server_sign: true,
+      sign: input.__testOnlyCollectingFinalizeSign,
+    });
+    return stampDecisionUnderstandingBoxOnLastUser(protectSession);
   }
 
   // DI2 Personalized Understanding path: after M1 authorized question or
@@ -1672,7 +1732,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         ? suggested
         : undefined;
     // Provisional message — auth flags / provenance / attestation applied by
-    // finalizeCollectingAssistantMessage after guard + final content settle.
+    // finalizeCollectingAssistantTurn after guard + final content settle.
     let authorizedAskDisplayed = false;
     let naturalReplyDisplayed = Boolean(composed.natural_reply_displayed);
     let primaryPartialForMeta = m1CollectingTurn.primary_partial;
@@ -2102,35 +2162,17 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     }
 
     // Final content settled → shared production finalizer (auth flags + sign).
-    {
-      let signer:
-        | ((
-            sessionId: string,
-            content: string,
-          ) => import("@/lib/poju/types").AssistantHistoryAttestation | null)
-        | undefined;
-      if (input.server_invoke) {
-        try {
-          const { signAssistantHistoryAttestation } = await import(
-            /* webpackIgnore: true */
-            "@/lib/poju/decision-authority/server/assistant-history-attestation",
-          );
-          signer = signAssistantHistoryAttestation;
-        } catch {
-          signer = undefined;
-        }
-      }
-      sessionOut = finalizeCollectingAssistantMessage({
-        session: sessionOut,
-        session_id: sessionForLlm.session_id,
-        authorized_ask_displayed: authorizedAskDisplayed,
-        natural_reply_displayed: naturalReplyDisplayed,
-        primary_partial: primaryPartialForMeta,
-        formal_ask_audit: formalAskAuditForMeta,
-        mark_audit_sent: authorizedAskDisplayed,
-        sign: signer,
-      });
-    }
+    sessionOut = await finalizeCollectingAssistantTurn({
+      session: sessionOut,
+      session_id: sessionForLlm.session_id,
+      authorized_ask_displayed: authorizedAskDisplayed,
+      natural_reply_displayed: naturalReplyDisplayed,
+      primary_partial: primaryPartialForMeta,
+      formal_ask_audit: formalAskAuditForMeta,
+      mark_audit_sent: authorizedAskDisplayed,
+      attempt_server_sign: Boolean(input.server_invoke),
+      sign: input.__testOnlyCollectingFinalizeSign,
+    });
 
     sessionOut = stampDecisionUnderstandingBoxOnLastUser(sessionOut);
     if (input.server_invoke?.skip_delivery_pipeline) return sessionOut;

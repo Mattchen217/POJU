@@ -509,6 +509,12 @@ function pendingOrchestrationResult(input: {
   answer_event: AnswerEvent | null;
   persist_error?: string;
   outcome?: AdaptiveTurnResult["outcome"];
+  /**
+   * Privacy-safe Primary failure stage for Pending Answer. Not an ordinary
+   * formal-ask authorization rejection — status must stay not_required.
+   */
+  formal_ask_audit?: FormalAskAudit;
+  primary_partial?: AdaptiveTurnResult["primary_partial"];
 }): AdaptiveTurnResult {
   const restored = restoreClarificationResult({
     session: input.session,
@@ -517,15 +523,40 @@ function pendingOrchestrationResult(input: {
     persist_error: input.persist_error,
     outcome: input.outcome ?? "planned",
   });
-  if (!restored.plan) {
+  const withAudit: AdaptiveTurnResult = {
+    ...restored,
+    ...(input.formal_ask_audit
+      ? { formal_ask_audit: input.formal_ask_audit }
+      : {}),
+    ...(input.primary_partial
+      ? { primary_partial: input.primary_partial }
+      : {}),
+  };
+  if (!withAudit.plan) {
     return {
-      ...restored,
+      ...withAudit,
       outcome: "planner_blocked",
-      ask_error: restored.ask_error ?? "pending_clarification_plan_failed",
+      ask_error: withAudit.ask_error ?? "pending_clarification_plan_failed",
       authorized_question: null,
     };
   }
-  return restored;
+  return withAudit;
+}
+
+/**
+ * Pending Answer owns the clarification ask surface. Primary failure here is
+ * recorded for diagnostic completeness but must never be labeled as an ordinary
+ * formal-ask authorization rejection (status forced to not_required).
+ */
+function pendingAnswerPrimaryFailureAudit(
+  primary: Extract<Awaited<ReturnType<typeof generatePrimaryQaTurn>>, { ok: false }>,
+  session: POJUSessionState,
+): FormalAskAudit {
+  const base = formalAskAuditFromPrimaryFailure(primary, session);
+  return {
+    ...base,
+    status: "not_required",
+  };
 }
 
 function sessionWithIntakeControlPlan(
@@ -4074,6 +4105,7 @@ async function handlePendingAnswerResolutionTurn(input: {
   });
   if (!primary.ok) {
     // Fail-closed: preserve pending; do not bump unclear attempts; no regex fallback.
+    // Audit records Primary failure stage only — not ordinary formal-ask rejection.
     discardPrimaryOutput(input.primaryScope);
     return pendingOrchestrationResult({
       session: current,
@@ -4081,6 +4113,8 @@ async function handlePendingAnswerResolutionTurn(input: {
       answer_event: null,
       persist_error: `pending_answer_resolution_primary_failed:${primary.reason}`,
       outcome: "planned",
+      formal_ask_audit: pendingAnswerPrimaryFailureAudit(primary, current),
+      primary_partial: primary.primary_partial,
     });
   }
   const pendingAnswerProtection = commitIntakeProtectionFromPrimary({

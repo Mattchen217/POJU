@@ -14,6 +14,11 @@ import type {
   POJUSessionState,
 } from "@/lib/poju/types";
 
+export type CollectingAssistantSigner = (
+  sessionId: string,
+  content: string,
+) => AssistantHistoryAttestation | null | undefined;
+
 export type CollectingAssistantFinalizeInput = {
   session: POJUSessionState;
   session_id: string;
@@ -29,25 +34,66 @@ export type CollectingAssistantFinalizeInput = {
    */
   mark_audit_sent?: boolean;
   /** Injected signer — production passes server HMAC; tests may inject a stub. */
-  sign?: (
-    sessionId: string,
-    content: string,
-  ) => AssistantHistoryAttestation | null | undefined;
+  sign?: CollectingAssistantSigner;
 };
 
 function deriveProvenance(input: {
   authorized_ask_displayed: boolean;
   natural_reply_displayed: boolean;
-  content: string;
+  readiness_stop: boolean;
 }): ReturnType<typeof provenanceForKind> {
   if (input.authorized_ask_displayed) {
     return provenanceForKind("assistant_formal_question");
   }
-  if (input.natural_reply_displayed) {
+  // Validated natural reply OR pure readiness confirmation (structural meta).
+  // Readiness is not a system error / status shell — prior collecting behavior
+  // classified it as assistant_natural_response even when no Primary natural
+  // reply was displayed.
+  if (input.natural_reply_displayed || input.readiness_stop) {
     return provenanceForKind("assistant_natural_response");
   }
-  // Fail-closed / readiness / system shell.
+  // Fail-closed / system shell.
   return provenanceForKind("system_status");
+}
+
+/**
+ * Resolve the server-only HMAC signer when available.
+ * Keeps dynamic import behind webpackIgnore so browser bundles never pull crypto.
+ */
+export async function resolveCollectingAssistantSigner(input: {
+  attempt_server_sign?: boolean;
+  sign?: CollectingAssistantSigner;
+}): Promise<CollectingAssistantSigner | undefined> {
+  if (input.sign) return input.sign;
+  if (!input.attempt_server_sign) return undefined;
+  try {
+    const { signAssistantHistoryAttestation } = await import(
+      /* webpackIgnore: true */
+      "@/lib/poju/decision-authority/server/assistant-history-attestation",
+    );
+    return signAssistantHistoryAttestation;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Shared production finalization entry: resolve signer then stamp.
+ * All M1 collecting Assistant returns (success + early fail/status) must use this.
+ */
+export async function finalizeCollectingAssistantTurn(
+  input: CollectingAssistantFinalizeInput & {
+    attempt_server_sign?: boolean;
+  },
+): Promise<POJUSessionState> {
+  const sign = await resolveCollectingAssistantSigner({
+    attempt_server_sign: input.attempt_server_sign,
+    sign: input.sign,
+  });
+  return finalizeCollectingAssistantMessage({
+    ...input,
+    sign,
+  });
 }
 
 /**
@@ -66,10 +112,12 @@ export function finalizeCollectingAssistantMessage(
 
   const authorized = input.authorized_ask_displayed === true;
   const natural = input.natural_reply_displayed === true && !authorized;
+  const readinessStop =
+    !authorized && lastMsg.meta?.m21_readiness_stop === true;
   const provenance = deriveProvenance({
     authorized_ask_displayed: authorized,
     natural_reply_displayed: natural,
-    content: lastMsg.content,
+    readiness_stop: readinessStop,
   });
 
   let audit = input.formal_ask_audit ?? null;

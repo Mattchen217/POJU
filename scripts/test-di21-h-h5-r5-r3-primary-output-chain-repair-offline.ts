@@ -39,8 +39,10 @@ import {
   REPORT_INFORMATION_NEEDS,
   REPORT_INFORMATION_NEEDS_VERSION,
 } from "../lib/poju/decision-intake/report-information-needs.v1";
+import type { CollectingDcTurnResult } from "../lib/poju/collecting-dc-turn";
 import { finalizeCollectingAssistantMessage } from "../lib/poju/decision-intake/collecting-assistant-finalize";
 import { invalidateOrdinaryUnsentAskPlan } from "../lib/poju/decision-intake/invalidate-unauthorized-ask-plan";
+import { pivotChatCopy } from "../lib/poju/pivot-chat-copy";
 import {
   buildAdaptiveQuestionPlanFromPrimaryNeed,
   decideOrdinaryFormalAskAuthorization,
@@ -48,7 +50,12 @@ import {
   projectReportInformationNeedsForPrimary,
   resolvePrimarySelectedNeed,
 } from "../lib/poju/decision-intake/report-need-primary-contract";
-import type { AdaptiveQuestionPlan, DecisionBlueprint } from "../lib/poju/decision-intake/types";
+import type {
+  AdaptiveQuestionPlan,
+  DecisionBlueprint,
+  PendingAnswerResolution,
+  PrimaryPartialSubstatus,
+} from "../lib/poju/decision-intake/types";
 import {
   buildUnderstandingState,
   refreshDecisionUnderstanding,
@@ -1525,6 +1532,463 @@ async function main() {
     assert.equal(jsonFail.failure_audit?.status, "not_required");
     assert.equal(jsonFail.salvage_suggested_replies, undefined);
   });
+
+  // ── FU2: Agent early-return finalization + readiness provenance ──────────
+
+  const partialNotRequired: PrimaryPartialSubstatus = {
+    model: "model_failed",
+    natural_response: "unavailable",
+    understanding: "not_evaluated",
+    question_preferences: "not_evaluated",
+    post_dc_candidate_validation: "not_evaluated",
+    formal_ask: "not_required",
+  };
+
+  function auditNotRequired(stage: "primary_output_parse" | "not_attempted") {
+    return {
+      selected_need_id: null as string | null,
+      formal_question_present: false,
+      stage,
+      status: "not_required" as const,
+      reason: "fu2_offline",
+      assessment_status: null as string | null,
+      dc_context_version: 3,
+      blueprint_version: openSession().decision_blueprint!.blueprint_version,
+    };
+  }
+
+  function snapshotUnrelatedState(s: POJUSessionState) {
+    return {
+      asked: s.decision_understanding?.budget.session_asked_count ?? null,
+      last_sent: s.decision_understanding?.last_sent_question?.plan_id ?? null,
+      pending_answer: s.pending_answer_resolution?.status ?? null,
+      pending_control: s.pending_intake_control?.status ?? null,
+      adaptive_plan: s.adaptive_ask_plan?.plan_id ?? null,
+    };
+  }
+
+  async function agentEarlyReturn(input: {
+    label: string;
+    override: CollectingDcTurnResult;
+    expectedContent: string;
+    server_invoke?: boolean;
+  }) {
+    const { handleUserMessage } = await import("../lib/poju/agent");
+    // Agent path rejects expired sessions before M1; keep fixture live.
+    const liveExpiry = "2099-01-01T00:00:00.000Z";
+    const base = { ...openSession(), expires_at: liveExpiry };
+    const override: CollectingDcTurnResult = {
+      ...input.override,
+      session: { ...input.override.session, expires_at: liveExpiry },
+    };
+    const before = snapshotUnrelatedState(base);
+    const signed: string[] = [];
+    const out = await handleUserMessage({
+      session: base,
+      userMessage: "staying costs energy day to day",
+      locale: "en",
+      __testOnlyCollectingDcTurn: override,
+      __testOnlyCollectingFinalizeSign: (_sid, content) => {
+        signed.push(content);
+        return {
+          v: 1,
+          alg: "hmac-sha256",
+          sig: `fu2_${content.length}`,
+        } as AssistantHistoryAttestation;
+      },
+      ...(input.server_invoke
+        ? {
+            server_invoke: {
+              base_analysis: null,
+              skip_delivery_pipeline: true,
+            },
+          }
+        : {}),
+    });
+    const last = out.messages[out.messages.length - 1]!;
+    assert.equal(last.role, "assistant");
+    assert.equal(last.content, input.expectedContent);
+    assert.equal(last.meta?.di2_authorized_ask_displayed, false);
+    assert.equal(last.meta?.di2_natural_reply_displayed, false);
+    assert.equal(last.meta?.conversation_provenance?.kind, "system_status");
+    assert.equal(last.meta?.m1_authorized_question, undefined);
+    if (override.formal_ask_audit) {
+      assert.equal(
+        last.meta?.di2_formal_ask_audit?.stage,
+        override.formal_ask_audit.stage,
+      );
+      assert.equal(
+        last.meta?.di2_formal_ask_audit?.status,
+        override.formal_ask_audit.status,
+      );
+    }
+    if (override.primary_partial) {
+      assert.equal(
+        last.meta?.di2_primary_partial?.formal_ask,
+        override.primary_partial.formal_ask,
+      );
+    }
+    assert.ok(last.meta?.assistant_history_attestation?.sig);
+    assert.deepEqual(signed, [input.expectedContent]);
+    const after = snapshotUnrelatedState(out);
+    // Finalizer must not bump ask budget / last_sent or touch pending surfaces.
+    assert.ok(
+      (after.asked ?? 0) <= (before.asked ?? 0),
+      "finalizer must not bump session_asked_count",
+    );
+    assert.equal(after.pending_answer, before.pending_answer);
+    assert.equal(after.pending_control, before.pending_control);
+    const beforeLast = before.last_sent;
+    if (beforeLast && after.last_sent && after.last_sent !== beforeLast) {
+      assert.fail("finalizer must not rewrite last_sent_question plan_id");
+    }
+    return out;
+  }
+
+  await check("FU2-A.1 Agent AI fail → finalizer", async () => {
+    const base = openSession();
+    const expected = pivotChatCopy("en").answer_interpretation_failed;
+    await agentEarlyReturn({
+      label: "ai",
+      expectedContent: expected,
+      override: {
+        session: { ...base, adaptive_ask_plan: null },
+        outcome: "answer_interpretation_failed",
+        ask_planned: false,
+        authorized_question: null,
+        plan: null,
+        understanding: null,
+        ask_error: "invalid_schema:fu2",
+        answer_event: null,
+        primary_partial: partialNotRequired,
+        formal_ask_audit: auditNotRequired("primary_output_parse"),
+      },
+    });
+  });
+
+  await check("FU2-A.2 Agent persist fail → finalizer", async () => {
+    const base = openSession();
+    const expected = pivotChatCopy("en").persist_failed;
+    await agentEarlyReturn({
+      label: "persist",
+      expectedContent: expected,
+      override: {
+        session: { ...base, adaptive_ask_plan: null },
+        outcome: "persist_failed",
+        ask_planned: false,
+        authorized_question: null,
+        plan: null,
+        understanding: null,
+        persist_error: "dc_persist_failed:fu2",
+        answer_event: null,
+        primary_partial: partialNotRequired,
+        formal_ask_audit: auditNotRequired("not_attempted"),
+      },
+    });
+  });
+
+  await check("FU2-A.3 Agent understanding fail-closed → finalizer", async () => {
+    const base = openSession();
+    const expected = pivotChatCopy("en").understanding_model_failed;
+    await agentEarlyReturn({
+      label: "understanding",
+      expectedContent: expected,
+      override: {
+        session: {
+          ...base,
+          adaptive_ask_plan: null,
+          decision_understanding: null,
+        },
+        outcome: "understanding_model_failed",
+        ask_planned: false,
+        authorized_question: null,
+        plan: null,
+        understanding: null,
+        model_response_text: undefined,
+        ask_error: "understanding_model_failed:transport",
+        answer_event: null,
+        primary_partial: partialNotRequired,
+        formal_ask_audit: auditNotRequired("primary_output_parse"),
+        understanding_model_status: "model_failed",
+      },
+    });
+  });
+
+  await check("FU2-A.4 Agent no authorized ask → finalizer", async () => {
+    const base = openSession();
+    const expected = pivotChatCopy("en").planner_blocked_no_ask;
+    // can_ask true, no authorized Q, no natural reply → no_authorized_question branch
+    const u = base.decision_understanding!;
+    await agentEarlyReturn({
+      label: "no_ask",
+      expectedContent: expected,
+      override: {
+        session: {
+          ...base,
+          adaptive_ask_plan: null,
+          decision_understanding: {
+            ...u,
+            readiness: { ...u.readiness, can_ask: true, verdict: "continue" },
+          },
+        },
+        outcome: "ready_no_question",
+        ask_planned: false,
+        authorized_question: null,
+        plan: null,
+        understanding: {
+          ...u,
+          readiness: { ...u.readiness, can_ask: true, verdict: "continue" },
+        },
+        model_response_text: undefined,
+        ask_error: "no_authorized_question:fu2",
+        answer_event: null,
+        primary_partial: partialNotRequired,
+        formal_ask_audit: auditNotRequired("not_attempted"),
+      },
+    });
+  });
+
+  await check("FU2-A.5 Agent intake protection → finalizer", async () => {
+    const base = openSession();
+    const protectText =
+      "This session cannot continue the current question right now.";
+    // can_ask false skips the no-ask early return so intake protection can run.
+    const u = base.decision_understanding!;
+    const readinessOff = {
+      ...u,
+      readiness: {
+        ...u.readiness,
+        can_ask: false,
+        verdict: "ready_for_final_confirm" as const,
+      },
+    };
+    await agentEarlyReturn({
+      label: "intake",
+      expectedContent: protectText,
+      server_invoke: true,
+      override: {
+        session: {
+          ...base,
+          adaptive_ask_plan: null,
+          decision_understanding: readinessOff,
+        },
+        outcome: "intake_warned",
+        ask_planned: false,
+        authorized_question: null,
+        plan: null,
+        understanding: readinessOff,
+        user_visible_message: protectText,
+        answer_event: null,
+        primary_partial: partialNotRequired,
+        formal_ask_audit: auditNotRequired("not_attempted"),
+      },
+    });
+  });
+
+  await check("FU2-B.1 pure readiness confirmation → natural provenance", () => {
+    const session = openSession();
+    const confirm =
+      "【理解确认】Current key information is enough.\n\n如果以上理解正确，请回复确认；如需补充，请直接说明。";
+    const withMsg: POJUSessionState = {
+      ...session,
+      messages: [
+        ...(session.messages ?? []),
+        {
+          role: "assistant",
+          content: confirm,
+          timestamp: NOW,
+          client_id: "a_ready_pure",
+          meta: { m21_readiness_stop: true },
+        },
+      ],
+    };
+    const finalized = finalizeCollectingAssistantMessage({
+      session: withMsg,
+      session_id: withMsg.session_id,
+      authorized_ask_displayed: false,
+      natural_reply_displayed: false,
+      primary_partial: {
+        model: "model_success",
+        natural_response: "unavailable",
+        understanding: "validated",
+        question_preferences: "not_required",
+        post_dc_candidate_validation: "not_required",
+        formal_ask: "not_required",
+      },
+      formal_ask_audit: null,
+      sign: (_s, c) => ({ v: 1, alg: "hmac-sha256", sig: `r_${c.length}` }),
+    });
+    const last = finalized.messages[finalized.messages.length - 1]!;
+    assert.equal(last.content, confirm);
+    assert.equal(
+      last.meta?.conversation_provenance?.kind,
+      "assistant_natural_response",
+    );
+    assert.equal(last.meta?.di2_natural_reply_displayed, false);
+    assert.equal(last.meta?.di2_authorized_ask_displayed, false);
+    assert.equal(last.meta?.m21_readiness_stop, true);
+    assert.ok(last.meta?.assistant_history_attestation?.sig);
+  });
+
+  await check(
+    "FU2-B.2 readiness + validated natural reply keeps natural provenance",
+    () => {
+      const session = openSession();
+      const content = `${NATURAL_EN}\n\n【理解确认】enough.`;
+      const withMsg: POJUSessionState = {
+        ...session,
+        messages: [
+          ...(session.messages ?? []),
+          {
+            role: "assistant",
+            content,
+            timestamp: NOW,
+            client_id: "a_ready_nat",
+            meta: { m21_readiness_stop: true },
+          },
+        ],
+      };
+      const finalized = finalizeCollectingAssistantMessage({
+        session: withMsg,
+        session_id: withMsg.session_id,
+        authorized_ask_displayed: false,
+        natural_reply_displayed: true,
+        primary_partial: {
+          model: "model_success",
+          natural_response: "validated",
+          understanding: "validated",
+          question_preferences: "not_required",
+          post_dc_candidate_validation: "not_required",
+          formal_ask: "not_required",
+        },
+        formal_ask_audit: null,
+        sign: (_s, c) => ({ v: 1, alg: "hmac-sha256", sig: `rn_${c.length}` }),
+      });
+      const last = finalized.messages[finalized.messages.length - 1]!;
+      assert.equal(
+        last.meta?.conversation_provenance?.kind,
+        "assistant_natural_response",
+      );
+      assert.equal(last.meta?.di2_natural_reply_displayed, true);
+      assert.equal(last.meta?.di2_authorized_ask_displayed, false);
+    },
+  );
+
+  await check(
+    "FU2-C Pending Answer Primary failure audit is not formal-ask rejection",
+    async () => {
+      const session = openSession();
+      const clarifyQ = "Which role does this map to — option or constraint?";
+      const clarifyPlan: AdaptiveQuestionPlan = {
+        ...session.adaptive_ask_plan!,
+        plan_id: "qp_pending_fu2",
+        question_text: clarifyQ,
+        collection_mode: "clarification",
+        scoring_path: "pending_answer_resolution",
+        ask_now_reason: "pending_answer_resolution",
+        need_ids: [],
+      };
+      const pending: PendingAnswerResolution = {
+        status: "pending",
+        source_turn_id: "turn_pending_fu2",
+        original_statement: "something unclear",
+        original_classification: "vague_answer",
+        unresolved_items: [
+          {
+            item_id: "uai_fu2",
+            source_turn_id: "turn_pending_fu2",
+            text: "something unclear",
+            semantic_kind: "reality_fact",
+            certainty: "unclear",
+            reason: "role_ambiguous",
+            sent_question_id: clarifyPlan.plan_id,
+            authorized_role_codes: [
+              "v1/dir/DIR-OPT-ON-TABLE/role/option",
+              "v1/dir/DIR-OPT-CONSTRAINTS/role/hard_constraint",
+            ],
+            authorized_dir_ids: ["DIR-OPT-ON-TABLE"],
+            source_statement: "something unclear",
+            source_quote: "something unclear",
+            attempts: 0,
+          },
+        ],
+        rejected_items: [],
+        authorized_role_codes: [
+          "v1/dir/DIR-OPT-ON-TABLE/role/option",
+          "v1/dir/DIR-OPT-CONSTRAINTS/role/hard_constraint",
+        ],
+        authorized_dir_ids: ["DIR-OPT-ON-TABLE"],
+        sent_question_id: clarifyPlan.plan_id,
+        clarification_plan: clarifyPlan,
+        clarification_plan_id: clarifyPlan.plan_id,
+        resolving_item_id: "uai_fu2",
+        source_turn_ids: ["turn_pending_fu2"],
+      };
+      const beforeAsked =
+        session.decision_understanding!.budget.session_asked_count;
+      const seeded: POJUSessionState = {
+        ...session,
+        pending_answer_resolution: pending,
+        adaptive_ask_plan: clarifyPlan,
+        decision_understanding: {
+          ...session.decision_understanding!,
+          next_question_plan: clarifyPlan,
+          last_sent_question: {
+            question_text: clarifyQ,
+            plan_id: clarifyPlan.plan_id,
+            direction_id: clarifyPlan.direction_id,
+            dir_ids: clarifyPlan.dir_ids,
+            ddr_ids: clarifyPlan.ddr_ids,
+            need_ids: [],
+            fact_role_codes: clarifyPlan.fact_role_codes,
+            turn_id: "turn_pending_fu2",
+            conflict_clarification: null,
+          },
+        },
+      };
+      const turn = await runAdaptiveQuestionTurn({
+        session: seeded,
+        statement: "I pick option",
+        source_turn_id: "turn_fu2_pending_primary_fail",
+        locale: "en",
+        now: NOW,
+        test_hooks: {
+          dcCollectPersist: persistHook(),
+          // Force Primary parse failure inside Pending Answer branch.
+          primaryQaModel: async () => ({
+            answer_interpretation: { bad: true },
+          }),
+        },
+      });
+      assert.match(
+        turn.persist_error ?? "",
+        /pending_answer_resolution_primary_failed/,
+      );
+      // Fail-closed: pending preserved, budget / last_sent unchanged.
+      assert.equal(turn.session.pending_answer_resolution?.status, "pending");
+      assert.equal(
+        turn.session.pending_answer_resolution?.resolving_item_id,
+        "uai_fu2",
+      );
+      assert.equal(
+        turn.session.decision_understanding?.budget.session_asked_count,
+        beforeAsked,
+      );
+      assert.equal(
+        turn.session.decision_understanding?.last_sent_question?.plan_id,
+        clarifyPlan.plan_id,
+      );
+      // Audit present with parse stage, never ordinary formal-ask rejection.
+      assert.ok(turn.formal_ask_audit);
+      assert.equal(turn.formal_ask_audit?.stage, "primary_output_parse");
+      assert.equal(turn.formal_ask_audit?.status, "not_required");
+      assert.notEqual(turn.formal_ask_audit?.status, "rejected");
+      assert.equal(turn.primary_partial?.formal_ask, "not_required");
+      // Clarification surface still owns the ask — not a rejected formal Need.
+      assert.equal(turn.authorized_question, clarifyQ);
+      assert.equal(turn.plan?.plan_id, clarifyPlan.plan_id);
+    },
+  );
 
   const swAfter = sha256File("public/sw.js");
   await check("public/sw.js unchanged", () => {
