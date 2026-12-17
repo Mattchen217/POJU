@@ -897,6 +897,8 @@ export type FormalAskAudit = {
   formal_question_present: boolean;
   stage:
     | "not_attempted"
+    /** Primary JSON / answer / understanding / assessment / protection before Path. */
+    | "primary_output_parse"
     | "primary_path_parse"
     | "need_policy"
     | "need_resolution"

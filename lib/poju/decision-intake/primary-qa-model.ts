@@ -181,9 +181,19 @@ export type PrimaryQaResult =
       /**
        * Stage-accurate audit from the parser / transport failure path.
        * Unexecuted stages stay not_evaluated; formal_ask is not_required unless
-       * ask authorization actually ran (it does not on Primary fail).
+       * Path validation rejected an attempted selection.
        */
       primary_partial: PrimaryPartialSubstatus;
+      /**
+       * Privacy-safe formal-ask audit seed for AdaptiveTurn (no question text).
+       * Distinguishes transport / pre-Path parse / Path parse failures.
+       */
+      failure_audit?: {
+        stage: import("./types").FormalAskAudit["stage"];
+        status: import("./types").FormalAskAudit["status"];
+        selected_need_id: string | null;
+        formal_question_present: boolean;
+      };
       profile: PersonalProfileContext;
       call_meta: PrimaryQaCallMeta;
       answer_interpretation_context: ModelInterpretationContext | null;
@@ -334,6 +344,8 @@ function parseFailurePartial(input: {
   natural_response: PrimaryPartialSubstatus["natural_response"];
   understanding: PrimaryPartialSubstatus["understanding"];
   question_preferences?: PrimaryPartialSubstatus["question_preferences"];
+  /** Path validation rejected an attempted Need+question selection. */
+  formal_ask?: PrimaryPartialSubstatus["formal_ask"];
 }): PrimaryPartialSubstatus {
   return {
     model: "model_failed",
@@ -341,8 +353,49 @@ function parseFailurePartial(input: {
     understanding: input.understanding,
     question_preferences: input.question_preferences ?? "not_evaluated",
     post_dc_candidate_validation: "not_evaluated",
-    // Primary fail never reached formal ask authorization.
-    formal_ask: "not_required",
+    formal_ask: input.formal_ask ?? "not_required",
+  };
+}
+
+/** Peek Path selection fields without validating Path structure (privacy-safe). */
+export function peekInvestigationPathSelection(raw: unknown): {
+  selected_need_id: string | null;
+  formal_question_present: boolean;
+} {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { selected_need_id: null, formal_question_present: false };
+  }
+  const o = raw as Record<string, unknown>;
+  const need =
+    typeof o.selected_need_id === "string"
+      ? o.selected_need_id.trim() || null
+      : null;
+  const formal_question_present =
+    typeof o.formal_question === "string" &&
+    o.formal_question.trim().length > 0;
+  return { selected_need_id: need, formal_question_present };
+}
+
+function failureAuditFields(input: {
+  stage: import("./types").FormalAskAudit["stage"];
+  status: import("./types").FormalAskAudit["status"];
+  selected_need_id?: string | null;
+  formal_question_present?: boolean;
+}): {
+  failure_audit: {
+    stage: import("./types").FormalAskAudit["stage"];
+    status: import("./types").FormalAskAudit["status"];
+    selected_need_id: string | null;
+    formal_question_present: boolean;
+  };
+} {
+  return {
+    failure_audit: {
+      stage: input.stage,
+      status: input.status,
+      selected_need_id: input.selected_need_id ?? null,
+      formal_question_present: Boolean(input.formal_question_present),
+    },
   };
 }
 
@@ -419,6 +472,12 @@ export function parsePrimaryQaModelOutput(
       salvage_response_text?: string;
       salvage_suggested_replies?: SuggestedReply[];
       primary_partial: PrimaryPartialSubstatus;
+      failure_audit?: {
+        stage: import("./types").FormalAskAudit["stage"];
+        status: import("./types").FormalAskAudit["status"];
+        selected_need_id: string | null;
+        formal_question_present: boolean;
+      };
     } {
   let value = raw;
   if (typeof raw === "string") {
@@ -431,6 +490,10 @@ export function parsePrimaryQaModelOutput(
           natural_response: "unavailable",
           understanding: "not_evaluated",
         }),
+        ...failureAuditFields({
+          stage: "not_attempted",
+          status: "not_required",
+        }),
       };
     }
   }
@@ -442,6 +505,10 @@ export function parsePrimaryQaModelOutput(
       primary_partial: parseFailurePartial({
         natural_response: "unavailable",
         understanding: "not_evaluated",
+      }),
+      ...failureAuditFields({
+        stage: "not_attempted",
+        status: "not_required",
       }),
     };
   }
@@ -499,6 +566,10 @@ export function parsePrimaryQaModelOutput(
         // Understanding stage not reached yet.
         understanding: "not_evaluated",
       }),
+      ...failureAuditFields({
+        stage: "primary_output_parse",
+        status: "not_required",
+      }),
     };
   }
 
@@ -517,6 +588,10 @@ export function parsePrimaryQaModelOutput(
         natural_response: earlyNaturalAudit,
         understanding: "invalid",
       }),
+      ...failureAuditFields({
+        stage: "primary_output_parse",
+        status: "not_required",
+      }),
     };
   }
   if (/^Decision:\s*/i.test(narrative) || /Open needs:\s*\d+/i.test(narrative)) {
@@ -527,6 +602,10 @@ export function parsePrimaryQaModelOutput(
       primary_partial: parseFailurePartial({
         natural_response: earlyNaturalAudit,
         understanding: "invalid",
+      }),
+      ...failureAuditFields({
+        stage: "primary_output_parse",
+        status: "not_required",
       }),
     };
   }
@@ -642,8 +721,13 @@ export function parsePrimaryQaModelOutput(
         understanding: "validated",
         question_preferences: opts.mustAsk ? "invalid" : "not_required",
       }),
+      ...failureAuditFields({
+        stage: "primary_output_parse",
+        status: "not_required",
+      }),
     };
   }
+  const pathPeek = peekInvestigationPathSelection(root.investigation_path);
   const pathParsed = parseInvestigationPath(root.investigation_path, {
     ssotNeedIds: opts.ssotNeedIds,
     assessment: assessmentParsed.items,
@@ -651,6 +735,8 @@ export function parsePrimaryQaModelOutput(
     can_ask: opts.readinessCanAsk,
   });
   if (!pathParsed.ok) {
+    const pathAttempted =
+      Boolean(pathPeek.selected_need_id) || pathPeek.formal_question_present;
     return {
       ok: false,
       reason: pathParsed.reason,
@@ -659,6 +745,13 @@ export function parsePrimaryQaModelOutput(
         natural_response: earlyNaturalAudit,
         understanding: "validated",
         question_preferences: opts.mustAsk ? "invalid" : "not_required",
+        formal_ask: pathAttempted ? "rejected" : "not_required",
+      }),
+      ...failureAuditFields({
+        stage: "primary_path_parse",
+        status: pathAttempted ? "rejected" : "not_required",
+        selected_need_id: pathPeek.selected_need_id,
+        formal_question_present: pathPeek.formal_question_present,
       }),
     };
   }
@@ -705,6 +798,12 @@ export function parsePrimaryQaModelOutput(
             : opts.mustAsk
               ? "invalid"
               : "not_required",
+      }),
+      ...failureAuditFields({
+        stage: "primary_output_parse",
+        status: "not_required",
+        selected_need_id: investigation_path.selected_need_id,
+        formal_question_present: Boolean(investigation_path.formal_question),
       }),
     };
   }
@@ -819,6 +918,12 @@ export function parsePrimaryQaModelOutput(
                 ? "invalid"
                 : "not_required",
         }),
+        ...failureAuditFields({
+          stage: "primary_output_parse",
+          status: "not_required",
+          selected_need_id: investigation_path.selected_need_id,
+          formal_question_present: Boolean(investigation_path.formal_question),
+        }),
       };
     }
   } else {
@@ -843,6 +948,12 @@ export function parsePrimaryQaModelOutput(
               : opts.mustAsk
                 ? "invalid"
                 : "not_required",
+        }),
+        ...failureAuditFields({
+          stage: "primary_output_parse",
+          status: "not_required",
+          selected_need_id: investigation_path.selected_need_id,
+          formal_question_present: Boolean(investigation_path.formal_question),
         }),
       };
     }
@@ -1390,6 +1501,12 @@ export async function generatePrimaryQaTurn(input: {
     salvage_response_text?: string,
     primary_partial?: PrimaryPartialSubstatus,
     salvage_suggested_replies?: SuggestedReply[],
+    failure_audit?: {
+      stage: import("./types").FormalAskAudit["stage"];
+      status: import("./types").FormalAskAudit["status"];
+      selected_need_id: string | null;
+      formal_question_present: boolean;
+    },
   ): PrimaryQaResult => ({
     ok: false,
     reason,
@@ -1401,6 +1518,12 @@ export async function generatePrimaryQaTurn(input: {
       ? { salvage_suggested_replies }
       : {}),
     primary_partial: primary_partial ?? primaryTransportFailurePartial(),
+    ...(failure_audit
+      ? { failure_audit }
+      : failureAuditFields({
+          stage: "not_attempted",
+          status: "not_required",
+        })),
     profile,
     call_meta: {
       source: input.testHook ? "test_hook" : "openrouter",
@@ -1447,6 +1570,7 @@ export async function generatePrimaryQaTurn(input: {
           validated.salvage_response_text,
           validated.primary_partial,
           validated.salvage_suggested_replies,
+          validated.failure_audit,
         );
       }
       return {
@@ -1631,6 +1755,12 @@ export async function generatePrimaryQaTurn(input: {
           ? { salvage_suggested_replies: validated.salvage_suggested_replies }
           : {}),
         primary_partial: validated.primary_partial,
+        ...(validated.failure_audit
+          ? { failure_audit: validated.failure_audit }
+          : failureAuditFields({
+              stage: "not_attempted",
+              status: "not_required",
+            })),
         profile,
         call_meta,
         answer_interpretation_context,

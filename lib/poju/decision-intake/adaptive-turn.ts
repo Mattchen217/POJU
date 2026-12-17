@@ -204,7 +204,9 @@ function interpretationFailureResult(
   interpreted: Extract<ModelInterpretationResult, { ok: false }>,
   extras?: {
     model_response_text?: string;
+    suggested_replies?: AdaptiveTurnResult["suggested_replies"];
     primary_partial?: import("./types").PrimaryPartialSubstatus;
+    formal_ask_audit?: FormalAskAudit;
   },
 ): AdaptiveTurnResult {
   return {
@@ -221,12 +223,36 @@ function interpretationFailureResult(
     ...(extras?.model_response_text
       ? { model_response_text: extras.model_response_text }
       : {}),
+    ...(extras?.suggested_replies?.length === 3
+      ? { suggested_replies: extras.suggested_replies }
+      : {}),
     ...(extras?.primary_partial
       ? {
           primary_partial: extras.primary_partial,
           understanding_model_status: "model_failed" as const,
         }
       : {}),
+    ...(extras?.formal_ask_audit
+      ? { formal_ask_audit: extras.formal_ask_audit }
+      : {}),
+  };
+}
+
+function formalAskAuditFromPrimaryFailure(
+  primary: Extract<Awaited<ReturnType<typeof generatePrimaryQaTurn>>, { ok: false }>,
+  session: POJUSessionState,
+): FormalAskAudit {
+  return {
+    selected_need_id: primary.failure_audit?.selected_need_id ?? null,
+    formal_question_present: Boolean(
+      primary.failure_audit?.formal_question_present,
+    ),
+    stage: primary.failure_audit?.stage ?? "not_attempted",
+    status: primary.failure_audit?.status ?? "not_required",
+    reason: primary.reason,
+    assessment_status: null,
+    dc_context_version: session.decision_context?.version ?? null,
+    blueprint_version: session.decision_blueprint?.blueprint_version ?? null,
   };
 }
 
@@ -1528,17 +1554,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       authorized_question: null,
       // Stage-accurate audit from parser / transport — do not invent rejected ask.
       primary_partial: primary.primary_partial,
-      formal_ask_audit: {
-        selected_need_id: null,
-        formal_question_present: false,
-        stage: "primary_path_parse",
-        status: "rejected",
-        reason: primary.reason,
-        assessment_status: null,
-        dc_context_version: result.session.decision_context?.version ?? null,
-        blueprint_version:
-          result.session.decision_blueprint?.blueprint_version ?? null,
-      },
+      formal_ask_audit: formalAskAuditFromPrimaryFailure(primary, result.session),
     };
   }
   stashPrimaryOutput(primaryScope, primary.output);
@@ -2503,6 +2519,10 @@ async function runAdaptiveQuestionTurnInner(
           primary.primary_partial.natural_response === "validated"
             ? primary.salvage_response_text?.trim() || undefined
             : undefined;
+        const salvageReplies =
+          salvage && primary.salvage_suggested_replies?.length === 3
+            ? primary.salvage_suggested_replies
+            : undefined;
         return interpretationFailureResult(
           failureSession,
           {
@@ -2512,7 +2532,12 @@ async function runAdaptiveQuestionTurnInner(
           },
           {
             model_response_text: salvage,
+            suggested_replies: salvageReplies,
             primary_partial: primary.primary_partial,
+            formal_ask_audit: formalAskAuditFromPrimaryFailure(
+              primary,
+              failureSession,
+            ),
           },
         );
       }
@@ -2757,6 +2782,10 @@ async function runAdaptiveQuestionTurnInner(
         primary.primary_partial.natural_response === "validated"
           ? primary.salvage_response_text?.trim() || undefined
           : undefined;
+      const salvageReplies =
+        salvage && primary.salvage_suggested_replies?.length === 3
+          ? primary.salvage_suggested_replies
+          : undefined;
       return interpretationFailureResult(
         failureSession,
         {
@@ -2766,7 +2795,12 @@ async function runAdaptiveQuestionTurnInner(
         },
         {
           model_response_text: salvage,
+          suggested_replies: salvageReplies,
           primary_partial: primary.primary_partial,
+          formal_ask_audit: formalAskAuditFromPrimaryFailure(
+            primary,
+            failureSession,
+          ),
         },
       );
     }
@@ -4867,6 +4901,10 @@ async function handlePendingIntakeControlTurn(input: {
         primary.primary_partial.natural_response === "validated"
           ? primary.salvage_response_text?.trim() || undefined
           : undefined;
+      const salvageReplies =
+        salvage && primary.salvage_suggested_replies?.length === 3
+          ? primary.salvage_suggested_replies
+          : undefined;
       return {
         ok: false,
         result: interpretationFailureResult(
@@ -4878,7 +4916,12 @@ async function handlePendingIntakeControlTurn(input: {
           },
           {
             model_response_text: salvage,
+            suggested_replies: salvageReplies,
             primary_partial: primary.primary_partial,
+            formal_ask_audit: formalAskAuditFromPrimaryFailure(
+              primary,
+              input.original,
+            ),
           },
         ),
       };

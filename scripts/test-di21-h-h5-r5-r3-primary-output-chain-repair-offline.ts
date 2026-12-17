@@ -31,11 +31,16 @@ import {
 } from "../lib/poju/decision-intake/clarification-claim-cas";
 import { bindClarificationCasApi } from "../lib/poju/decision-intake/clarification-cas-bridge";
 import { PRIMARY_QA_DEVELOPER_PROMPT } from "../lib/poju/decision-intake/primary-qa-developer-prompt";
-import { parsePrimaryQaModelOutput } from "../lib/poju/decision-intake/primary-qa-model";
+import {
+  parsePrimaryQaModelOutput,
+  peekInvestigationPathSelection,
+} from "../lib/poju/decision-intake/primary-qa-model";
 import {
   REPORT_INFORMATION_NEEDS,
   REPORT_INFORMATION_NEEDS_VERSION,
 } from "../lib/poju/decision-intake/report-information-needs.v1";
+import { finalizeCollectingAssistantMessage } from "../lib/poju/decision-intake/collecting-assistant-finalize";
+import { invalidateOrdinaryUnsentAskPlan } from "../lib/poju/decision-intake/invalidate-unauthorized-ask-plan";
 import {
   buildAdaptiveQuestionPlanFromPrimaryNeed,
   decideOrdinaryFormalAskAuthorization,
@@ -49,7 +54,7 @@ import {
   refreshDecisionUnderstanding,
 } from "../lib/poju/decision-intake/understanding-state";
 import { consumeReplyOptionsOnSession } from "../lib/poju/reply-options";
-import type { POJUMessage, POJUSessionState } from "../lib/poju/types";
+import type { AssistantHistoryAttestation, POJUMessage, POJUSessionState } from "../lib/poju/types";
 import { testSessionState } from "./fixtures/intake-r6-session";
 import { installIntakeR6TestGlobals } from "./fixtures/test-browser-globals";
 
@@ -1087,6 +1092,438 @@ async function main() {
         );
       }
     }
+  });
+
+  // --- FU1 ---
+  await check("FU1-5.1 ordinary guard reject clears matching plan/Path + finalizes", () => {
+    const session = openSession();
+    const bp = session.decision_blueprint!;
+    const dc = session.decision_context!;
+    const resolved = resolvePrimarySelectedNeed({
+      selected_need_id: NEED_STATUS,
+      assessment: [
+        { need_id: NEED_STATUS, status: "relevant_now", rationale: "x" },
+      ],
+      blueprint: bp,
+      dc,
+    });
+    assert.equal(resolved.ok, true);
+    if (!resolved.ok) throw new Error(resolved.reason);
+    const built = buildAdaptiveQuestionPlanFromPrimaryNeed({
+      resolved,
+      formal_question: FORMAL_Q_EN,
+      selection_reason: "fu1_guard",
+      blueprint: bp,
+      dc,
+      budget: session.decision_understanding!.budget,
+      now: NOW,
+    });
+    assert.equal(built.validation.ok, true);
+
+    // Simulate pending_send state after AdaptiveTurn (plan ready, not sent).
+    const pending: POJUSessionState = {
+      ...session,
+      adaptive_ask_plan: built.plan,
+      decision_understanding: {
+        ...session.decision_understanding!,
+        next_question_plan: built.plan,
+        investigation_path: {
+          ...(session.decision_understanding!.investigation_path ?? {
+            report_information_needs_version: REPORT_INFORMATION_NEEDS_VERSION,
+            context_id: dc.context_id,
+            context_version: dc.version,
+            blueprint_version: bp.blueprint_version,
+            assessed_at: NOW,
+            current_focus: "status",
+            deferred_need_ids: [],
+            not_relevant_need_ids: [],
+            already_sufficient_need_ids: [],
+            insufficient_evidence_need_ids: [],
+            topic_reassessment_required: false,
+            next_focus_hints: [],
+            topic_hypothesis: null,
+            topic_reassessment_proposal: null,
+            selection_reason: "fu1",
+          }),
+          selected_need_id: NEED_STATUS,
+          formal_question: FORMAL_Q_EN,
+          selection_reason: "fu1",
+        },
+      },
+    };
+    const priorLastSent =
+      pending.decision_understanding!.last_sent_question!.plan_id;
+    const priorAsked =
+      pending.decision_understanding!.budget.session_asked_count;
+
+    const guarded = guardAndAttachAuthorizedQuestion(
+      {
+        ...pending,
+        decision_understanding: {
+          ...pending.decision_understanding!,
+          budget: {
+            ...pending.decision_understanding!.budget,
+            session_asked_count: 15,
+            hard_budget_limit: 15,
+            remaining_hard_budget: 0,
+          },
+        },
+      },
+      built.plan,
+      "turn_fu1_guard",
+      NOW,
+    );
+    assert.equal(guarded.attached, false);
+
+    let after = invalidateOrdinaryUnsentAskPlan({
+      session: {
+        ...guarded.session,
+        adaptive_ask_plan: built.plan,
+        decision_understanding: {
+          ...guarded.session.decision_understanding!,
+          next_question_plan: built.plan,
+          investigation_path:
+            pending.decision_understanding!.investigation_path,
+          last_sent_question:
+            pending.decision_understanding!.last_sent_question,
+          budget: pending.decision_understanding!.budget,
+        },
+      },
+      rejected_plan: built.plan,
+      reason: guarded.block_reason || "final_send_guard",
+    });
+    assert.equal(after.adaptive_ask_plan, null);
+    assert.equal(after.decision_understanding?.next_question_plan, null);
+    assert.equal(
+      after.decision_understanding?.investigation_path?.selected_need_id ?? null,
+      null,
+    );
+    assert.equal(
+      after.decision_understanding?.investigation_path?.formal_question ?? null,
+      null,
+    );
+    assert.equal(
+      after.decision_understanding?.last_sent_question?.plan_id,
+      priorLastSent,
+    );
+    assert.equal(
+      after.decision_understanding?.budget.session_asked_count,
+      priorAsked,
+    );
+
+    const options = REPLIES.map((r) => r.value);
+    after = {
+      ...after,
+      messages: [
+        ...(after.messages ?? []),
+        {
+          role: "user",
+          content: "staying costs energy",
+          timestamp: NOW,
+          client_id: "u_fu1",
+        },
+        {
+          role: "assistant",
+          content: NATURAL_EN,
+          timestamp: NOW,
+          client_id: "a_fu1",
+          options,
+          meta: {
+            m1_planner_blocked: true,
+            m1_ask_error: guarded.block_reason || "final_send_guard",
+          },
+        },
+      ],
+    };
+    const signedContent: string[] = [];
+    const finalized = finalizeCollectingAssistantMessage({
+      session: after,
+      session_id: after.session_id,
+      authorized_ask_displayed: false,
+      natural_reply_displayed: true,
+      primary_partial: {
+        model: "model_success",
+        natural_response: "validated",
+        understanding: "validated",
+        question_preferences: "valid",
+        post_dc_candidate_validation: "not_evaluated",
+        formal_ask: "rejected",
+      },
+      formal_ask_audit: {
+        selected_need_id: NEED_STATUS,
+        formal_question_present: true,
+        stage: "final_send_guard",
+        status: "rejected",
+        reason: guarded.block_reason || "hard_budget_exhausted",
+        assessment_status: "relevant_now",
+        dc_context_version: dc.version,
+        blueprint_version: bp.blueprint_version,
+      },
+      sign: (sid, content) => {
+        signedContent.push(content);
+        return {
+          v: 1,
+          alg: "hmac-sha256",
+          sig: `test_sig_${sid.length}_${content.length}`,
+        } as AssistantHistoryAttestation;
+      },
+    });
+    const last = finalized.messages[finalized.messages.length - 1]!;
+    assert.equal(last.content, NATURAL_EN);
+    assert.deepEqual(last.options, options);
+    assert.equal(last.meta?.m1_authorized_question, undefined);
+    assert.equal(last.meta?.di2_authorized_ask_displayed, false);
+    assert.equal(last.meta?.di2_natural_reply_displayed, true);
+    assert.equal(last.meta?.di2_primary_partial?.formal_ask, "rejected");
+    assert.equal(last.meta?.di2_formal_ask_audit?.stage, "final_send_guard");
+    assert.equal(last.meta?.di2_formal_ask_audit?.status, "rejected");
+    assert.equal(last.meta?.di2_formal_ask_audit?.selected_need_id, NEED_STATUS);
+    assert.equal(
+      last.meta?.conversation_provenance?.kind,
+      "assistant_natural_response",
+    );
+    assert.ok(last.meta?.assistant_history_attestation?.sig);
+    assert.deepEqual(signedContent, [NATURAL_EN]);
+  });
+
+  await check("FU1-5.2 already-sent re-present finalizes as sent + signs", () => {
+    const session = openSession();
+    const plan = session.adaptive_ask_plan!;
+    const lastSent = session.decision_understanding!.last_sent_question!;
+    assert.equal(lastSent.plan_id, plan.plan_id);
+    const askedBefore =
+      session.decision_understanding!.budget.session_asked_count;
+    const withMsg: POJUSessionState = {
+      ...session,
+      messages: [
+        ...(session.messages ?? []),
+        {
+          role: "assistant",
+          content: plan.question_text.trim(),
+          timestamp: NOW,
+          client_id: "a_resent",
+        },
+      ],
+    };
+    const finalized = finalizeCollectingAssistantMessage({
+      session: withMsg,
+      session_id: withMsg.session_id,
+      authorized_ask_displayed: true,
+      natural_reply_displayed: false,
+      primary_partial: {
+        model: "model_success",
+        natural_response: "validated",
+        understanding: "validated",
+        question_preferences: "valid",
+        post_dc_candidate_validation: "passed",
+        formal_ask: "authorized",
+      },
+      formal_ask_audit: {
+        selected_need_id: plan.need_ids?.[0] ?? null,
+        formal_question_present: true,
+        stage: "sent",
+        status: "sent",
+        reason: null,
+        assessment_status: null,
+        dc_context_version: session.decision_context?.version ?? null,
+        blueprint_version: session.decision_blueprint?.blueprint_version ?? null,
+      },
+      mark_audit_sent: true,
+      sign: (_sid, content) => ({
+        v: 1,
+        alg: "hmac-sha256",
+        sig: `resent_${content.length}`,
+      }),
+    });
+    const last = finalized.messages[finalized.messages.length - 1]!;
+    assert.equal(last.content, plan.question_text.trim());
+    assert.equal(last.meta?.m1_authorized_question, true);
+    assert.equal(last.meta?.di2_authorized_ask_displayed, true);
+    assert.equal(last.meta?.di2_formal_ask_audit?.stage, "sent");
+    assert.equal(last.meta?.di2_formal_ask_audit?.status, "sent");
+    assert.equal(
+      last.meta?.conversation_provenance?.kind,
+      "assistant_formal_question",
+    );
+    assert.ok(last.meta?.assistant_history_attestation?.sig);
+    assert.equal(
+      finalized.decision_understanding?.budget.session_asked_count,
+      askedBefore,
+    );
+    assert.equal(
+      finalized.decision_understanding?.last_sent_question?.plan_id,
+      lastSent.plan_id,
+    );
+  });
+
+  await check("FU1-5.3 clarification keep-ask finalizes displayed ask", () => {
+    const session = openSession();
+    const q = "Which role does this answer map to?";
+    const withMsg: POJUSessionState = {
+      ...session,
+      messages: [
+        ...(session.messages ?? []),
+        {
+          role: "assistant",
+          content: q,
+          timestamp: NOW,
+          client_id: "a_clar",
+        },
+      ],
+    };
+    const finalized = finalizeCollectingAssistantMessage({
+      session: withMsg,
+      session_id: withMsg.session_id,
+      authorized_ask_displayed: true,
+      natural_reply_displayed: false,
+      primary_partial: {
+        model: "model_success",
+        natural_response: "validated",
+        understanding: "validated",
+        question_preferences: "not_required",
+        post_dc_candidate_validation: "not_required",
+        formal_ask: "authorized",
+      },
+      formal_ask_audit: {
+        selected_need_id: null,
+        formal_question_present: true,
+        stage: "sent",
+        status: "sent",
+        reason: null,
+        assessment_status: null,
+        dc_context_version: null,
+        blueprint_version: null,
+      },
+      sign: (_s, c) => ({ v: 1, alg: "hmac-sha256", sig: `c_${c.length}` }),
+    });
+    const last = finalized.messages[finalized.messages.length - 1]!;
+    assert.equal(last.content, q);
+    assert.equal(last.meta?.m1_authorized_question, true);
+    assert.equal(last.meta?.di2_authorized_ask_displayed, true);
+    assert.equal(
+      last.meta?.di2_primary_partial?.post_dc_candidate_validation,
+      "not_required",
+    );
+    assert.ok(last.meta?.assistant_history_attestation);
+
+    const fallback = finalizeCollectingAssistantMessage({
+      session: {
+        ...withMsg,
+        messages: [
+          ...(session.messages ?? []),
+          {
+            role: "assistant",
+            content: "【理解确认】ok",
+            timestamp: NOW,
+            client_id: "a_clar_fb",
+          },
+        ],
+      },
+      session_id: withMsg.session_id,
+      authorized_ask_displayed: false,
+      natural_reply_displayed: false,
+      primary_partial: {
+        model: "model_success",
+        natural_response: "validated",
+        understanding: "validated",
+        question_preferences: "not_required",
+        post_dc_candidate_validation: "not_required",
+        formal_ask: "not_required",
+      },
+      formal_ask_audit: null,
+      sign: (_s, c) => ({ v: 1, alg: "hmac-sha256", sig: `f_${c.length}` }),
+    });
+    const fb = fallback.messages[fallback.messages.length - 1]!;
+    assert.equal(fb.meta?.m1_authorized_question, undefined);
+    assert.equal(fb.meta?.di2_authorized_ask_displayed, false);
+    assert.equal(fb.meta?.conversation_provenance?.kind, "system_status");
+  });
+
+  await check("FU1-5.4 Primary failure-stage audit matrix", () => {
+    const session = openSession();
+    const base = attachmentPrimary({
+      selected_need_id: NEED_STATUS,
+      formal_question: FORMAL_Q_EN,
+    });
+    const opts = parseOpts(session, true);
+
+    const aiFail = parsePrimaryQaModelOutput(
+      { ...base, answer_interpretation: { bad: true } },
+      opts,
+    );
+    assert.equal(aiFail.ok, false);
+    if (aiFail.ok) throw new Error("expected fail");
+    assert.equal(aiFail.failure_audit?.stage, "primary_output_parse");
+    assert.equal(aiFail.failure_audit?.status, "not_required");
+    assert.equal(aiFail.primary_partial.formal_ask, "not_required");
+    assert.equal(aiFail.salvage_suggested_replies?.length, 3);
+
+    const narrFail = parsePrimaryQaModelOutput(
+      {
+        ...base,
+        understanding: {
+          ...base.understanding,
+          current_understanding_narrative: "too short",
+        },
+      },
+      opts,
+    );
+    assert.equal(narrFail.ok, false);
+    if (narrFail.ok) throw new Error("expected fail");
+    assert.equal(narrFail.failure_audit?.stage, "primary_output_parse");
+    assert.equal(narrFail.salvage_suggested_replies?.length, 3);
+
+    const assessFail = parsePrimaryQaModelOutput(
+      { ...base, report_need_assessment: "not-array" },
+      opts,
+    );
+    assert.equal(assessFail.ok, false);
+    if (assessFail.ok) throw new Error("expected fail");
+    assert.equal(assessFail.failure_audit?.stage, "primary_output_parse");
+
+    const pathFail = parsePrimaryQaModelOutput(
+      attachmentPrimary({
+        selected_need_id: NEED_STATUS,
+        formal_question: FORMAL_Q_EN,
+        path_broken: true,
+      }),
+      opts,
+    );
+    assert.equal(pathFail.ok, false);
+    if (pathFail.ok) throw new Error("expected fail");
+    assert.equal(pathFail.failure_audit?.stage, "primary_path_parse");
+    assert.equal(pathFail.failure_audit?.status, "rejected");
+    assert.equal(pathFail.failure_audit?.selected_need_id, NEED_STATUS);
+    assert.equal(pathFail.failure_audit?.formal_question_present, false);
+    assert.equal(pathFail.primary_partial.formal_ask, "rejected");
+    assert.equal(pathFail.salvage_suggested_replies?.length, 3);
+    const peek = peekInvestigationPathSelection(
+      attachmentPrimary({
+        selected_need_id: NEED_STATUS,
+        formal_question: FORMAL_Q_EN,
+        path_broken: true,
+      }).investigation_path,
+    );
+    assert.equal(peek.selected_need_id, NEED_STATUS);
+    assert.equal(peek.formal_question_present, false);
+
+    const protectFail = parsePrimaryQaModelOutput(
+      { ...base, intake_protection_resolution: { kind: "not_a_kind" } },
+      opts,
+    );
+    assert.equal(protectFail.ok, false);
+    if (protectFail.ok) throw new Error("expected fail");
+    assert.equal(protectFail.failure_audit?.stage, "primary_output_parse");
+    assert.equal(protectFail.failure_audit?.selected_need_id, NEED_STATUS);
+    assert.equal(protectFail.failure_audit?.formal_question_present, true);
+    assert.equal(protectFail.salvage_suggested_replies?.length, 3);
+
+    const jsonFail = parsePrimaryQaModelOutput("{not-json", opts);
+    assert.equal(jsonFail.ok, false);
+    if (jsonFail.ok) throw new Error("expected fail");
+    assert.equal(jsonFail.failure_audit?.stage, "not_attempted");
+    assert.equal(jsonFail.failure_audit?.status, "not_required");
+    assert.equal(jsonFail.salvage_suggested_replies, undefined);
   });
 
   const swAfter = sha256File("public/sw.js");

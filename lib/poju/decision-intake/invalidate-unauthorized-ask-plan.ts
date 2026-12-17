@@ -102,6 +102,69 @@ export function auditWhenCodeGateAuthorized(input: {
  * consistency. Pending intake-control / answer-resolution plans with a
  * different plan_id are left untouched.
  */
+/**
+ * Ordinary final-send guard rejected a plan that was never attached.
+ * Clear matching adaptive / next_question plans and Path selected pair only
+ * when they still correspond to this rejected plan. Preserve last_sent,
+ * budget, and dedicated clarification / pending-control plans with other IDs.
+ */
+export function invalidateOrdinaryUnsentAskPlan(input: {
+  session: POJUSessionState;
+  rejected_plan: AdaptiveQuestionPlan;
+  reason: string;
+}): POJUSessionState {
+  const planId = input.rejected_plan.plan_id?.trim() || "";
+  if (!planId) return input.session;
+  const understanding = input.session.decision_understanding;
+  const adaptive_ask_plan =
+    input.session.adaptive_ask_plan?.plan_id === planId
+      ? null
+      : input.session.adaptive_ask_plan;
+  if (!understanding) {
+    return { ...input.session, adaptive_ask_plan };
+  }
+  const next_question_plan =
+    understanding.next_question_plan?.plan_id === planId
+      ? null
+      : understanding.next_question_plan;
+
+  const path = understanding.investigation_path;
+  let investigation_path = path;
+  if (path) {
+    const pathNeed = path.selected_need_id?.trim() || null;
+    const pathQuestion = path.formal_question ?? null;
+    const planNeeds = Array.isArray(input.rejected_plan.need_ids)
+      ? input.rejected_plan.need_ids
+      : [];
+    const needMatches =
+      pathNeed != null && planNeeds.some((id) => id === pathNeed);
+    const questionMatches =
+      pathQuestion != null &&
+      pathQuestion === input.rejected_plan.question_text;
+    if (needMatches && questionMatches) {
+      investigation_path = clearInvestigationPathSelectedPair({
+        path,
+        reason: input.reason,
+      }) as typeof path;
+    }
+  }
+
+  return {
+    ...input.session,
+    adaptive_ask_plan,
+    decision_understanding: {
+      ...understanding,
+      next_question_plan,
+      ...(investigation_path
+        ? { investigation_path }
+        : path
+          ? { investigation_path: path }
+          : {}),
+      // last_sent_question + budget intentionally unchanged.
+    },
+  };
+}
+
 export function buildAskAuthorizationRejectedResult(
   input: InvalidateUnauthorizedAskPlanInput,
 ): AdaptiveTurnResult {
