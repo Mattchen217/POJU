@@ -3,8 +3,8 @@
 | Item | Value |
 |---|---|
 | P3 baseline | `6988a309060ad6783a8f50cbcb3e6d52d5dcc332` |
-| Implementation commit | `03a75abb` (tip may move after receipt SHA annotate) |
-| Final origin/main | *(filled after push)* |
+| Implementation commit | `03a75abb` |
+| Final origin/main | `4cad44a6` (receipt annotate tip; see chat for any later annotate) |
 | Live Model | NOT RUN |
 | Provider calls | NOT RUN |
 | Deployment | NOT RUN |
