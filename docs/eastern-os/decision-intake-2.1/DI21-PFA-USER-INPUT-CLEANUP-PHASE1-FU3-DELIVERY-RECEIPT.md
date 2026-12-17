@@ -6,7 +6,7 @@
 | **Branch** | `main` |
 | **Start SHA** | `4b70e4bbe16bd91e883e49b2c7c3f621e82de83e` |
 | **Code SHA** | `47884a11209ce661dc9c981fc5a3a20da552d271` |
-| **Final HEAD** | `ad9dcc744792f95411840400992ef3047d62e59f` |
+| **Final HEAD** | `40dc6faa198ccfe65d4aa1625aaf8711f74fb8c9` (docs tip; Code SHA unchanged) |
 | **Scope** | FU3 — 空 `statement_bodies` 省略、完整对象级组净收益门控、四柱权威与生产路径对齐、13 Facts 全字段回归 |
 | **Primary / high / Live / Deploy / sw.js** | **均未改** |
 
