@@ -5,7 +5,7 @@
 | **Repository** | Mattchen217/POJU |
 | **Branch** | `main`（无 worktree / 无新分支） |
 | **Start SHA** | `a10c2e588b362bffcddd2afab6fea8c70f5f248d` |
-| **Final HEAD** | _(filled after commit)_ |
+| **Final HEAD** | `0db6a93849bbf94d02336dbd1c680e157c05e7d0`（code tip；本 stamp 提交若跟进则 tip 再前移 1） |
 | **Scope** | PFA USER 输入正确性与重复序列化修复 |
 | **Primary Q&A 输入** | **未改** |
 | **推理档位** | **保持 high**（未改 Medium / XHigh） |
