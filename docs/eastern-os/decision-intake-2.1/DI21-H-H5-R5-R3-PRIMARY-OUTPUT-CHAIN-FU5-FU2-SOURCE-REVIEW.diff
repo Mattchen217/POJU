@@ -1,0 +1,162 @@
+﻿diff --git a/lib/poju/decision-intake/report-need-primary-contract.ts b/lib/poju/decision-intake/report-need-primary-contract.ts
+index b159995d..26f84c51 100644
+--- a/lib/poju/decision-intake/report-need-primary-contract.ts
++++ b/lib/poju/decision-intake/report-need-primary-contract.ts
+@@ -621,9 +621,9 @@ export function parseReportNeedAssessment(
+         );
+         continue;
+       }
+-      // Prefer evidence_anchors when present (incl. invalid forms); else fact_ids.
+-      const rawAnchorField =
+-        "evidence_anchors" in o ? o.evidence_anchors : o.evidence_fact_ids;
++      // Nullish alias: evidence_anchors ?? evidence_fact_ids (FU5-FU2).
++      // null/undefined primary falls back; non-null malformed primary does not.
++      const rawAnchorField = o.evidence_anchors ?? o.evidence_fact_ids;
+       const strictList = parseStrictAlreadySufficientAnchorList(rawAnchorField);
+       if (!strictList.ok) {
+         items.push(
+diff --git a/scripts/test-di21-h-h5-r5-r3-primary-output-chain-repair-offline.ts b/scripts/test-di21-h-h5-r5-r3-primary-output-chain-repair-offline.ts
+index 8eebad36..e6a60e4e 100644
+--- a/scripts/test-di21-h-h5-r5-r3-primary-output-chain-repair-offline.ts
++++ b/scripts/test-di21-h-h5-r5-r3-primary-output-chain-repair-offline.ts
+@@ -3304,6 +3304,140 @@ async function main() {
+     },
+   );
+ 
++  await check(
++    "FU5-FU2: evidence_anchors ?? evidence_fact_ids nullish alias compatibility",
++    () => {
++      const goodFact = factForNeed(NEED_STATUS, "fact_status_ok");
++      const session = sessionWithFacts([goodFact]);
++      const ssot = new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id));
++      const evidence = buildEvidenceAnchorContext(session.decision_context);
++
++      const aNullPrimary = parseReportNeedAssessment(
++        [
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "alias via null",
++            evidence_anchors: null,
++            evidence_fact_ids: ["fact_status_ok"],
++          },
++        ],
++        ssot,
++        evidence,
++      );
++      assert.equal(aNullPrimary.ok, true);
++      if (!aNullPrimary.ok) return;
++      assert.equal(aNullPrimary.items[0]!.status, "already_sufficient");
++      assert.deepEqual(aNullPrimary.items[0]!.evidence_anchors, [
++        "fact_status_ok",
++      ]);
++
++      const bAbsent = parseReportNeedAssessment(
++        [
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "alias via absent",
++            evidence_fact_ids: ["fact_status_ok"],
++          },
++        ],
++        ssot,
++        evidence,
++      );
++      assert.equal(bAbsent.ok, true);
++      if (!bAbsent.ok) return;
++      assert.equal(bAbsent.items[0]!.status, "already_sufficient");
++
++      const cNullBadAlias = parseReportNeedAssessment(
++        [
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "null primary + bad alias",
++            evidence_anchors: null,
++            evidence_fact_ids: ["fact_status_ok", 123],
++          },
++        ],
++        ssot,
++        evidence,
++      );
++      assert.equal(cNullBadAlias.ok, true);
++      if (!cNullBadAlias.ok) return;
++      assert.equal(cNullBadAlias.items[0]!.status, "insufficient_evidence");
++      assert.equal(cNullBadAlias.items[0]!.evidence_anchors, undefined);
++      assert.ok(cNullBadAlias.diagnostics.length >= 1);
++
++      const dMalformedPrimary = parseReportNeedAssessment(
++        [
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "malformed primary wins",
++            evidence_anchors: ["fact_status_ok", 123],
++            evidence_fact_ids: ["fact_status_ok"],
++          },
++        ],
++        ssot,
++        evidence,
++      );
++      assert.equal(dMalformedPrimary.ok, true);
++      if (!dMalformedPrimary.ok) return;
++      assert.equal(dMalformedPrimary.items[0]!.status, "insufficient_evidence");
++      assert.equal(dMalformedPrimary.items[0]!.evidence_anchors, undefined);
++      assert.ok(
++        dMalformedPrimary.diagnostics.some((d) =>
++          d.reason.includes("already_sufficient_anchor_not_string"),
++        ),
++      );
++
++      const eStringPrimary = parseReportNeedAssessment(
++        [
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "string primary wins",
++            evidence_anchors: "not-an-array",
++            evidence_fact_ids: ["fact_status_ok"],
++          },
++        ],
++        ssot,
++        evidence,
++      );
++      assert.equal(eStringPrimary.ok, true);
++      if (!eStringPrimary.ok) return;
++      assert.equal(eStringPrimary.items[0]!.status, "insufficient_evidence");
++      assert.equal(eStringPrimary.items[0]!.evidence_anchors, undefined);
++      assert.ok(
++        eStringPrimary.diagnostics.some((d) =>
++          d.reason.includes("already_sufficient_anchors_not_array"),
++        ),
++      );
++
++      const fEmptyArray = parseReportNeedAssessment(
++        [
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "empty array is non-null",
++            evidence_anchors: [],
++            evidence_fact_ids: ["fact_status_ok"],
++          },
++        ],
++        ssot,
++        evidence,
++      );
++      assert.equal(fEmptyArray.ok, true);
++      if (!fEmptyArray.ok) return;
++      assert.equal(fEmptyArray.items[0]!.status, "insufficient_evidence");
++      assert.equal(fEmptyArray.items[0]!.evidence_anchors, undefined);
++      assert.ok(
++        fEmptyArray.diagnostics.some((d) =>
++          d.reason.includes("already_sufficient_missing_evidence"),
++        ),
++      );
++    },
++  );
++
+   const swAfter = sha256File("public/sw.js");
+   await check("public/sw.js unchanged", () => {
+     assert.equal(swAfter, swBefore);
