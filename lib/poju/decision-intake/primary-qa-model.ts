@@ -1183,8 +1183,6 @@ function buildPrimaryUserPayload(input: {
   text: string;
   audit: UnderstandingInputAudit;
   metrics: PrimaryUserPayloadSizeMetrics;
-  /** Exact Primary USER JSON immediately before compact (not Understanding projection). */
-  pre_compaction_user_text: string;
 } {
   const stub = emptyPrimaryProfileStub();
   const payload = buildUnderstandingUserPayload({
@@ -1241,6 +1239,7 @@ function buildPrimaryUserPayload(input: {
   );
 
   // Real pre-compaction Primary USER = after all Primary fields attached, before compact.
+  // Local-only measurement input — do not return or retain on payloadBuild.
   const pre_compaction_user_text = JSON.stringify(parsed);
   const compacted = compactPrimaryUserObject(parsed);
   const text = JSON.stringify(compacted);
@@ -1260,7 +1259,6 @@ function buildPrimaryUserPayload(input: {
     text,
     audit,
     metrics,
-    pre_compaction_user_text,
   };
 }
 
