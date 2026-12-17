@@ -17,6 +17,7 @@ import { RichReadingText } from "../components/cross-product/RichReadingText";
 import {
   composeCaiGuanAppearTogetherMarked,
   markQaPersonalFeatureBasisText,
+  validateMarkedPfaBasisText,
   visibleSoftLabelsFromMarkedBasis,
 } from "../lib/poju/decision-intake/qa-personal-feature-analysis";
 import { buildQaPersonalFeatureAnalysisDeveloperPrompt } from "../lib/poju/decision-intake/qa-personal-feature-analysis-prompt";
@@ -36,6 +37,12 @@ function check(label: string, fn: () => void) {
     console.error(`  FAIL  ${label}`);
     console.error(e);
   }
+}
+
+function mustMark(text: string, locale: string): string {
+  const r = markQaPersonalFeatureBasisText(text, locale);
+  assert.equal(r.ok, true, r.ok ? "expected ok" : r.reason);
+  return r.marked;
 }
 
 const countButtons = (html: string) =>
@@ -97,7 +104,7 @@ function main() {
   check("server mark path keeps/creates markers for traditional inventory", () => {
     const traditionalHeavy =
       "日主本元得时，庚金刚锋外展，己土润壤，辰土脉呈，丙火烛荧，丁火浮见，壬水核渊。";
-    const marked = markQaPersonalFeatureBasisText(traditionalHeavy, "zh");
+    const marked = mustMark(traditionalHeavy, "zh");
     assert.ok(marked.includes("⟦t:"));
     assert.ok((marked.match(/⟦t:/g) || []).length >= 3);
   });
@@ -232,7 +239,7 @@ function main() {
 
   check("unknown closed-set term is not forged into authoritative hover", () => {
     const fake = "这里出现一个闭集外词「玄玄玄玄」不应变成权威悬停。";
-    const out = markQaPersonalFeatureBasisText(fake, "zh");
+    const out = mustMark(fake, "zh");
     assert.doesNotMatch(out, /⟦t:[^⟧]*玄玄玄玄/);
   });
 
@@ -265,7 +272,7 @@ function main() {
   // ── P3: raw → mark → soft display ───────────────────────────────────────
 
   check("P3: natural traditional basis maps to expected slugs", () => {
-    const marked = markQaPersonalFeatureBasisText(NATURAL_TRADITIONAL_BASIS, "zh");
+    const marked = mustMark(NATURAL_TRADITIONAL_BASIS, "zh");
     assert.match(marked, /⟦t:day_master\|/);
     assert.match(marked, /⟦t:yong_shen\|/);
     assert.match(marked, /⟦t:favorable_element\|/);
@@ -275,7 +282,7 @@ function main() {
   });
 
   check("P3: marked basis renders POJU soft labels via termOf (not traditional)", () => {
-    const marked = markQaPersonalFeatureBasisText(
+    const marked = mustMark(
       "日主与用神、庚金共同构成当前选择的结构张力。",
       "zh",
     );
@@ -300,10 +307,7 @@ function main() {
   });
 
   check("P3: stem-element 庚金 maps through shared DI2 stem compound path", () => {
-    const marked = markQaPersonalFeatureBasisText(
-      "结构上庚金外展，与壬水制化相关。",
-      "zh",
-    );
+    const marked = mustMark("结构上庚金外展，与壬水制化相关。", "zh");
     assert.match(marked, /⟦t:stem_geng\|/);
     assert.match(marked, /⟦t:stem_ren\|/);
     const html = renderToStaticMarkup(
@@ -323,7 +327,7 @@ function main() {
       "",
       "第二段再次出现：日主仍须可悬停。",
     ].join("\n\n");
-    const marked = markQaPersonalFeatureBasisText(raw, "zh");
+    const marked = mustMark(raw, "zh");
     assert.ok(marked.includes("\n\n"), "paragraph breaks must survive");
     const html = renderToStaticMarkup(
       React.createElement(RichReadingText, {
@@ -341,10 +345,7 @@ function main() {
     assert.ok(composed);
     assert.match(composed!, /⟦t:class_cai_xing\|/);
     assert.match(composed!, /⟦t:class_guan_xing\|/);
-    const marked = markQaPersonalFeatureBasisText(
-      "盘面见财官同现倾向，需看资源与责任的同频。",
-      "zh",
-    );
+    const marked = mustMark("盘面见财官同现倾向，需看资源与责任的同频。", "zh");
     assert.match(marked, /⟦t:class_cai_xing\|/);
     assert.match(marked, /⟦t:class_guan_xing\|/);
     assert.ok(!marked.includes("财官同现"));
@@ -356,10 +357,7 @@ function main() {
       const gloss = glossOf("day_master", loc);
       assert.ok(soft && soft.trim(), `termOf day_master ${loc}`);
       assert.ok(gloss && gloss.trim(), `glossOf day_master ${loc}`);
-      const marked = markQaPersonalFeatureBasisText(
-        "日主偏旺，连接句 stays readable。",
-        loc,
-      );
+      const marked = mustMark("日主偏旺，连接句 stays readable。", loc);
       assert.match(marked, /⟦t:day_master\|/);
       const html = renderToStaticMarkup(
         React.createElement(MarkedInline, {
@@ -374,10 +372,7 @@ function main() {
   });
 
   check("P3: unknown term never becomes authoritative button", () => {
-    const marked = markQaPersonalFeatureBasisText(
-      "这里用了玄玄玄玄，不应变成权威术语。",
-      "zh",
-    );
+    const marked = mustMark("这里用了玄玄玄玄，不应变成权威术语。", "zh");
     const html = renderToStaticMarkup(
       React.createElement(RichReadingText, {
         text: marked,
@@ -390,8 +385,40 @@ function main() {
     assert.equal(html.includes("not_a_real"), false);
   });
 
+  // ── P3-FU1: post-mark fail-closed gates ──────────────────────────────────
+
+  check("P3-FU1: unresolved ⟦w:⟧ slot fails mark (not available text)", () => {
+    const r = markQaPersonalFeatureBasisText(
+      "日主偏旺，另有⟦w:完全假造词xyz⟧。",
+      "zh",
+    );
+    assert.equal(r.ok, false);
+    if (r.ok) return;
+    assert.match(r.reason, /unresolved_term_slot/);
+  });
+
+  check("P3-FU1: residual bare traditional outside markers fails validate", () => {
+    const gate = validateMarkedPfaBasisText("日主偏旺，仍有裸源词。");
+    assert.equal(gate.ok, false);
+    if (gate.ok) return;
+    assert.match(gate.reason, /bare_term:basis_text:日主/);
+  });
+
+  check("P3-FU1: valid markers are masked so source terms do not false-trip", () => {
+    const marked = mustMark("日主与用神构成张力。", "zh");
+    const gate = validateMarkedPfaBasisText(marked);
+    assert.equal(gate.ok, true, gate.ok ? "ok" : gate.reason);
+    // Soft labels in marker slots must not be treated as residual traditional.
+    assert.ok(marked.includes("⟦t:day_master|"));
+  });
+
+  check("P3-FU1: residual gate after successful mark of supported terms", () => {
+    const marked = mustMark(NATURAL_TRADITIONAL_BASIS, "zh");
+    assert.equal(validateMarkedPfaBasisText(marked).ok, true);
+  });
+
   console.log(
-    `\nDI21-G / R1+R2 / P3 PFA evidence terms done: ${passed} passed, ${failed} failed`,
+    `\nDI21-G / R1+R2 / P3 / FU1 PFA evidence terms done: ${passed} passed, ${failed} failed`,
   );
   if (failed > 0) process.exit(1);
 }

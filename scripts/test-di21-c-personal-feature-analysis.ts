@@ -157,12 +157,14 @@ await check("validate rejects classical jargon in plain_analysis", () => {
 });
 
 await check("markQaPersonalFeatureBasisText marks traditional terms without soft LLM", () => {
-  const marked = markQaPersonalFeatureBasisText(
+  const mark = markQaPersonalFeatureBasisText(
     "日主壬水偏旺，与伤官形成表达张力。",
     "zh",
   );
-  assert.ok(marked.includes("⟦t:"), `expected markers, got: ${marked}`);
-  assert.ok(!marked.includes("runEvidenceSoftGenerate"));
+  assert.equal(mark.ok, true);
+  if (!mark.ok) return;
+  assert.ok(mark.marked.includes("⟦t:"), `expected markers, got: ${mark.marked}`);
+  assert.ok(!mark.marked.includes("runEvidenceSoftGenerate"));
 });
 
 await check("no usable chart → unavailable and zero Luna invoke", async () => {
@@ -285,6 +287,59 @@ await check("P3: raw basis_text unchanged; marked soft-ready; one invoke", async
   assert.match(result.artifact.basis_text_marked, /⟦t:stem_geng\|/);
   assert.match(result.artifact.basis_text_marked, /⟦t:yong_shen\|/);
   assert.match(result.artifact.basis_text_marked, /⟦t:stem_ren\|/);
+});
+
+await check("P3-FU1: unresolved ⟦w:⟧ slot → failed artifact; raw basis kept; session untouched", async () => {
+  const RAW =
+    "日主偏旺，另有⟦w:完全假造词xyz⟧未映射。";
+  const PLAIN =
+    "你做选择时更怕把退路一次烧光，所以会先把安全垫垫厚再动。";
+  const session = testSessionState("s_di21c_p3_fu1_w", NOW, {
+    original_question: "要不要换工作",
+    expires_at: "2027-12-07T18:00:00.000Z",
+    locked_output_locale: "zh",
+  });
+  const before = JSON.stringify({
+    dc: session.decision_context ?? null,
+    us: session.decision_understanding ?? null,
+    bp: session.decision_blueprint ?? null,
+  });
+  let invokes = 0;
+  const result = await generateQaPersonalFeatureAnalysis({
+    session,
+    source_turn_id: "turn_fu1_w",
+    attempt_id: "attempt_fu1_w",
+    user_statement: "我更怕把退路一次烧光",
+    current_question: "要不要换工作",
+    now: NOW,
+    __testOnlyProfile: profileFixture(),
+    testLunaCaller: async (input) => {
+      invokes += 1;
+      return mockLuna(
+        JSON.stringify({
+          status: "available",
+          plain_analysis: PLAIN,
+          basis_text: RAW,
+          source_fields: ["structured.day_master", "structured.strength"],
+          analysis_notes: [],
+        }),
+      )(input);
+    },
+  });
+  assert.equal(invokes, 1);
+  assert.equal(result.artifact.status, "failed");
+  assert.match(String(result.artifact.reason ?? ""), /unresolved_term_slot/);
+  assert.equal(result.artifact.basis_text, RAW);
+  assert.equal(result.artifact.basis_text_marked, "");
+  assert.equal(result.artifact.plain_analysis, PLAIN);
+  assert.equal(
+    JSON.stringify({
+      dc: session.decision_context ?? null,
+      us: session.decision_understanding ?? null,
+      bp: session.decision_blueprint ?? null,
+    }),
+    before,
+  );
 });
 
 await check("model none → status none (no fake available body)", async () => {

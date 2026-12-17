@@ -564,7 +564,10 @@ const INCIDENT =
 
 for (const loc of ["en", "es", "fr", "de", "zh"] as const) {
   check(`incident basis final soft render · ${loc}`, () => {
-    const marked = markQaPersonalFeatureBasisText(INCIDENT, loc);
+    const mark = markQaPersonalFeatureBasisText(INCIDENT, loc);
+    assert.equal(mark.ok, true, mark.ok ? "ok" : mark.reason);
+    if (!mark.ok) return;
+    const marked = mark.marked;
     assert.ok(!/cai_guan_co_presence/.test(marked), "no compound slug");
     assert.ok(/⟦t:class_cai_xing\|/.test(marked), "cai atomic");
     assert.ok(/⟦t:class_guan_xing\|/.test(marked), "guan atomic");

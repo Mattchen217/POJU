@@ -13,6 +13,8 @@ import {
   bareMingliWordInPlain,
   encodeAndPolishDeliveryEvidence,
   encodeTermMarker,
+  listUnresolvedWordSlots,
+  maskMarkersForAudit,
   normalizeTermMarkerIds,
   rewriteMarkersWithSsotSoft,
 } from "@/lib/llm/sanitize/term-marking";
@@ -263,6 +265,37 @@ function asStringArray(v: unknown, maxItems: number, maxLen: number): string[] {
   return out;
 }
 
+export type MarkQaPersonalFeatureBasisResult =
+  | { ok: true; marked: string }
+  | { ok: false; reason: string };
+
+/**
+ * DI2-aligned post-mark fail-closed gates (same bar as polishBasis):
+ * - unresolved ⟦w:⟧ / ⟦词:⟧ slots must not ship to UI
+ * - residual traditional source terms outside valid markers must not ship
+ *
+ * Valid markers are masked before residual audit so their traditional
+ * surfaces do not falsely trip the bare-term gate.
+ */
+export function validateMarkedPfaBasisText(
+  marked: string,
+): { ok: true } | { ok: false; reason: string } {
+  const unresolved = listUnresolvedWordSlots(marked);
+  if (unresolved.length > 0) {
+    return {
+      ok: false,
+      reason: `unresolved_term_slot:basis_text:${unresolved[0]}`,
+    };
+  }
+  // All locales: Chinese source terms retained for marking must not survive
+  // unmarked into user-facing evidence (same inventory as DI2 bare audit).
+  const bare = bareMingliWordInPlain(maskMarkersForAudit(marked));
+  if (bare) {
+    return { ok: false, reason: `bare_term:basis_text:${bare}` };
+  }
+  return { ok: true };
+}
+
 /**
  * Deterministic evidence-style mark for basis_text.
  *
@@ -274,13 +307,16 @@ function asStringArray(v: unknown, maxItems: number, maxLen: number): string[] {
  * - paragraph-preserving wrapper (DI2 helper collapses newlines; PFA evidence
  *   needs cross-paragraph repeat interactivity)
  * - `markIsolatedStemBranchChars` for mixed-language bare stems (e.g. 「丙 day master」)
+ *
+ * Fail-closed after polish (DI2 polishBasis parity): unresolved word slots or
+ * residual unmarked traditional terms → `{ ok: false }` (no available artifact).
  */
 export function markQaPersonalFeatureBasisText(
   basisText: string,
   locale: string,
-): string {
+): MarkQaPersonalFeatureBasisResult {
   const raw = basisText.trim();
-  if (!raw) return "";
+  if (!raw) return { ok: true, marked: "" };
   const withCaiGuan = markCaiGuanCoPresenceCompositional(raw, locale);
   // Preserve paragraph breaks: encodeAndPolishDeliveryEvidence collapses \n.
   const parts = withCaiGuan.split(/(\n\n+)/);
@@ -297,9 +333,14 @@ export function markQaPersonalFeatureBasisText(
       normalizeTermMarkerIds(marked, locale),
       locale,
     );
+    const gate = validateMarkedPfaBasisText(marked);
+    if (!gate.ok) return gate;
     out.push(marked);
   }
-  return out.join("").trim();
+  const joined = out.join("").trim();
+  const finalGate = validateMarkedPfaBasisText(joined);
+  if (!finalGate.ok) return finalGate;
+  return { ok: true, marked: joined };
 }
 
 export function parseQaPersonalFeatureModelOutput(
@@ -753,10 +794,37 @@ export async function generateQaPersonalFeatureAnalysis(
       );
     }
 
-    const basis_text_marked = markQaPersonalFeatureBasisText(
-      out.basis_text,
-      locale,
-    );
+    const markResult = markQaPersonalFeatureBasisText(out.basis_text, locale);
+    if (!markResult.ok) {
+      return finish(
+        baseArtifact({
+          session: input.session,
+          source_turn_id,
+          source_question_id,
+          attempt_id,
+          locale,
+          profile_hash,
+          calculation_schema_version,
+          now,
+          status: "failed",
+          reason: markResult.reason,
+          // Keep raw model basis for debug; do not ship marked unresolved text.
+          plain_analysis: out.plain_analysis,
+          basis_text: out.basis_text,
+          basis_text_marked: "",
+          source_fields: out.source_fields,
+          analysis_notes: out.analysis_notes,
+        }),
+        {
+          source: input.testLunaCaller ? "test_hook" : "openrouter",
+          provider: luna.provider ?? null,
+          model: luna.model ?? null,
+          latency_ms: Date.now() - startedAt,
+          attempt_count: 1,
+          model_invoked: true,
+        },
+      );
+    }
 
     return finish(
       baseArtifact({
@@ -772,7 +840,7 @@ export async function generateQaPersonalFeatureAnalysis(
         reason: null,
         plain_analysis: out.plain_analysis,
         basis_text: out.basis_text,
-        basis_text_marked,
+        basis_text_marked: markResult.marked,
         source_fields: out.source_fields,
         analysis_notes: out.analysis_notes,
       }),
