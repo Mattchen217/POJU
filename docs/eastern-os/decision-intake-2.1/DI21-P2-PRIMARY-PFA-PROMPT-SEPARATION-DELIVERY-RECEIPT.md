@@ -11,7 +11,7 @@ Stopped after P2. Did not start P3 (`basis_text` terminology) or P4 (Primary USE
 | Item | SHA |
 |---|---|
 | Baseline `origin/main` | `b7afd82a2a14de2d9fa268b697625f615de2c391` |
-| Implementation commit | _(filled after commit)_ |
+| Implementation commit | `363a514b59426983e67ef619b5d37e8968beebf0` |
 | Final `origin/main` | _(filled after push)_ |
 
 ## Changed files (this delivery only)
