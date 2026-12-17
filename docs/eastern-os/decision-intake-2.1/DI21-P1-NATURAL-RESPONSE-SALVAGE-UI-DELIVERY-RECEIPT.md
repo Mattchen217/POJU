@@ -12,7 +12,7 @@
 | FU1 integration test | `2b7dfece37ad0adae99f632dcf6271b26b6959db` |
 | FU1 receipt SHA annotation | `2f3f5bf744f11f676eaef93139cb94b71f7ef267` |
 | FU2 | `dd3968b77ae163b36ca354364c4b5e27217affd6` |
-| FU2 receipt SHA annotation | *(this commit on origin/main)* |
+| FU2 receipt SHA annotation | `131240256d342cc022254578a2d18b7752c0c8d8` |
 
 ## Root cause (P1 — accepted)
 
