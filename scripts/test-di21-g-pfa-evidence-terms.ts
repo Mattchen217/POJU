@@ -167,7 +167,7 @@ function incidentSegments(): QaPersonalFeatureBasisSegment[] {
       type: "term",
       term_id: "yong_shen",
       source_fields: [
-        "structured.bazi_enrichment.yongshen_analysis.elements_han",
+        "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
       ],
     },
     { type: "text", text: " is linked to " },
@@ -175,26 +175,26 @@ function incidentSegments(): QaPersonalFeatureBasisSegment[] {
       type: "term",
       term_id: "water",
       source_fields: [
-        "structured.bazi_enrichment.yongshen_analysis.elements_han",
+        "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
       ],
     },
     { type: "text", text: ", and " },
     {
       type: "term",
       term_id: "favorable_element",
-      source_fields: ["structured.xi_shen"],
+      source_fields: ["structured.xi_shen.0"],
     },
     { type: "text", text: " to " },
     {
       type: "term",
       term_id: "metal",
-      source_fields: ["structured.xi_shen"],
+      source_fields: ["structured.xi_shen.0"],
     },
     { type: "text", text: ". The current " },
     {
       type: "term",
       term_id: "decade",
-      source_fields: ["structured.da_yun"],
+      source_fields: ["structured.da_yun.0.start_age"],
     },
     { type: "text", text: " emphasizes " },
     {
@@ -222,6 +222,11 @@ check("prompt uses basis_segments protocol; no traditional-source marking mandat
   assert.ok(en.includes("禁止出现任何汉字"));
   assert.ok(en.includes("closed_set_only"));
   assert.ok(en.includes("禁止把 ziwei_closed_set 当作本轮 available 依据性结论的来源"));
+  assert.ok(
+    en.includes("structured.bazi_enrichment.yongshen_analysis.elements_han.0"),
+  );
+  assert.ok(en.includes("必须从本轮该 term 在 allowed_term_manifest 中列出的来源里选择"));
+  assert.ok(!en.includes('"source_fields": ["structured.yong_shen"]'));
   assert.ok(!en.includes("保留代码术语表可识别的规范传统源词原形"));
   const src = readFileSync(
     join(process.cwd(), "lib/poju/decision-intake/qa-personal-feature-analysis.ts"),

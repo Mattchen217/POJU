@@ -207,7 +207,7 @@ function availableSegmentsPayload() {
         type: "term" as const,
         term_id: "yong_shen",
         source_fields: [
-          "structured.bazi_enrichment.yongshen_analysis.elements_han",
+          "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
         ],
       },
       { type: "text" as const, text: "取" },
@@ -215,20 +215,20 @@ function availableSegmentsPayload() {
         type: "term" as const,
         term_id: "water",
         source_fields: [
-          "structured.bazi_enrichment.yongshen_analysis.elements_han",
+          "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
         ],
       },
       { type: "text" as const, text: "，" },
       {
         type: "term" as const,
         term_id: "favorable_element",
-        source_fields: ["structured.xi_shen"],
+        source_fields: ["structured.xi_shen.0"],
       },
       { type: "text" as const, text: "取" },
       {
         type: "term" as const,
         term_id: "metal",
-        source_fields: ["structured.xi_shen"],
+        source_fields: ["structured.xi_shen.0"],
       },
       { type: "text" as const, text: "。" },
     ],
@@ -237,8 +237,8 @@ function availableSegmentsPayload() {
       "structured.pillars_detail.day.stem",
       "structured.pattern_structure.concepts.0",
       "structured.pattern_structure.concepts.1",
-      "structured.bazi_enrichment.yongshen_analysis.elements_han",
-      "structured.xi_shen",
+      "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
+      "structured.xi_shen.0",
     ],
     analysis_notes: [],
   };
@@ -307,13 +307,13 @@ async function main() {
     assert.equal(yong!.role_term_id, "yong_shen");
     assert.equal(yong!.element_term_id, "water");
     assert.deepEqual(yong!.source_fields, [
-      "structured.bazi_enrichment.yongshen_analysis.elements_han",
+      "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
     ]);
     const xi = proj.semantic_interpretation.roles.xi_shen[0];
     assert.ok(xi);
     assert.equal(xi!.role_term_id, "favorable_element");
     assert.equal(xi!.element_term_id, "metal");
-    assert.deepEqual(xi!.source_fields, ["structured.xi_shen"]);
+    assert.deepEqual(xi!.source_fields, ["structured.xi_shen.0"]);
     const season = proj.semantic_interpretation.season_element;
     assert.ok(season);
     assert.equal(season!.element_term_id, "wood");
@@ -442,6 +442,14 @@ async function main() {
         "disputed water must not register via yong sources",
       );
     }
+    assert.ok(
+      !proj.allowed_term_manifest.some((t) => t.term_id === "metal" &&
+        t.source_fields.some(
+          (f) =>
+            f.includes("yongshen_analysis.elements_han") ||
+            f === "structured.yong_shen",
+        )),
+    );
     const blocked = validateQaPersonalFeatureModelOutput({
       profile: { ...profileFixture(), structured },
       locale: "en",
@@ -533,6 +541,303 @@ async function main() {
     assert.ok(en.includes("closed_set_only"));
     assert.ok(en.includes("禁止把 ziwei_closed_set 当作本轮 available 依据性结论的来源"));
     assert.ok(!en.includes("紫微闭集文本只能引用 ziwei_closed_set 本身"));
+    assert.ok(
+      en.includes(
+        "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
+      ),
+    );
+    assert.ok(en.includes("必须从本轮该 term 在 allowed_term_manifest 中列出的来源里选择"));
+    assert.ok(!en.includes('"source_fields": ["structured.yong_shen"]'));
+  });
+
+  await check("FU3 dual-source: unmapped non-empty fail-closed", () => {
+    // enrich valid + fallback unknown → unresolved, no yong/water via yong sources
+    const unknownFallback = structuredFixture();
+    unknownFallback.yong_shen = "unknown-value";
+    const uProj = buildPfaSemanticProjection({
+      structured: unknownFallback,
+      locale: "en",
+    });
+    assert.equal(uProj.semantic_interpretation.roles.yong_shen?.unresolved, true);
+    assert.equal(
+      uProj.semantic_interpretation.roles.yong_shen?.unresolved_reason,
+      "yong_element_incomplete_mapping",
+    );
+    assert.ok(!uProj.allowed_term_manifest.some((t) => t.term_id === "yong_shen"));
+    const waterViaYong = uProj.allowed_term_manifest.find((t) => t.term_id === "water");
+    if (waterViaYong) {
+      assert.ok(
+        !waterViaYong.source_fields.some((f) =>
+          f.includes("yongshen_analysis.elements_han"),
+        ),
+      );
+    }
+
+    // enrich unknown + fallback valid
+    const unknownEnrich = structuredFixture();
+    unknownEnrich.bazi_enrichment!.yongshen_analysis.elements_han = ["nonsense"];
+    unknownEnrich.yong_shen = "water";
+    const eProj = buildPfaSemanticProjection({
+      structured: unknownEnrich,
+      locale: "en",
+    });
+    assert.equal(eProj.semantic_interpretation.roles.yong_shen?.unresolved, true);
+    assert.ok(!eProj.allowed_term_manifest.some((t) => t.term_id === "yong_shen"));
+
+    // xi: enrich mapped + fallback has unmapped non-empty → incomplete
+    const xiIncomplete = structuredFixture();
+    xiIncomplete.bazi_enrichment!.yongshen_analysis.elements_han = ["水", "木"];
+    xiIncomplete.xi_shen = ["wood", "unknown-value"];
+    const xiProj = buildPfaSemanticProjection({
+      structured: xiIncomplete,
+      locale: "en",
+    });
+    assert.equal(xiProj.semantic_interpretation.roles.xi_shen[0]?.unresolved, true);
+    assert.equal(
+      xiProj.semantic_interpretation.roles.xi_shen[0]?.unresolved_reason,
+      "xi_element_incomplete_mapping",
+    );
+    assert.ok(
+      !xiProj.allowed_term_manifest.some((t) => t.term_id === "favorable_element"),
+    );
+
+    // ji: one of multiple enrich values unmapped → whole role unresolved
+    const jiPartial = structuredFixture();
+    jiPartial.bazi_enrichment!.yongshen_analysis.ji_elements_han = ["火", "???"];
+    jiPartial.ji_shen = [];
+    const jiProj = buildPfaSemanticProjection({
+      structured: jiPartial,
+      locale: "en",
+    });
+    assert.equal(jiProj.semantic_interpretation.roles.ji_shen[0]?.unresolved, true);
+    assert.ok(
+      !jiProj.allowed_term_manifest.some((t) => t.term_id === "unfavorable_element"),
+    );
+
+    // both empty → no yong binding
+    const bothEmpty = structuredFixture();
+    bothEmpty.yong_shen = "";
+    bothEmpty.bazi_enrichment!.yongshen_analysis.elements_han = [];
+    const emptyProj = buildPfaSemanticProjection({
+      structured: bothEmpty,
+      locale: "en",
+    });
+    assert.equal(emptyProj.semantic_interpretation.roles.yong_shen, null);
+  });
+
+  await check("FU3 index-precise provenance via full validator", () => {
+    const profile = profileFixture();
+    // Add enrich xi so elements_han.1 exists
+    profile.structured.bazi_enrichment!.yongshen_analysis.elements_han = [
+      "水",
+      "金",
+    ];
+    profile.structured.xi_shen = ["metal"];
+    const proj = buildPfaSemanticProjection({
+      structured: profile.structured,
+      locale: "en",
+      ziwei_closed_set: profile.ziwei_closed_set,
+    });
+    const cai = proj.allowed_term_manifest.find((t) => t.term_id === "class_cai_xing");
+    assert.ok(cai);
+    assert.deepEqual(cai!.source_fields, [
+      "structured.pattern_structure.concepts.0",
+    ]);
+    const guan = proj.allowed_term_manifest.find((t) => t.term_id === "class_guan_xing");
+    assert.deepEqual(guan!.source_fields, [
+      "structured.pattern_structure.concepts.1",
+    ]);
+    const yong = proj.allowed_term_manifest.find((t) => t.term_id === "yong_shen");
+    assert.deepEqual(yong!.source_fields, [
+      "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
+    ]);
+    const fav = proj.allowed_term_manifest.find(
+      (t) => t.term_id === "favorable_element",
+    );
+    assert.ok(
+      fav!.source_fields.every((f) => f.endsWith("elements_han.1")),
+    );
+    const decade = proj.allowed_term_manifest.find((t) => t.term_id === "decade");
+    assert.ok(decade);
+    assert.ok(
+      decade!.source_fields.every(
+        (f) => f.includes("start_age") || f.includes("start_year"),
+      ),
+    );
+    assert.ok(!decade!.source_fields.some((f) => f.endsWith(".ganzhi")));
+    assert.ok(!decade!.source_fields.includes("structured.da_yun"));
+
+    const siblingConcept = validateQaPersonalFeatureModelOutput({
+      profile,
+      locale: "en",
+      allowed_term_manifest: proj.allowed_term_manifest,
+      output: {
+        status: "available",
+        plain_analysis: "You prefer a thicker safety pad before moving.",
+        basis_segments: [
+          {
+            type: "term",
+            term_id: "class_cai_xing",
+            source_fields: ["structured.pattern_structure.concepts.1"],
+          },
+        ],
+        source_fields: ["structured.pattern_structure.concepts.1"],
+        analysis_notes: [],
+      },
+    });
+    assert.equal(siblingConcept.ok, false);
+    if (!siblingConcept.ok) {
+      assert.equal(siblingConcept.reason, "term_source_not_allowed");
+    }
+
+    const parentConcepts = validateQaPersonalFeatureModelOutput({
+      profile,
+      locale: "en",
+      allowed_term_manifest: proj.allowed_term_manifest,
+      output: {
+        status: "available",
+        plain_analysis: "You prefer a thicker safety pad before moving.",
+        basis_segments: [
+          {
+            type: "term",
+            term_id: "class_cai_xing",
+            source_fields: ["structured.pattern_structure.concepts"],
+          },
+        ],
+        source_fields: ["structured.pattern_structure.concepts"],
+        analysis_notes: [],
+      },
+    });
+    assert.equal(parentConcepts.ok, false);
+
+    const yongCitesXi = validateQaPersonalFeatureModelOutput({
+      profile,
+      locale: "en",
+      allowed_term_manifest: proj.allowed_term_manifest,
+      output: {
+        status: "available",
+        plain_analysis: "You prefer a thicker safety pad before moving.",
+        basis_segments: [
+          {
+            type: "term",
+            term_id: "yong_shen",
+            source_fields: [
+              "structured.bazi_enrichment.yongshen_analysis.elements_han.1",
+            ],
+          },
+        ],
+        source_fields: [
+          "structured.bazi_enrichment.yongshen_analysis.elements_han.1",
+        ],
+        analysis_notes: [],
+      },
+    });
+    assert.equal(yongCitesXi.ok, false);
+
+    const xiCitesYong = validateQaPersonalFeatureModelOutput({
+      profile,
+      locale: "en",
+      allowed_term_manifest: proj.allowed_term_manifest,
+      output: {
+        status: "available",
+        plain_analysis: "You prefer a thicker safety pad before moving.",
+        basis_segments: [
+          {
+            type: "term",
+            term_id: "favorable_element",
+            source_fields: [
+              "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
+            ],
+          },
+        ],
+        source_fields: [
+          "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
+        ],
+        analysis_notes: [],
+      },
+    });
+    assert.equal(xiCitesYong.ok, false);
+
+    const hiddenSibling = validateQaPersonalFeatureModelOutput({
+      profile,
+      locale: "en",
+      allowed_term_manifest: proj.allowed_term_manifest,
+      output: {
+        status: "available",
+        plain_analysis: "You prefer a thicker safety pad before moving.",
+        basis_segments: [
+          {
+            type: "term",
+            term_id: "stem_jia",
+            // month hidden_stems.0 is 甲; citing .1 (丙) must fail for stem_jia
+            source_fields: ["structured.pillars_detail.month.hidden_stems.1"],
+          },
+        ],
+        source_fields: ["structured.pillars_detail.month.hidden_stems.1"],
+        analysis_notes: [],
+      },
+    });
+    assert.equal(hiddenSibling.ok, false);
+
+    const hiddenOk = validateQaPersonalFeatureModelOutput({
+      profile,
+      locale: "en",
+      allowed_term_manifest: proj.allowed_term_manifest,
+      output: {
+        status: "available",
+        plain_analysis: "You prefer a thicker safety pad before moving.",
+        basis_segments: [
+          {
+            type: "term",
+            term_id: "stem_jia",
+            source_fields: ["structured.pillars_detail.month.hidden_stems.0"],
+          },
+        ],
+        source_fields: ["structured.pillars_detail.month.hidden_stems.0"],
+        analysis_notes: [],
+      },
+    });
+    assert.equal(hiddenOk.ok, true);
+
+    const decadeGanzi = validateQaPersonalFeatureModelOutput({
+      profile,
+      locale: "en",
+      allowed_term_manifest: proj.allowed_term_manifest,
+      output: {
+        status: "available",
+        plain_analysis: "You prefer a thicker safety pad before moving.",
+        basis_segments: [
+          {
+            type: "term",
+            term_id: "decade",
+            source_fields: ["structured.da_yun.0.ganzhi"],
+          },
+        ],
+        source_fields: ["structured.da_yun.0.ganzhi"],
+        analysis_notes: [],
+      },
+    });
+    assert.equal(decadeGanzi.ok, false);
+
+    const decadeOk = validateQaPersonalFeatureModelOutput({
+      profile,
+      locale: "en",
+      allowed_term_manifest: proj.allowed_term_manifest,
+      output: {
+        status: "available",
+        plain_analysis: "You prefer a thicker safety pad before moving.",
+        basis_segments: [
+          {
+            type: "term",
+            term_id: "decade",
+            source_fields: ["structured.da_yun.0.start_age"],
+          },
+        ],
+        source_fields: ["structured.da_yun.0.start_age"],
+        analysis_notes: [],
+      },
+    });
+    assert.equal(decadeOk.ok, true);
   });
 
   await check("provenance: unrelated / mixed / parent-too-broad rejected", () => {
@@ -561,13 +866,25 @@ async function main() {
     );
     assert.equal(
       isSourceFieldAllowedForTerm("structured.pattern_structure.concepts.0", [
-        "structured.pattern_structure.concepts",
+        "structured.pattern_structure.concepts.0",
       ]),
       true,
     );
     assert.equal(
+      isSourceFieldAllowedForTerm("structured.pattern_structure.concepts.1", [
+        "structured.pattern_structure.concepts.0",
+      ]),
+      false,
+    );
+    assert.equal(
+      isSourceFieldAllowedForTerm("structured.pattern_structure.concepts", [
+        "structured.pattern_structure.concepts.0",
+      ]),
+      false,
+    );
+    assert.equal(
       isSourceFieldAllowedForTerm("structured.pattern_structure.source_fields", [
-        "structured.pattern_structure.concepts",
+        "structured.pattern_structure.concepts.0",
       ]),
       false,
     );
@@ -596,12 +913,12 @@ async function main() {
             type: "term",
             term_id: "yong_shen",
             source_fields: [
-              "structured.bazi_enrichment.yongshen_analysis.elements_han",
+              "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
             ],
           },
         ],
         source_fields: [
-          "structured.bazi_enrichment.yongshen_analysis.elements_han",
+          "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
         ],
         analysis_notes: [],
       },
@@ -620,13 +937,13 @@ async function main() {
             type: "term",
             term_id: "yong_shen",
             source_fields: [
-              "structured.bazi_enrichment.yongshen_analysis.elements_han",
+              "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
               "structured.pillars_detail.year.shen_sha",
             ],
           },
         ],
         source_fields: [
-          "structured.bazi_enrichment.yongshen_analysis.elements_han",
+          "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
           "structured.pillars_detail.year.shen_sha",
         ],
         analysis_notes: [],
@@ -667,12 +984,12 @@ async function main() {
             type: "term",
             term_id: "yong_shen",
             source_fields: [
-              "structured.bazi_enrichment.yongshen_analysis.elements_han",
+              "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
             ],
           },
         ],
         source_fields: [
-          "structured.bazi_enrichment.yongshen_analysis.elements_han",
+          "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
           "structured.da_yun",
         ],
         analysis_notes: [],
@@ -836,7 +1153,7 @@ async function main() {
           type: "term",
           term_id: "yong_shen",
           source_fields: [
-            "structured.bazi_enrichment.yongshen_analysis.elements_han",
+            "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
           ],
         },
         { type: "text", text: " with " },
@@ -844,7 +1161,7 @@ async function main() {
           type: "term",
           term_id: "water",
           source_fields: [
-            "structured.bazi_enrichment.yongshen_analysis.elements_han",
+            "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
           ],
         },
         { type: "text", text: "." },
@@ -966,7 +1283,7 @@ async function main() {
               type: "term",
               term_id: "yong_shen",
               source_fields: [
-                "structured.bazi_enrichment.yongshen_analysis.elements_han",
+                "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
               ],
             },
             { type: "text", text: " linked to " },
@@ -974,7 +1291,7 @@ async function main() {
               type: "term",
               term_id: "water",
               source_fields: [
-                "structured.bazi_enrichment.yongshen_analysis.elements_han",
+                "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
               ],
             },
             { type: "text", text: "." },
@@ -982,7 +1299,7 @@ async function main() {
           source_fields: [
             "structured.pattern_structure.concepts.0",
             "structured.pattern_structure.concepts.1",
-            "structured.bazi_enrichment.yongshen_analysis.elements_han",
+            "structured.bazi_enrichment.yongshen_analysis.elements_han.0",
           ],
           analysis_notes: [],
         }),

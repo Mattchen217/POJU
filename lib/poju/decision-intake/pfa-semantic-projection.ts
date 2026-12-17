@@ -420,11 +420,8 @@ export function buildPfaSemanticProjection(input: {
     let allMapped = true;
     const conceptSourcesUsed: string[] = [];
     ps.concepts.forEach((c, index) => {
-      // Exact concept-array provenance — not pattern_structure metadata siblings.
-      const src = [
-        `structured.pattern_structure.concepts.${index}`,
-        "structured.pattern_structure.concepts",
-      ];
+      // Index-precise only — never register parent concepts[] (sibling indices).
+      const src = [`structured.pattern_structure.concepts.${index}`];
       if (addManifest(manifest, c, src, "ten_god_class", locale)) {
         mapped.push(c);
         conceptSourcesUsed.push(...src);
@@ -463,16 +460,12 @@ export function buildPfaSemanticProjection(input: {
     );
   }
 
-  // --- Yong / Xi / Ji: conflict fail-closed (no manifest when disputed) ---
+  // --- Yong / Xi / Ji: dual-source completeness fail-closed (FU3) ---
   const yongAnalysis = structured.bazi_enrichment?.yongshen_analysis;
 
-  function slugSet(raws: unknown[]): string[] {
-    const out: string[] = [];
-    for (const r of raws) {
-      const el = elementSlugExact(r);
-      if (el) out.push(el);
-    }
-    return [...new Set(out)].sort();
+  function isPresentRaw(raw: unknown): boolean {
+    if (raw == null) return false;
+    return String(raw).trim().length > 0;
   }
 
   function setsEqual(a: string[], b: string[]): boolean {
@@ -480,43 +473,84 @@ export function buildPfaSemanticProjection(input: {
     return a.every((v, i) => v === b[i]);
   }
 
+  /** Map every non-empty raw; incomplete if any non-empty value fails exact map. */
+  function mapElementSide(raws: unknown[]): {
+    present: boolean;
+    complete: boolean;
+    slugs: string[];
+    raws: string[];
+  } {
+    const presentRaws: string[] = [];
+    for (const r of raws) {
+      if (!isPresentRaw(r)) continue;
+      presentRaws.push(String(r).trim());
+    }
+    if (presentRaws.length === 0) {
+      return { present: false, complete: true, slugs: [], raws: [] };
+    }
+    const slugs: string[] = [];
+    let complete = true;
+    for (const r of presentRaws) {
+      const el = elementSlugExact(r);
+      if (!el) complete = false;
+      else slugs.push(el);
+    }
+    return {
+      present: true,
+      complete,
+      slugs: [...new Set(slugs)].sort(),
+      raws: presentRaws,
+    };
+  }
+
   let yong_shen: PfaSemanticRoleBinding | null = null;
   {
     const enrichRaw = yongAnalysis?.elements_han?.[0];
-    const enrichEl = enrichRaw != null ? elementSlugExact(enrichRaw) : null;
+    const enrichPresent = isPresentRaw(enrichRaw);
+    const enrichEl = enrichPresent ? elementSlugExact(enrichRaw) : null;
     const fallbackRaw = String(structured.yong_shen ?? "").trim();
-    const fallbackEl = fallbackRaw ? elementSlugExact(fallbackRaw) : null;
-    const bothPresent = enrichRaw != null && Boolean(fallbackRaw);
-    const enrichParseable = enrichRaw != null; // enrichment slot present
-    const conflict =
-      bothPresent &&
-      enrichEl != null &&
-      fallbackEl != null &&
-      enrichEl !== fallbackEl;
+    const fallbackPresent = Boolean(fallbackRaw);
+    const fallbackEl = fallbackPresent ? elementSlugExact(fallbackRaw) : null;
+    const enrichField =
+      "structured.bazi_enrichment.yongshen_analysis.elements_han.0";
+    const fallbackField = "structured.yong_shen";
 
-    if (conflict) {
-      const fields = [
-        "structured.bazi_enrichment.yongshen_analysis.elements_han",
-        "structured.yong_shen",
-      ];
-      pushUnresolved(
-        unresolved,
-        `${String(enrichRaw)}≠${fallbackRaw}`,
-        fields,
-        "yong_element_conflict",
-      );
-      yong_shen = {
-        role_term_id: "yong_shen",
-        element_term_id: null,
-        source_fields: fields,
-        unresolved: true,
-        unresolved_reason: "yong_element_conflict",
-      };
-      // Fail-closed: do NOT register yong_shen / disputed elements.
-    } else if (enrichParseable) {
-      const fields = [
-        "structured.bazi_enrichment.yongshen_analysis.elements_han",
-      ];
+    if (enrichPresent && fallbackPresent) {
+      const bothMapped = enrichEl != null && fallbackEl != null;
+      const agree = bothMapped && enrichEl === fallbackEl;
+      if (!agree) {
+        const fields = [enrichField, fallbackField];
+        const reason =
+          !bothMapped
+            ? "yong_element_incomplete_mapping"
+            : "yong_element_conflict";
+        pushUnresolved(
+          unresolved,
+          `${String(enrichRaw)}|${fallbackRaw}`,
+          fields,
+          reason,
+        );
+        yong_shen = {
+          role_term_id: "yong_shen",
+          element_term_id: null,
+          source_fields: fields,
+          unresolved: true,
+          unresolved_reason: reason,
+        };
+      } else {
+        // Dual-source agree — enrichment is authority; index-precise path.
+        const fields = [enrichField];
+        addManifest(manifest, "yong_shen", fields, "role", locale);
+        addManifest(manifest, enrichEl!, fields, "element", locale);
+        yong_shen = {
+          role_term_id: "yong_shen",
+          element_term_id: enrichEl,
+          source_fields: fields,
+          unresolved: false,
+        };
+      }
+    } else if (enrichPresent) {
+      const fields = [enrichField];
       if (enrichEl) {
         addManifest(manifest, "yong_shen", fields, "role", locale);
         addManifest(manifest, enrichEl, fields, "element", locale);
@@ -527,7 +561,12 @@ export function buildPfaSemanticProjection(input: {
           unresolved: false,
         };
       } else {
-        pushUnresolved(unresolved, String(enrichRaw), fields, "yong_element_unmapped");
+        pushUnresolved(
+          unresolved,
+          String(enrichRaw),
+          fields,
+          "yong_element_unmapped",
+        );
         yong_shen = {
           role_term_id: "yong_shen",
           element_term_id: null,
@@ -536,8 +575,8 @@ export function buildPfaSemanticProjection(input: {
           unresolved_reason: "yong_element_unmapped",
         };
       }
-    } else if (fallbackRaw) {
-      const fields = ["structured.yong_shen"];
+    } else if (fallbackPresent) {
+      const fields = [fallbackField];
       if (fallbackEl) {
         addManifest(manifest, "yong_shen", fields, "role", locale);
         addManifest(manifest, fallbackEl, fields, "element", locale);
@@ -548,7 +587,12 @@ export function buildPfaSemanticProjection(input: {
           unresolved: false,
         };
       } else {
-        pushUnresolved(unresolved, fallbackRaw, fields, "yong_element_unmapped");
+        pushUnresolved(
+          unresolved,
+          fallbackRaw,
+          fields,
+          "yong_element_unmapped",
+        );
         yong_shen = {
           role_term_id: "yong_shen",
           element_term_id: null,
@@ -562,43 +606,57 @@ export function buildPfaSemanticProjection(input: {
 
   const xi_shen: PfaSemanticRoleBinding[] = [];
   {
-    const enrichXi = (yongAnalysis?.elements_han ?? []).slice(1);
-    const fallbackXi = structured.xi_shen ?? [];
-    const enrichSlugs = slugSet(enrichXi);
-    const fallbackSlugs = slugSet(fallbackXi);
-    const bothSides =
-      enrichXi.length > 0 && fallbackXi.some((r) => String(r ?? "").trim());
-    const conflict =
-      bothSides &&
-      enrichSlugs.length > 0 &&
-      fallbackSlugs.length > 0 &&
-      !setsEqual(enrichSlugs, fallbackSlugs);
+    const elementsHan = yongAnalysis?.elements_han ?? [];
+    const enrichEntries: { index: number; raw: string }[] = [];
+    for (let i = 1; i < elementsHan.length; i++) {
+      if (!isPresentRaw(elementsHan[i])) continue;
+      enrichEntries.push({ index: i, raw: String(elementsHan[i]).trim() });
+    }
+    const fallbackEntries: { index: number; raw: string }[] = [];
+    (structured.xi_shen ?? []).forEach((r, index) => {
+      if (!isPresentRaw(r)) return;
+      fallbackEntries.push({ index, raw: String(r).trim() });
+    });
+    const enrichSide = mapElementSide(enrichEntries.map((e) => e.raw));
+    const fallbackSide = mapElementSide(fallbackEntries.map((e) => e.raw));
+    const enrichFields = enrichEntries.map(
+      (e) =>
+        `structured.bazi_enrichment.yongshen_analysis.elements_han.${e.index}`,
+    );
+    const fallbackFields = fallbackEntries.map(
+      (e) => `structured.xi_shen.${e.index}`,
+    );
 
-    if (conflict) {
-      const fields = [
-        "structured.bazi_enrichment.yongshen_analysis.elements_han",
-        "structured.xi_shen",
-      ];
-      pushUnresolved(
-        unresolved,
-        `${enrichSlugs.join(",")}|${fallbackSlugs.join(",")}`,
-        fields,
-        "xi_element_conflict",
-      );
-      xi_shen.push({
-        role_term_id: "favorable_element",
-        element_term_id: null,
-        source_fields: fields,
-        unresolved: true,
-        unresolved_reason: "xi_element_conflict",
-      });
-    } else if (enrichXi.length > 0) {
-      const fields = [
-        "structured.bazi_enrichment.yongshen_analysis.elements_han",
-      ];
-      for (const raw of enrichXi) {
-        const el = elementSlugExact(raw);
-        if (el) {
+    if (enrichSide.present && fallbackSide.present) {
+      const agree =
+        enrichSide.complete &&
+        fallbackSide.complete &&
+        setsEqual(enrichSide.slugs, fallbackSide.slugs);
+      if (!agree) {
+        const fields = [...enrichFields, ...fallbackFields];
+        const reason =
+          !enrichSide.complete || !fallbackSide.complete
+            ? "xi_element_incomplete_mapping"
+            : "xi_element_conflict";
+        pushUnresolved(
+          unresolved,
+          `${enrichSide.raws.join(",")}|${fallbackSide.raws.join(",")}`,
+          fields,
+          reason,
+        );
+        xi_shen.push({
+          role_term_id: "favorable_element",
+          element_term_id: null,
+          source_fields: fields,
+          unresolved: true,
+          unresolved_reason: reason,
+        });
+      } else {
+        for (const e of enrichEntries) {
+          const el = elementSlugExact(e.raw)!;
+          const fields = [
+            `structured.bazi_enrichment.yongshen_analysis.elements_han.${e.index}`,
+          ];
           addManifest(manifest, "favorable_element", fields, "role", locale);
           addManifest(manifest, el, fields, "element", locale);
           xi_shen.push({
@@ -606,24 +664,30 @@ export function buildPfaSemanticProjection(input: {
             element_term_id: el,
             source_fields: fields,
             unresolved: false,
-          });
-        } else {
-          pushUnresolved(unresolved, String(raw), fields, "xi_element_unmapped");
-          xi_shen.push({
-            role_term_id: "favorable_element",
-            element_term_id: null,
-            source_fields: fields,
-            unresolved: true,
-            unresolved_reason: "xi_element_unmapped",
           });
         }
       }
-    } else {
-      const fields = ["structured.xi_shen"];
-      for (const raw of fallbackXi) {
-        if (!String(raw ?? "").trim()) continue;
-        const el = elementSlugExact(raw);
-        if (el) {
+    } else if (enrichSide.present) {
+      if (!enrichSide.complete) {
+        pushUnresolved(
+          unresolved,
+          enrichSide.raws.join(","),
+          enrichFields,
+          "xi_element_unmapped",
+        );
+        xi_shen.push({
+          role_term_id: "favorable_element",
+          element_term_id: null,
+          source_fields: enrichFields,
+          unresolved: true,
+          unresolved_reason: "xi_element_unmapped",
+        });
+      } else {
+        for (const e of enrichEntries) {
+          const el = elementSlugExact(e.raw)!;
+          const fields = [
+            `structured.bazi_enrichment.yongshen_analysis.elements_han.${e.index}`,
+          ];
           addManifest(manifest, "favorable_element", fields, "role", locale);
           addManifest(manifest, el, fields, "element", locale);
           xi_shen.push({
@@ -632,14 +696,34 @@ export function buildPfaSemanticProjection(input: {
             source_fields: fields,
             unresolved: false,
           });
-        } else {
-          pushUnresolved(unresolved, String(raw), fields, "xi_element_unmapped");
+        }
+      }
+    } else if (fallbackSide.present) {
+      if (!fallbackSide.complete) {
+        pushUnresolved(
+          unresolved,
+          fallbackSide.raws.join(","),
+          fallbackFields,
+          "xi_element_unmapped",
+        );
+        xi_shen.push({
+          role_term_id: "favorable_element",
+          element_term_id: null,
+          source_fields: fallbackFields,
+          unresolved: true,
+          unresolved_reason: "xi_element_unmapped",
+        });
+      } else {
+        for (const e of fallbackEntries) {
+          const el = elementSlugExact(e.raw)!;
+          const fields = [`structured.xi_shen.${e.index}`];
+          addManifest(manifest, "favorable_element", fields, "role", locale);
+          addManifest(manifest, el, fields, "element", locale);
           xi_shen.push({
             role_term_id: "favorable_element",
-            element_term_id: null,
+            element_term_id: el,
             source_fields: fields,
-            unresolved: true,
-            unresolved_reason: "xi_element_unmapped",
+            unresolved: false,
           });
         }
       }
@@ -649,42 +733,56 @@ export function buildPfaSemanticProjection(input: {
   const ji_shen: PfaSemanticRoleBinding[] = [];
   {
     const enrichJi = yongAnalysis?.ji_elements_han ?? [];
-    const fallbackJi = structured.ji_shen ?? [];
-    const enrichSlugs = slugSet(enrichJi);
-    const fallbackSlugs = slugSet(fallbackJi);
-    const bothSides =
-      enrichJi.length > 0 && fallbackJi.some((r) => String(r ?? "").trim());
-    const conflict =
-      bothSides &&
-      enrichSlugs.length > 0 &&
-      fallbackSlugs.length > 0 &&
-      !setsEqual(enrichSlugs, fallbackSlugs);
+    const enrichEntries: { index: number; raw: string }[] = [];
+    enrichJi.forEach((r, index) => {
+      if (!isPresentRaw(r)) return;
+      enrichEntries.push({ index, raw: String(r).trim() });
+    });
+    const fallbackEntries: { index: number; raw: string }[] = [];
+    (structured.ji_shen ?? []).forEach((r, index) => {
+      if (!isPresentRaw(r)) return;
+      fallbackEntries.push({ index, raw: String(r).trim() });
+    });
+    const enrichSide = mapElementSide(enrichEntries.map((e) => e.raw));
+    const fallbackSide = mapElementSide(fallbackEntries.map((e) => e.raw));
+    const enrichFields = enrichEntries.map(
+      (e) =>
+        `structured.bazi_enrichment.yongshen_analysis.ji_elements_han.${e.index}`,
+    );
+    const fallbackFields = fallbackEntries.map(
+      (e) => `structured.ji_shen.${e.index}`,
+    );
 
-    if (conflict) {
-      const fields = [
-        "structured.bazi_enrichment.yongshen_analysis.ji_elements_han",
-        "structured.ji_shen",
-      ];
-      pushUnresolved(
-        unresolved,
-        `${enrichSlugs.join(",")}|${fallbackSlugs.join(",")}`,
-        fields,
-        "ji_element_conflict",
-      );
-      ji_shen.push({
-        role_term_id: "unfavorable_element",
-        element_term_id: null,
-        source_fields: fields,
-        unresolved: true,
-        unresolved_reason: "ji_element_conflict",
-      });
-    } else if (enrichJi.length > 0) {
-      const fields = [
-        "structured.bazi_enrichment.yongshen_analysis.ji_elements_han",
-      ];
-      for (const raw of enrichJi) {
-        const el = elementSlugExact(raw);
-        if (el) {
+    if (enrichSide.present && fallbackSide.present) {
+      const agree =
+        enrichSide.complete &&
+        fallbackSide.complete &&
+        setsEqual(enrichSide.slugs, fallbackSide.slugs);
+      if (!agree) {
+        const fields = [...enrichFields, ...fallbackFields];
+        const reason =
+          !enrichSide.complete || !fallbackSide.complete
+            ? "ji_element_incomplete_mapping"
+            : "ji_element_conflict";
+        pushUnresolved(
+          unresolved,
+          `${enrichSide.raws.join(",")}|${fallbackSide.raws.join(",")}`,
+          fields,
+          reason,
+        );
+        ji_shen.push({
+          role_term_id: "unfavorable_element",
+          element_term_id: null,
+          source_fields: fields,
+          unresolved: true,
+          unresolved_reason: reason,
+        });
+      } else {
+        for (const e of enrichEntries) {
+          const el = elementSlugExact(e.raw)!;
+          const fields = [
+            `structured.bazi_enrichment.yongshen_analysis.ji_elements_han.${e.index}`,
+          ];
           addManifest(manifest, "unfavorable_element", fields, "role", locale);
           addManifest(manifest, el, fields, "element", locale);
           ji_shen.push({
@@ -692,24 +790,30 @@ export function buildPfaSemanticProjection(input: {
             element_term_id: el,
             source_fields: fields,
             unresolved: false,
-          });
-        } else {
-          pushUnresolved(unresolved, String(raw), fields, "ji_element_unmapped");
-          ji_shen.push({
-            role_term_id: "unfavorable_element",
-            element_term_id: null,
-            source_fields: fields,
-            unresolved: true,
-            unresolved_reason: "ji_element_unmapped",
           });
         }
       }
-    } else {
-      const fields = ["structured.ji_shen"];
-      for (const raw of fallbackJi) {
-        if (!String(raw ?? "").trim()) continue;
-        const el = elementSlugExact(raw);
-        if (el) {
+    } else if (enrichSide.present) {
+      if (!enrichSide.complete) {
+        pushUnresolved(
+          unresolved,
+          enrichSide.raws.join(","),
+          enrichFields,
+          "ji_element_unmapped",
+        );
+        ji_shen.push({
+          role_term_id: "unfavorable_element",
+          element_term_id: null,
+          source_fields: enrichFields,
+          unresolved: true,
+          unresolved_reason: "ji_element_unmapped",
+        });
+      } else {
+        for (const e of enrichEntries) {
+          const el = elementSlugExact(e.raw)!;
+          const fields = [
+            `structured.bazi_enrichment.yongshen_analysis.ji_elements_han.${e.index}`,
+          ];
           addManifest(manifest, "unfavorable_element", fields, "role", locale);
           addManifest(manifest, el, fields, "element", locale);
           ji_shen.push({
@@ -718,14 +822,34 @@ export function buildPfaSemanticProjection(input: {
             source_fields: fields,
             unresolved: false,
           });
-        } else {
-          pushUnresolved(unresolved, String(raw), fields, "ji_element_unmapped");
+        }
+      }
+    } else if (fallbackSide.present) {
+      if (!fallbackSide.complete) {
+        pushUnresolved(
+          unresolved,
+          fallbackSide.raws.join(","),
+          fallbackFields,
+          "ji_element_unmapped",
+        );
+        ji_shen.push({
+          role_term_id: "unfavorable_element",
+          element_term_id: null,
+          source_fields: fallbackFields,
+          unresolved: true,
+          unresolved_reason: "ji_element_unmapped",
+        });
+      } else {
+        for (const e of fallbackEntries) {
+          const el = elementSlugExact(e.raw)!;
+          const fields = [`structured.ji_shen.${e.index}`];
+          addManifest(manifest, "unfavorable_element", fields, "role", locale);
+          addManifest(manifest, el, fields, "element", locale);
           ji_shen.push({
             role_term_id: "unfavorable_element",
-            element_term_id: null,
+            element_term_id: el,
             source_fields: fields,
-            unresolved: true,
-            unresolved_reason: "ji_element_unmapped",
+            unresolved: false,
           });
         }
       }
@@ -805,10 +929,8 @@ export function buildPfaSemanticProjection(input: {
 
       const hidden: PfaSemanticHiddenStem[] = [];
       (p.hidden_stems ?? []).forEach((hs, hsIndex) => {
-        const hsFields = [
-          `${base}.hidden_stems.${hsIndex}`,
-          `${base}.hidden_stems`,
-        ];
+        // Index-precise only — never parent hidden_stems[] (sibling indices).
+        const hsFields = [`${base}.hidden_stems.${hsIndex}`];
         const id = stemSlugFromSsot(String(hs));
         const el = id ? elementFromStemGlyph(String(hs).trim()) : null;
         if (id) {
@@ -830,19 +952,20 @@ export function buildPfaSemanticProjection(input: {
       });
 
       const shenIds: string[] = [];
-      for (const ss of p.shen_sha ?? []) {
+      (p.shen_sha ?? []).forEach((ss, ssIndex) => {
         const raw = String(ss).trim();
-        if (!raw) continue;
+        if (!raw) return;
+        const ssFields = [`${base}.shen_sha.${ssIndex}`];
         const byTrad = pojuTermByTraditional(raw, "bazi");
         if (
           byTrad?.slug &&
-          addManifest(manifest, byTrad.slug, [`${base}.shen_sha`], "shen_sha", locale)
+          addManifest(manifest, byTrad.slug, ssFields, "shen_sha", locale)
         ) {
           shenIds.push(byTrad.slug);
         } else {
-          pushUnresolved(unresolved, raw, [`${base}.shen_sha`], "shen_sha_unmapped");
+          pushUnresolved(unresolved, raw, ssFields, "shen_sha_unmapped");
         }
-      }
+      });
 
       let lifeStageId: string | null = null;
       if (p.life_stage_han?.trim()) {
@@ -861,6 +984,13 @@ export function buildPfaSemanticProjection(input: {
         }
       }
 
+      const pillarSources = [
+        `${base}.stem`,
+        `${base}.branch`,
+        `${base}.ten_god`,
+        ...hidden.map((_, i) => `${base}.hidden_stems.${i}`),
+        ...(p.shen_sha ?? []).map((_, i) => `${base}.shen_sha.${i}`),
+      ];
       pillars.push({
         pillar: key,
         stem_term_id: stemId,
@@ -871,27 +1001,27 @@ export function buildPfaSemanticProjection(input: {
         hidden_stems: hidden,
         shen_sha_term_ids: shenIds,
         life_stage_term_id: lifeStageId,
-        source_fields: [
-          `${base}.stem`,
-          `${base}.branch`,
-          `${base}.ten_god`,
-          `${base}.hidden_stems`,
-          `${base}.shen_sha`,
-        ],
+        source_fields: pillarSources,
       });
     }
   }
 
   // --- Da yun ---
   const da_yun: PfaSemanticDaYun[] = [];
-  if ((structured.da_yun ?? []).length > 0) {
-    // Decade period may cite the array and timing fields — not stem/branch glyphs.
-    const decadeFields = ["structured.da_yun"];
-    (structured.da_yun ?? []).forEach((_entry, index) => {
-      decadeFields.push(`structured.da_yun.${index}.start_age`);
-      decadeFields.push(`structured.da_yun.${index}.start_year`);
+  {
+    // Decade period: timing fields only — never parent da_yun[] (would allow ganzhi).
+    const decadeFields: string[] = [];
+    (structured.da_yun ?? []).forEach((entry, index) => {
+      if (typeof entry.start_age === "number") {
+        decadeFields.push(`structured.da_yun.${index}.start_age`);
+      }
+      if (typeof entry.start_year === "number") {
+        decadeFields.push(`structured.da_yun.${index}.start_year`);
+      }
     });
-    addManifest(manifest, "decade", decadeFields, "decade", locale);
+    if (decadeFields.length > 0) {
+      addManifest(manifest, "decade", decadeFields, "decade", locale);
+    }
   }
   (structured.da_yun ?? []).forEach((entry, index) => {
     const ganzhi = String(entry.ganzhi ?? "").trim();
