@@ -266,8 +266,11 @@ export {
   buildLegacyPfaTurnForSizeCompare,
   buildPfaRealityBackgroundReadonly,
   collectPfaUserRefs,
+  decidePfaStatementSharing,
   measureStatementShareGroupNetSavings,
   PFA_REALITY_STATEMENT_MODEL_SLICE,
+  replayGroupSavingsFromBackground,
+  serializePfaRealityBackgroundReadonly,
   resolvePfaUserFieldRef,
 } from "./pfa-user-turn-payload";
 export {

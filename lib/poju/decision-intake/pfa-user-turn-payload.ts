@@ -11,9 +11,10 @@ export type PfaUserFieldRef = { ref: string };
 
 /**
  * Existing PFA contract: model-facing statement text is capped at 160 chars.
- * Dedup sharing is keyed on the **original full** RealityFact.statement, never
- * on this slice alone — identical prefixes with different tails must not share.
- * Sharing is applied only when JSON net savings for that group are strictly > 0.
+ * Dedup sharing is keyed on the **original full** RealityFact.statement.
+ * A group is shared only when applying it strictly shrinks the full
+ * `reality_background_readonly` UTF-8 JSON (including outer `statement_bodies`
+ * property cost). Empty `statement_bodies` is omitted entirely.
  */
 export const PFA_REALITY_STATEMENT_MODEL_SLICE = 160;
 
@@ -29,8 +30,7 @@ export type PfaRealityFactSummary = {
   corrects_fact_ids: string[];
   /**
    * Model-input statement slice (≤160), or ref into statement_bodies when the
-   * **original full** statement text is shared and sharing has positive net
-   * JSON savings.
+   * original full statement is shared with positive full-object JSON savings.
    */
   statement: string | PfaUserFieldRef;
 };
@@ -48,26 +48,19 @@ export type PfaRealityBackgroundReadonly =
       reality_fact_omitted_count: 0;
       constraint_count: number;
       /**
-       * Shared **model-input slices** keyed by first owning fact_id.
-       * Only groups with positive JSON net savings are present.
+       * Present only when ≥1 group was shared with positive full-object savings.
+       * Omitted entirely when empty — never serialized as `{}`.
        */
-      statement_bodies: Record<string, string>;
+      statement_bodies?: Record<string, string>;
       reality_fact_summaries: PfaRealityFactSummary[];
     };
 
 export type PfaTurnProjection = {
   source_turn_id: string | null;
   attempt_id: string;
-  /** Canonical full formal decision goal text. */
   formal_decision_goal: string;
   intake_stage: string | null;
-  /**
-   * Current investigation question. When identical to formal_decision_goal,
-   * emitted as `{ ref: "turn.formal_decision_goal" }` so role stays distinct
-   * without re-serializing the same essay.
-   */
   current_question: string | PfaUserFieldRef;
-  /** Canonical this-turn user expression — always full text. */
   user_utterance: string;
   reality_background_readonly: PfaRealityBackgroundReadonly;
 };
@@ -90,10 +83,178 @@ function statementBodyRef(ownerFactId: string): PfaUserFieldRef {
   return { ref: `${STATEMENT_BODIES_REF_PREFIX}${ownerFactId}` };
 }
 
+function metaFromFact(f: RealityFact): Omit<PfaRealityFactSummary, "statement"> {
+  return {
+    fact_id: f.fact_id,
+    status: f.status,
+    verification_level: f.verification_level,
+    source_stage: f.source_stage,
+    source_turn_id: f.source_turn_id ?? null,
+    user_confirmed: Boolean(f.user_confirmed),
+    fact_roles: Array.isArray(f.fact_roles) ? [...f.fact_roles] : [],
+    related_dir_ids: Array.isArray(f.related_dir_ids)
+      ? [...f.related_dir_ids]
+      : [],
+    corrects_fact_ids: Array.isArray(f.corrects_fact_ids)
+      ? [...f.corrects_fact_ids]
+      : [],
+  };
+}
+
 /**
- * Net UTF-8 JSON savings of sharing one group into `plannedBodies`.
- * Includes body key/value serialization (escape + property commas) and all refs.
- * Positive ⇒ sharing shrinks payload; ≤0 ⇒ keep inline.
+ * Serialize a present reality_background for byte comparison.
+ * Omits `statement_bodies` when absent or empty.
+ */
+export function serializePfaRealityBackgroundReadonly(
+  bg: Extract<PfaRealityBackgroundReadonly, { present: true }>,
+): string {
+  const out: Record<string, unknown> = {
+    present: true,
+    reality_fact_count: bg.reality_fact_count,
+    reality_fact_included_count: bg.reality_fact_included_count,
+    reality_fact_omitted_count: bg.reality_fact_omitted_count,
+    constraint_count: bg.constraint_count,
+    reality_fact_summaries: bg.reality_fact_summaries,
+  };
+  if (bg.statement_bodies && Object.keys(bg.statement_bodies).length > 0) {
+    out.statement_bodies = bg.statement_bodies;
+  }
+  return JSON.stringify(out);
+}
+
+function buildSummaries(
+  facts: RealityFact[],
+  sharedOwnerByFull: Map<string, string>,
+): PfaRealityFactSummary[] {
+  return facts.map((f) => {
+    const full = String(f.statement ?? "");
+    const slice = modelInputSlice(full);
+    const shareOwner = full ? sharedOwnerByFull.get(full) : undefined;
+    return {
+      ...metaFromFact(f),
+      statement: shareOwner ? statementBodyRef(shareOwner) : slice,
+    };
+  });
+}
+
+function buildPresentBackground(input: {
+  facts: RealityFact[];
+  constraint_count: number;
+  sharedOwnerByFull: Map<string, string>;
+  plannedBodies: Record<string, string>;
+}): Extract<PfaRealityBackgroundReadonly, { present: true }> {
+  const bodies =
+    Object.keys(input.plannedBodies).length > 0
+      ? { ...input.plannedBodies }
+      : undefined;
+  return {
+    present: true,
+    reality_fact_count: input.facts.length,
+    reality_fact_included_count: input.facts.length,
+    reality_fact_omitted_count: 0,
+    constraint_count: input.constraint_count,
+    ...(bodies ? { statement_bodies: bodies } : {}),
+    reality_fact_summaries: buildSummaries(
+      input.facts,
+      input.sharedOwnerByFull,
+    ),
+  };
+}
+
+export type PfaStatementShareDecision = {
+  background: Extract<PfaRealityBackgroundReadonly, { present: true }>;
+  /** Incremental full-object UTF-8 savings per adopted owner fact_id. */
+  group_savings_bytes: Record<string, number>;
+  /** Sum of group_savings_bytes; equals inlined JSON − compact JSON. */
+  total_savings_bytes: number;
+};
+
+/**
+ * Decide which identical-full-text groups to share by comparing the complete
+ * `reality_background_readonly` JSON after each candidate (stable first-seen order).
+ */
+export function decidePfaStatementSharing(input: {
+  facts: RealityFact[];
+  constraint_count: number;
+}): PfaStatementShareDecision {
+  const facts = input.facts;
+  type Group = {
+    full: string;
+    owner: string;
+    slice: string;
+    count: number;
+    firstIndex: number;
+  };
+  const groupsByFull = new Map<string, Group>();
+  facts.forEach((f, index) => {
+    const full = String(f.statement ?? "");
+    if (!full) return;
+    const existing = groupsByFull.get(full);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      groupsByFull.set(full, {
+        full,
+        owner: f.fact_id,
+        slice: modelInputSlice(full),
+        count: 1,
+        firstIndex: index,
+      });
+    }
+  });
+
+  let sharedOwnerByFull = new Map<string, string>();
+  let plannedBodies: Record<string, string> = {};
+  let current = buildPresentBackground({
+    facts,
+    constraint_count: input.constraint_count,
+    sharedOwnerByFull,
+    plannedBodies,
+  });
+  let currentBytes = utf8Bytes(serializePfaRealityBackgroundReadonly(current));
+  const group_savings_bytes: Record<string, number> = {};
+
+  const candidates = [...groupsByFull.values()]
+    .filter((g) => g.count >= 2)
+    .sort((a, b) => a.firstIndex - b.firstIndex);
+
+  for (const g of candidates) {
+    const trialOwners = new Map(sharedOwnerByFull);
+    trialOwners.set(g.full, g.owner);
+    const trialBodies = { ...plannedBodies, [g.owner]: g.slice };
+    const trial = buildPresentBackground({
+      facts,
+      constraint_count: input.constraint_count,
+      sharedOwnerByFull: trialOwners,
+      plannedBodies: trialBodies,
+    });
+    const trialBytes = utf8Bytes(serializePfaRealityBackgroundReadonly(trial));
+    const delta = currentBytes - trialBytes;
+    if (delta > 0) {
+      sharedOwnerByFull = trialOwners;
+      plannedBodies = trialBodies;
+      current = trial;
+      currentBytes = trialBytes;
+      group_savings_bytes[g.owner] = delta;
+    }
+  }
+
+  const total_savings_bytes = Object.values(group_savings_bytes).reduce(
+    (a, b) => a + b,
+    0,
+  );
+
+  return {
+    background: current,
+    group_savings_bytes,
+    total_savings_bytes,
+  };
+}
+
+/**
+ * @deprecated Prefer decidePfaStatementSharing / full-object gating.
+ * Kept for callers that only need a quick inner-map estimate — not used for
+ * production share decisions.
  */
 export function measureStatementShareGroupNetSavings(input: {
   ownerFactId: string;
@@ -114,13 +275,6 @@ export function measureStatementShareGroupNetSavings(input: {
   return legacyBytes - (refBytes + bodiesDelta);
 }
 
-/**
- * Build turn object for PFA USER.
- * - formal_decision_goal / user_utterance: always full strings (role authorities).
- * - current_question: full string, or ref when exact duplicate of goal.
- * - reality facts: **all** DC facts (no silent 12-cap); share bodies only when
- *   original full text matches AND JSON net savings > 0.
- */
 export function buildPfaTurnProjection(input: {
   session: POJUSessionState;
   formal_decision_goal: string;
@@ -156,125 +310,33 @@ export function buildPfaRealityBackgroundReadonly(
 ): PfaRealityBackgroundReadonly {
   const dc = session.decision_context;
   if (!dc) return { present: false };
-  // No silent truncation — DC has no verified hard cap of 12 RealityFacts.
   const facts = Array.isArray(dc.reality_facts) ? [...dc.reality_facts] : [];
-
-  type Group = {
-    full: string;
-    owner: string;
-    slice: string;
-    count: number;
-    firstIndex: number;
-  };
-  const groupsByFull = new Map<string, Group>();
-  facts.forEach((f, index) => {
-    const full = String(f.statement ?? "");
-    if (!full) return;
-    const existing = groupsByFull.get(full);
-    if (existing) {
-      existing.count += 1;
-    } else {
-      groupsByFull.set(full, {
-        full,
-        owner: f.fact_id,
-        slice: modelInputSlice(full),
-        count: 1,
-        firstIndex: index,
-      });
-    }
-  });
-
-  // Decide sharing per group only when net JSON savings > 0 (order by first appearance).
-  const plannedBodies: Record<string, string> = {};
-  const sharedOwnerByFull = new Map<string, string>();
-  const candidates = [...groupsByFull.values()]
-    .filter((g) => g.count >= 2)
-    .sort((a, b) => a.firstIndex - b.firstIndex);
-  for (const g of candidates) {
-    const net = measureStatementShareGroupNetSavings({
-      ownerFactId: g.owner,
-      modelSlice: g.slice,
-      factCount: g.count,
-      plannedBodies,
-    });
-    if (net > 0) {
-      plannedBodies[g.owner] = g.slice;
-      sharedOwnerByFull.set(g.full, g.owner);
-    }
-  }
-
-  const reality_fact_summaries: PfaRealityFactSummary[] = facts.map((f) => {
-    const full = String(f.statement ?? "");
-    const slice = modelInputSlice(full);
-    const shareOwner = full ? sharedOwnerByFull.get(full) : undefined;
-    const statement: string | PfaUserFieldRef = shareOwner
-      ? statementBodyRef(shareOwner)
-      : slice;
-    return {
-      fact_id: f.fact_id,
-      status: f.status,
-      verification_level: f.verification_level,
-      source_stage: f.source_stage,
-      source_turn_id: f.source_turn_id ?? null,
-      user_confirmed: Boolean(f.user_confirmed),
-      fact_roles: Array.isArray(f.fact_roles) ? [...f.fact_roles] : [],
-      related_dir_ids: Array.isArray(f.related_dir_ids)
-        ? [...f.related_dir_ids]
-        : [],
-      corrects_fact_ids: Array.isArray(f.corrects_fact_ids)
-        ? [...f.corrects_fact_ids]
-        : [],
-      statement,
-    };
-  });
-
-  return {
-    present: true,
-    reality_fact_count: facts.length,
-    reality_fact_included_count: facts.length,
-    reality_fact_omitted_count: 0,
+  const decision = decidePfaStatementSharing({
+    facts,
     constraint_count: Array.isArray(dc.constraints) ? dc.constraints.length : 0,
-    statement_bodies: plannedBodies,
-    reality_fact_summaries,
-  };
+  });
+  return decision.background;
 }
 
 export type PfaUserPayloadSizeReport = {
-  /** JSON.stringify character length of the whole USER object. */
   total_chars: number;
-  /** UTF-8 byte length of the whole USER JSON. Not Provider tokens. */
   total_bytes: number;
   top_level_chars: Record<string, number>;
   top_level_bytes: Record<string, number>;
   personal_profile_layer_chars: Record<string, number>;
-  /**
-   * UTF-8 bytes of dilemma text that would have been re-serialized as
-   * current_question when it exact-matches formal_decision_goal (gross).
-   */
   dilemma_duplicate_text_bytes: number;
-  /**
-   * Net UTF-8 savings vs inlining that duplicate: inline JSON minus `{ ref }` JSON.
-   */
   dilemma_duplicate_net_savings_bytes: number;
-  /**
-   * @deprecated Prefer dilemma_duplicate_text_bytes / dilemma_duplicate_net_savings_bytes.
-   */
+  /** @deprecated Prefer dilemma_duplicate_text_bytes. */
   exact_duplicate_dilemma_bytes: number;
   /**
-   * Net UTF-8 savings from statement sharing vs fully-inlined model slices,
-   * measured on the real `reality_background_readonly` JSON object (includes
-   * statement_bodies keys, escapes, and all refs). Not Provider tokens.
+   * Full reality_background inlined JSON − compact JSON (UTF-8).
+   * 0 when no statement_bodies (never negative from empty `{}`).
    */
   shared_statement_body_savings_bytes: number;
-  /** Per owner fact_id net savings; omitted or ≤0 groups are absent. */
+  /** Incremental full-object savings per adopted owner; sum === total. */
   shared_statement_body_group_savings_bytes: Record<string, number>;
 };
 
-/**
- * Resolve a same-object `{ ref }` against a PFA USER object.
- * Paths are dotted from the USER root (e.g. `turn.formal_decision_goal`).
- * Statement body refs keep the fact_id suffix intact (may contain `.`).
- */
 export function resolvePfaUserFieldRef(
   userObject: Record<string, unknown>,
   ref: string,
@@ -301,9 +363,6 @@ export function resolvePfaUserFieldRef(
   return typeof cur === "string" ? cur : null;
 }
 
-/**
- * Collect every `{ ref }` string embedded in a PFA USER object (turn + facts).
- */
 export function collectPfaUserRefs(
   userObject: Record<string, unknown>,
 ): string[] {
@@ -314,7 +373,11 @@ export function collectPfaUserRefs(
       : null;
   if (!turn) return refs;
   const q = turn.current_question;
-  if (q && typeof q === "object" && typeof (q as PfaUserFieldRef).ref === "string") {
+  if (
+    q &&
+    typeof q === "object" &&
+    typeof (q as PfaUserFieldRef).ref === "string"
+  ) {
     refs.push((q as PfaUserFieldRef).ref);
   }
   const bg = turn.reality_background_readonly as
@@ -332,19 +395,15 @@ export function collectPfaUserRefs(
 
 function inlineStatementFromSummary(
   row: PfaRealityFactSummary,
-  bodies: Record<string, string>,
+  bodies: Record<string, string> | undefined,
 ): string {
   if (typeof row.statement === "string") return row.statement;
   const ref = row.statement.ref;
   if (!ref.startsWith(STATEMENT_BODIES_REF_PREFIX)) return "";
   const owner = ref.slice(STATEMENT_BODIES_REF_PREFIX.length);
-  return bodies[owner] ?? "";
+  return bodies?.[owner] ?? "";
 }
 
-/**
- * Rebuild reality_background_readonly with all statements inlined and no
- * statement_bodies — used for exact JSON byte comparison.
- */
 export function buildInlinedRealityBackgroundForSizeCompare(
   bg: Extract<PfaRealityBackgroundReadonly, { present: true }>,
 ): Record<string, unknown> {
@@ -369,10 +428,6 @@ export function buildInlinedRealityBackgroundForSizeCompare(
   };
 }
 
-/**
- * Legacy turn shape used only for offline before/after size comparison:
- * three full dilemma copies + per-fact inline model slices (no statement_bodies).
- */
 export function buildLegacyPfaTurnForSizeCompare(input: {
   session: POJUSessionState;
   formal_decision_goal: string;
@@ -401,19 +456,7 @@ export function buildLegacyPfaTurnForSizeCompare(input: {
             ? dc.constraints.length
             : 0,
           reality_fact_summaries: facts.map((f) => ({
-            fact_id: f.fact_id,
-            status: f.status,
-            verification_level: f.verification_level,
-            source_stage: f.source_stage,
-            source_turn_id: f.source_turn_id ?? null,
-            user_confirmed: Boolean(f.user_confirmed),
-            fact_roles: Array.isArray(f.fact_roles) ? [...f.fact_roles] : [],
-            related_dir_ids: Array.isArray(f.related_dir_ids)
-              ? [...f.related_dir_ids]
-              : [],
-            corrects_fact_ids: Array.isArray(f.corrects_fact_ids)
-              ? [...f.corrects_fact_ids]
-              : [],
+            ...metaFromFact(f),
             statement: modelInputSlice(String(f.statement ?? "")),
           })),
         }
@@ -421,10 +464,6 @@ export function buildLegacyPfaTurnForSizeCompare(input: {
   };
 }
 
-/**
- * Offline size audit for a serialized PFA USER object.
- * Character/UTF-8 byte metrics only — never Provider tokens.
- */
 export function measurePfaUserPayloadSizes(
   userObject: Record<string, unknown>,
 ): PfaUserPayloadSizeReport {
@@ -488,39 +527,23 @@ export function measurePfaUserPayloadSizes(
     | PfaRealityBackgroundReadonly
     | undefined;
   let shared_statement_body_savings_bytes = 0;
-  const shared_statement_body_group_savings_bytes: Record<string, number> = {};
+  let shared_statement_body_group_savings_bytes: Record<string, number> = {};
   if (bg && bg.present === true) {
-    const compactJson = JSON.stringify(bg);
-    const inlinedJson = JSON.stringify(
-      buildInlinedRealityBackgroundForSizeCompare(bg),
-    );
-    // True object-level delta (may be 0 when no sharing or sharing skipped).
-    // Do not clamp negatives — if compact somehow larger, report the truth.
-    shared_statement_body_savings_bytes =
-      utf8Bytes(inlinedJson) - utf8Bytes(compactJson);
-
-    // Per-group: replay share decisions against empty→growing bodies.
-    const ownerCounts = new Map<string, { slice: string; count: number }>();
-    for (const row of bg.reality_fact_summaries) {
-      if (typeof row.statement !== "object" || !row.statement.ref) continue;
-      const ref = row.statement.ref;
-      if (!ref.startsWith(STATEMENT_BODIES_REF_PREFIX)) continue;
-      const owner = ref.slice(STATEMENT_BODIES_REF_PREFIX.length);
-      const slice = bg.statement_bodies[owner] ?? "";
-      const cur = ownerCounts.get(owner);
-      if (cur) cur.count += 1;
-      else ownerCounts.set(owner, { slice, count: 1 });
-    }
-    const planned: Record<string, string> = {};
-    for (const [owner, meta] of ownerCounts) {
-      const net = measureStatementShareGroupNetSavings({
-        ownerFactId: owner,
-        modelSlice: meta.slice,
-        factCount: meta.count,
-        plannedBodies: planned,
-      });
-      planned[owner] = meta.slice;
-      shared_statement_body_group_savings_bytes[owner] = net;
+    const hasBodies =
+      Boolean(bg.statement_bodies) &&
+      Object.keys(bg.statement_bodies!).length > 0;
+    if (!hasBodies) {
+      shared_statement_body_savings_bytes = 0;
+      shared_statement_body_group_savings_bytes = {};
+    } else {
+      const compactJson = serializePfaRealityBackgroundReadonly(bg);
+      const inlinedJson = JSON.stringify(
+        buildInlinedRealityBackgroundForSizeCompare(bg),
+      );
+      shared_statement_body_savings_bytes =
+        utf8Bytes(inlinedJson) - utf8Bytes(compactJson);
+      shared_statement_body_group_savings_bytes =
+        replayGroupSavingsFromBackground(bg);
     }
   }
 
@@ -536,4 +559,77 @@ export function measurePfaUserPayloadSizes(
     shared_statement_body_savings_bytes,
     shared_statement_body_group_savings_bytes,
   };
+}
+
+/**
+ * Replay incremental full-object savings for groups already adopted in `bg`.
+ * Applies owners in first-ref appearance order by membership (which rows ref
+ * that owner in the final compact), not by statement text equality — avoids
+ * prefix-collision false groups.
+ */
+export function replayGroupSavingsFromBackground(
+  bg: Extract<PfaRealityBackgroundReadonly, { present: true }>,
+): Record<string, number> {
+  const bodies = bg.statement_bodies ?? {};
+  if (Object.keys(bodies).length === 0) return {};
+
+  const ownersInOrder: string[] = [];
+  const seen = new Set<string>();
+  const membersByOwner = new Map<string, Set<string>>();
+  for (const row of bg.reality_fact_summaries) {
+    if (typeof row.statement !== "object" || !row.statement.ref) continue;
+    const ref = row.statement.ref;
+    if (!ref.startsWith(STATEMENT_BODIES_REF_PREFIX)) continue;
+    const owner = ref.slice(STATEMENT_BODIES_REF_PREFIX.length);
+    if (!(owner in bodies)) continue;
+    if (!seen.has(owner)) {
+      seen.add(owner);
+      ownersInOrder.push(owner);
+      membersByOwner.set(owner, new Set());
+    }
+    membersByOwner.get(owner)!.add(row.fact_id);
+  }
+
+  // Start from fully inlined (no statement_bodies).
+  let current: Extract<PfaRealityBackgroundReadonly, { present: true }> = {
+    present: true,
+    reality_fact_count: bg.reality_fact_count,
+    reality_fact_included_count: bg.reality_fact_included_count,
+    reality_fact_omitted_count: 0,
+    constraint_count: bg.constraint_count,
+    reality_fact_summaries: bg.reality_fact_summaries.map((row) => ({
+      ...row,
+      statement: inlineStatementFromSummary(row, bodies),
+    })),
+  };
+  let currentBytes = utf8Bytes(serializePfaRealityBackgroundReadonly(current));
+  const plannedBodies: Record<string, string> = {};
+  const out: Record<string, number> = {};
+
+  for (const owner of ownersInOrder) {
+    plannedBodies[owner] = bodies[owner]!;
+    const members = membersByOwner.get(owner) ?? new Set();
+    const trialSummaries = current.reality_fact_summaries.map((row) => {
+      if (members.has(row.fact_id)) {
+        return { ...row, statement: statementBodyRef(owner) };
+      }
+      return row;
+    });
+    // Also convert any previously inlined rows that should already be refs from
+    // earlier owners — trialSummaries already carries prior refs from `current`.
+    const trial: Extract<PfaRealityBackgroundReadonly, { present: true }> = {
+      present: true,
+      reality_fact_count: bg.reality_fact_count,
+      reality_fact_included_count: bg.reality_fact_included_count,
+      reality_fact_omitted_count: 0,
+      constraint_count: bg.constraint_count,
+      statement_bodies: { ...plannedBodies },
+      reality_fact_summaries: trialSummaries,
+    };
+    const trialBytes = utf8Bytes(serializePfaRealityBackgroundReadonly(trial));
+    out[owner] = currentBytes - trialBytes;
+    current = trial;
+    currentBytes = trialBytes;
+  }
+  return out;
 }

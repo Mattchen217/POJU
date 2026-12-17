@@ -225,43 +225,28 @@ function enrichPillarsWithBaziFields(
   return enriched;
 }
 
-/** Where `four_pillars` ganzhi strings were taken from (never mixed across sources). */
+/**
+ * Production authority for `four_pillars` (never mixed across sources).
+ *
+ * `buildProfileStructured` always runs `extractPillarsDetail(chart)` first:
+ * complete chart → `pillars_detail`; incomplete/missing → no detail object.
+ * A separate `chart_zhuwei_detail` mid-path is **unreachable** on that chain
+ * (same 干支 completeness gate), so it is not a production authority label.
+ */
 export type FourPillarsAuthoritySource =
   | "pillars_detail"
-  | "chart_zhuwei_detail"
   | "profile_bazi_fallback";
 
-function chartZhuweiComplete(
-  chart?: GetBaziChartOutput,
-): Record<string, { 干支?: string } | undefined> | null {
-  const raw = chart?.八字?.柱位详细 as
-    | Record<string, { 干支?: string } | undefined>
-    | undefined;
-  if (
-    raw?.年柱?.干支 &&
-    raw?.月柱?.干支 &&
-    raw?.日柱?.干支 &&
-    raw?.时柱?.干支
-  ) {
-    return raw;
-  }
-  return null;
-}
-
 /**
- * Authority for ganzhi strings: chart `柱位详细` → `pillars_detail.*.ganzhi`.
- * Never prefer a possibly-stale `profile.bazi` when detail is present — that
- * split caused four_pillars.hour vs pillars_detail.hour conflicts (e.g. 壬辰 vs 癸巳).
- *
- * Partial chart pillars are **not** mixed with profile.bazi: either all four
- * come from one complete chart/detail source, or all four fall back to profile.bazi.
+ * Authority for ganzhi strings: `pillars_detail.*.ganzhi` when present;
+ * otherwise all four from `profile.bazi` (explicit fallback — not fresh detail).
  */
 export function resolveFourPillarsAuthoritySource(input: {
   pillars_detail?: ProfileStructured["pillars_detail"];
   chart?: GetBaziChartOutput;
 }): FourPillarsAuthoritySource {
+  void input.chart;
   if (input.pillars_detail) return "pillars_detail";
-  if (chartZhuweiComplete(input.chart)) return "chart_zhuwei_detail";
   return "profile_bazi_fallback";
 }
 
@@ -270,21 +255,13 @@ export function fourPillarsFromChartAuthority(input: {
   chart?: GetBaziChartOutput;
   profile: UserProfile;
 }): ProfileStructured["four_pillars"] {
+  void input.chart;
   if (input.pillars_detail) {
     return {
       year: input.pillars_detail.year.ganzhi,
       month: input.pillars_detail.month.ganzhi,
       day: input.pillars_detail.day.ganzhi,
       hour: input.pillars_detail.hour.ganzhi,
-    };
-  }
-  const raw = chartZhuweiComplete(input.chart);
-  if (raw) {
-    return {
-      year: raw.年柱!.干支!,
-      month: raw.月柱!.干支!,
-      day: raw.日柱!.干支!,
-      hour: raw.时柱!.干支!,
     };
   }
   return {
@@ -304,14 +281,10 @@ export function reconcileStructuredFourPillars(
 ): ProfileStructured {
   const d = structured.pillars_detail;
   if (!d) {
-    // Preserve explicit non-detail authorities (e.g. chart_zhuwei_detail from
-    // the same fourPillarsFromChartAuthority path). Default missing → fallback.
-    if (
-      structured.four_pillars_authority === "profile_bazi_fallback" ||
-      structured.four_pillars_authority === "chart_zhuwei_detail"
-    ) {
+    if (structured.four_pillars_authority === "profile_bazi_fallback") {
       return structured;
     }
+    // Legacy / unknown labels without detail → explicit fallback.
     return {
       ...structured,
       four_pillars_authority: "profile_bazi_fallback",

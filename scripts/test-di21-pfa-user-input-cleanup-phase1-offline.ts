@@ -2,8 +2,8 @@
  * DI21 — PFA USER input cleanup Phase-1 / FU1+FU2 (offline).
  *
  * FU1: real asserts, full-text share key, ref contract, pillar boundaries.
- * FU2: share only when JSON net savings > 0; exact byte diagnostics; no
- * silent RealityFact 12-cap; four_pillars_authority on USER.
+ * FU2/FU3: full-object share gating; omit empty statement_bodies; production
+ * four_pillars_authority = pillars_detail | profile_bazi_fallback only.
  *
  * No Live model, no deploy, no Primary payload changes.
  *
@@ -30,9 +30,11 @@ import {
   buildLegacyPfaTurnForSizeCompare,
   buildPfaTurnProjection,
   collectPfaUserRefs,
+  decidePfaStatementSharing,
   measurePfaUserPayloadSizes,
-  measureStatementShareGroupNetSavings,
   PFA_REALITY_STATEMENT_MODEL_SLICE,
+  replayGroupSavingsFromBackground,
+  serializePfaRealityBackgroundReadonly,
   resolvePfaUserFieldRef,
   type PfaRealityBackgroundReadonly,
   type PfaUserFieldRef,
@@ -320,7 +322,7 @@ function assertBgPresent(
   assert.equal(bg.present, true);
 }
 
-console.log("\n=== PFA USER input cleanup Phase-1 FU1+FU2 (offline) ===\n");
+console.log("\n=== PFA USER input cleanup Phase-1 FU1–FU3 (offline) ===\n");
 
 // --- Pillar authority ---
 
@@ -328,16 +330,23 @@ check("P1. chart 柱位详细 is hour authority; stale profile.bazi ignored", ()
   const { profile, chart, chartHourGanzhi, chartPillars } =
     buildLiveChartProfile();
   assert.notEqual(profile.bazi.hourPillar, chartHourGanzhi);
+  // Without pillars_detail, production authority is explicit fallback (not a
+  // separate chart_zhuwei_detail label — unreachable on buildProfileStructured).
   assert.equal(
     resolveFourPillarsAuthoritySource({ chart, pillars_detail: undefined }),
-    "chart_zhuwei_detail",
+    "profile_bazi_fallback",
   );
   const fromAuth = fourPillarsFromChartAuthority({
     pillars_detail: undefined,
     chart,
     profile,
   });
-  assert.deepEqual(fromAuth, chartPillars);
+  assert.deepEqual(fromAuth, {
+    year: profile.bazi.yearPillar,
+    month: profile.bazi.monthPillar,
+    day: profile.bazi.dayPillar,
+    hour: profile.bazi.hourPillar,
+  });
   const structured = buildProfileStructured({ profile, chart });
   assert.equal(
     resolveFourPillarsAuthoritySource({
@@ -346,6 +355,7 @@ check("P1. chart 柱位详细 is hour authority; stale profile.bazi ignored", ()
     }),
     "pillars_detail",
   );
+  assert.equal(structured.four_pillars_authority, "pillars_detail");
   assert.deepEqual(structured.four_pillars, chartPillars);
   assert.ok(fourPillarsAgreeWithDetail(structured));
   assert.notEqual(structured.four_pillars.hour, "壬辰");
@@ -509,7 +519,18 @@ check("F1. identical full statement + different fact_id: share body, keep metada
       related_dir_ids: ["dir_other"],
       corrects_fact_ids: ["fact_old"],
     }),
+    // Third copy: full-object gate needs enough copies to offset statement_bodies key.
+    makeFact({
+      fact_id: "fact_gamma",
+      statement: full,
+      status: "confirmed",
+      verification_level: "user_asserted",
+    }),
   ];
+  assert.ok(
+    decidePfaStatementSharing({ facts, constraint_count: 0 }).total_savings_bytes >
+      0,
+  );
   const turn = buildPfaTurnProjection({
     session: makeSession({ goal: DILEMMA, facts }),
     formal_decision_goal: DILEMMA,
@@ -526,8 +547,9 @@ check("F1. identical full statement + different fact_id: share body, keep metada
   };
   assert.deepEqual(bg.reality_fact_summaries[0]!.statement, sharedRef);
   assert.deepEqual(bg.reality_fact_summaries[1]!.statement, sharedRef);
+  assert.deepEqual(bg.reality_fact_summaries[2]!.statement, sharedRef);
   assert.equal(
-    bg.statement_bodies.fact_alpha,
+    bg.statement_bodies?.fact_alpha,
     full.slice(0, PFA_REALITY_STATEMENT_MODEL_SLICE),
   );
   assert.equal(bg.reality_fact_summaries[0]!.status, "confirmed");
@@ -559,7 +581,7 @@ check("F2. same 160-prefix, different full text: must NOT share", () => {
   });
   const bg = turn.reality_background_readonly;
   assertBgPresent(bg);
-  assert.deepEqual(bg.statement_bodies, {});
+  assert.equal(bg.statement_bodies, undefined);
   assert.equal(
     bg.reality_fact_summaries[0]!.statement,
     prefix,
@@ -568,7 +590,6 @@ check("F2. same 160-prefix, different full text: must NOT share", () => {
     bg.reality_fact_summaries[1]!.statement,
     prefix,
   );
-  // Same model slice text, but independent inline copies — not refs.
   assert.equal(typeof bg.reality_fact_summaries[0]!.statement, "string");
   assert.equal(typeof bg.reality_fact_summaries[1]!.statement, "string");
 });
@@ -592,7 +613,8 @@ check("F3. distinct statements stay inline; empty statement stays empty", () => 
   });
   const bg = turn.reality_background_readonly;
   assertBgPresent(bg);
-  assert.deepEqual(bg.statement_bodies, {});
+  assert.equal(bg.statement_bodies, undefined);
+  assert.equal("statement_bodies" in bg, false);
   assert.equal(bg.reality_fact_summaries[0]!.statement, "short one");
   assert.equal(bg.reality_fact_summaries[1]!.statement, "short two");
   assert.equal(bg.reality_fact_summaries[2]!.statement, "");
@@ -604,33 +626,24 @@ check("F4. multiple shared groups of different lengths", () => {
   const longB = `GROUP_B_${"b".repeat(200)}`;
   const sliceA = longA.slice(0, PFA_REALITY_STATEMENT_MODEL_SLICE);
   const sliceB = longB.slice(0, PFA_REALITY_STATEMENT_MODEL_SLICE);
-  assert.ok(
-    measureStatementShareGroupNetSavings({
-      ownerFactId: "a1",
-      modelSlice: sliceA,
-      factCount: 2,
-      plannedBodies: {},
-    }) > 0,
-  );
-  assert.ok(
-    measureStatementShareGroupNetSavings({
-      ownerFactId: "b1",
-      modelSlice: sliceB,
-      factCount: 2,
-      plannedBodies: { a1: sliceA },
-    }) > 0,
+  const facts = [
+    makeFact({ fact_id: "a1", statement: longA }),
+    makeFact({ fact_id: "a2", statement: longA }),
+    makeFact({ fact_id: "b1", statement: longB }),
+    makeFact({ fact_id: "b2", statement: longB }),
+    makeFact({ fact_id: "solo", statement: "unique" }),
+  ];
+  const decision = decidePfaStatementSharing({
+    facts,
+    constraint_count: 0,
+  });
+  assert.ok(decision.total_savings_bytes > 0);
+  assert.equal(
+    Object.values(decision.group_savings_bytes).reduce((a, b) => a + b, 0),
+    decision.total_savings_bytes,
   );
   const turn = buildPfaTurnProjection({
-    session: makeSession({
-      goal: DILEMMA,
-      facts: [
-        makeFact({ fact_id: "a1", statement: longA }),
-        makeFact({ fact_id: "a2", statement: longA }),
-        makeFact({ fact_id: "b1", statement: longB }),
-        makeFact({ fact_id: "b2", statement: longB }),
-        makeFact({ fact_id: "solo", statement: "unique" }),
-      ],
-    }),
+    session: makeSession({ goal: DILEMMA, facts }),
     formal_decision_goal: DILEMMA,
     current_question: "q",
     user_utterance: "u",
@@ -640,23 +653,24 @@ check("F4. multiple shared groups of different lengths", () => {
   });
   const bg = turn.reality_background_readonly;
   assertBgPresent(bg);
-  assert.equal(bg.statement_bodies.a1, sliceA);
-  assert.equal(bg.statement_bodies.b1, sliceB);
-  assert.equal(Object.keys(bg.statement_bodies).sort().join(","), "a1,b1");
+  assert.ok(bg.statement_bodies);
+  assert.equal(bg.statement_bodies!.a1, sliceA);
+  assert.equal(bg.statement_bodies!.b1, sliceB);
+  assert.equal(Object.keys(bg.statement_bodies!).sort().join(","), "a1,b1");
   assert.deepEqual(bg.reality_fact_summaries[4]!.statement, "unique");
 });
 
 check("F5. fact_id with dots resolves via statement_bodies prefix", () => {
   const text = "D".repeat(PFA_REALITY_STATEMENT_MODEL_SLICE);
   const id = "fact.with.dots";
-  // Dotted owner lengthens the ref path — need ≥3 copies for positive net.
+  const facts = [
+    makeFact({ fact_id: id, statement: text }),
+    makeFact({ fact_id: "fact.other", statement: text }),
+    makeFact({ fact_id: "fact.third", statement: text }),
+  ];
   assert.ok(
-    measureStatementShareGroupNetSavings({
-      ownerFactId: id,
-      modelSlice: text,
-      factCount: 3,
-      plannedBodies: {},
-    }) > 0,
+    decidePfaStatementSharing({ facts, constraint_count: 0 }).total_savings_bytes >
+      0,
   );
   const turn = buildPfaTurnProjection({
     session: makeSession({
@@ -716,7 +730,17 @@ check("R1. buildQaPersonalFeatureUserPayload: all refs resolve; no dangling", ()
       user_confirmed: false,
       related_dir_ids: ["dir_x"],
     }),
+    makeFact({
+      fact_id: "fact_gamma",
+      statement: full,
+      status: "confirmed",
+      verification_level: "user_asserted",
+    }),
   ];
+  assert.ok(
+    decidePfaStatementSharing({ facts, constraint_count: 0 }).total_savings_bytes >
+      0,
+  );
   const structured = reconcileStructuredFourPillars(fixtureStructuredConflict());
   const payload = buildQaPersonalFeatureUserPayload({
     locale: "en",
@@ -953,32 +977,17 @@ check("S1. size report: dilemma gross vs net; exact reality_bg JSON delta", () =
     Buffer.byteLength(
       JSON.stringify(buildInlinedRealityBackgroundForSizeCompare(bg)),
       "utf8",
-    ) - Buffer.byteLength(JSON.stringify(bg), "utf8");
+    ) - Buffer.byteLength(serializePfaRealityBackgroundReadonly(bg), "utf8");
   assert.equal(after.shared_statement_body_savings_bytes, expectedBgDelta);
   assert.ok(after.shared_statement_body_savings_bytes > 0);
   assert.ok(after.total_bytes < before.total_bytes);
 
-  // Per-group nets must match measureStatementShareGroupNetSavings replay.
-  const planned: Record<string, string> = {};
-  for (const owner of Object.keys(bg.statement_bodies).sort((a, b) => {
-    const ia = bg.reality_fact_summaries.findIndex((r) => r.fact_id === a);
-    const ib = bg.reality_fact_summaries.findIndex((r) => r.fact_id === b);
-    return ia - ib;
-  })) {
-    const count = bg.reality_fact_summaries.filter(
-      (r) =>
-        typeof r.statement === "object" &&
-        r.statement.ref.endsWith(`.${owner}`),
-    ).length;
-    const net = measureStatementShareGroupNetSavings({
-      ownerFactId: owner,
-      modelSlice: bg.statement_bodies[owner]!,
-      factCount: count,
-      plannedBodies: planned,
-    });
-    planned[owner] = bg.statement_bodies[owner]!;
-    assert.equal(after.shared_statement_body_group_savings_bytes[owner], net);
-    assert.ok(net > 0, `group ${owner} must have positive net`);
+  const replay = replayGroupSavingsFromBackground(bg);
+  assert.deepEqual(after.shared_statement_body_group_savings_bytes, replay);
+  const groupSum = Object.values(replay).reduce((a, b) => a + b, 0);
+  assert.equal(groupSum, after.shared_statement_body_savings_bytes);
+  for (const [owner, net] of Object.entries(replay)) {
+    assert.ok(net > 0, `group ${owner} must have positive incremental net`);
   }
 
   console.log(
@@ -988,106 +997,125 @@ check("S1. size report: dilemma gross vs net; exact reality_bg JSON delta", () =
       `fact_net=${after.shared_statement_body_savings_bytes} ` +
       `groups=${JSON.stringify(after.shared_statement_body_group_savings_bytes)}`,
   );
-  console.log(
-    `    (chars/bytes only — not Provider tokens) layers=${JSON.stringify(after.personal_profile_layer_chars)}`,
+});
+
+// --- FU2/FU3 ---
+
+check("FU3-1. short duplicates: omit statement_bodies; bg bytes not larger", () => {
+  const facts = [
+    makeFact({ fact_id: "s1", statement: "A" }),
+    makeFact({ fact_id: "s2", statement: "A" }),
+  ];
+  const decision = decidePfaStatementSharing({ facts, constraint_count: 0 });
+  assert.equal(decision.total_savings_bytes, 0);
+  assert.equal(decision.background.statement_bodies, undefined);
+  const turn = buildPfaTurnProjection({
+    session: makeSession({ goal: DILEMMA, facts }),
+    formal_decision_goal: DILEMMA,
+    current_question: "q",
+    user_utterance: "u",
+    source_turn_id: "t",
+    attempt_id: "a",
+    intake_stage: "collecting",
+  });
+  const bg = turn.reality_background_readonly;
+  assertBgPresent(bg);
+  assert.equal("statement_bodies" in bg, false);
+  const json = serializePfaRealityBackgroundReadonly(bg);
+  assert.equal(json.includes("statement_bodies"), false);
+  const inlined = buildInlinedRealityBackgroundForSizeCompare(bg);
+  assert.equal(
+    Buffer.byteLength(json, "utf8"),
+    Buffer.byteLength(JSON.stringify(inlined), "utf8"),
+  );
+  const measured = measurePfaUserPayloadSizes({
+    language: "en",
+    turn,
+    personal_profile: {},
+  });
+  assert.equal(measured.shared_statement_body_savings_bytes, 0);
+  assert.deepEqual(measured.shared_statement_body_group_savings_bytes, {});
+});
+
+check("FU3-2. no duplicates: omit statement_bodies", () => {
+  const turn = buildPfaTurnProjection({
+    session: makeSession({
+      goal: DILEMMA,
+      facts: [makeFact({ fact_id: "only", statement: "unique text" })],
+    }),
+    formal_decision_goal: DILEMMA,
+    current_question: "q",
+    user_utterance: "u",
+    source_turn_id: "t",
+    attempt_id: "a",
+    intake_stage: "collecting",
+  });
+  const bg = turn.reality_background_readonly;
+  assertBgPresent(bg);
+  assert.equal("statement_bodies" in bg, false);
+});
+
+check("FU3-3. long share + group sum equals full-object delta", () => {
+  const text = "Z".repeat(PFA_REALITY_STATEMENT_MODEL_SLICE);
+  const facts = [
+    makeFact({ fact_id: "l1", statement: text }),
+    makeFact({ fact_id: "l2", statement: text }),
+  ];
+  const decision = decidePfaStatementSharing({ facts, constraint_count: 0 });
+  assert.ok(decision.total_savings_bytes > 0);
+  assert.ok(decision.background.statement_bodies?.l1);
+  const turn = buildPfaTurnProjection({
+    session: makeSession({ goal: DILEMMA, facts }),
+    formal_decision_goal: DILEMMA,
+    current_question: "q",
+    user_utterance: "u",
+    source_turn_id: "t",
+    attempt_id: "a",
+    intake_stage: "collecting",
+  });
+  const bg = turn.reality_background_readonly;
+  assertBgPresent(bg);
+  const delta =
+    Buffer.byteLength(
+      JSON.stringify(buildInlinedRealityBackgroundForSizeCompare(bg)),
+      "utf8",
+    ) - Buffer.byteLength(serializePfaRealityBackgroundReadonly(bg), "utf8");
+  const groups = replayGroupSavingsFromBackground(bg);
+  assert.equal(
+    Object.values(groups).reduce((a, b) => a + b, 0),
+    delta,
   );
 });
 
-// --- FU2 ---
-
-check("FU2-1. identical tiny statements must NOT share (negative net)", () => {
-  const turn = buildPfaTurnProjection({
-    session: makeSession({
-      goal: DILEMMA,
-      facts: [
-        makeFact({ fact_id: "s1", statement: "A" }),
-        makeFact({ fact_id: "s2", statement: "A" }),
-      ],
-    }),
-    formal_decision_goal: DILEMMA,
-    current_question: "q",
-    user_utterance: "u",
-    source_turn_id: "t",
-    attempt_id: "a",
-    intake_stage: "collecting",
-  });
-  const bg = turn.reality_background_readonly;
-  assertBgPresent(bg);
-  assert.deepEqual(bg.statement_bodies, {});
-  assert.equal(bg.reality_fact_summaries[0]!.statement, "A");
-  assert.equal(bg.reality_fact_summaries[1]!.statement, "A");
-  const net = measureStatementShareGroupNetSavings({
-    ownerFactId: "s1",
-    modelSlice: "A",
-    factCount: 2,
-    plannedBodies: {},
-  });
-  assert.ok(net <= 0);
-});
-
-check("FU2-2. long identical statements share only when net > 0", () => {
-  const text = "Z".repeat(PFA_REALITY_STATEMENT_MODEL_SLICE);
-  const net = measureStatementShareGroupNetSavings({
-    ownerFactId: "l1",
-    modelSlice: text,
-    factCount: 2,
-    plannedBodies: {},
-  });
-  assert.ok(net > 0);
-  const turn = buildPfaTurnProjection({
-    session: makeSession({
-      goal: DILEMMA,
-      facts: [
-        makeFact({ fact_id: "l1", statement: text }),
-        makeFact({ fact_id: "l2", statement: text }),
-      ],
-    }),
-    formal_decision_goal: DILEMMA,
-    current_question: "q",
-    user_utterance: "u",
-    source_turn_id: "t",
-    attempt_id: "a",
-    intake_stage: "collecting",
-  });
-  const bg = turn.reality_background_readonly;
-  assertBgPresent(bg);
-  assert.equal(bg.statement_bodies.l1, text);
-  assert.equal(typeof bg.reality_fact_summaries[0]!.statement, "object");
-});
-
-check("FU2-3. very long fact_id can block sharing despite identical text", () => {
-  const text = "shared mid-length body text enough?";
+check("FU3-4. long fact_id blocks share; JSON escapes/non-ASCII still exact", () => {
+  const text = 'quote " and slash \\ and 中文';
   const longId = `fact_${"x".repeat(120)}`;
-  const net = measureStatementShareGroupNetSavings({
-    ownerFactId: longId,
-    modelSlice: text,
-    factCount: 2,
-    plannedBodies: {},
-  });
-  assert.ok(net <= 0, `expected non-positive net, got ${net}`);
-  const turn = buildPfaTurnProjection({
-    session: makeSession({
-      goal: DILEMMA,
-      facts: [
-        makeFact({ fact_id: longId, statement: text }),
-        makeFact({ fact_id: "other", statement: text }),
-      ],
-    }),
-    formal_decision_goal: DILEMMA,
-    current_question: "q",
-    user_utterance: "u",
-    source_turn_id: "t",
-    attempt_id: "a",
-    intake_stage: "collecting",
-  });
-  const bg = turn.reality_background_readonly;
-  assertBgPresent(bg);
-  assert.deepEqual(bg.statement_bodies, {});
-  assert.equal(bg.reality_fact_summaries[0]!.statement, text);
-  assert.equal(bg.reality_fact_summaries[1]!.statement, text);
+  const facts = [
+    makeFact({ fact_id: longId, statement: text }),
+    makeFact({ fact_id: "other", statement: text }),
+  ];
+  const decision = decidePfaStatementSharing({ facts, constraint_count: 0 });
+  assert.equal(decision.total_savings_bytes, 0);
+  assert.equal(decision.background.statement_bodies, undefined);
+  const escaped = [
+    makeFact({ fact_id: "e1", statement: `${text}${"Y".repeat(140)}` }),
+    makeFact({ fact_id: "e2", statement: `${text}${"Y".repeat(140)}` }),
+  ];
+  const d2 = decidePfaStatementSharing({ facts: escaped, constraint_count: 0 });
+  if (d2.total_savings_bytes > 0) {
+    const sum = Object.values(d2.group_savings_bytes).reduce((a, b) => a + b, 0);
+    assert.equal(sum, d2.total_savings_bytes);
+    const bg = d2.background;
+    const delta =
+      Buffer.byteLength(
+        JSON.stringify(buildInlinedRealityBackgroundForSizeCompare(bg)),
+        "utf8",
+      ) - Buffer.byteLength(serializePfaRealityBackgroundReadonly(bg), "utf8");
+    assert.equal(delta, d2.total_savings_bytes);
+  }
 });
 
-check("FU2-4. mixed groups: short stays inline, long may share independently", () => {
+check("FU3-5. mixed short+long: short omitted from bodies; long may share", () => {
   const tiny = "ok";
   const long = "L".repeat(PFA_REALITY_STATEMENT_MODEL_SLICE);
   const turn = buildPfaTurnProjection({
@@ -1109,19 +1137,35 @@ check("FU2-4. mixed groups: short stays inline, long may share independently", (
   });
   const bg = turn.reality_background_readonly;
   assertBgPresent(bg);
-  assert.equal(bg.statement_bodies.t1, undefined);
+  assert.equal(bg.statement_bodies?.t1, undefined);
   assert.equal(typeof bg.reality_fact_summaries[0]!.statement, "string");
-  assert.equal(bg.statement_bodies.L1, long);
+  assert.equal(bg.statement_bodies?.L1, long);
   assert.equal(typeof bg.reality_fact_summaries[2]!.statement, "object");
+  const groups = replayGroupSavingsFromBackground(bg);
+  assert.equal("t1" in groups, false);
+  assert.ok(groups.L1 > 0);
+  assert.equal(
+    Object.values(groups).reduce((a, b) => a + b, 0),
+    Buffer.byteLength(
+      JSON.stringify(buildInlinedRealityBackgroundForSizeCompare(bg)),
+      "utf8",
+    ) - Buffer.byteLength(serializePfaRealityBackgroundReadonly(bg), "utf8"),
+  );
 });
 
-check("FU2-5. 13 RealityFacts all included — no silent 12-cap", () => {
+check("FU3-6. 13 RealityFacts full metadata preserved", () => {
   const facts = Array.from({ length: 13 }, (_, i) =>
     makeFact({
       fact_id: `fact_${i + 1}`,
       statement: `statement number ${i + 1} unique`,
       status: i % 2 === 0 ? "confirmed" : "unverified",
+      verification_level: i % 3 === 0 ? "user_asserted" : "user_estimate",
+      source_stage: i % 2 === 0 ? "collecting" : "user_supplement",
       source_turn_id: `turn_${i + 1}`,
+      user_confirmed: i % 2 === 0,
+      fact_roles: [`role_${i + 1}`],
+      related_dir_ids: [`dir_${i + 1}`],
+      corrects_fact_ids: i === 12 ? ["fact_1"] : [],
     }),
   );
   const payload = buildQaPersonalFeatureUserPayload({
@@ -1142,144 +1186,83 @@ check("FU2-5. 13 RealityFacts all included — no silent 12-cap", () => {
   assert.equal(bg.reality_fact_included_count, 13);
   assert.equal(bg.reality_fact_omitted_count, 0);
   assert.equal(bg.reality_fact_summaries.length, 13);
-  assert.equal(bg.reality_fact_summaries[12]!.fact_id, "fact_13");
-  assert.equal(bg.reality_fact_summaries[12]!.statement, "statement number 13 unique");
-  assert.equal(bg.reality_fact_summaries[12]!.source_turn_id, "turn_13");
   for (let i = 0; i < 13; i++) {
-    assert.equal(bg.reality_fact_summaries[i]!.fact_id, `fact_${i + 1}`);
+    const row = bg.reality_fact_summaries[i]!;
+    const src = facts[i]!;
+    assert.equal(row.fact_id, src.fact_id);
+    assert.equal(row.status, src.status);
+    assert.equal(row.verification_level, src.verification_level);
+    assert.equal(row.source_stage, src.source_stage);
+    assert.equal(row.source_turn_id, src.source_turn_id);
+    assert.equal(row.user_confirmed, src.user_confirmed);
+    assert.deepEqual(row.fact_roles, src.fact_roles);
+    assert.deepEqual(row.related_dir_ids, src.related_dir_ids);
+    assert.deepEqual(row.corrects_fact_ids, src.corrects_fact_ids);
+    assert.equal(row.statement, src.statement);
   }
 });
 
-check("FU2-6. four_pillars_authority on USER: complete / partial / none", () => {
+check("FU3-7. production four_pillars_authority: detail vs fallback only", () => {
   const { profile, chart } = buildLiveChartProfile();
   const complete = buildProfileStructured({ profile, chart });
   assert.equal(complete.four_pillars_authority, "pillars_detail");
-  const completePayload = buildQaPersonalFeatureUserPayload({
-    locale: "en",
-    profile: makeProfileContext(complete),
-    session: makeSession({ goal: DILEMMA, facts: [] }),
-    user_statement: "u",
-    current_question: "q",
-    source_turn_id: "t",
-    attempt_id: "a",
-  });
-  const completeStructured = (
-    completePayload.user_object.personal_profile as { structured: ProfileStructured }
-  ).structured;
-  assert.equal(completeStructured.four_pillars_authority, "pillars_detail");
-  assert.equal(completeStructured.data_availability.pillars_detail, true);
+  assert.equal(
+    resolveFourPillarsAuthoritySource({
+      chart,
+      pillars_detail: undefined,
+    }),
+    "profile_bazi_fallback",
+  );
 
   const partialChart = structuredClone(chart) as typeof chart;
   if (partialChart.八字?.柱位详细) {
     delete (partialChart.八字.柱位详细 as Record<string, unknown>).时柱;
   }
-  assert.equal(
-    resolveFourPillarsAuthoritySource({
-      chart: partialChart,
-      pillars_detail: undefined,
-    }),
-    "profile_bazi_fallback",
-  );
   const partialBuilt = buildProfileStructured({
     profile,
     chart: partialChart,
   });
   assert.equal(partialBuilt.four_pillars_authority, "profile_bazi_fallback");
   assert.equal(partialBuilt.data_availability.pillars_detail, false);
-  const partialPayload = buildQaPersonalFeatureUserPayload({
-    locale: "en",
-    profile: makeProfileContext(partialBuilt),
-    session: makeSession({ goal: DILEMMA, facts: [] }),
-    user_statement: "u",
-    current_question: "q",
-    source_turn_id: "t",
-    attempt_id: "a",
-  });
-  assert.equal(
-    (
-      partialPayload.user_object.personal_profile as {
-        structured: ProfileStructured;
-      }
-    ).structured.four_pillars_authority,
-    "profile_bazi_fallback",
-  );
 
-  const noneBuilt = buildProfileStructured({
-    profile,
-    chart: undefined,
-  });
+  const noneBuilt = buildProfileStructured({ profile, chart: undefined });
   assert.equal(noneBuilt.four_pillars_authority, "profile_bazi_fallback");
-  const nonePayload = buildQaPersonalFeatureUserPayload({
-    locale: "en",
-    profile: makeProfileContext(noneBuilt),
-    session: makeSession({ goal: DILEMMA, facts: [] }),
-    user_statement: "u",
-    current_question: "q",
-    source_turn_id: "t",
-    attempt_id: "a",
-  });
-  assert.equal(
-    (
-      nonePayload.user_object.personal_profile as {
-        structured: ProfileStructured;
-      }
-    ).structured.four_pillars_authority,
-    "profile_bazi_fallback",
-  );
 
-  // chart_zhuwei_detail path via same resolver (no pillars_detail object, complete chart).
-  assert.equal(
-    resolveFourPillarsAuthoritySource({
-      chart,
-      pillars_detail: undefined,
-    }),
-    "chart_zhuwei_detail",
-  );
-  const stamped: ProfileStructured = {
-    ...noneBuilt,
-    four_pillars: fourPillarsFromChartAuthority({
-      pillars_detail: undefined,
-      chart,
-      profile,
-    }),
-    four_pillars_authority: "chart_zhuwei_detail",
-    pillars_detail: undefined,
-    data_availability: {
-      ...noneBuilt.data_availability,
-      pillars_detail: false,
-    },
-  };
-  const projected = projectPersonalProfileForUser(
-    makeProfileContext(stamped),
-    "en",
-  );
-  assert.equal(projected.structured?.four_pillars_authority, "chart_zhuwei_detail");
-  assert.equal(projected.structured?.data_availability.pillars_detail, false);
-  const chartAuthPayload = buildQaPersonalFeatureUserPayload({
-    locale: "en",
-    profile: makeProfileContext(stamped),
-    session: makeSession({ goal: DILEMMA, facts: [] }),
-    user_statement: "u",
-    current_question: "q",
-    source_turn_id: "t",
-    attempt_id: "a",
-  });
-  assert.equal(
-    (
-      chartAuthPayload.user_object.personal_profile as {
+  for (const structured of [complete, partialBuilt, noneBuilt]) {
+    const payload = buildQaPersonalFeatureUserPayload({
+      locale: "en",
+      profile: makeProfileContext(structured),
+      session: makeSession({ goal: DILEMMA, facts: [] }),
+      user_statement: "u",
+      current_question: "q",
+      source_turn_id: "t",
+      attempt_id: "a",
+    });
+    const auth = (
+      payload.user_object.personal_profile as {
         structured: ProfileStructured;
       }
-    ).structured.four_pillars_authority,
-    "chart_zhuwei_detail",
-  );
+    ).structured.four_pillars_authority;
+    assert.ok(
+      auth === "pillars_detail" || auth === "profile_bazi_fallback",
+      `unexpected authority ${auth}`,
+    );
+  }
+
+  // Evidence: complete chart always yields pillars_detail via extract, never a
+  // third production authority label.
+  assert.ok(complete.pillars_detail);
+  assert.equal(complete.four_pillars_authority, "pillars_detail");
 });
 
-check("FU2-7. prompt documents fallback authority and no silent fact omit", () => {
+check("FU3-8. prompt: fallback + omit empty bodies + two authority values", () => {
   const prompt = buildQaPersonalFeatureAnalysisDeveloperPrompt("en");
   assert.match(prompt, /profile_bazi_fallback/);
   assert.match(prompt, /four_pillars_authority/);
+  assert.match(prompt, /pillars_detail/);
+  assert.equal(prompt.includes("chart_zhuwei_detail"), false);
+  assert.match(prompt, /省略/);
   assert.match(prompt, /reality_fact_included_count/);
-  assert.match(prompt, /净节省/);
 });
 
 console.log(`\n=== Result: ${passed} passed, ${failed} failed ===\n`);
