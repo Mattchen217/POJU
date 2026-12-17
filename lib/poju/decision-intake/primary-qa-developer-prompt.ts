@@ -252,7 +252,7 @@ export const PRIMARY_QA_DEVELOPER_PROMPT = [
   "正式调查问题写在 investigation_path.formal_question；response_text 不要再完整复述同一正式问题。",
   "response_text 与正式授权问题由程序分别处理；不要假设正文必须内嵌完整正式问题才算合规。",
   "无正式问题时，合法 response_text 仍须正常输出。",
-  "suggested_replies：可选，目标恰好 3 个实质不同 {label,value}；不合规时程序可省略按钮。",
+  "suggested_replies：普通首轮与普通调查轮必须恰好 3 个实质不同 {label,value}（短标签 + 完整可发送回答）；不合规时程序可省略按钮，但不得因此丢弃已通过校验的 response_text。",
   "",
   "## 多语言长度（硬 · 无中文字符地板）",
   "禁止任何「不少于 N 个中文字符」或其它语言固定字数门槛。",

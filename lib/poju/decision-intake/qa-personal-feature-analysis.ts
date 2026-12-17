@@ -14,10 +14,18 @@ import {
   bareMingliWordInPlain,
   dedupeBareTermBeforeMarker,
   demoteWuxingMarkers,
+  encodeTermMarker,
   prepareTextForGlossaryRender,
   wrapBarePillars,
   wrapBareRelations,
 } from "@/lib/llm/sanitize/term-marking";
+import {
+  glossOf,
+  pojuTermBySlug,
+  pojuTermByTraditional,
+  termOf,
+} from "@/lib/glossary/pojulife-terms";
+import { toGlossaryLocale } from "@/lib/glossary/term-glossary";
 import {
   callQaGptLunaJson,
   mapQaMaxOutputTokens,
@@ -34,6 +42,7 @@ import {
   type PersonalProfileContext,
 } from "./personal-profile-context";
 import {
+  buildQaPersonalFeatureAnalysisDeveloperPrompt,
   QA_PERSONAL_FEATURE_ANALYSIS_CALL_TYPE,
   QA_PERSONAL_FEATURE_ANALYSIS_DEVELOPER_PROMPT,
   QA_PERSONAL_FEATURE_ANALYSIS_PHASE,
@@ -42,10 +51,79 @@ import { isVernacularPersonalInsightText } from "./understanding-response-model"
 import { projectPersonalProfileForUser } from "./understanding-user-context-projector";
 
 export {
+  buildQaPersonalFeatureAnalysisDeveloperPrompt,
   QA_PERSONAL_FEATURE_ANALYSIS_CALL_TYPE,
   QA_PERSONAL_FEATURE_ANALYSIS_DEVELOPER_PROMPT,
   QA_PERSONAL_FEATURE_ANALYSIS_PHASE,
 } from "./qa-personal-feature-analysis-prompt";
+
+/** Heavenly stems / earthly branches — chart identifiers for PFA basis only. */
+const STEM_SLUG: Readonly<Record<string, string>> = {
+  甲: "stem_jia",
+  乙: "stem_yi",
+  丙: "stem_bing",
+  丁: "stem_ding",
+  戊: "stem_wu",
+  己: "stem_ji",
+  庚: "stem_geng",
+  辛: "stem_xin",
+  壬: "stem_ren",
+  癸: "stem_gui",
+};
+const BRANCH_SLUG: Readonly<Record<string, string>> = {
+  子: "branch_zi",
+  丑: "branch_chou",
+  寅: "branch_yin",
+  卯: "branch_mao",
+  辰: "branch_chen",
+  巳: "branch_si",
+  午: "branch_wu",
+  未: "branch_wei",
+  申: "branch_shen",
+  酉: "branch_you",
+  戌: "branch_xu",
+  亥: "branch_hai",
+};
+
+/**
+ * Mark isolated single-char stems/branches when not abutting other Han.
+ * Safe for mixed EN/ZH basis ("丙 day master"); never global prose replace.
+ */
+function markIsolatedStemBranchChars(text: string, locale: string): string {
+  const loc = toGlossaryLocale(locale);
+  const markOne = (han: string, slug: string, input: string): string => {
+    const soft = termOf(slug, loc);
+    if (!soft) return input;
+    const plain = glossOf(slug, loc) || soft;
+    const marker = encodeTermMarker(slug, soft, plain);
+    const re = new RegExp(
+      `(?<![\\u4e00-\\u9fff])${han}(?![\\u4e00-\\u9fff])`,
+      "g",
+    );
+    return input.replace(re, marker);
+  };
+  let out = text;
+  for (const [han, slug] of Object.entries(STEM_SLUG)) {
+    out = markOne(han, slug, out);
+  }
+  for (const [han, slug] of Object.entries(BRANCH_SLUG)) {
+    out = markOne(han, slug, out);
+  }
+  return out;
+}
+
+/** Prefer SSOT phrase mark for 财官同现 before generic auto-mark. */
+function markCaiGuanCoPresence(text: string, locale: string): string {
+  const term =
+    pojuTermByTraditional("财官同现", "bazi") ??
+    pojuTermBySlug("cai_guan_co_presence");
+  if (!term) return text;
+  const loc = toGlossaryLocale(locale);
+  const soft = termOf(term.slug, loc) || term.traditional;
+  const plain = glossOf(term.slug, loc) || soft;
+  const marker = encodeTermMarker(term.slug, soft, plain);
+  return text.replace(/财官同现倾向|财官同现/g, marker);
+}
 
 export const QA_PERSONAL_FEATURE_ANALYSIS_TIMEOUT_MS = OPENROUTER_DEFAULT_TIMEOUT_MS;
 export const QA_PERSONAL_FEATURE_ANALYSIS_SCHEMA_VERSION =
@@ -170,10 +248,12 @@ export function markQaPersonalFeatureBasisText(
   const raw = basisText.trim();
   if (!raw) return "";
   let marked = dedupeBareTermBeforeMarker(raw);
+  marked = markCaiGuanCoPresence(marked, locale);
   marked = autoMarkBareTerms(marked, locale, {
     maxPerPara: Number.POSITIVE_INFINITY,
     oncePerText: false,
   });
+  marked = markIsolatedStemBranchChars(marked, locale);
   marked = wrapBarePillars(marked, locale);
   marked = wrapBareRelations(marked, locale);
   marked = dedupeBareTermBeforeMarker(marked);
@@ -532,7 +612,7 @@ export async function generateQaPersonalFeatureAnalysis(
       messages: [
         {
           role: "system",
-          content: QA_PERSONAL_FEATURE_ANALYSIS_DEVELOPER_PROMPT,
+          content: buildQaPersonalFeatureAnalysisDeveloperPrompt(locale),
         },
         { role: "user", content: payload.text },
       ],

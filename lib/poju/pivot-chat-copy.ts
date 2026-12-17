@@ -37,6 +37,12 @@ type PivotChatCopyPack = {
   unlock_failed_retry: string;
   /** User asked for a language outside the product set (en/es/fr/zh). */
   unsupported_language_notice: string;
+  /** Primary / Understanding fail-closed (no internal reason codes). */
+  understanding_model_failed: string;
+  /** Formal ask could not be authorized while investigation remains open. */
+  planner_blocked_no_ask: string;
+  /** Natural reply kept; formal ask auth failed this turn. */
+  ask_auth_failed_note: string;
 };
 
 const BY_LOCALE: Record<Lang, PivotChatCopyPack> = {
@@ -72,6 +78,12 @@ const BY_LOCALE: Record<Lang, PivotChatCopyPack> = {
     unlock_failed_retry: "解锁失败，请重试",
     unsupported_language_notice:
       "目前只针对四种语言（English、Español、Français、中文）做了适配，后续会逐步增加其他语言，请耐心等待…",
+    understanding_model_failed:
+      "【系统】本轮理解引擎未能给出合规回复。你的回答已保存，会话仍在收集中——请重试一次，或换一种表述。",
+    planner_blocked_no_ask:
+      "【系统】当前仍有未完成的必要调查项，但本轮未能生成合规的授权提问。会话仍在收集中，请重试或换一种表述。",
+    ask_auth_failed_note:
+      "【系统】本轮正式调查问题未能完成授权；上述理解回复仍然有效，会话仍在收集中。",
   },
   en: {
     parallel_analysis_in_progress:
@@ -108,6 +120,12 @@ const BY_LOCALE: Record<Lang, PivotChatCopyPack> = {
     unlock_failed_retry: "Unlock failed, please try again.",
     unsupported_language_notice:
       "We currently support four languages only (English, Español, Français, and 中文). More languages will be added gradually — thank you for your patience.",
+    understanding_model_failed:
+      "[System] The understanding engine couldn't produce a valid reply this turn. Your answer was saved and the session is still collecting — please try again, or rephrase.",
+    planner_blocked_no_ask:
+      "[System] Required investigation items remain open, but this turn couldn't produce an authorized question. The session is still collecting — please retry or rephrase.",
+    ask_auth_failed_note:
+      "[System] This turn's formal investigation question couldn't be authorized; the understanding reply above remains valid, and the session is still collecting.",
   },
   es: {
     parallel_analysis_in_progress:
@@ -146,6 +164,12 @@ const BY_LOCALE: Record<Lang, PivotChatCopyPack> = {
     unlock_failed_retry: "Error al desbloquear, por favor vuelve a intentarlo.",
     unsupported_language_notice:
       "Por ahora solo adaptamos cuatro idiomas (English, Español, Français y 中文). Iremos añadiendo más poco a poco — gracias por tu paciencia.",
+    understanding_model_failed:
+      "[Sistema] El motor de comprensión no pudo generar una respuesta válida en este turno. Tu respuesta se guardó y la sesión sigue recopilando — inténtalo de nuevo o reformula.",
+    planner_blocked_no_ask:
+      "[Sistema] Aún hay elementos de investigación pendientes, pero este turno no pudo generar una pregunta autorizada. La sesión sigue recopilando — reintenta o reformula.",
+    ask_auth_failed_note:
+      "[Sistema] La pregunta formal de investigación de este turno no pudo autorizarse; la respuesta de comprensión anterior sigue siendo válida y la sesión sigue recopilando.",
   },
   fr: {
     parallel_analysis_in_progress:
@@ -184,6 +208,12 @@ const BY_LOCALE: Record<Lang, PivotChatCopyPack> = {
     unlock_failed_retry: "Échec du déverrouillage, veuillez réessayer.",
     unsupported_language_notice:
       "Pour l'instant, seules quatre langues sont prises en charge (English, Español, Français et 中文). D'autres langues seront ajoutées progressivement — merci de votre patience.",
+    understanding_model_failed:
+      "[Système] Le moteur de compréhension n'a pas pu produire une réponse conforme pour ce tour. Votre réponse a été enregistrée et la session continue de collecter — veuillez réessayer ou reformuler.",
+    planner_blocked_no_ask:
+      "[Système] Des éléments d'enquête nécessaires restent ouverts, mais ce tour n'a pas pu produire une question autorisée. La session continue de collecter — réessayez ou reformulez.",
+    ask_auth_failed_note:
+      "[Système] La question formelle d'enquête de ce tour n'a pas pu être autorisée ; la réponse de compréhension ci-dessus reste valide et la session continue de collecter.",
   },
   de: {
     parallel_analysis_in_progress:
@@ -222,6 +252,12 @@ const BY_LOCALE: Record<Lang, PivotChatCopyPack> = {
     unlock_failed_retry: "Freischalten fehlgeschlagen, bitte erneut versuchen.",
     unsupported_language_notice:
       "Derzeit unterstützen wir nur vier Sprachen (English, Español, Français und 中文). Weitere Sprachen folgen nach und nach — danke für deine Geduld.",
+    understanding_model_failed:
+      "[System] Die Verstehens-Engine konnte in diesem Zug keine gültige Antwort erzeugen. Deine Antwort wurde gespeichert und die Sitzung sammelt weiter — bitte erneut versuchen oder umformulieren.",
+    planner_blocked_no_ask:
+      "[System] Erforderliche Untersuchungsfragen sind noch offen, aber dieser Zug konnte keine autorisierte Frage erzeugen. Die Sitzung sammelt weiter — bitte erneut versuchen oder umformulieren.",
+    ask_auth_failed_note:
+      "[System] Die formelle Untersuchungsfrage dieses Zugs konnte nicht autorisiert werden; die Verstehensantwort oben bleibt gültig, und die Sitzung sammelt weiter.",
   },
 };
 

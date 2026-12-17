@@ -4270,6 +4270,27 @@ export const POJU_TERMS: readonly PojuTerm[] = [
   },
   {
     ns: "bazi",
+    slug: "cai_guan_co_presence",
+    traditional: "财官同现",
+    aliases: ["财官同现倾向"],
+    polarity: "neutral",
+    term: {
+      zh: "财官同现",
+      en: "Resource-Hub and OrderHub together",
+      es: "Eje-Recurso y EjeOrden juntos",
+      de: "Ressourcen-Nabe und OrdnungsNabe gemeinsam",
+      fr: "Hub-Ressource et HubOrdre ensemble",
+    },
+    definition: {
+      zh: "资源枢纽与秩序枢纽同时出现在盘面结构中，提示物质结果与责任压力可能一并被看见——不是对具体事件的预测。",
+      en: "Resource-Hub and OrderHub appear together in the chart structure, suggesting material outcomes and responsibility pressure may surface jointly—not a prediction of specific events.",
+      es: "Eje-Recurso y EjeOrden aparecen juntos en la estructura del mapa, sugiriendo que resultados materiales y presión de responsabilidad pueden surgir a la vez—no es una predicción de hechos concretos.",
+      de: "Ressourcen-Nabe und OrdnungsNabe erscheinen gemeinsam in der Kartenstruktur und deuten an, dass materielle Ergebnisse und Verantwortungsdruck gemeinsam sichtbar werden können—keine Vorhersage konkreter Ereignisse.",
+      fr: "Hub-Ressource et HubOrdre apparaissent ensemble dans la structure du thème, suggérant que résultats matériels et pression de responsabilité peuvent émerger conjointement—ce n'est pas une prédiction d'événements précis.",
+    },
+  },
+  {
+    ns: "bazi",
     slug: "class_yin_xing",
     traditional: "印星",
     polarity: "favorable",

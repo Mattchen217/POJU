@@ -14,21 +14,37 @@ import {
   assertPlanQuestionTextValid,
   assertQuestionMatchesPlan,
 } from "@/lib/poju/decision-intake/question-generation";
+import { pivotChatCopy } from "@/lib/poju/pivot-chat-copy";
 
 export type AuthorizedAskBubble =
   | { kind: "ask"; text: string }
   | { kind: "fail_closed"; reason: string };
 
-/** User-visible fail-closed note when an effective plan has invalid ask text. */
+/** @deprecated Prefer localizedM1AskFailClosedBubble(locale). Zh fallback for legacy imports. */
 export const M1_ASK_FAIL_CLOSED_BUBBLE =
   "【系统】当前仍有未完成的必要调查项，但本轮未能生成合规的授权提问。会话仍在收集中，请重试或换一种表述。";
 
-/** Short status note appended after a valid Primary reply when ask auth fails. */
+/** @deprecated Prefer localizedM1AskFailClosedNote(locale). */
 export const M1_ASK_FAIL_CLOSED_NOTE =
   "【系统】本轮正式调查问题未能完成授权；上述理解回复仍然有效，会话仍在收集中。";
 
+/** @deprecated Prefer localizedM1UnderstandingModelFailedBubble(locale). */
 export const M1_UNDERSTANDING_MODEL_FAILED_BUBBLE =
   "【系统】本轮理解引擎未能给出合规回复。你的回答已保存，会话仍在收集中——请重试一次，或换一种表述。";
+
+export function localizedM1AskFailClosedBubble(locale?: string | null): string {
+  return pivotChatCopy(locale ?? "zh").planner_blocked_no_ask;
+}
+
+export function localizedM1AskFailClosedNote(locale?: string | null): string {
+  return pivotChatCopy(locale ?? "zh").ask_auth_failed_note;
+}
+
+export function localizedM1UnderstandingModelFailedBubble(
+  locale?: string | null,
+): string {
+  return pivotChatCopy(locale ?? "zh").understanding_model_failed;
+}
 
 /**
  * Compose collecting assistant content from independently validated pieces.
@@ -43,12 +59,19 @@ export function composeCollectingAssistantContent(input: {
   readiness_confirm?: string | null;
   /** When Primary itself failed and no salvage natural reply exists. */
   model_failed_fallback?: string | null;
+  /** Session / output locale for fail-closed chrome. */
+  locale?: string | null;
 }): {
   content: string;
   kind: "ask" | "fail_closed" | "readiness_confirm" | "natural_only" | "model_failed";
   natural_reply_displayed: boolean;
   authorized_ask_displayed: boolean;
 } {
+  const locale = input.locale ?? "zh";
+  const askFailNote = localizedM1AskFailClosedNote(locale);
+  const askFailBubble = localizedM1AskFailClosedBubble(locale);
+  const understandingFailBubble =
+    localizedM1UnderstandingModelFailedBubble(locale);
   const natural = input.model_response_text?.trim() || "";
   const readiness = input.readiness_confirm?.trim() || "";
   const ask =
@@ -92,7 +115,7 @@ export function composeCollectingAssistantContent(input: {
   if (natural) {
     if (askFailed) {
       return {
-        content: `${natural}\n\n${M1_ASK_FAIL_CLOSED_NOTE}`,
+        content: `${natural}\n\n${askFailNote}`,
         kind: "fail_closed",
         natural_reply_displayed: true,
         authorized_ask_displayed: false,
@@ -108,7 +131,7 @@ export function composeCollectingAssistantContent(input: {
 
   if (askFailed) {
     return {
-      content: M1_ASK_FAIL_CLOSED_BUBBLE,
+      content: askFailBubble,
       kind: "fail_closed",
       natural_reply_displayed: false,
       authorized_ask_displayed: false,
@@ -116,7 +139,7 @@ export function composeCollectingAssistantContent(input: {
   }
 
   const fallback =
-    input.model_failed_fallback?.trim() || M1_UNDERSTANDING_MODEL_FAILED_BUBBLE;
+    input.model_failed_fallback?.trim() || understandingFailBubble;
   return {
     content: fallback,
     kind: "model_failed",

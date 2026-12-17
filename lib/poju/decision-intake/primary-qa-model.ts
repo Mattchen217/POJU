@@ -45,6 +45,10 @@ import {
   type ConflictClarificationResolution,
 } from "./conflict-clarification-primary";
 import { buildTopicClassificationContextPayload } from "./topic-classify";
+import {
+  compactPrimaryUserObject,
+  primaryUserSectionCharCounts,
+} from "./primary-qa-user-compact";
 import type {
   AdaptiveQuestionPlan,
   IntakeLayerFocus,
@@ -681,6 +685,12 @@ export function parsePrimaryQaModelOutput(
   }
   const response_text = responseValidated.text;
   const normalizedReplies = normalizeSuggestedReplies(responseRaw.suggested_replies);
+  if (normalizedReplies.degraded) {
+    // Keep response_text; do not fabricate options. Soft preference error only.
+    preference_error =
+      preference_error ??
+      `suggested_replies_${normalizedReplies.reason ?? "degraded"}`;
+  }
 
   // H5-R1: pending control semantic resolution (structure only; authorize separately).
   const awaitingConfirm = resolveAwaitingConfirmationControl(opts.session);
@@ -1015,7 +1025,8 @@ function buildPrimaryUserPayload(input: {
   parsed.conflict_clarification_context = buildConflictClarificationContextPayload(
     input.session,
   );
-  return { text: JSON.stringify(parsed), audit: payload.audit };
+  const compacted = compactPrimaryUserObject(parsed);
+  return { text: JSON.stringify(compacted), audit: payload.audit };
 }
 
 export async function generatePrimaryQaTurn(input: {
@@ -1170,6 +1181,66 @@ export async function generatePrimaryQaTurn(input: {
     source_turn_id: input.source_turn_id ?? null,
     answer_interpretation_context,
   });
+  // #region agent log
+  {
+    const finalParsed = (() => {
+      try {
+        return JSON.parse(payloadBuild.text) as Record<string, unknown>;
+      } catch {
+        return null;
+      }
+    })();
+    const sectionChars: Record<string, number> = {};
+    if (finalParsed) {
+      for (const [k, v] of Object.entries(finalParsed)) {
+        sectionChars[k] = JSON.stringify(v).length;
+      }
+    }
+    fetch("http://127.0.0.1:7842/ingest/37c75a72-b866-4e42-9a72-3659b961abc2", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Debug-Session-Id": "218c97",
+      },
+      body: JSON.stringify({
+        sessionId: "218c97",
+        runId: "live-primary",
+        hypothesisId: "H1",
+        location: "primary-qa-model.ts:buildPrimaryUserPayload",
+        message: "Primary final USER section sizes (no raw text)",
+        data: {
+          locale,
+          init_only,
+          user_chars: user_statement.length,
+          system_chars: PRIMARY_QA_DEVELOPER_PROMPT.length,
+          final_user_chars: payloadBuild.text.length,
+          final_user_bytes: new TextEncoder().encode(payloadBuild.text).length,
+          pre_strip_audit_est_tokens: payloadBuild.audit.estimated_tokens,
+          sectionChars: finalParsed
+            ? primaryUserSectionCharCounts(finalParsed)
+            : sectionChars,
+          has_personal_profile: Object.prototype.hasOwnProperty.call(
+            finalParsed ?? {},
+            "personal_profile",
+          ),
+          need_count: Array.isArray(
+            (finalParsed?.report_information_needs as { needs?: unknown[] } | undefined)
+              ?.needs,
+          )
+            ? (
+                finalParsed!.report_information_needs as { needs: unknown[] }
+              ).needs.length
+            : null,
+          history_count: Array.isArray(finalParsed?.conversation_history)
+            ? (finalParsed!.conversation_history as unknown[]).length
+            : null,
+          compacted: true,
+        },
+        timestamp: Date.now(),
+      }),
+    }).catch(() => {});
+  }
+  // #endregion
   if (payloadBuild.audit.context_window_exceeded) {
     return fail(
       "context_window_exceeded",
@@ -1224,6 +1295,46 @@ export async function generatePrimaryQaTurn(input: {
       codeLayer,
       init_only,
     });
+    // #region agent log
+    {
+      const content = luna.content ?? "";
+      fetch("http://127.0.0.1:7842/ingest/37c75a72-b866-4e42-9a72-3659b961abc2", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Debug-Session-Id": "218c97",
+        },
+        body: JSON.stringify({
+          sessionId: "218c97",
+          runId: "live-primary",
+          hypothesisId: "H2",
+          location: "primary-qa-model.ts:parsePrimaryQaModelOutput",
+          message: "Primary parse result (no raw response body)",
+          data: {
+            ok: validated.ok,
+            reason: validated.ok ? null : validated.reason,
+            detail: validated.ok ? null : validated.detail,
+            primary_partial: validated.ok
+              ? null
+              : validated.primary_partial,
+            salvage_len: validated.ok
+              ? 0
+              : (validated.salvage_response_text?.length ?? 0),
+            content_chars: content.length,
+            has_response_key: /"response"\s*:/.test(content),
+            has_response_text_key: /"response_text"\s*:/.test(content),
+            suggested_replies_present: /"suggested_replies"\s*:/.test(content),
+            finish_reason: luna.finish_reason ?? null,
+            prompt_tokens: luna.llm_debug?.prompt_tokens ?? null,
+            completion_tokens: luna.llm_debug?.completion_tokens ?? null,
+            reasoning_tokens: luna.llm_debug?.reasoning_tokens ?? null,
+            tokens_used: luna.tokens_used ?? null,
+          },
+          timestamp: Date.now(),
+        }),
+      }).catch(() => {});
+    }
+    // #endregion
     if (!validated.ok) {
       return {
         ok: false,

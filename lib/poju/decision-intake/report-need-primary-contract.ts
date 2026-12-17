@@ -50,9 +50,7 @@ export type ProjectedReportNeedFactSummary = {
 
 export type ProjectedReportNeed = {
   need_id: string;
-  report_information_needs_version: typeof REPORT_INFORMATION_NEEDS_VERSION;
   served_by_units: string[];
-  page_segment_units: string[];
   collection_cluster: ReportInformationNeed["collection_cluster"];
   description_zh: string;
   why_it_matters_zh: string;
@@ -217,9 +215,8 @@ export function projectReportInformationNeedsForPrimary(input: {
       code_active !== false;
     return {
       need_id: need.need_id,
-      report_information_needs_version: REPORT_INFORMATION_NEEDS_VERSION,
+      // served_by_units is the sole unit list (page_segment_units was a duplicate).
       served_by_units: [...need.served_by_units],
-      page_segment_units: [...need.served_by_units],
       collection_cluster: need.collection_cluster,
       description_zh: need.description_zh,
       why_it_matters_zh: need.why_it_matters_zh,

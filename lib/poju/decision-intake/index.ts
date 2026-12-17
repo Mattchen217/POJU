@@ -259,6 +259,7 @@ export {
   QA_PERSONAL_FEATURE_ANALYSIS_TIMEOUT_MS,
 } from "./qa-personal-feature-analysis";
 export {
+  buildQaPersonalFeatureAnalysisDeveloperPrompt,
   QA_PERSONAL_FEATURE_ANALYSIS_DEVELOPER_PROMPT,
   QA_PERSONAL_FEATURE_ANALYSIS_PHASE,
 } from "./qa-personal-feature-analysis-prompt";

@@ -1341,11 +1341,42 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             m1CollectingTurn.ask_error?.trim() ||
             "planner_blocked_open_p0_p1";
           // Natural-language only in the bubble; keep codes in meta/logs.
+          const failLocale =
+            m1CollectingTurn.session.locked_output_locale ||
+            sessionForLlm.locked_output_locale ||
+            "zh";
+          const failCopy = pivotChatCopy(failLocale);
           const blockText =
             m1CollectingTurn.outcome === "understanding_model_failed" ||
             Boolean(m1CollectingTurn.ask_error?.includes("understanding_model_failed"))
-              ? "【系统】本轮理解引擎未能给出合规回复。你的回答已保存，会话仍在收集中——请重试一次，或换一种表述。"
-              : "【系统】当前仍有未完成的必要调查项，但本轮未能生成合规的授权提问。会话仍在收集中，请重试或换一种表述。";
+              ? failCopy.understanding_model_failed
+              : failCopy.planner_blocked_no_ask;
+          // #region agent log
+          fetch("http://127.0.0.1:7842/ingest/37c75a72-b866-4e42-9a72-3659b961abc2", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Debug-Session-Id": "218c97",
+            },
+            body: JSON.stringify({
+              sessionId: "218c97",
+              runId: "post-fix",
+              hypothesisId: "H2",
+              location: "agent.ts:m1UnderstandingFailClosed",
+              message: "Fail-closed bubble shown (localized)",
+              data: {
+                locked_output_locale: failLocale,
+                outcome: m1CollectingTurn.outcome,
+                ask_error: m1CollectingTurn.ask_error ?? null,
+                natural_reply_len: m1NaturalReply.length,
+                salvage_absent: !m1NaturalReply,
+                block_text_localized: true,
+                suggested_replies_undefined: true,
+              },
+              timestamp: Date.now(),
+            }),
+          }).catch(() => {});
+          // #endregion
           const blockedSession: POJUSessionState = {
             ...m1CollectingTurn.session,
             messages: messagesWithUser,
@@ -1422,10 +1453,13 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             m1CollectingTurn.ask_error?.trim() ||
             m1CollectingTurn.persist_error?.trim() ||
             m1CollectingTurn.outcome;
+          const noPlanLocale =
+            m1CollectingTurn.session.locked_output_locale ||
+            sessionForLlm.locked_output_locale ||
+            "zh";
           const noPlanAssistant: POJUMessage = {
             role: "assistant",
-            content:
-              "【系统】本轮未能生成合规的授权提问，会话仍在收集中。请重试或换一种表述。",
+            content: pivotChatCopy(noPlanLocale).planner_blocked_no_ask,
             timestamp: nowPre,
             client_id: safeRandomUUID(),
             meta: {
@@ -1630,6 +1664,10 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       model_response_text: m1NaturalReplyText || null,
       ask_bubble: m1AskBubble,
       readiness_confirm: readinessConfirmText,
+      locale:
+        m1CollectingTurn.session.locked_output_locale ||
+        sessionForLlm.locked_output_locale ||
+        "zh",
     });
     // `let`: alreadySentPlan / clarification paths may reassign bubble text.
     let finalContent = composed.content;
