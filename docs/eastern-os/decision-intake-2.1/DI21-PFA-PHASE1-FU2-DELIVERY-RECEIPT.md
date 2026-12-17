@@ -8,7 +8,7 @@
 |---|---|
 | Start HEAD | `575a08678e48c007f552fc1de647d7bf6207e86e` |
 | Code SHA | `9da26b833dba03e467a0f3ac84ada53756a774c1` |
-| Final HEAD | 89a48ce753ed2a5b3b6488c66cafa2915cf2d269 |
+| Final HEAD | `89a48ce753ed2a5b3b6488c66cafa2915cf2d269` (code `9da26b83`; tip includes annotate) |
 | `public/sw.js` before | `37c5141667e127bee1bc17ed424643f6d6791827` |
 | `public/sw.js` after | `37c5141667e127bee1bc17ed424643f6d6791827` (restored post-build; unchanged) |
 
