@@ -42,7 +42,13 @@ import {
   type PfaAllowedTerm,
 } from "./pfa-semantic-projection";
 import { isVernacularPersonalInsightText } from "./understanding-response-model";
+import { buildPfaTurnProjection } from "./pfa-user-turn-payload";
 import { projectPersonalProfileForUser } from "./understanding-user-context-projector";
+
+export {
+  buildPfaTurnProjection,
+  measurePfaUserPayloadSizes,
+} from "./pfa-user-turn-payload";
 
 export {
   buildQaPersonalFeatureAnalysisDeveloperPrompt,
@@ -467,22 +473,6 @@ function resolveIntakeStage(session: POJUSessionState): string | null {
   return session.decision_understanding?.current_intake_layer ?? null;
 }
 
-function readOnlyRealityBackground(session: POJUSessionState): Record<string, unknown> {
-  const dc = session.decision_context;
-  if (!dc) return { present: false };
-  return {
-    present: true,
-    reality_fact_count: Array.isArray(dc.reality_facts) ? dc.reality_facts.length : 0,
-    constraint_count: Array.isArray(dc.constraints) ? dc.constraints.length : 0,
-    reality_fact_summaries: (dc.reality_facts ?? [])
-      .slice(0, 12)
-      .map((f) => ({
-        fact_id: f.fact_id,
-        statement: String(f.statement ?? "").slice(0, 160),
-      })),
-  };
-}
-
 export function buildQaPersonalFeatureUserPayload(input: {
   locale: string;
   profile: PersonalProfileContext;
@@ -491,25 +481,34 @@ export function buildQaPersonalFeatureUserPayload(input: {
   current_question: string;
   source_turn_id: string | null;
   attempt_id: string;
-}): { text: string; personal_profile: ReturnType<typeof projectPersonalProfileForUser> } {
+}): {
+  text: string;
+  personal_profile: ReturnType<typeof projectPersonalProfileForUser>;
+  user_object: Record<string, unknown>;
+} {
   const personal_profile = projectPersonalProfileForUser(
     input.profile,
     input.locale,
   );
-  const userObject = {
+  const turn = buildPfaTurnProjection({
+    session: input.session,
+    formal_decision_goal: resolveDecisionGoal(input.session),
+    current_question: input.current_question,
+    user_utterance: input.user_statement,
+    source_turn_id: input.source_turn_id,
+    attempt_id: input.attempt_id,
+    intake_stage: resolveIntakeStage(input.session),
+  });
+  const user_object = {
     language: input.locale,
-    turn: {
-      source_turn_id: input.source_turn_id,
-      attempt_id: input.attempt_id,
-      formal_decision_goal: resolveDecisionGoal(input.session),
-      intake_stage: resolveIntakeStage(input.session),
-      current_question: input.current_question,
-      user_utterance: input.user_statement,
-      reality_background_readonly: readOnlyRealityBackground(input.session),
-    },
+    turn,
     personal_profile,
   };
-  return { text: JSON.stringify(userObject), personal_profile };
+  return {
+    text: JSON.stringify(user_object),
+    personal_profile,
+    user_object: user_object as unknown as Record<string, unknown>,
+  };
 }
 
 function baseArtifact(input: {

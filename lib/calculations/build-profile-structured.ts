@@ -219,6 +219,85 @@ function enrichPillarsWithBaziFields(
   return enriched;
 }
 
+/**
+ * Authority for ganzhi strings: chart `柱位详细` → `pillars_detail.*.ganzhi`.
+ * Never prefer a possibly-stale `profile.bazi` when detail is present — that
+ * split caused four_pillars.hour vs pillars_detail.hour conflicts (e.g. 壬辰 vs 癸巳).
+ */
+export function fourPillarsFromChartAuthority(input: {
+  pillars_detail?: ProfileStructured["pillars_detail"];
+  chart?: GetBaziChartOutput;
+  profile: UserProfile;
+}): ProfileStructured["four_pillars"] {
+  if (input.pillars_detail) {
+    return {
+      year: input.pillars_detail.year.ganzhi,
+      month: input.pillars_detail.month.ganzhi,
+      day: input.pillars_detail.day.ganzhi,
+      hour: input.pillars_detail.hour.ganzhi,
+    };
+  }
+  const raw = input.chart?.八字?.柱位详细 as
+    | Record<string, { 干支?: string } | undefined>
+    | undefined;
+  if (
+    raw?.年柱?.干支 &&
+    raw?.月柱?.干支 &&
+    raw?.日柱?.干支 &&
+    raw?.时柱?.干支
+  ) {
+    return {
+      year: raw.年柱.干支,
+      month: raw.月柱.干支,
+      day: raw.日柱.干支,
+      hour: raw.时柱.干支,
+    };
+  }
+  return {
+    year: input.profile.bazi.yearPillar,
+    month: input.profile.bazi.monthPillar,
+    day: input.profile.bazi.dayPillar,
+    hour: input.profile.bazi.hourPillar,
+  };
+}
+
+/** Align cached structured.four_pillars to pillars_detail when both exist. */
+export function reconcileStructuredFourPillars(
+  structured: ProfileStructured,
+): ProfileStructured {
+  const d = structured.pillars_detail;
+  if (!d) return structured;
+  const next = {
+    year: d.year.ganzhi,
+    month: d.month.ganzhi,
+    day: d.day.ganzhi,
+    hour: d.hour.ganzhi,
+  };
+  if (
+    structured.four_pillars.year === next.year &&
+    structured.four_pillars.month === next.month &&
+    structured.four_pillars.day === next.day &&
+    structured.four_pillars.hour === next.hour
+  ) {
+    return structured;
+  }
+  return { ...structured, four_pillars: next };
+}
+
+/** True when four_pillars ganzhi strings match pillars_detail (or detail absent). */
+export function fourPillarsAgreeWithDetail(
+  structured: ProfileStructured,
+): boolean {
+  const d = structured.pillars_detail;
+  if (!d) return true;
+  return (
+    structured.four_pillars.year === d.year.ganzhi &&
+    structured.four_pillars.month === d.month.ganzhi &&
+    structured.four_pillars.day === d.day.ganzhi &&
+    structured.four_pillars.hour === d.hour.ganzhi
+  );
+}
+
 function buildBaziEnrichment(
   profile: UserProfile,
   pillars: NonNullable<ProfileStructured["pillars_detail"]>,
@@ -324,12 +403,11 @@ export function buildProfileStructured(input: {
     xi_shen: favorable.length > 1 ? favorable.slice(1) : favorable,
     ji_shen: challenging,
     strength,
-    four_pillars: {
-      year: profile.bazi.yearPillar,
-      month: profile.bazi.monthPillar,
-      day: profile.bazi.dayPillar,
-      hour: profile.bazi.hourPillar,
-    },
+    four_pillars: fourPillarsFromChartAuthority({
+      pillars_detail,
+      chart,
+      profile,
+    }),
     pillars_detail,
     da_yun,
     bazi_enrichment,

@@ -255,10 +255,17 @@ export {
   validateQaPersonalFeatureModelOutput,
   composeBasisFromSegments,
   buildQaPersonalFeatureUserPayload,
+  buildPfaTurnProjection,
+  measurePfaUserPayloadSizes,
   QA_PERSONAL_FEATURE_ANALYSIS_CALL_TYPE,
   QA_PERSONAL_FEATURE_ANALYSIS_SCHEMA_VERSION,
   QA_PERSONAL_FEATURE_ANALYSIS_TIMEOUT_MS,
 } from "./qa-personal-feature-analysis";
+export {
+  buildLegacyPfaTurnForSizeCompare,
+  buildPfaRealityBackgroundReadonly,
+  resolvePfaUserFieldRef,
+} from "./pfa-user-turn-payload";
 export {
   buildPfaSemanticProjection,
   containsHanIdeograph,

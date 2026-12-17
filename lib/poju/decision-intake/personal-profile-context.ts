@@ -3,9 +3,10 @@
  * Authority: local ProfileStructured + Ziwei fact pack — model must not invent chart data.
  */
 
-import type {
-  ProfileStrength,
-  ProfileStructured,
+import {
+  reconcileStructuredFourPillars,
+  type ProfileStrength,
+  type ProfileStructured,
 } from "@/lib/calculations/build-profile-structured";
 import type { UserProfile } from "@/lib/profile/types";
 import type { POJUSessionState } from "@/lib/poju/types";
@@ -104,7 +105,13 @@ function resolveStructuredFromSession(
 ): { structured: ProfileStructured | null; rebuilt: boolean; rebuild_failed: boolean } {
   const matrix = session.matrix_payload;
   if (matrix?.structured?.day_master?.trim()) {
-    return { structured: matrix.structured as ProfileStructured, rebuilt: false, rebuild_failed: false };
+    return {
+      structured: reconcileStructuredFourPillars(
+        matrix.structured as ProfileStructured,
+      ),
+      rebuilt: false,
+      rebuild_failed: false,
+    };
   }
   const profile = matrix?.user_profile;
   const profileId =

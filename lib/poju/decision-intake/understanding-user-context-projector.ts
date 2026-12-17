@@ -5,6 +5,10 @@
  * Legal candidates remain readiness-filtered and neutrally sorted for ask auth.
  */
 
+import {
+  fourPillarsAgreeWithDetail,
+  reconcileStructuredFourPillars,
+} from "@/lib/calculations/build-profile-structured";
 import type { DecisionContext } from "@/lib/poju/decision-context/types";
 import {
   formatReportPurposeForPrompt,
@@ -325,8 +329,11 @@ export function projectPersonalProfileForUser(
   locale = "en",
 ): ProjectedPersonalProfile {
   const structured = profile.structured
-    ? losslessClone(profile.structured)
+    ? reconcileStructuredFourPillars(losslessClone(profile.structured))
     : null;
+  if (structured && !fourPillarsAgreeWithDetail(structured)) {
+    throw new Error("pfa_four_pillars_conflict_after_reconcile");
+  }
   const ziwei_closed_set = profile.ziwei_closed_set?.trim()
     ? profile.ziwei_closed_set
     : null;
