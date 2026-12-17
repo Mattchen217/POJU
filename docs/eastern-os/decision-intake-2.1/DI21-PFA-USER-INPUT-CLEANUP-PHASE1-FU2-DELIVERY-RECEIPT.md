@@ -1,12 +1,12 @@
-# DI21 PFA USER 输入清理 — Phase 1 FU2 交付回执
+﻿# DI21 PFA USER 输入清理 — Phase 1 FU2 交付回执
 
 | Field | Value |
 |-------|-------|
 | **Repository** | Mattchen217/POJU |
 | **Branch** | `main` |
 | **Start SHA** | `22b82ffb2cae6a014c91eace42e7d1a7f00becda` |
-| **Code SHA** | _(filled after commit)_ |
-| **Final HEAD** | _(docs tip after stamp)_ |
+| **Code SHA** | `4d6fe9e7ea2d630fb3c0b39566283514e3fba2cd` |
+| **Final HEAD** | `4d6fe9e7ea2d630fb3c0b39566283514e3fba2cd` (code; docs stamp may advance tip) |
 | **Scope** | FU2 — 短文本不负收益压缩、精确 JSON 字节诊断、取消 RealityFact 静默 12 截断、四柱来源标记 |
 | **Primary / high / Live / Deploy / sw.js** | **均未改** |
 
