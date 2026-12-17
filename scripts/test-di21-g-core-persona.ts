@@ -8,8 +8,11 @@ import {
   EASTERN_KNOWLEDGE_SECTION_MARKER,
   EASTERN_OS_CORE_PERSONA,
   EASTERN_OS_CORE_PERSONA_EASTERN_KNOWLEDGE,
+  EASTERN_OS_LEGACY_COMBINED_MISSION_CONTAMINATION,
   EASTERN_OS_PFA_PERSONA_FOUNDATION,
+  EASTERN_OS_PFA_PRODUCT_MISSION_MARKER,
   EASTERN_OS_PRIMARY_PERSONA_FOUNDATION,
+  EASTERN_OS_PRIMARY_PRODUCT_MISSION_MARKER,
   EASTERN_OS_ROLE_NEUTRAL_SHARED,
 } from "../lib/llm/prompts/eastern-os-core-persona";
 import {
@@ -105,6 +108,50 @@ function main() {
       EASTERN_OS_PRIMARY_PERSONA_FOUNDATION,
       /PRIMARY_CHART_ANALYSIS_PROHIBITION/,
     );
+  });
+
+  check("P2-FU1: role-specific missions; shared has no combined mission", () => {
+    assert.ok(
+      EASTERN_OS_PRIMARY_PERSONA_FOUNDATION.includes(
+        EASTERN_OS_PRIMARY_PRODUCT_MISSION_MARKER,
+      ),
+    );
+    assert.ok(
+      EASTERN_OS_PFA_PERSONA_FOUNDATION.includes(
+        EASTERN_OS_PFA_PRODUCT_MISSION_MARKER,
+      ),
+    );
+    assert.equal(
+      EASTERN_OS_PRIMARY_PERSONA_FOUNDATION.includes(
+        EASTERN_OS_PFA_PRODUCT_MISSION_MARKER,
+      ),
+      false,
+    );
+    assert.equal(
+      EASTERN_OS_PFA_PERSONA_FOUNDATION.includes(
+        EASTERN_OS_PRIMARY_PRODUCT_MISSION_MARKER,
+      ),
+      false,
+    );
+    assert.equal(
+      EASTERN_OS_ROLE_NEUTRAL_SHARED.includes(
+        EASTERN_OS_LEGACY_COMBINED_MISSION_CONTAMINATION,
+      ),
+      false,
+    );
+    assert.equal(
+      EASTERN_OS_PRIMARY_PERSONA_FOUNDATION.includes(
+        EASTERN_OS_LEGACY_COMBINED_MISSION_CONTAMINATION,
+      ),
+      false,
+    );
+    assert.equal(
+      EASTERN_OS_PFA_PERSONA_FOUNDATION.includes(
+        EASTERN_OS_LEGACY_COMBINED_MISSION_CONTAMINATION,
+      ),
+      false,
+    );
+    assert.doesNotMatch(EASTERN_OS_ROLE_NEUTRAL_SHARED, /具有深厚东方传统知识/);
   });
 
   check("SSOT + final prompts include professional service boundaries", () => {
