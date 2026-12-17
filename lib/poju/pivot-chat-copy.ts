@@ -43,6 +43,10 @@ type PivotChatCopyPack = {
   planner_blocked_no_ask: string;
   /** Natural reply kept; formal ask auth failed this turn. */
   ask_auth_failed_note: string;
+  /** M1 answer interpretation fail-closed (no DC write). */
+  answer_interpretation_failed: string;
+  /** M1 Decision Context persist fail-closed. */
+  persist_failed: string;
 };
 
 const BY_LOCALE: Record<Lang, PivotChatCopyPack> = {
@@ -84,6 +88,10 @@ const BY_LOCALE: Record<Lang, PivotChatCopyPack> = {
       "【系统】当前仍有未完成的必要调查项，但本轮未能生成合规的授权提问。会话仍在收集中，请重试或换一种表述。",
     ask_auth_failed_note:
       "【系统】本轮正式调查问题未能完成授权；上述理解回复仍然有效，会话仍在收集中。",
+    answer_interpretation_failed:
+      "【系统】本轮回答未能完成语义理解，决策上下文未写入。请稍后重试，或换一种表述。",
+    persist_failed:
+      "【系统】决策上下文写入失败，本轮无法继续提问。请稍后重试。",
   },
   en: {
     parallel_analysis_in_progress:
@@ -126,6 +134,10 @@ const BY_LOCALE: Record<Lang, PivotChatCopyPack> = {
       "[System] Required investigation items remain open, but this turn couldn't produce an authorized question. The session is still collecting — please retry or rephrase.",
     ask_auth_failed_note:
       "[System] This turn's formal investigation question couldn't be authorized; the understanding reply above remains valid, and the session is still collecting.",
+    answer_interpretation_failed:
+      "[System] This turn's answer couldn't be interpreted semantically, so the decision context was not written. Please try again later, or rephrase.",
+    persist_failed:
+      "[System] Saving the decision context failed, so this turn can't continue questioning. Please try again later.",
   },
   es: {
     parallel_analysis_in_progress:
@@ -170,6 +182,10 @@ const BY_LOCALE: Record<Lang, PivotChatCopyPack> = {
       "[Sistema] Aún hay elementos de investigación pendientes, pero este turno no pudo generar una pregunta autorizada. La sesión sigue recopilando — reintenta o reformula.",
     ask_auth_failed_note:
       "[Sistema] La pregunta formal de investigación de este turno no pudo autorizarse; la respuesta de comprensión anterior sigue siendo válida y la sesión sigue recopilando.",
+    answer_interpretation_failed:
+      "[Sistema] La respuesta de este turno no pudo interpretarse semánticamente; el contexto de decisión no se guardó. Inténtalo más tarde o reformula.",
+    persist_failed:
+      "[Sistema] Falló al guardar el contexto de decisión; este turno no puede seguir preguntando. Inténtalo más tarde.",
   },
   fr: {
     parallel_analysis_in_progress:
@@ -214,6 +230,10 @@ const BY_LOCALE: Record<Lang, PivotChatCopyPack> = {
       "[Système] Des éléments d'enquête nécessaires restent ouverts, mais ce tour n'a pas pu produire une question autorisée. La session continue de collecter — réessayez ou reformulez.",
     ask_auth_failed_note:
       "[Système] La question formelle d'enquête de ce tour n'a pas pu être autorisée ; la réponse de compréhension ci-dessus reste valide et la session continue de collecter.",
+    answer_interpretation_failed:
+      "[Système] La réponse de ce tour n'a pas pu être interprétée sémantiquement ; le contexte de décision n'a pas été enregistré. Réessayez plus tard ou reformulez.",
+    persist_failed:
+      "[Système] L'enregistrement du contexte de décision a échoué ; ce tour ne peut pas poursuivre les questions. Réessayez plus tard.",
   },
   de: {
     parallel_analysis_in_progress:
@@ -258,6 +278,10 @@ const BY_LOCALE: Record<Lang, PivotChatCopyPack> = {
       "[System] Erforderliche Untersuchungsfragen sind noch offen, aber dieser Zug konnte keine autorisierte Frage erzeugen. Die Sitzung sammelt weiter — bitte erneut versuchen oder umformulieren.",
     ask_auth_failed_note:
       "[System] Die formelle Untersuchungsfrage dieses Zugs konnte nicht autorisiert werden; die Verstehensantwort oben bleibt gültig, und die Sitzung sammelt weiter.",
+    answer_interpretation_failed:
+      "[System] Die Antwort dieses Zugs konnte semantisch nicht interpretiert werden; der Entscheidungskontext wurde nicht geschrieben. Bitte später erneut versuchen oder umformulieren.",
+    persist_failed:
+      "[System] Speichern des Entscheidungskontexts fehlgeschlagen; dieser Zug kann nicht weiterfragen. Bitte später erneut versuchen.",
   },
 };
 

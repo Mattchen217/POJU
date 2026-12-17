@@ -157,11 +157,14 @@ export function renderAuthorizedAskAssistantBubble(input: {
   bubble: AuthorizedAskBubble;
   readiness_summary?: string | null;
   model_response_text?: string | null;
+  /** Session / output locale — required for non-zh fail-closed chrome. */
+  locale?: string | null;
 }): { kind: "ask" | "fail_closed" | "readiness_confirm" | "natural_only" | "model_failed"; content: string } {
   return composeCollectingAssistantContent({
     model_response_text: input.model_response_text,
     ask_bubble: input.bubble,
     readiness_confirm: null,
+    locale: input.locale,
   });
 }
 

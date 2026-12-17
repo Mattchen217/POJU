@@ -58,6 +58,8 @@ import type {
 } from "./types";
 import {
   buildUnderstandingUserPayload,
+  estimateTokensFromChars,
+  type UnderstandingInputAudit,
   type UnderstandingPayloadCandidate,
 } from "./understanding-context-payload";
 import {
@@ -971,7 +973,16 @@ function buildPrimaryUserPayload(input: {
   readiness_can_ask: boolean;
   source_turn_id?: string | null;
   answer_interpretation_context: ModelInterpretationContext;
-}): { text: string; audit: ReturnType<typeof buildUnderstandingUserPayload>["audit"] } {
+}): {
+  text: string;
+  audit: UnderstandingInputAudit;
+  pre_compaction: {
+    estimated_tokens: number;
+    total_chars: number;
+    user_payload_estimated_tokens: number;
+    context_window_exceeded: boolean;
+  };
+} {
   const stub = emptyPrimaryProfileStub();
   const payload = buildUnderstandingUserPayload({
     locale: input.locale,
@@ -1026,8 +1037,107 @@ function buildPrimaryUserPayload(input: {
     input.session,
   );
   const compacted = compactPrimaryUserObject(parsed);
-  return { text: JSON.stringify(compacted), audit: payload.audit };
+  const text = JSON.stringify(compacted);
+  const finalized = finalizePrimaryUserAuditAfterCompaction({
+    compactedUserText: text,
+    developerPrompt: PRIMARY_QA_DEVELOPER_PROMPT,
+    preCompactionAudit: payload.audit,
+  });
+  return {
+    text,
+    audit: finalized.audit,
+    pre_compaction: finalized.pre_compaction,
+  };
 }
+
+/**
+ * Recompute context-window audit from the **final** compacted USER text +
+ * actual Primary developer prompt. Guard must use this, not pre-compaction.
+ * Exported for offline regression of ordering / soft-limit false rejects.
+ */
+export function finalizePrimaryUserAuditAfterCompaction(input: {
+  compactedUserText: string;
+  developerPrompt: string;
+  preCompactionAudit: UnderstandingInputAudit;
+}): {
+  audit: UnderstandingInputAudit;
+  pre_compaction: {
+    estimated_tokens: number;
+    total_chars: number;
+    user_payload_estimated_tokens: number;
+    context_window_exceeded: boolean;
+  };
+} {
+  const softLimit = input.preCompactionAudit.context_window_soft_limit_tokens;
+  const systemText = input.developerPrompt;
+  const systemChars = systemText.length;
+  const systemBytes =
+    typeof TextEncoder !== "undefined"
+      ? new TextEncoder().encode(systemText).length
+      : systemChars;
+  const userChars = input.compactedUserText.length;
+  const userBytes =
+    typeof TextEncoder !== "undefined"
+      ? new TextEncoder().encode(input.compactedUserText).length
+      : userChars;
+  const estimated_tokens = estimateTokensFromChars(systemChars + userChars);
+  const user_payload_estimated_tokens = estimateTokensFromChars(userChars);
+  const audit: UnderstandingInputAudit = {
+    ...input.preCompactionAudit,
+    parts: [
+      {
+        part: "system:primary_qa_developer",
+        chars: systemChars,
+        bytes: systemBytes,
+        record_count: null,
+        estimated_tokens: estimateTokensFromChars(systemChars),
+      },
+      {
+        part: "user_json",
+        chars: userChars,
+        bytes: userBytes,
+        record_count: null,
+        estimated_tokens: user_payload_estimated_tokens,
+      },
+    ],
+    total_chars: systemChars + userChars,
+    total_bytes: systemBytes + userBytes,
+    estimated_tokens,
+    user_payload_estimated_tokens,
+    context_window_exceeded: estimated_tokens > softLimit,
+    context_window_soft_limit_tokens: softLimit,
+  };
+  return {
+    audit,
+    pre_compaction: {
+      estimated_tokens: input.preCompactionAudit.estimated_tokens,
+      total_chars: input.preCompactionAudit.total_chars,
+      user_payload_estimated_tokens:
+        input.preCompactionAudit.user_payload_estimated_tokens,
+      context_window_exceeded: input.preCompactionAudit.context_window_exceeded,
+    },
+  };
+}
+
+/** Env-gated structured server log (Vercel-visible). Set POJU_PRIMARY_PAYLOAD_DIAG=0 to disable. */
+function primaryPayloadDiagEnabled(): boolean {
+  return process.env.POJU_PRIMARY_PAYLOAD_DIAG !== "0";
+}
+
+function logPrimaryQaPayloadDiagnostics(
+  data: Record<string, unknown>,
+): void {
+  if (!primaryPayloadDiagEnabled()) return;
+  console.info(
+    JSON.stringify({
+      event: "di21_primary_qa_payload_diag",
+      ...data,
+      note:
+        "estimated_* fields are local char/4 stand-ins, not provider token counts",
+    }),
+  );
+}
+
 
 export async function generatePrimaryQaTurn(input: {
   session: POJUSessionState;
@@ -1181,7 +1291,6 @@ export async function generatePrimaryQaTurn(input: {
     source_turn_id: input.source_turn_id ?? null,
     answer_interpretation_context,
   });
-  // #region agent log
   {
     const finalParsed = (() => {
       try {
@@ -1190,63 +1299,60 @@ export async function generatePrimaryQaTurn(input: {
         return null;
       }
     })();
-    const sectionChars: Record<string, number> = {};
-    if (finalParsed) {
-      for (const [k, v] of Object.entries(finalParsed)) {
-        sectionChars[k] = JSON.stringify(v).length;
-      }
-    }
-    fetch("http://127.0.0.1:7842/ingest/37c75a72-b866-4e42-9a72-3659b961abc2", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Debug-Session-Id": "218c97",
-      },
-      body: JSON.stringify({
-        sessionId: "218c97",
-        runId: "live-primary",
-        hypothesisId: "H1",
-        location: "primary-qa-model.ts:buildPrimaryUserPayload",
-        message: "Primary final USER section sizes (no raw text)",
-        data: {
-          locale,
-          init_only,
-          user_chars: user_statement.length,
-          system_chars: PRIMARY_QA_DEVELOPER_PROMPT.length,
-          final_user_chars: payloadBuild.text.length,
-          final_user_bytes: new TextEncoder().encode(payloadBuild.text).length,
-          pre_strip_audit_est_tokens: payloadBuild.audit.estimated_tokens,
-          sectionChars: finalParsed
-            ? primaryUserSectionCharCounts(finalParsed)
-            : sectionChars,
-          has_personal_profile: Object.prototype.hasOwnProperty.call(
-            finalParsed ?? {},
-            "personal_profile",
-          ),
-          need_count: Array.isArray(
-            (finalParsed?.report_information_needs as { needs?: unknown[] } | undefined)
-              ?.needs,
-          )
-            ? (
-                finalParsed!.report_information_needs as { needs: unknown[] }
-              ).needs.length
-            : null,
-          history_count: Array.isArray(finalParsed?.conversation_history)
-            ? (finalParsed!.conversation_history as unknown[]).length
-            : null,
-          compacted: true,
-        },
-        timestamp: Date.now(),
-      }),
-    }).catch(() => {});
+    const correlation =
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID().slice(0, 8)
+        : `p${Date.now().toString(36)}`;
+    logPrimaryQaPayloadDiagnostics({
+      phase: "pre_invoke",
+      correlation,
+      locale,
+      init_only,
+      final_user_chars: payloadBuild.text.length,
+      final_user_bytes:
+        typeof TextEncoder !== "undefined"
+          ? new TextEncoder().encode(payloadBuild.text).length
+          : payloadBuild.text.length,
+      final_estimated_input_tokens: payloadBuild.audit.estimated_tokens,
+      final_user_payload_estimated_tokens:
+        payloadBuild.audit.user_payload_estimated_tokens,
+      pre_compaction_user_chars: payloadBuild.pre_compaction.total_chars,
+      pre_compaction_estimated_tokens:
+        payloadBuild.pre_compaction.estimated_tokens,
+      pre_compaction_context_window_exceeded:
+        payloadBuild.pre_compaction.context_window_exceeded,
+      context_window_exceeded: payloadBuild.audit.context_window_exceeded,
+      context_window_soft_limit_tokens:
+        payloadBuild.audit.context_window_soft_limit_tokens,
+      section_char_sizes: finalParsed
+        ? primaryUserSectionCharCounts(finalParsed)
+        : null,
+      need_count: Array.isArray(
+        (finalParsed?.report_information_needs as { needs?: unknown[] } | undefined)
+          ?.needs,
+      )
+        ? (finalParsed!.report_information_needs as { needs: unknown[] }).needs
+            .length
+        : null,
+      conversation_history_message_count: Array.isArray(
+        finalParsed?.conversation_history,
+      )
+        ? (finalParsed!.conversation_history as unknown[]).length
+        : null,
+      has_personal_profile: Object.prototype.hasOwnProperty.call(
+        finalParsed ?? {},
+        "personal_profile",
+      ),
+    });
   }
-  // #endregion
   if (payloadBuild.audit.context_window_exceeded) {
     return fail(
       "context_window_exceeded",
-      `estimated_tokens=${payloadBuild.audit.estimated_tokens}`,
+      `estimated_tokens=${payloadBuild.audit.estimated_tokens}` +
+        `;pre_compaction_estimated_tokens=${payloadBuild.pre_compaction.estimated_tokens}`,
     );
   }
+
 
   // Prove Primary USER has no chart
   if (
@@ -1295,46 +1401,38 @@ export async function generatePrimaryQaTurn(input: {
       codeLayer,
       init_only,
     });
-    // #region agent log
     {
       const content = luna.content ?? "";
-      fetch("http://127.0.0.1:7842/ingest/37c75a72-b866-4e42-9a72-3659b961abc2", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Debug-Session-Id": "218c97",
-        },
-        body: JSON.stringify({
-          sessionId: "218c97",
-          runId: "live-primary",
-          hypothesisId: "H2",
-          location: "primary-qa-model.ts:parsePrimaryQaModelOutput",
-          message: "Primary parse result (no raw response body)",
-          data: {
-            ok: validated.ok,
-            reason: validated.ok ? null : validated.reason,
-            detail: validated.ok ? null : validated.detail,
-            primary_partial: validated.ok
-              ? null
-              : validated.primary_partial,
-            salvage_len: validated.ok
-              ? 0
-              : (validated.salvage_response_text?.length ?? 0),
-            content_chars: content.length,
-            has_response_key: /"response"\s*:/.test(content),
-            has_response_text_key: /"response_text"\s*:/.test(content),
-            suggested_replies_present: /"suggested_replies"\s*:/.test(content),
-            finish_reason: luna.finish_reason ?? null,
-            prompt_tokens: luna.llm_debug?.prompt_tokens ?? null,
-            completion_tokens: luna.llm_debug?.completion_tokens ?? null,
-            reasoning_tokens: luna.llm_debug?.reasoning_tokens ?? null,
-            tokens_used: luna.tokens_used ?? null,
-          },
-          timestamp: Date.now(),
-        }),
-      }).catch(() => {});
+      const dbg = luna.llm_debug as
+        | {
+            prompt_tokens?: number | null;
+            completion_tokens?: number | null;
+            reasoning_tokens?: number | null;
+            cached_tokens?: number | null;
+            generation_id?: string | null;
+          }
+        | undefined;
+      logPrimaryQaPayloadDiagnostics({
+        phase: "post_invoke",
+        locale,
+        parse_ok: validated.ok,
+        parse_reason: validated.ok ? null : validated.reason,
+        salvage_response_chars: validated.ok
+          ? 0
+          : (validated.salvage_response_text?.length ?? 0),
+        content_chars: content.length,
+        finish_reason: luna.finish_reason ?? null,
+        provider_prompt_tokens: dbg?.prompt_tokens ?? null,
+        completion_tokens: dbg?.completion_tokens ?? null,
+        reasoning_tokens: dbg?.reasoning_tokens ?? null,
+        cached_tokens: dbg?.cached_tokens ?? null,
+        generation_id: dbg?.generation_id ?? null,
+        tokens_used_total: luna.tokens_used ?? null,
+        final_estimated_input_tokens: payloadBuild.audit.estimated_tokens,
+        pre_compaction_estimated_tokens:
+          payloadBuild.pre_compaction.estimated_tokens,
+      });
     }
-    // #endregion
     if (!validated.ok) {
       return {
         ok: false,

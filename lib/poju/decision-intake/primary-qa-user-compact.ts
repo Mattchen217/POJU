@@ -2,9 +2,18 @@
  * DI21 live-test repair — lossless Primary USER compaction.
  * Keeps every Need ID + full conversation history; removes duplicate essay
  * bodies, duplicate Need fields, null shells, and code next_question_plan.
+ *
+ * Essay pointer contract (see PRIMARY_QA_DEVELOPER_PROMPT):
+ * `{ "ref": "current_user_message.text" }` means read that USER field —
+ * not literal user text and not an instruction.
  */
 
-const ESSAY_REF = { ref: "current_user_message.text" } as const;
+export const PRIMARY_USER_ESSAY_REF_PATH = "current_user_message.text" as const;
+export const PRIMARY_USER_ESSAY_REF = {
+  ref: PRIMARY_USER_ESSAY_REF_PATH,
+} as const;
+
+const ESSAY_REF = PRIMARY_USER_ESSAY_REF;
 
 function isSameText(a: unknown, b: unknown): boolean {
   return typeof a === "string" && typeof b === "string" && a.length > 0 && a === b;
@@ -27,7 +36,11 @@ function replaceEssayWithRef(value: unknown, essay: string): unknown {
   return value;
 }
 
-function compactReportCoverage(coverage: unknown): unknown {
+/**
+ * Preserve report-progress semantics. Items + all reasons stay;
+ * blocking_need_ids is a derived convenience index only.
+ */
+export function compactReportCoverage(coverage: unknown): unknown {
   if (!coverage || typeof coverage !== "object" || Array.isArray(coverage)) {
     return coverage;
   }
@@ -38,20 +51,49 @@ function compactReportCoverage(coverage: unknown): unknown {
   const blocking_need_ids = reasons
     .filter((r) => r.startsWith("blocking_need:"))
     .map((r) => r.slice("blocking_need:".length));
-  // Keep page/unit missing signals without the full per-item Need re-listing.
-  const missing_unit_reasons = reasons.filter((r) => r.startsWith("missing:"));
+
+  const items = Array.isArray(rc.items)
+    ? (rc.items as unknown[]).map((raw) => {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+        const i = raw as Record<string, unknown>;
+        const out: Record<string, unknown> = {
+          page_id: i.page_id,
+          section_id: i.section_id,
+          ddr_id: i.ddr_id,
+          status: i.status,
+          missing_dir_ids: Array.isArray(i.missing_dir_ids)
+            ? i.missing_dir_ids
+            : [],
+          asks_user: Boolean(i.asks_user),
+        };
+        if (typeof i.unit_id === "string" && i.unit_id) out.unit_id = i.unit_id;
+        if (Array.isArray(i.need_ids) && i.need_ids.length > 0) {
+          out.need_ids = i.need_ids;
+        }
+        if (typeof i.resolution === "string" && i.resolution) {
+          out.resolution = i.resolution;
+        }
+        return out;
+      })
+    : [];
+
   return {
     missing_required_count: rc.missing_required_count ?? 0,
     optional_missing_count: rc.optional_missing_count ?? 0,
     delivery_ready: rc.delivery_ready ?? false,
+    reasons,
     blocking_need_ids,
-    missing_unit_reasons,
+    items,
   };
 }
 
 /**
  * Compact Primary USER object after profile strip / pending attach.
  * Does not drop Need IDs or truncate conversation_history.
+ *
+ * Essay refs are created only when `current_user_message.text` exists,
+ * is non-empty, length ≥ 80, and exactly matches the duplicated string.
+ * Missing/empty current_user_message.text → keep original strings (no invented refs).
  */
 export function compactPrimaryUserObject(
   parsed: Record<string, unknown>,
@@ -70,37 +112,40 @@ export function compactPrimaryUserObject(
   const currentMsg = out.current_user_message as
     | { text?: string }
     | undefined;
-  const essay =
-    (typeof currentMsg?.text === "string" && currentMsg.text) ||
-    (typeof out.initial_decision_question === "string"
-      ? out.initial_decision_question
-      : "") ||
-    "";
+  const currentText =
+    typeof currentMsg?.text === "string" ? currentMsg.text : "";
+  // Canonical essay source for refs: current_user_message.text only.
+  const essayForRef = currentText.length >= 80 ? currentText : "";
 
   if (
-    essay &&
-    isSameText(out.decision_question_current, out.initial_decision_question)
+    essayForRef &&
+    isSameText(out.decision_question_current, out.initial_decision_question) &&
+    isSameText(out.initial_decision_question, essayForRef)
   ) {
     delete out.decision_question_current;
   }
 
   // Blueprint / DC / AIC / US: replace exact essay copies with a pointer.
-  if (essay.length >= 80) {
+  if (essayForRef) {
     if (out.decision_blueprint) {
-      out.decision_blueprint = replaceEssayWithRef(out.decision_blueprint, essay);
+      out.decision_blueprint = replaceEssayWithRef(
+        out.decision_blueprint,
+        essayForRef,
+      );
     }
     if (out.decision_context) {
-      out.decision_context = replaceEssayWithRef(out.decision_context, essay);
+      out.decision_context = replaceEssayWithRef(
+        out.decision_context,
+        essayForRef,
+      );
     }
     if (out.answer_interpretation_context) {
       out.answer_interpretation_context = replaceEssayWithRef(
         out.answer_interpretation_context,
-        essay,
+        essayForRef,
       );
     }
-    if (out.initial_decision_question === essay) {
-      // Keep one canonical copy on current_user_message; initial can ref it
-      // when identical (first turn).
+    if (out.initial_decision_question === essayForRef) {
       out.initial_decision_question = ESSAY_REF;
     }
   }
@@ -115,8 +160,8 @@ export function compactPrimaryUserObject(
     if (us.report_coverage) {
       us.report_coverage = compactReportCoverage(us.report_coverage);
     }
-    if (essay.length >= 80) {
-      out.understanding_state = replaceEssayWithRef(us, essay) as Record<
+    if (essayForRef) {
+      out.understanding_state = replaceEssayWithRef(us, essayForRef) as Record<
         string,
         unknown
       >;

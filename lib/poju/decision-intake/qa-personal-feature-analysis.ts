@@ -19,12 +19,7 @@ import {
   wrapBarePillars,
   wrapBareRelations,
 } from "@/lib/llm/sanitize/term-marking";
-import {
-  glossOf,
-  pojuTermBySlug,
-  pojuTermByTraditional,
-  termOf,
-} from "@/lib/glossary/pojulife-terms";
+import { glossOf, termOf } from "@/lib/glossary/pojulife-terms";
 import { toGlossaryLocale } from "@/lib/glossary/term-glossary";
 import {
   callQaGptLunaJson,
@@ -112,17 +107,51 @@ function markIsolatedStemBranchChars(text: string, locale: string): string {
   return out;
 }
 
-/** Prefer SSOT phrase mark for 财官同现 before generic auto-mark. */
-function markCaiGuanCoPresence(text: string, locale: string): string {
-  const term =
-    pojuTermByTraditional("财官同现", "bazi") ??
-    pojuTermBySlug("cai_guan_co_presence");
-  if (!term) return text;
+/**
+ * Compose 财官同现 from existing atomic SSOT terms + natural co-presence phrasing.
+ * Not a new glossary entry — uses class_cai_xing + class_guan_xing only.
+ * Scoped to PFA basis-text marking.
+ */
+export function composeCaiGuanAppearTogetherMarked(locale: string): string | null {
   const loc = toGlossaryLocale(locale);
-  const soft = termOf(term.slug, loc) || term.traditional;
-  const plain = glossOf(term.slug, loc) || soft;
-  const marker = encodeTermMarker(term.slug, soft, plain);
-  return text.replace(/财官同现倾向|财官同现/g, marker);
+  const caiSoft = termOf("class_cai_xing", loc);
+  const guanSoft = termOf("class_guan_xing", loc);
+  if (!caiSoft || !guanSoft) return null;
+  // Soft slot = display label (termOf). Omit gloss so encode keeps soft visible;
+  // prepareTextForGlossaryRender / GlossaryText still resolve from slug.
+  const cai = encodeTermMarker("class_cai_xing", caiSoft);
+  const guan = encodeTermMarker("class_guan_xing", guanSoft);
+  switch (loc) {
+    case "zh":
+      return `${cai}与${guan}同现`;
+    case "es":
+      return `${cai} y ${guan} aparecen juntos`;
+    case "fr":
+      return `${cai} et ${guan} apparaissent ensemble`;
+    case "de":
+      return `${cai} und ${guan} erscheinen gemeinsam`;
+    default:
+      return `${cai} and ${guan} appear together`;
+  }
+}
+
+function markCaiGuanCoPresenceCompositional(
+  text: string,
+  locale: string,
+): string {
+  const composed = composeCaiGuanAppearTogetherMarked(locale);
+  if (!composed) return text;
+  return text.replace(/财官同现倾向|财官同现/g, composed);
+}
+
+/** Soft-visible surface for offline render checks (markers → soft labels). */
+export function visibleSoftLabelsFromMarkedBasis(text: string): string {
+  return text
+    .replace(
+      /⟦t:[a-zA-Z0-9_:]+\|((?:\\.|[^|\\])*?)(?:\|(?:\\.|[^|\\])*?)?⟧/g,
+      (_m, soft: string) => soft.replace(/\\(.)/g, "$1"),
+    )
+    .replace(/⟦|⟧/g, "");
 }
 
 export const QA_PERSONAL_FEATURE_ANALYSIS_TIMEOUT_MS = OPENROUTER_DEFAULT_TIMEOUT_MS;
@@ -248,7 +277,7 @@ export function markQaPersonalFeatureBasisText(
   const raw = basisText.trim();
   if (!raw) return "";
   let marked = dedupeBareTermBeforeMarker(raw);
-  marked = markCaiGuanCoPresence(marked, locale);
+  marked = markCaiGuanCoPresenceCompositional(marked, locale);
   marked = autoMarkBareTerms(marked, locale, {
     maxPerPara: Number.POSITIVE_INFINITY,
     oncePerText: false,

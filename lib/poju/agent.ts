@@ -1260,8 +1260,12 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           m1CollectingTurn.outcome === "answer_interpretation_failed" ||
           m1CollectingTurn.outcome === "answer_interpretation_invalid_schema"
         ) {
-          const failText =
-            "【系统】本轮回答未能完成语义理解，决策上下文未写入。请稍后重试，或换一种表述。";
+          const failLocale =
+            m1CollectingTurn.session.locked_output_locale ||
+            sessionForLlm.locked_output_locale ||
+            sessionOutputLocale ||
+            "zh";
+          const failText = pivotChatCopy(failLocale).answer_interpretation_failed;
           const failAssistant: POJUMessage = {
             role: "assistant",
             content: failText,
@@ -1290,8 +1294,12 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           m1CollectingTurn.outcome === "persist_threw"
         ) {
           // FAIL-CLOSED: never silently fall back to old free-form questioning.
-          const failText =
-            "【系统】决策上下文写入失败，本轮无法继续提问。请稍后重试。";
+          const failLocale =
+            m1CollectingTurn.session.locked_output_locale ||
+            sessionForLlm.locked_output_locale ||
+            sessionOutputLocale ||
+            "zh";
+          const failText = pivotChatCopy(failLocale).persist_failed;
           const failAssistant: POJUMessage = {
             role: "assistant",
             content: failText,
@@ -1351,32 +1359,6 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             Boolean(m1CollectingTurn.ask_error?.includes("understanding_model_failed"))
               ? failCopy.understanding_model_failed
               : failCopy.planner_blocked_no_ask;
-          // #region agent log
-          fetch("http://127.0.0.1:7842/ingest/37c75a72-b866-4e42-9a72-3659b961abc2", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "X-Debug-Session-Id": "218c97",
-            },
-            body: JSON.stringify({
-              sessionId: "218c97",
-              runId: "post-fix",
-              hypothesisId: "H2",
-              location: "agent.ts:m1UnderstandingFailClosed",
-              message: "Fail-closed bubble shown (localized)",
-              data: {
-                locked_output_locale: failLocale,
-                outcome: m1CollectingTurn.outcome,
-                ask_error: m1CollectingTurn.ask_error ?? null,
-                natural_reply_len: m1NaturalReply.length,
-                salvage_absent: !m1NaturalReply,
-                block_text_localized: true,
-                suggested_replies_undefined: true,
-              },
-              timestamp: Date.now(),
-            }),
-          }).catch(() => {});
-          // #endregion
           const blockedSession: POJUSessionState = {
             ...m1CollectingTurn.session,
             messages: messagesWithUser,
