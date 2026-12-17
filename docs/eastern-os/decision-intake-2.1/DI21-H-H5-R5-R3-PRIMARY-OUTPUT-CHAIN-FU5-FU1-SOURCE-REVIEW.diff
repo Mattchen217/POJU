@@ -1,0 +1,561 @@
+﻿diff --git a/lib/poju/decision-intake/primary-qa-model.ts b/lib/poju/decision-intake/primary-qa-model.ts
+index 67a18a03..32d870b9 100644
+--- a/lib/poju/decision-intake/primary-qa-model.ts
++++ b/lib/poju/decision-intake/primary-qa-model.ts
+@@ -122,6 +122,11 @@ export type PrimaryQaModelOutput = {
+   };
+   question_preferences: PrimaryQaQuestionPreference[];
+   report_need_assessment: import("./report-need-primary-contract").ReportNeedAssessmentItem[];
++  /**
++   * Internal localized Need-assessment diagnostics (FU5 / FU5-FU1).
++   * Not user-visible; persisted on StoredReportNeedAssessment.
++   */
++  report_need_assessment_diagnostics: import("./report-need-primary-contract").ReportNeedAssessmentParseDiagnostic[];
+   investigation_path: import("./report-need-primary-contract").InvestigationPathModelOutput;
+   response: {
+     response_text: string;
+@@ -1011,6 +1016,7 @@ export function parsePrimaryQaModelOutput(
+       },
+       question_preferences: preferences,
+       report_need_assessment: assessmentParsed.items,
++      report_need_assessment_diagnostics: assessmentParsed.diagnostics,
+       investigation_path,
+       response: {
+         response_text,
+@@ -1091,6 +1097,7 @@ export function applyPrimaryQaToUnderstandingState(
+       ...applied.understanding,
+       report_need_assessment: storeReportNeedAssessment({
+         items: output.report_need_assessment,
++        diagnostics: output.report_need_assessment_diagnostics,
+         understanding: applied.understanding,
+         now,
+       }),
+diff --git a/lib/poju/decision-intake/report-need-primary-contract.ts b/lib/poju/decision-intake/report-need-primary-contract.ts
+index 86491e27..b159995d 100644
+--- a/lib/poju/decision-intake/report-need-primary-contract.ts
++++ b/lib/poju/decision-intake/report-need-primary-contract.ts
+@@ -115,6 +115,15 @@ export type ReportNeedAssessmentItem = {
+   evidence_anchors?: string[];
+ };
+ 
++/**
++ * Per-Need parse diagnostic when an assessment row is conservatively degraded.
++ * Internal only — never user-visible / never RealityFacts (H5-R5-R3-FU5).
++ */
++export type ReportNeedAssessmentParseDiagnostic = {
++  need_id: string;
++  reason: string;
++};
++
+ export type InvestigationPathModelOutput = {
+   current_focus: string;
+   /** Primary-owned Need selection (exact SSOT need_id). */
+@@ -155,6 +164,11 @@ export type StoredReportNeedAssessment = {
+   blueprint_version: number;
+   assessed_at: string;
+   items: ReportNeedAssessmentItem[];
++  /**
++   * Internal parse diagnostics for localized Need assessment degradations
++   * (H5-R5-R3-FU5 / FU5-FU1). Never user-visible; never RealityFacts.
++   */
++  diagnostics?: ReportNeedAssessmentParseDiagnostic[];
+ };
+ 
+ export type StoredInvestigationPath = InvestigationPathModelOutput & {
+@@ -383,9 +397,57 @@ export function buildEvidenceAnchorContext(
+   return { fact_dir_ids };
+ }
+ 
++/** Max evidence anchor count for already_sufficient (strict; no silent truncate). */
++export const REPORT_NEED_EVIDENCE_ANCHOR_MAX_ITEMS = 12;
++/** Max evidence anchor string length (strict; no silent truncate). */
++export const REPORT_NEED_EVIDENCE_ANCHOR_MAX_LEN = 80;
++
++/**
++ * Strict structural parse of the raw already_sufficient anchor field.
++ * Does **not** filter, trim, or truncate members — any malformed member fails.
++ */
++export function parseStrictAlreadySufficientAnchorList(
++  rawAnchors: unknown,
++): { ok: true; anchors: string[] } | { ok: false; reason: string } {
++  if (rawAnchors == null) {
++    return { ok: false, reason: "already_sufficient_missing_evidence" };
++  }
++  if (!Array.isArray(rawAnchors)) {
++    return { ok: false, reason: "already_sufficient_anchors_not_array" };
++  }
++  if (rawAnchors.length === 0) {
++    return { ok: false, reason: "already_sufficient_missing_evidence" };
++  }
++  if (rawAnchors.length > REPORT_NEED_EVIDENCE_ANCHOR_MAX_ITEMS) {
++    return { ok: false, reason: "already_sufficient_anchors_too_many" };
++  }
++  const anchors: string[] = [];
++  for (let i = 0; i < rawAnchors.length; i += 1) {
++    const item = rawAnchors[i];
++    if (typeof item !== "string") {
++      return { ok: false, reason: `already_sufficient_anchor_not_string:${i}` };
++    }
++    if (item.length === 0) {
++      return { ok: false, reason: `already_sufficient_anchor_empty:${i}` };
++    }
++    if (item.length > REPORT_NEED_EVIDENCE_ANCHOR_MAX_LEN) {
++      return { ok: false, reason: `already_sufficient_anchor_too_long:${i}` };
++    }
++    // Reject surrounding whitespace / trim-altering strings — no silent trim.
++    if (item.trim() !== item) {
++      return {
++        ok: false,
++        reason: `already_sufficient_anchor_invalid_string:${i}`,
++      };
++    }
++    anchors.push(item);
++  }
++  return { ok: true, anchors };
++}
++
+ /**
+  * Validate already_sufficient anchors against current DC facts + need DIRs.
+- * Does not mutate RealityFacts.
++ * Does not mutate RealityFacts. Callers must pass a strictly-parsed list.
+  */
+ export function validateAlreadySufficientAnchors(input: {
+   need: ReportInformationNeed;
+@@ -414,15 +476,6 @@ export function validateAlreadySufficientAnchors(input: {
+   return { ok: true, anchors: accepted };
+ }
+ 
+-/**
+- * Per-Need parse diagnostic when an assessment row is omitted or conservatively
+- * degraded. Does not fail the whole Primary parse (H5-R5-R3-FU5).
+- */
+-export type ReportNeedAssessmentParseDiagnostic = {
+-  need_id: string;
+-  reason: string;
+-};
+-
+ function degradeAssessmentToInsufficientEvidence(input: {
+   need_id: string;
+   rationale: string;
+@@ -440,14 +493,14 @@ function degradeAssessmentToInsufficientEvidence(input: {
+ /**
+  * Parse Primary `report_need_assessment`.
+  *
+- * Top-level / SSOT-boundary failures stay fail-closed (`ok: false`):
++ * Top-level / SSOT-boundary / unidentifiable-row failures stay fail-closed:
+  * - not an array
++ * - malformed row (non-object / missing / empty / non-string need_id)
+  * - need_id not in SSOT
+  *
+  * Item-level faults for a recognizable SSOT Need are localized (FU5):
+- * invalid already_sufficient evidence, illegal status, always-override ban,
+- * missing conditional condition, and duplicates degrade or omit that Need
+- * only — siblings and the rest of Primary output stay intact.
++ * invalid already_sufficient evidence (strict raw list), illegal status,
++ * always-override ban, missing conditional condition, and duplicates.
+  * Invalid already_sufficient never remains `already_sufficient`.
+  */
+ export function parseReportNeedAssessment(
+@@ -471,10 +524,23 @@ export function parseReportNeedAssessment(
+   const items: ReportNeedAssessmentItem[] = [];
+   const diagnostics: ReportNeedAssessmentParseDiagnostic[] = [];
+   for (const row of raw) {
+-    if (!row || typeof row !== "object") continue;
++    if (row == null || typeof row !== "object" || Array.isArray(row)) {
++      return { ok: false, reason: "report_need_assessment_malformed_row" };
++    }
+     const o = row as Record<string, unknown>;
+-    const need_id = asString(o.need_id, 120);
+-    if (!need_id) continue;
++    if (!("need_id" in o) || o.need_id == null) {
++      return { ok: false, reason: "report_need_assessment_missing_need_id" };
++    }
++    if (typeof o.need_id !== "string") {
++      return { ok: false, reason: "report_need_assessment_need_id_not_string" };
++    }
++    const need_id = o.need_id.trim();
++    if (!need_id) {
++      return { ok: false, reason: "report_need_assessment_empty_need_id" };
++    }
++    if (need_id.length > 120) {
++      return { ok: false, reason: "report_need_assessment_need_id_too_long" };
++    }
+     if (!ssotNeedIds.has(need_id)) {
+       return { ok: false, reason: `illegal_need_id:${need_id}` };
+     }
+@@ -530,11 +596,6 @@ export function parseReportNeedAssessment(
+ 
+     seen.add(need_id);
+     const condition = asString(o.condition, 240);
+-    const anchors = asStringArray(
+-      o.evidence_anchors ?? o.evidence_fact_ids,
+-      12,
+-      80,
+-    );
+ 
+     if (status === "conditional" && !condition) {
+       items.push(
+@@ -560,10 +621,25 @@ export function parseReportNeedAssessment(
+         );
+         continue;
+       }
++      // Prefer evidence_anchors when present (incl. invalid forms); else fact_ids.
++      const rawAnchorField =
++        "evidence_anchors" in o ? o.evidence_anchors : o.evidence_fact_ids;
++      const strictList = parseStrictAlreadySufficientAnchorList(rawAnchorField);
++      if (!strictList.ok) {
++        items.push(
++          degradeAssessmentToInsufficientEvidence({
++            need_id,
++            rationale,
++            reason: `${strictList.reason}:${need_id}`,
++            diagnostics,
++          }),
++        );
++        continue;
++      }
+       const ev = evidence ?? { fact_dir_ids: new Map() };
+       const validated = validateAlreadySufficientAnchors({
+         need,
+-        anchors,
++        anchors: strictList.anchors,
+         evidence: ev,
+       });
+       if (!validated.ok) {
+@@ -594,9 +670,14 @@ export function parseReportNeedAssessment(
+       rationale,
+     };
+     if (condition) item.condition = condition;
+-    if (anchors.length) {
++    const optionalAnchors = asStringArray(
++      o.evidence_anchors ?? o.evidence_fact_ids,
++      REPORT_NEED_EVIDENCE_ANCHOR_MAX_ITEMS,
++      REPORT_NEED_EVIDENCE_ANCHOR_MAX_LEN,
++    );
++    if (optionalAnchors.length) {
+       // Non-sufficient statuses may carry optional anchors without hard validation.
+-      item.evidence_anchors = anchors;
++      item.evidence_anchors = optionalAnchors;
+     }
+     items.push(item);
+   }
+@@ -1569,7 +1650,15 @@ export function storeReportNeedAssessment(input: {
+   items: ReportNeedAssessmentItem[];
+   understanding: UnderstandingState;
+   now: string;
++  diagnostics?: readonly ReportNeedAssessmentParseDiagnostic[];
+ }): StoredReportNeedAssessment {
++  const diagnostics =
++    input.diagnostics && input.diagnostics.length > 0
++      ? input.diagnostics.map((d) => ({
++          need_id: d.need_id,
++          reason: d.reason,
++        }))
++      : undefined;
+   return {
+     report_information_needs_version: REPORT_INFORMATION_NEEDS_VERSION,
+     context_id: input.understanding.context_id,
+@@ -1577,6 +1666,7 @@ export function storeReportNeedAssessment(input: {
+     blueprint_version: input.understanding.blueprint_version,
+     assessed_at: input.now,
+     items: input.items,
++    ...(diagnostics ? { diagnostics } : {}),
+   };
+ }
+ 
+diff --git a/scripts/test-di21-h-h5-r5-r3-primary-output-chain-repair-offline.ts b/scripts/test-di21-h-h5-r5-r3-primary-output-chain-repair-offline.ts
+index c44eb39a..8eebad36 100644
+--- a/scripts/test-di21-h-h5-r5-r3-primary-output-chain-repair-offline.ts
++++ b/scripts/test-di21-h-h5-r5-r3-primary-output-chain-repair-offline.ts
+@@ -32,6 +32,7 @@ import {
+ import { bindClarificationCasApi } from "../lib/poju/decision-intake/clarification-cas-bridge";
+ import { PRIMARY_QA_DEVELOPER_PROMPT } from "../lib/poju/decision-intake/primary-qa-developer-prompt";
+ import {
++  applyPrimaryQaToUnderstandingState,
+   parsePrimaryQaModelOutput,
+   peekInvestigationPathSelection,
+ } from "../lib/poju/decision-intake/primary-qa-model";
+@@ -54,7 +55,10 @@ import {
+   evaluatePrimaryNeedStructuralEligibility,
+   needEligibleForImmediateAsk,
+   parseReportNeedAssessment,
++  parseStrictAlreadySufficientAnchorList,
+   projectReportInformationNeedsForPrimary,
++  REPORT_NEED_EVIDENCE_ANCHOR_MAX_ITEMS,
++  REPORT_NEED_EVIDENCE_ANCHOR_MAX_LEN,
+   resolvePrimarySelectedNeed,
+ } from "../lib/poju/decision-intake/report-need-primary-contract";
+ import { reportInformationNeedById } from "../lib/poju/decision-intake/report-information-needs.v1";
+@@ -3034,6 +3038,272 @@ async function main() {
+     },
+   );
+ 
++  // --- H5-R5-R3-FU5-FU1: strict anchors + diagnostics delivery + malformed rows ---
++
++  await check(
++    "FU5-FU1-A: strict raw anchors — valid only passes; mixed/oversize degrade",
++    () => {
++      const goodFact = factForNeed(NEED_STATUS, "fact_status_ok");
++      const session = sessionWithFacts([goodFact]);
++      const ssot = new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id));
++      const evidence = buildEvidenceAnchorContext(session.decision_context);
++
++      const valid = parseReportNeedAssessment(
++        [
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "ok",
++            evidence_anchors: ["fact_status_ok"],
++          },
++        ],
++        ssot,
++        evidence,
++      );
++      assert.equal(valid.ok, true);
++      if (!valid.ok) return;
++      assert.equal(valid.items[0]!.status, "already_sufficient");
++
++      const withNumber = parseReportNeedAssessment(
++        [
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "mixed",
++            evidence_anchors: ["fact_status_ok", 123],
++          },
++        ],
++        ssot,
++        evidence,
++      );
++      assert.equal(withNumber.ok, true);
++      if (!withNumber.ok) return;
++      assert.equal(withNumber.items[0]!.status, "insufficient_evidence");
++      assert.equal(withNumber.items[0]!.evidence_anchors, undefined);
++      assert.ok(
++        withNumber.diagnostics.some((d) =>
++          d.reason.includes("already_sufficient_anchor_not_string"),
++        ),
++      );
++
++      const withEmpty = parseReportNeedAssessment(
++        [
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "empty member",
++            evidence_anchors: ["fact_status_ok", ""],
++          },
++        ],
++        ssot,
++        evidence,
++      );
++      assert.equal(withEmpty.ok, true);
++      if (!withEmpty.ok) return;
++      assert.equal(withEmpty.items[0]!.status, "insufficient_evidence");
++
++      const twelveOk = Array.from(
++        { length: REPORT_NEED_EVIDENCE_ANCHOR_MAX_ITEMS },
++        (_, i) => {
++          const id = `fact_pad_${i}`;
++          return id;
++        },
++      );
++      // First 12 valid fact ids mapped to STATUS DIR + invalid 13th.
++      const manyFacts: RealityFact[] = twelveOk.map((id) =>
++        factForNeed(NEED_STATUS, id),
++      );
++      const sessionMany = sessionWithFacts(manyFacts);
++      const with13 = parseReportNeedAssessment(
++        [
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "too many",
++            evidence_anchors: [...twelveOk, "fact_overflow"],
++          },
++        ],
++        ssot,
++        buildEvidenceAnchorContext(sessionMany.decision_context),
++      );
++      assert.equal(with13.ok, true);
++      if (!with13.ok) return;
++      assert.equal(with13.items[0]!.status, "insufficient_evidence");
++      assert.ok(
++        with13.diagnostics.some((d) =>
++          d.reason.includes("already_sufficient_anchors_too_many"),
++        ),
++      );
++
++      const overlong = "x".repeat(REPORT_NEED_EVIDENCE_ANCHOR_MAX_LEN + 1);
++      const longMember = parseReportNeedAssessment(
++        [
++          {
++            need_id: NEED_STATUS,
++            status: "already_sufficient",
++            rationale: "long",
++            evidence_anchors: [overlong],
++          },
++        ],
++        ssot,
++        evidence,
++      );
++      assert.equal(longMember.ok, true);
++      if (!longMember.ok) return;
++      assert.equal(longMember.items[0]!.status, "insufficient_evidence");
++
++      const notArray = parseStrictAlreadySufficientAnchorList({
++        fact_id: "x",
++      });
++      assert.equal(notArray.ok, false);
++      if (notArray.ok) return;
++      assert.equal(notArray.reason, "already_sufficient_anchors_not_array");
++    },
++  );
++
++  await check(
++    "FU5-FU1-B: diagnostics survive Primary parse → apply → Understanding store",
++    () => {
++      const goodFact = factForNeed(NEED_CONSTRAINTS, "fact_constraints_ok");
++      const session = sessionWithFacts([goodFact]);
++      const parsed = parsePrimaryQaModelOutput(
++        {
++          ...attachmentPrimary({
++            selected_need_id: null,
++            formal_question: null,
++          }),
++          report_need_assessment: [
++            {
++              need_id: NEED_STATUS,
++              status: "already_sufficient",
++              rationale: "bad list",
++              evidence_anchors: ["fact_constraints_ok", 99],
++            },
++            {
++              need_id: NEED_CONSTRAINTS,
++              status: "already_sufficient",
++              rationale: "ok",
++              evidence_anchors: ["fact_constraints_ok"],
++            },
++            {
++              need_id: NEED_OPTIONS,
++              status: "relevant_later",
++              rationale: "later",
++            },
++          ],
++        },
++        parseOpts(session, false),
++      );
++      assert.equal(parsed.ok, true);
++      if (!parsed.ok) return;
++      assert.ok(parsed.output.report_need_assessment_diagnostics.length >= 1);
++      assert.ok(
++        parsed.output.report_need_assessment_diagnostics.some(
++          (d) =>
++            d.need_id === NEED_STATUS &&
++            d.reason.includes("already_sufficient_anchor_not_string"),
++        ),
++      );
++      assert.equal(parsed.output.response.response_text, NATURAL_EN);
++      assert.equal(
++        parsed.output.report_need_assessment.find(
++          (i) => i.need_id === NEED_CONSTRAINTS,
++        )!.status,
++        "already_sufficient",
++      );
++
++      const understanding = session.decision_understanding!;
++      const applied = applyPrimaryQaToUnderstandingState(
++        understanding,
++        null,
++        parsed.output,
++        "Should I leave my job?",
++        NOW,
++      );
++      const stored = applied.understanding.report_need_assessment;
++      assert.ok(stored);
++      assert.ok(stored!.diagnostics);
++      assert.ok(
++        stored!.diagnostics!.some(
++          (d) =>
++            d.need_id === NEED_STATUS &&
++            d.reason.includes("already_sufficient_anchor_not_string"),
++        ),
++      );
++      assert.equal(
++        stored!.items.find((i) => i.need_id === NEED_STATUS)!.status,
++        "insufficient_evidence",
++      );
++    },
++  );
++
++  await check(
++    "FU5-FU1-C: malformed assessment rows fail-closed; salvage natural replies",
++    () => {
++      const session = openSession();
++      const cases: Array<{ label: string; rows: unknown; reason: RegExp }> = [
++        { label: "null", rows: [null], reason: /malformed_row/ },
++        { label: "primitive", rows: ["x"], reason: /malformed_row/ },
++        { label: "array-row", rows: [[]], reason: /malformed_row/ },
++        {
++          label: "missing need_id",
++          rows: [{ status: "relevant_now", rationale: "x" }],
++          reason: /missing_need_id/,
++        },
++        {
++          label: "empty need_id",
++          rows: [{ need_id: "  ", status: "relevant_now", rationale: "x" }],
++          reason: /empty_need_id/,
++        },
++        {
++          label: "non-string need_id",
++          rows: [{ need_id: 12, status: "relevant_now", rationale: "x" }],
++          reason: /need_id_not_string/,
++        },
++        {
++          label: "unknown ssot",
++          rows: [
++            {
++              need_id: "need:not-real",
++              status: "relevant_now",
++              rationale: "x",
++            },
++          ],
++          reason: /illegal_need_id/,
++        },
++        {
++          label: "mixed malformed + valid",
++          rows: [
++            {
++              need_id: NEED_STATUS,
++              status: "relevant_now",
++              rationale: "ok",
++            },
++            null,
++          ],
++          reason: /malformed_row/,
++        },
++      ];
++      for (const c of cases) {
++        const fail = parsePrimaryQaModelOutput(
++          {
++            ...attachmentPrimary({
++              selected_need_id: null,
++              formal_question: null,
++            }),
++            report_need_assessment: c.rows,
++          },
++          parseOpts(session, false),
++        );
++        assert.equal(fail.ok, false, c.label);
++        if (fail.ok) return;
++        assert.match(fail.reason, c.reason, c.label);
++        assert.equal(fail.salvage_response_text, NATURAL_EN, c.label);
++        assert.equal(fail.salvage_suggested_replies?.length, 3, c.label);
++      }
++    },
++  );
++
+   const swAfter = sha256File("public/sw.js");
+   await check("public/sw.js unchanged", () => {
+     assert.equal(swAfter, swBefore);
