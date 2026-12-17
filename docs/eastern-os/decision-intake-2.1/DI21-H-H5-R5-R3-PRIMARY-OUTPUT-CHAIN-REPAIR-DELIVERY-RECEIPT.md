@@ -3,8 +3,8 @@
 | Field | Value |
 |-------|-------|
 | **Start HEAD / baseline** | `c59db8e346a4b12b607caaf34040010e86d1268d` |
-| **Code SHA (this commit)** | TBD at commit |
-| **Final HEAD / `origin/main` tip** | TBD after push |
+| **Code SHA (this commit)** | `4d589dfff4013531f12ed35e6e3d3626b5f9e090` |
+| **Final HEAD / `origin/main` tip** | TBD after annotate push |
 | **Branch** | `main` (direct; no branch / worktree) |
 | **Live / Luna / OpenRouter this round** | **0 requests** |
 | **Deploy** | **not executed** |
