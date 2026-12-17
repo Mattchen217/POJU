@@ -6,7 +6,7 @@
 | **Branch** | `main` |
 | **Start SHA** | `990cb4a1dc353f6206a53a1cacbdc74d72033959`（origin/main tip at FU1 start） |
 | **Code SHA** | `a971b74515a5b64b113624d14f4998dda978cabd` |
-| **Final HEAD** | `fdc096376027f452fcc8bc27d5eca264ce58c5ba`（annotate tip；Code SHA=`a971b745`） |
+| **Final HEAD** | `f8a6bb8c383c54e0e037e50724249c9b44c455ea`（docs tip；**Code SHA**=`a971b745`） |
 | **Scope** | Independent Review FU1 — 测试有效性 / Fact 全文去重语义 / ref 合同 / 体积诊断 / 四柱边界 |
 | **Primary Q&A** | **未改** |
 | **推理档位** | **high（未改）** |
