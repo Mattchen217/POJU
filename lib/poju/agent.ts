@@ -12,6 +12,7 @@ import type {
 import type { FormalAskAudit } from "@/lib/poju/decision-intake/types";
 import {
   finalizeCollectingAssistantTurn,
+  promotePendingFormalAskAuditToSent,
   type CollectingAssistantSigner,
 } from "@/lib/poju/decision-intake/collecting-assistant-finalize";
 import { invalidateOrdinaryUnsentAskPlan } from "@/lib/poju/decision-intake/invalidate-unauthorized-ask-plan";
@@ -1874,20 +1875,20 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           }),
           formal_ask: "authorized",
         };
-        formalAskAuditForMeta = {
-          ...(formalAskAuditForMeta ?? {
+        formalAskAuditForMeta = promotePendingFormalAskAuditToSent(
+          formalAskAuditForMeta ?? {
             selected_need_id: plan.need_ids?.[0] ?? null,
             formal_question_present: true,
+            stage: "scope_budget",
+            status: "pending",
+            reason: null,
             assessment_status: null,
             dc_context_version:
               sessionOut.decision_context?.version ?? null,
             blueprint_version:
               sessionOut.decision_blueprint?.blueprint_version ?? null,
-          }),
-          stage: "sent",
-          status: "sent",
-          reason: null,
-        };
+          },
+        );
         sessionOut = {
           ...sessionOut,
           adaptive_ask_plan: plan,
@@ -1995,20 +1996,20 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
               }),
               formal_ask: "authorized",
             };
-            formalAskAuditForMeta = {
-              ...(formalAskAuditForMeta ?? {
+            formalAskAuditForMeta = promotePendingFormalAskAuditToSent(
+              formalAskAuditForMeta ?? {
                 selected_need_id: plan.need_ids?.[0] ?? null,
                 formal_question_present: true,
+                stage: "scope_budget",
+                status: "pending",
+                reason: null,
                 assessment_status: null,
                 dc_context_version:
                   sessionForGuard.decision_context?.version ?? null,
                 blueprint_version:
                   sessionForGuard.decision_blueprint?.blueprint_version ?? null,
-              }),
-              stage: "sent",
-              status: "sent",
-              reason: null,
-            };
+              },
+            );
             sessionOut = {
               ...sessionForGuard,
               adaptive_ask_plan: plan,

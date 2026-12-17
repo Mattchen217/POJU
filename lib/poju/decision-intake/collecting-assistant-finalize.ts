@@ -29,8 +29,9 @@ export type CollectingAssistantFinalizeInput = {
   primary_partial?: PrimaryPartialSubstatus | null;
   formal_ask_audit?: FormalAskAudit | null;
   /**
-   * When true, audit stage/status become sent (ordinary / clarification that
-   * actually displayed an authorized ask).
+   * When true and the incoming audit status is `pending`, transition that audit
+   * to sent after an authorized formal ask is displayed. Never rewrites
+   * `not_required` / `rejected` / already-`sent` diagnostic records.
    */
   mark_audit_sent?: boolean;
   /** Injected signer — production passes server HMAC; tests may inject a stub. */
@@ -78,6 +79,25 @@ export async function resolveCollectingAssistantSigner(input: {
 }
 
 /**
+ * Transition only a pending formal-ask audit to sent after authorized display.
+ * Preserves not_required (diagnostic), rejected, and already-sent records —
+ * including their stage / reason — so Agent re-present paths cannot erase
+ * Pending Answer Primary-failure audits.
+ */
+export function promotePendingFormalAskAuditToSent(
+  audit: FormalAskAudit | null | undefined,
+): FormalAskAudit | null {
+  if (!audit) return null;
+  if (audit.status !== "pending") return audit;
+  return {
+    ...audit,
+    stage: "sent",
+    status: "sent",
+    reason: null,
+  };
+}
+
+/**
  * Shared production finalization entry: resolve signer then stamp.
  * All M1 collecting Assistant returns (success + early fail/status) must use this.
  */
@@ -111,7 +131,9 @@ export function finalizeCollectingAssistantMessage(
   }
 
   const authorized = input.authorized_ask_displayed === true;
-  const natural = input.natural_reply_displayed === true && !authorized;
+  // Display flags are independent: natural reply and formal ask may both appear
+  // in one Assistant message. Provenance still prefers formal ask when both.
+  const natural = input.natural_reply_displayed === true;
   const readinessStop =
     !authorized && lastMsg.meta?.m21_readiness_stop === true;
   const provenance = deriveProvenance({
@@ -121,13 +143,11 @@ export function finalizeCollectingAssistantMessage(
   });
 
   let audit = input.formal_ask_audit ?? null;
+  // Only a pending ordinary/clarification formal-ask audit may become sent.
+  // Preserve not_required (e.g. Pending Answer Primary-failure diagnostic),
+  // rejected, and already-sent records — including their reason fields.
   if (authorized && input.mark_audit_sent !== false && audit) {
-    audit = {
-      ...audit,
-      stage: "sent",
-      status: "sent",
-      reason: null,
-    };
+    audit = promotePendingFormalAskAuditToSent(audit);
   }
 
   let attestation: AssistantHistoryAttestation | undefined;

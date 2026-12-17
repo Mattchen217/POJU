@@ -40,7 +40,10 @@ import {
   REPORT_INFORMATION_NEEDS_VERSION,
 } from "../lib/poju/decision-intake/report-information-needs.v1";
 import type { CollectingDcTurnResult } from "../lib/poju/collecting-dc-turn";
-import { finalizeCollectingAssistantMessage } from "../lib/poju/decision-intake/collecting-assistant-finalize";
+import {
+  finalizeCollectingAssistantMessage,
+  promotePendingFormalAskAuditToSent,
+} from "../lib/poju/decision-intake/collecting-assistant-finalize";
 import { invalidateOrdinaryUnsentAskPlan } from "../lib/poju/decision-intake/invalidate-unauthorized-ask-plan";
 import { pivotChatCopy } from "../lib/poju/pivot-chat-copy";
 import {
@@ -1987,8 +1990,382 @@ async function main() {
       // Clarification surface still owns the ask — not a rejected formal Need.
       assert.equal(turn.authorized_question, clarifyQ);
       assert.equal(turn.plan?.plan_id, clarifyPlan.plan_id);
+
+      // FU3-A: AdaptiveTurn → Agent production finalization must preserve audit.
+      const { handleUserMessage } = await import("../lib/poju/agent");
+      const liveExpiry = "2099-01-01T00:00:00.000Z";
+      const failReason = turn.formal_ask_audit?.reason ?? null;
+      assert.ok(failReason, "Primary failure reason required for diagnostic audit");
+      const collectingOverride: CollectingDcTurnResult = {
+        session: {
+          ...turn.session,
+          expires_at: liveExpiry,
+        },
+        outcome: "planned",
+        ask_planned: true,
+        authorized_question: turn.authorized_question,
+        plan: turn.plan,
+        understanding: turn.understanding,
+        persist_error: turn.persist_error,
+        answer_event: turn.answer_event,
+        primary_partial: turn.primary_partial,
+        formal_ask_audit: turn.formal_ask_audit,
+      };
+      const beforeAgentAsked =
+        turn.session.decision_understanding?.budget.session_asked_count ?? null;
+      const beforeAgentLastSent =
+        turn.session.decision_understanding?.last_sent_question?.plan_id ?? null;
+      const out = await handleUserMessage({
+        session: {
+          ...seeded,
+          expires_at: liveExpiry,
+          pending_answer_resolution: turn.session.pending_answer_resolution,
+          adaptive_ask_plan: turn.plan,
+          decision_understanding: turn.session.decision_understanding,
+        },
+        userMessage: "I pick option",
+        locale: "en",
+        __testOnlyCollectingDcTurn: collectingOverride,
+        __testOnlyCollectingFinalizeSign: (_sid, content) =>
+          ({
+            v: 1,
+            alg: "hmac-sha256",
+            sig: `fu3_pa_${content.length}`,
+          }) as AssistantHistoryAttestation,
+      });
+      const asst = out.messages[out.messages.length - 1]!;
+      assert.equal(asst.role, "assistant");
+      assert.equal(asst.content.trim(), clarifyQ.trim());
+      assert.equal(asst.meta?.di2_authorized_ask_displayed, true);
+      assert.equal(asst.meta?.m1_authorized_question, true);
+      assert.equal(
+        asst.meta?.conversation_provenance?.kind,
+        "assistant_formal_question",
+      );
+      assert.equal(asst.meta?.di2_formal_ask_audit?.stage, "primary_output_parse");
+      assert.equal(asst.meta?.di2_formal_ask_audit?.status, "not_required");
+      assert.equal(asst.meta?.di2_formal_ask_audit?.reason, failReason);
+      assert.notEqual(asst.meta?.di2_formal_ask_audit?.status, "sent");
+      assert.notEqual(asst.meta?.di2_formal_ask_audit?.status, "rejected");
+      assert.equal(out.pending_answer_resolution?.status, "pending");
+      assert.equal(
+        out.decision_understanding?.budget.session_asked_count,
+        beforeAgentAsked,
+      );
+      assert.equal(
+        out.decision_understanding?.last_sent_question?.plan_id,
+        beforeAgentLastSent,
+      );
+      assert.ok(asst.meta?.assistant_history_attestation?.sig);
     },
   );
+
+  // ── FU3: audit transition matrix + independent display flags ─────────────
+
+  await check("FU3-A.1 pending + authorized → sent", () => {
+    const session = openSession();
+    const q = FORMAL_Q_EN;
+    const withMsg: POJUSessionState = {
+      ...session,
+      messages: [
+        ...(session.messages ?? []),
+        { role: "assistant", content: q, timestamp: NOW, client_id: "a_fu3_p" },
+      ],
+    };
+    const finalized = finalizeCollectingAssistantMessage({
+      session: withMsg,
+      session_id: withMsg.session_id,
+      authorized_ask_displayed: true,
+      natural_reply_displayed: false,
+      formal_ask_audit: {
+        selected_need_id: NEED_STATUS,
+        formal_question_present: true,
+        stage: "scope_budget",
+        status: "pending",
+        reason: null,
+        assessment_status: "relevant_now",
+        dc_context_version: 3,
+        blueprint_version: session.decision_blueprint!.blueprint_version,
+      },
+      mark_audit_sent: true,
+      sign: (_s, c) => ({ v: 1, alg: "hmac-sha256", sig: `p_${c.length}` }),
+    });
+    const last = finalized.messages[finalized.messages.length - 1]!;
+    assert.equal(last.meta?.di2_formal_ask_audit?.status, "sent");
+    assert.equal(last.meta?.di2_formal_ask_audit?.stage, "sent");
+    assert.equal(last.meta?.di2_formal_ask_audit?.reason, null);
+  });
+
+  await check(
+    "FU3-A.2 not_required + authorized displayed ask → stays not_required",
+    () => {
+      const session = openSession();
+      const q = "Which role does this map to?";
+      const reason = "invalid_schema:fu3";
+      const withMsg: POJUSessionState = {
+        ...session,
+        messages: [
+          ...(session.messages ?? []),
+          {
+            role: "assistant",
+            content: q,
+            timestamp: NOW,
+            client_id: "a_fu3_nr",
+          },
+        ],
+      };
+      const finalized = finalizeCollectingAssistantMessage({
+        session: withMsg,
+        session_id: withMsg.session_id,
+        authorized_ask_displayed: true,
+        natural_reply_displayed: false,
+        formal_ask_audit: {
+          selected_need_id: null,
+          formal_question_present: false,
+          stage: "primary_output_parse",
+          status: "not_required",
+          reason,
+          assessment_status: null,
+          dc_context_version: 3,
+          blueprint_version: null,
+        },
+        mark_audit_sent: true,
+        sign: (_s, c) => ({ v: 1, alg: "hmac-sha256", sig: `nr_${c.length}` }),
+      });
+      const last = finalized.messages[finalized.messages.length - 1]!;
+      assert.equal(last.meta?.di2_authorized_ask_displayed, true);
+      assert.equal(
+        last.meta?.conversation_provenance?.kind,
+        "assistant_formal_question",
+      );
+      assert.equal(last.meta?.di2_formal_ask_audit?.status, "not_required");
+      assert.equal(last.meta?.di2_formal_ask_audit?.stage, "primary_output_parse");
+      assert.equal(last.meta?.di2_formal_ask_audit?.reason, reason);
+    },
+  );
+
+  await check(
+    "FU3-A.3 rejected + separately authorized clarification → stays rejected",
+    () => {
+      const session = openSession();
+      const q = "Clarify which role?";
+      const reason = "need_not_in_ssot";
+      const withMsg: POJUSessionState = {
+        ...session,
+        messages: [
+          ...(session.messages ?? []),
+          {
+            role: "assistant",
+            content: q,
+            timestamp: NOW,
+            client_id: "a_fu3_rej",
+          },
+        ],
+      };
+      const finalized = finalizeCollectingAssistantMessage({
+        session: withMsg,
+        session_id: withMsg.session_id,
+        authorized_ask_displayed: true,
+        natural_reply_displayed: false,
+        formal_ask_audit: {
+          selected_need_id: NEED_STATUS,
+          formal_question_present: true,
+          stage: "need_resolution",
+          status: "rejected",
+          reason,
+          assessment_status: null,
+          dc_context_version: 3,
+          blueprint_version: null,
+        },
+        mark_audit_sent: true,
+        sign: (_s, c) => ({ v: 1, alg: "hmac-sha256", sig: `rj_${c.length}` }),
+      });
+      const last = finalized.messages[finalized.messages.length - 1]!;
+      assert.equal(last.meta?.di2_authorized_ask_displayed, true);
+      assert.equal(last.meta?.di2_formal_ask_audit?.status, "rejected");
+      assert.equal(last.meta?.di2_formal_ask_audit?.stage, "need_resolution");
+      assert.equal(last.meta?.di2_formal_ask_audit?.reason, reason);
+      // Helper mirrors finalizer / Agent re-present paths.
+      const promoted = promotePendingFormalAskAuditToSent({
+        selected_need_id: NEED_STATUS,
+        formal_question_present: true,
+        stage: "need_resolution",
+        status: "rejected",
+        reason,
+        assessment_status: null,
+        dc_context_version: 3,
+        blueprint_version: null,
+      });
+      assert.equal(promoted?.status, "rejected");
+      assert.equal(promoted?.reason, reason);
+    },
+  );
+
+  await check("FU3-A.4 already-sent audit stays sent", () => {
+    const session = openSession();
+    const q = FORMAL_Q_EN;
+    const withMsg: POJUSessionState = {
+      ...session,
+      messages: [
+        ...(session.messages ?? []),
+        { role: "assistant", content: q, timestamp: NOW, client_id: "a_fu3_s" },
+      ],
+    };
+    const finalized = finalizeCollectingAssistantMessage({
+      session: withMsg,
+      session_id: withMsg.session_id,
+      authorized_ask_displayed: true,
+      natural_reply_displayed: false,
+      formal_ask_audit: {
+        selected_need_id: NEED_STATUS,
+        formal_question_present: true,
+        stage: "sent",
+        status: "sent",
+        reason: null,
+        assessment_status: null,
+        dc_context_version: 3,
+        blueprint_version: null,
+      },
+      mark_audit_sent: true,
+      sign: (_s, c) => ({ v: 1, alg: "hmac-sha256", sig: `s_${c.length}` }),
+    });
+    const last = finalized.messages[finalized.messages.length - 1]!;
+    assert.equal(last.meta?.di2_formal_ask_audit?.status, "sent");
+    assert.equal(last.meta?.di2_formal_ask_audit?.stage, "sent");
+  });
+
+  await check(
+    "FU3-B both display flags true for natural + authorized ask",
+    () => {
+      const session = openSession();
+      const content = `${NATURAL_EN}\n\n${FORMAL_Q_EN}`;
+      const signed: string[] = [];
+      const withMsg: POJUSessionState = {
+        ...session,
+        messages: [
+          ...(session.messages ?? []),
+          {
+            role: "assistant",
+            content,
+            timestamp: NOW,
+            client_id: "a_fu3_both",
+          },
+        ],
+      };
+      const finalized = finalizeCollectingAssistantMessage({
+        session: withMsg,
+        session_id: withMsg.session_id,
+        authorized_ask_displayed: true,
+        natural_reply_displayed: true,
+        primary_partial: {
+          model: "model_success",
+          natural_response: "validated",
+          understanding: "validated",
+          question_preferences: "valid",
+          post_dc_candidate_validation: "passed",
+          formal_ask: "authorized",
+        },
+        formal_ask_audit: {
+          selected_need_id: NEED_STATUS,
+          formal_question_present: true,
+          stage: "scope_budget",
+          status: "pending",
+          reason: null,
+          assessment_status: "relevant_now",
+          dc_context_version: 3,
+          blueprint_version: null,
+        },
+        mark_audit_sent: true,
+        sign: (_s, c) => {
+          signed.push(c);
+          return { v: 1, alg: "hmac-sha256", sig: `both_${c.length}` };
+        },
+      });
+      const last = finalized.messages[finalized.messages.length - 1]!;
+      assert.equal(last.content, content);
+      assert.equal(last.meta?.di2_natural_reply_displayed, true);
+      assert.equal(last.meta?.di2_authorized_ask_displayed, true);
+      assert.equal(last.meta?.m1_authorized_question, true);
+      assert.equal(
+        last.meta?.conversation_provenance?.kind,
+        "assistant_formal_question",
+      );
+      assert.equal(last.meta?.di2_formal_ask_audit?.status, "sent");
+      assert.deepEqual(signed, [content]);
+      assert.ok(last.meta?.assistant_history_attestation?.sig);
+    },
+  );
+
+  await check("FU3-B natural-only keeps natural provenance", () => {
+    const session = openSession();
+    const finalized = finalizeCollectingAssistantMessage({
+      session: {
+        ...session,
+        messages: [
+          ...(session.messages ?? []),
+          {
+            role: "assistant",
+            content: NATURAL_EN,
+            timestamp: NOW,
+            client_id: "a_fu3_nat",
+          },
+        ],
+      },
+      session_id: session.session_id,
+      authorized_ask_displayed: false,
+      natural_reply_displayed: true,
+      formal_ask_audit: null,
+      sign: (_s, c) => ({ v: 1, alg: "hmac-sha256", sig: `n_${c.length}` }),
+    });
+    const last = finalized.messages[finalized.messages.length - 1]!;
+    assert.equal(last.meta?.di2_natural_reply_displayed, true);
+    assert.equal(last.meta?.di2_authorized_ask_displayed, false);
+    assert.equal(
+      last.meta?.conversation_provenance?.kind,
+      "assistant_natural_response",
+    );
+  });
+
+  await check("FU3-B formal-question-only", () => {
+    const session = openSession();
+    const finalized = finalizeCollectingAssistantMessage({
+      session: {
+        ...session,
+        messages: [
+          ...(session.messages ?? []),
+          {
+            role: "assistant",
+            content: FORMAL_Q_EN,
+            timestamp: NOW,
+            client_id: "a_fu3_fq",
+          },
+        ],
+      },
+      session_id: session.session_id,
+      authorized_ask_displayed: true,
+      natural_reply_displayed: false,
+      formal_ask_audit: {
+        selected_need_id: NEED_STATUS,
+        formal_question_present: true,
+        stage: "scope_budget",
+        status: "pending",
+        reason: null,
+        assessment_status: null,
+        dc_context_version: null,
+        blueprint_version: null,
+      },
+      mark_audit_sent: true,
+      sign: (_s, c) => ({ v: 1, alg: "hmac-sha256", sig: `fq_${c.length}` }),
+    });
+    const last = finalized.messages[finalized.messages.length - 1]!;
+    assert.equal(last.meta?.di2_natural_reply_displayed, false);
+    assert.equal(last.meta?.di2_authorized_ask_displayed, true);
+    assert.equal(
+      last.meta?.conversation_provenance?.kind,
+      "assistant_formal_question",
+    );
+    assert.equal(last.meta?.di2_formal_ask_audit?.status, "sent");
+  });
 
   const swAfter = sha256File("public/sw.js");
   await check("public/sw.js unchanged", () => {
