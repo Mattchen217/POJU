@@ -49,6 +49,7 @@ function fixtureStructured(): ProfileStructured {
   return {
     day_master: "丙火日主",
     pattern: "财官同现倾向",
+    pattern_authority: "heuristic",
     pattern_structure: {
       id: "caiguan_shuangxian",
       concepts: ["class_cai_xing", "class_guan_xing"],
@@ -57,7 +58,6 @@ function fixtureStructured(): ProfileStructured {
       source_fields: [
         "structured.pattern",
         "structured.pattern_structure",
-        "structured.pillars_detail",
         "structured.strength",
       ],
     },
@@ -72,7 +72,7 @@ function fixtureStructured(): ProfileStructured {
         stem: "甲",
         branch: "子",
         ten_god: "偏财",
-        hidden_stems: [],
+        hidden_stems: ["癸"],
         shen_sha: [],
       },
       month: {
@@ -166,13 +166,17 @@ function incidentSegments(): QaPersonalFeatureBasisSegment[] {
     {
       type: "term",
       term_id: "yong_shen",
-      source_fields: ["structured.yong_shen"],
+      source_fields: [
+        "structured.bazi_enrichment.yongshen_analysis.elements_han",
+      ],
     },
     { type: "text", text: " is linked to " },
     {
       type: "term",
       term_id: "water",
-      source_fields: ["structured.yong_shen"],
+      source_fields: [
+        "structured.bazi_enrichment.yongshen_analysis.elements_han",
+      ],
     },
     { type: "text", text: ", and " },
     {
@@ -331,11 +335,13 @@ check("semantic projection splits 财官同现 / 用神为水 / 喜神为金", (
   const proj = buildPfaSemanticProjection({
     structured: fixtureStructured(),
     locale: "en",
+    ziwei_closed_set: "命宫：紫微",
   });
   assert.deepEqual(proj.semantic_interpretation.pattern?.concepts, [
     "class_cai_xing",
     "class_guan_xing",
   ]);
+  assert.equal(proj.semantic_interpretation.pattern?.unresolved, false);
   assert.equal(proj.semantic_interpretation.roles.yong_shen?.element_term_id, "water");
   assert.equal(
     proj.semantic_interpretation.roles.xi_shen[0]?.element_term_id,
@@ -346,6 +352,12 @@ check("semantic projection splits 财官同现 / 用神为水 / 喜神为金", (
     proj.semantic_interpretation.roles.xi_shen[0]?.role_term_id,
     "favorable_element",
   );
+  assert.equal(proj.semantic_interpretation.season_element?.element_term_id, "wood");
+  const year = proj.semantic_interpretation.pillars.find((p) => p.pillar === "year");
+  assert.equal(year?.stem_element_term_id, "wood");
+  assert.equal(year?.branch_element_term_id, "water");
+  assert.equal(year?.hidden_stems[0]?.element_term_id, "water");
+  assert.equal(proj.semantic_interpretation.ziwei.unresolved, true);
 });
 
 console.log(`\nDI21-G done: ${passed} passed, ${failed} failed`);

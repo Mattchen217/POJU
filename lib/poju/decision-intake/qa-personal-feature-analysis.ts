@@ -38,6 +38,7 @@ import {
 } from "./qa-personal-feature-analysis-prompt";
 import {
   containsHanIdeograph,
+  isSourceFieldAllowedForTerm,
   type PfaAllowedTerm,
 } from "./pfa-semantic-projection";
 import { isVernacularPersonalInsightText } from "./understanding-response-model";
@@ -375,6 +376,7 @@ export function validateQaPersonalFeatureModelOutput(input: {
     allowed_term_manifest.map((t) => [t.term_id, t] as const),
   );
   const termSourceUnion = new Set<string>();
+  let termSegmentCount = 0;
 
   for (const seg of output.basis_segments) {
     if (seg.type === "text") {
@@ -390,42 +392,57 @@ export function validateQaPersonalFeatureModelOutput(input: {
       }
       continue;
     }
+    termSegmentCount += 1;
     const allowedTerm = allowed.get(seg.term_id);
     if (!allowedTerm) {
       return { ok: false, reason: "term_not_in_manifest", detail: seg.term_id };
     }
-    const allowedSources = new Set(allowedTerm.source_fields);
-    for (const field of seg.source_fields) {
-      if (!allowedSources.has(field) && !field.startsWith("structured.")) {
-        // Allow structured.* paths that exist on profile even if not listed,
-        // but only when the path exists; still require overlap with manifest sources
-        // OR existence on chart for ziwei.
-      }
-      termSourceUnion.add(field);
+    if (!seg.source_fields.length) {
+      return {
+        ok: false,
+        reason: "basis_term_missing_source_fields",
+        detail: seg.term_id,
+      };
     }
-    // Each term must cite at least one source that is registered for that term.
-    const overlap = seg.source_fields.some((f) => allowedSources.has(f));
-    if (!overlap) {
-      // Also accept exact field existence under local chart when manifest used a parent path.
-      const parentOk = seg.source_fields.some((f) =>
-        allowedTerm.source_fields.some(
-          (a) => f === a || f.startsWith(`${a}.`) || a.startsWith(`${f}`),
-        ),
-      );
-      if (!parentOk) {
+    // Every cited source must be allowed for this term (exact or child of registered).
+    for (const field of seg.source_fields) {
+      if (!isSourceFieldAllowedForTerm(field, allowedTerm.source_fields)) {
         return {
           ok: false,
           reason: "term_source_not_allowed",
-          detail: seg.term_id,
+          detail: `${seg.term_id}:${field}`,
         };
       }
+      if (!allLocalChartSourceFieldsExist(profile, [field])) {
+        return {
+          ok: false,
+          reason: "invented_source_fields",
+          detail: field,
+        };
+      }
+      termSourceUnion.add(field);
     }
   }
 
-  const mergedSources = [
-    ...new Set([...output.source_fields, ...termSourceUnion]),
-  ];
-  if (!allLocalChartSourceFieldsExist(profile, mergedSources)) {
+  if (termSegmentCount === 0) {
+    return { ok: false, reason: "available_missing_term_segments" };
+  }
+
+  // Root source_fields must exactly match the validated term-segment provenance set.
+  const rootSet = new Set(output.source_fields);
+  if (rootSet.size !== termSourceUnion.size) {
+    return { ok: false, reason: "root_source_fields_mismatch" };
+  }
+  for (const f of rootSet) {
+    if (!termSourceUnion.has(f)) {
+      return {
+        ok: false,
+        reason: "root_source_fields_unrelated",
+        detail: f,
+      };
+    }
+  }
+  if (!allLocalChartSourceFieldsExist(profile, output.source_fields)) {
     return { ok: false, reason: "invented_source_fields" };
   }
   return { ok: true, output };

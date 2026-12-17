@@ -345,7 +345,11 @@ export function projectPersonalProfileForUser(
   } else {
     status = "none";
   }
-  const projection = buildPfaSemanticProjection({ structured, locale });
+  const projection = buildPfaSemanticProjection({
+    structured,
+    locale,
+    ziwei_closed_set,
+  });
   return {
     status,
     profile_hash: profile.profile_hash,

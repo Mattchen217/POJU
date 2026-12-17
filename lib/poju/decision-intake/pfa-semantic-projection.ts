@@ -1,19 +1,18 @@
 /**
- * PFA Phase-1 — deterministic semantic projection of local chart facts.
+ * PFA Phase-1 / FU1 — deterministic semantic projection of local chart facts.
  *
  * Layer model:
- * 1. Raw ProfileStructured / ziwei (unchanged facts)
+ * 1. Raw ProfileStructured / ziwei_closed_set (unchanged facts)
  * 2. semantic_interpretation (code-owned concept/element/relation IDs)
  * 3. allowed_term_manifest (SSOT-backed term_id whitelist for this turn)
  *
- * Model must not invent term IDs or re-parse Chinese connective prose.
+ * No duplicate traditional→slug tables; no last-char element guessing;
+ * no re-inferring pattern heuristic when diagnosis is authoritative.
  */
 
 import type { ProfileStructured } from "@/lib/calculations/build-profile-structured";
-import { inferPatternHeuristic } from "@/lib/calculations/pattern-heuristic";
 import {
-  EARTHLY_BRANCHES,
-  HEAVENLY_STEMS,
+  getBranchInfo,
   getStemInfo,
 } from "@/lib/poju/bazi-matrix-mappings";
 import {
@@ -36,6 +35,7 @@ export type PfaConceptType =
   | "decade"
   | "shen_sha"
   | "life_stage"
+  | "ziwei"
   | "other";
 
 export type PfaAllowedTerm = {
@@ -64,7 +64,6 @@ export type PfaSemanticPattern = {
   relation: string | null;
   qualification: string | null;
   source_fields: string[];
-  /** True when only Chinese pattern prose exists without structured IDs. */
   unresolved: boolean;
   unresolved_reason?: string;
 };
@@ -78,12 +77,20 @@ export type PfaSemanticDayMaster = {
   unresolved_reason?: string;
 };
 
+export type PfaSemanticHiddenStem = {
+  stem_term_id: string | null;
+  element_term_id: string | null;
+  source_fields: string[];
+};
+
 export type PfaSemanticPillar = {
   pillar: "year" | "month" | "day" | "hour";
   stem_term_id: string | null;
+  stem_element_term_id: string | null;
   branch_term_id: string | null;
+  branch_element_term_id: string | null;
   ten_god_term_id: string | null;
-  hidden_stem_term_ids: string[];
+  hidden_stems: PfaSemanticHiddenStem[];
   shen_sha_term_ids: string[];
   life_stage_term_id: string | null;
   source_fields: string[];
@@ -92,11 +99,31 @@ export type PfaSemanticPillar = {
 export type PfaSemanticDaYun = {
   index: number;
   stem_term_id: string | null;
+  stem_element_term_id: string | null;
   branch_term_id: string | null;
+  branch_element_term_id: string | null;
   ganzhi_raw: string;
   start_age: number | null;
   start_year: number | null;
   source_fields: string[];
+};
+
+export type PfaSemanticSeasonElement = {
+  element_term_id: string | null;
+  source_fields: string[];
+  unresolved: boolean;
+  unresolved_reason?: string;
+};
+
+/**
+ * Ziwei: PFA currently receives closed-set text only (no structured pack fields).
+ * Never invent term IDs by scanning that text.
+ */
+export type PfaSemanticZiwei = {
+  status: "none" | "closed_set_only";
+  source_fields: string[];
+  unresolved: boolean;
+  unresolved_reason?: string;
 };
 
 export type PfaSemanticInterpretation = {
@@ -112,8 +139,10 @@ export type PfaSemanticInterpretation = {
     xi_shen: PfaSemanticRoleBinding[];
     ji_shen: PfaSemanticRoleBinding[];
   };
+  season_element: PfaSemanticSeasonElement | null;
   pillars: PfaSemanticPillar[];
   da_yun: PfaSemanticDaYun[];
+  ziwei: PfaSemanticZiwei;
   unresolved: PfaUnresolvedTerm[];
 };
 
@@ -122,35 +151,8 @@ export type PfaSemanticProjection = {
   allowed_term_manifest: PfaAllowedTerm[];
 };
 
-const STEM_TO_SLUG: Record<string, string> = {
-  甲: "stem_jia",
-  乙: "stem_yi",
-  丙: "stem_bing",
-  丁: "stem_ding",
-  戊: "stem_wu",
-  己: "stem_ji",
-  庚: "stem_geng",
-  辛: "stem_xin",
-  壬: "stem_ren",
-  癸: "stem_gui",
-};
-
-const BRANCH_TO_SLUG: Record<string, string> = {
-  子: "branch_zi",
-  丑: "branch_chou",
-  寅: "branch_yin",
-  卯: "branch_mao",
-  辰: "branch_chen",
-  巳: "branch_si",
-  午: "branch_wu",
-  未: "branch_wei",
-  申: "branch_shen",
-  酉: "branch_you",
-  戌: "branch_xu",
-  亥: "branch_hai",
-};
-
-const ELEMENT_TO_SLUG: Record<string, string> = {
+/** Exact element keys only — no last-char / includes / trailing guess. */
+const EXACT_ELEMENT_TO_SLUG: Readonly<Record<string, string>> = {
   木: "wood",
   火: "fire",
   土: "earth",
@@ -168,24 +170,20 @@ const ELEMENT_TO_SLUG: Record<string, string> = {
   Water: "water",
 };
 
-const STRENGTH_TO_SLUG: Record<string, string> = {
+const STRENGTH_TO_SLUG: Readonly<Record<string, string>> = {
   strong: "strong_self",
   weak: "weak_self",
   balanced: "balanced_self",
 };
 
-const TEN_GOD_TRAD_TO_SLUG: Record<string, string> = {
-  正印: "zheng_yin",
-  偏印: "pian_yin",
-  正财: "zheng_cai",
-  偏财: "pian_cai",
-  正官: "zheng_guan",
-  七杀: "qi_sha",
-  食神: "shi_shen",
-  伤官: "shang_guan",
-  比肩: "bi_jian",
-  劫财: "jie_cai",
-  日主: "day_master",
+const MATRIX_ELEMENT_TO_SLUG: Readonly<
+  Record<"Wood" | "Fire" | "Earth" | "Metal" | "Water", string>
+> = {
+  Wood: "wood",
+  Fire: "fire",
+  Earth: "earth",
+  Metal: "metal",
+  Water: "water",
 };
 
 function normalizeLocale(locale: string): string {
@@ -198,46 +196,61 @@ function normalizeLocale(locale: string): string {
   return "en";
 }
 
-function elementSlugFromAny(raw: unknown): string | null {
+/** Exact match only — unknown strings → null (unresolved), never guessed. */
+export function elementSlugExact(raw: unknown): string | null {
   const s = String(raw ?? "").trim();
   if (!s) return null;
-  if (ELEMENT_TO_SLUG[s]) return ELEMENT_TO_SLUG[s];
-  // Compact values like "water" already covered; Han compound "用水" → last element char.
-  const last = s.charAt(s.length - 1);
-  return ELEMENT_TO_SLUG[last] ?? null;
+  return EXACT_ELEMENT_TO_SLUG[s] ?? null;
 }
 
-function stemSlug(raw: string): string | null {
-  const ch = String(raw ?? "").trim().charAt(0);
-  if (!ch) return null;
-  const slug = STEM_TO_SLUG[ch];
-  if (slug && pojuTermBySlug(slug)) return slug;
-  return null;
+function elementFromMatrixLabel(
+  element: "Wood" | "Fire" | "Earth" | "Metal" | "Water" | undefined,
+): string | null {
+  if (!element) return null;
+  return MATRIX_ELEMENT_TO_SLUG[element] ?? null;
 }
 
-function branchSlug(raw: string): string | null {
-  const ch = String(raw ?? "").trim().charAt(0);
-  if (!ch) return null;
-  const slug = BRANCH_TO_SLUG[ch];
-  if (slug && pojuTermBySlug(slug)) return slug;
-  return null;
-}
-
-function tenGodSlug(raw: string): string | null {
+/** Resolve stem via SSOT traditional lookup; require single-char exact stem glyph. */
+export function stemSlugFromSsot(raw: string): string | null {
   const t = String(raw ?? "").trim();
-  if (!t || t === "日主") return t === "日主" ? "day_master" : null;
-  if (TEN_GOD_TRAD_TO_SLUG[t] && pojuTermBySlug(TEN_GOD_TRAD_TO_SLUG[t])) {
-    return TEN_GOD_TRAD_TO_SLUG[t];
-  }
+  if (!t) return null;
+  // Exact traditional stem only (one Han stem character present in matrix + SSOT).
+  if (t.length !== 1 || !getStemInfo(t)) return null;
   const byTrad = pojuTermByTraditional(t, "bazi");
-  if (byTrad?.slug) return byTrad.slug;
+  if (byTrad?.slug?.startsWith("stem_") && pojuTermBySlug(byTrad.slug)) {
+    return byTrad.slug;
+  }
   return null;
 }
 
-function elementFromStem(stem: string): string | null {
+export function branchSlugFromSsot(raw: string): string | null {
+  const t = String(raw ?? "").trim();
+  if (!t) return null;
+  if (t.length !== 1 || !getBranchInfo(t)) return null;
+  const byTrad = pojuTermByTraditional(t, "bazi");
+  if (byTrad?.slug?.startsWith("branch_") && pojuTermBySlug(byTrad.slug)) {
+    return byTrad.slug;
+  }
+  return null;
+}
+
+export function tenGodSlugFromSsot(raw: string): string | null {
+  const t = String(raw ?? "").trim();
+  if (!t) return null;
+  if (t === "日主") return "day_master";
+  const byTrad = pojuTermByTraditional(t, "bazi");
+  if (byTrad?.slug && pojuTermBySlug(byTrad.slug)) return byTrad.slug;
+  return null;
+}
+
+function elementFromStemGlyph(stem: string): string | null {
   const info = getStemInfo(stem);
-  if (!info) return null;
-  return ELEMENT_TO_SLUG[info.element] ?? null;
+  return elementFromMatrixLabel(info?.element);
+}
+
+function elementFromBranchGlyph(branch: string): string | null {
+  const info = getBranchInfo(branch);
+  return elementFromMatrixLabel(info?.element);
 }
 
 function addManifest(
@@ -247,7 +260,7 @@ function addManifest(
   concept_type: PfaConceptType,
   locale: string,
 ): boolean {
-  if (!term_id) return false;
+  if (!term_id || source_fields.length === 0) return false;
   const term = pojuTermBySlug(term_id);
   if (!term) return false;
   const name = termOf(term_id, locale);
@@ -281,18 +294,45 @@ function pushUnresolved(
   list.push({ raw: t, source_fields, reason });
 }
 
+function emptyZiwei(): PfaSemanticZiwei {
+  return {
+    status: "none",
+    source_fields: [],
+    unresolved: false,
+  };
+}
+
 /**
- * Build semantic_interpretation + allowed_term_manifest from local structured chart.
- * Does not mutate ProfileStructured. Ziwei remains in raw projection separately.
+ * Build semantic_interpretation + allowed_term_manifest from local chart.
+ * Does not mutate ProfileStructured. Does not scan ziwei closed-set for terms.
  */
 export function buildPfaSemanticProjection(input: {
   structured: ProfileStructured | null | undefined;
   locale: string;
+  ziwei_closed_set?: string | null;
 }): PfaSemanticProjection {
   const locale = normalizeLocale(input.locale);
   const structured = input.structured ?? null;
   const unresolved: PfaUnresolvedTerm[] = [];
   const manifest = new Map<string, PfaAllowedTerm>();
+
+  const ziweiText = input.ziwei_closed_set?.trim() || null;
+  const ziwei: PfaSemanticZiwei = ziweiText
+    ? {
+        status: "closed_set_only",
+        source_fields: ["ziwei_closed_set"],
+        unresolved: true,
+        unresolved_reason: "ziwei_closed_set_without_structured_fields",
+      }
+    : emptyZiwei();
+  if (ziwei.unresolved) {
+    pushUnresolved(
+      unresolved,
+      "(ziwei_closed_set)",
+      ["ziwei_closed_set"],
+      "ziwei_closed_set_without_structured_fields",
+    );
+  }
 
   if (!structured) {
     return {
@@ -301,45 +341,57 @@ export function buildPfaSemanticProjection(input: {
         strength: null,
         pattern: null,
         roles: { yong_shen: null, xi_shen: [], ji_shen: [] },
+        season_element: null,
         pillars: [],
         da_yun: [],
-        unresolved: [],
+        ziwei,
+        unresolved,
       },
       allowed_term_manifest: [],
     };
   }
 
-  // --- Day master ---
-  const dayStemRaw =
-    structured.pillars_detail?.day?.stem?.trim() ||
-    structured.day_master?.trim()?.charAt(0) ||
-    "";
-  const dayStemId = stemSlug(dayStemRaw);
-  const dayElementId = dayStemId
-    ? elementFromStem(dayStemRaw)
-    : elementSlugFromAny(structured.day_master);
-  const dayFields = [
-    "structured.day_master",
-    ...(structured.pillars_detail ? ["structured.pillars_detail.day.stem"] : []),
-  ];
+  // --- Day master: stem/element only from pillars_detail.day.stem (no prose guess) ---
+  const dayStemRaw = structured.pillars_detail?.day?.stem?.trim() || "";
+  const dayStemId = dayStemRaw ? stemSlugFromSsot(dayStemRaw) : null;
+  const dayElementId = dayStemId ? elementFromStemGlyph(dayStemRaw) : null;
+  const dayConceptFields = ["structured.day_master"];
+  const dayStemFields = dayStemRaw
+    ? ["structured.pillars_detail.day.stem"]
+    : [];
+
   let dayMaster: PfaSemanticDayMaster | null = null;
   if (structured.day_master?.trim() || dayStemRaw) {
-    const okConcept = addManifest(manifest, "day_master", dayFields, "day_master", locale);
-    if (dayStemId) addManifest(manifest, dayStemId, dayFields, "stem", locale);
-    if (dayElementId) addManifest(manifest, dayElementId, dayFields, "element", locale);
+    const okConcept = structured.day_master?.trim()
+      ? addManifest(manifest, "day_master", dayConceptFields, "day_master", locale)
+      : false;
+    if (dayStemId) {
+      addManifest(manifest, dayStemId, dayStemFields, "stem", locale);
+    } else if (dayStemRaw) {
+      pushUnresolved(unresolved, dayStemRaw, dayStemFields, "stem_unmapped");
+    }
+    if (dayElementId) {
+      addManifest(manifest, dayElementId, dayStemFields, "element", locale);
+    }
+    const incomplete = !okConcept || !dayStemId || !dayElementId;
     dayMaster = {
       concept_term_id: "day_master",
       stem_term_id: dayStemId,
       element_term_id: dayElementId,
-      source_fields: dayFields,
-      unresolved: !okConcept || !dayStemId || !dayElementId,
-      unresolved_reason:
-        !okConcept || !dayStemId || !dayElementId
-          ? "day_master_incomplete_mapping"
-          : undefined,
+      source_fields: [
+        ...dayConceptFields,
+        ...(dayStemId ? dayStemFields : []),
+      ],
+      unresolved: incomplete,
+      unresolved_reason: incomplete ? "day_master_incomplete_mapping" : undefined,
     };
-    if (!dayStemId && dayStemRaw) {
-      pushUnresolved(unresolved, dayStemRaw, dayFields, "stem_unmapped");
+    if (!dayStemRaw && structured.day_master?.trim()) {
+      pushUnresolved(
+        unresolved,
+        structured.day_master,
+        dayConceptFields,
+        "day_master_stem_not_structured",
+      );
     }
   }
 
@@ -357,53 +409,32 @@ export function buildPfaSemanticProjection(input: {
     source_fields: strengthFields,
   };
 
-  // --- Pattern ---
+  // --- Pattern: never re-infer heuristic when structure absent (diagnosis authority) ---
   let pattern: PfaSemanticPattern | null = null;
-  const patternFields = [
-    "structured.pattern",
-    ...(structured.pattern_structure
-      ? ["structured.pattern_structure"]
-      : ["structured.pillars_detail", "structured.strength"]),
-  ];
   if (structured.pattern_structure?.id) {
     const ps = structured.pattern_structure;
+    const src = ps.source_fields?.length
+      ? [...ps.source_fields]
+      : ["structured.pattern_structure", "structured.pattern"];
+    const mapped: string[] = [];
+    let allMapped = true;
     for (const c of ps.concepts) {
-      if (!addManifest(manifest, c, ps.source_fields?.length ? ps.source_fields : patternFields, "ten_god_class", locale)) {
-        pushUnresolved(unresolved, c, patternFields, "pattern_concept_unmapped");
+      if (addManifest(manifest, c, src, "ten_god_class", locale)) {
+        mapped.push(c);
+      } else {
+        allMapped = false;
+        pushUnresolved(unresolved, c, src, "pattern_concept_unmapped");
       }
     }
     pattern = {
       pattern_id: ps.id,
-      concepts: [...ps.concepts],
+      concepts: mapped,
       relation: ps.relation,
       qualification: ps.qualification,
-      source_fields: ps.source_fields?.length ? [...ps.source_fields] : patternFields,
-      unresolved: false,
+      source_fields: src,
+      unresolved: !allMapped || mapped.length === 0,
+      unresolved_reason: allMapped ? undefined : "pattern_concept_unmapped",
     };
-  } else if (structured.pillars_detail) {
-    const tenGods = ["year", "month", "day", "hour"]
-      .map((k) => structured.pillars_detail![k as keyof typeof structured.pillars_detail])
-      .map((p) => String(p?.ten_god ?? "").trim())
-      .filter((g) => g && g !== "日主");
-    if (tenGods.length > 0) {
-      const heur = inferPatternHeuristic({
-        tenGods,
-        strength: structured.strength,
-      });
-      for (const c of heur.concepts) {
-        if (!addManifest(manifest, c, patternFields, "ten_god_class", locale)) {
-          pushUnresolved(unresolved, c, patternFields, "pattern_concept_unmapped");
-        }
-      }
-      pattern = {
-        pattern_id: heur.id,
-        concepts: [...heur.concepts],
-        relation: heur.relation,
-        qualification: heur.qualification,
-        source_fields: patternFields,
-        unresolved: false,
-      };
-    }
   } else if (structured.pattern?.trim()) {
     pattern = {
       pattern_id: null,
@@ -412,91 +443,181 @@ export function buildPfaSemanticProjection(input: {
       qualification: null,
       source_fields: ["structured.pattern"],
       unresolved: true,
-      unresolved_reason: "pattern_prose_without_structure",
+      unresolved_reason:
+        structured.pattern_authority === "diagnosis"
+          ? "pattern_diagnosis_without_structure"
+          : "pattern_prose_without_structure",
     };
     pushUnresolved(
       unresolved,
       structured.pattern,
       ["structured.pattern"],
-      "pattern_prose_without_structure",
+      pattern.unresolved_reason!,
     );
   }
 
-  // --- Yong / Xi / Ji roles ---
+  // --- Yong / Xi / Ji: record actual authority source only ---
   const yongAnalysis = structured.bazi_enrichment?.yongshen_analysis;
-  const yongElement =
-    (yongAnalysis?.elements_han?.[0]
-      ? elementSlugFromAny(yongAnalysis.elements_han[0])
-      : null) ?? elementSlugFromAny(structured.yong_shen);
-  const yongFields = [
-    "structured.yong_shen",
-    ...(yongAnalysis
-      ? [
-          "structured.bazi_enrichment.yongshen_analysis.elements_han",
-          "structured.bazi_enrichment.yongshen_analysis.elements",
-        ]
-      : []),
-  ];
+
   let yong_shen: PfaSemanticRoleBinding | null = null;
-  if (structured.yong_shen?.trim() || yongElement) {
-    addManifest(manifest, "yong_shen", yongFields, "role", locale);
-    if (yongElement) addManifest(manifest, yongElement, yongFields, "element", locale);
-    else if (structured.yong_shen?.trim()) {
-      pushUnresolved(unresolved, structured.yong_shen, yongFields, "yong_element_unmapped");
+  {
+    const enrichRaw = yongAnalysis?.elements_han?.[0];
+    const enrichEl = enrichRaw != null ? elementSlugExact(enrichRaw) : null;
+    const fallbackEl = elementSlugExact(structured.yong_shen);
+    if (
+      enrichEl &&
+      fallbackEl &&
+      enrichEl !== fallbackEl &&
+      String(structured.yong_shen ?? "").trim()
+    ) {
+      pushUnresolved(
+        unresolved,
+        `${String(enrichRaw)}≠${String(structured.yong_shen)}`,
+        [
+          "structured.bazi_enrichment.yongshen_analysis.elements_han",
+          "structured.yong_shen",
+        ],
+        "yong_element_conflict",
+      );
     }
-    yong_shen = {
-      role_term_id: "yong_shen",
-      element_term_id: yongElement,
-      source_fields: yongFields,
-    };
+    if (enrichEl != null || enrichRaw != null) {
+      const fields = [
+        "structured.bazi_enrichment.yongshen_analysis.elements_han",
+      ];
+      addManifest(manifest, "yong_shen", fields, "role", locale);
+      if (enrichEl) {
+        addManifest(manifest, enrichEl, fields, "element", locale);
+      } else if (enrichRaw != null) {
+        pushUnresolved(unresolved, String(enrichRaw), fields, "yong_element_unmapped");
+      }
+      yong_shen = {
+        role_term_id: "yong_shen",
+        element_term_id: enrichEl,
+        source_fields: fields,
+      };
+    } else if (String(structured.yong_shen ?? "").trim()) {
+      const fields = ["structured.yong_shen"];
+      addManifest(manifest, "yong_shen", fields, "role", locale);
+      if (fallbackEl) {
+        addManifest(manifest, fallbackEl, fields, "element", locale);
+      } else {
+        pushUnresolved(
+          unresolved,
+          String(structured.yong_shen),
+          fields,
+          "yong_element_unmapped",
+        );
+      }
+      yong_shen = {
+        role_term_id: "yong_shen",
+        element_term_id: fallbackEl,
+        source_fields: fields,
+      };
+    }
   }
 
   const xi_shen: PfaSemanticRoleBinding[] = [];
-  const xiElementsFromAnalysis =
-    yongAnalysis?.elements_han?.slice(1)?.map((e) => elementSlugFromAny(e)).filter(Boolean) ??
-    [];
-  const xiSources =
-    xiElementsFromAnalysis.length > 0
-      ? xiElementsFromAnalysis
-      : (structured.xi_shen ?? [])
-          .map((e) => elementSlugFromAny(e))
-          .filter(Boolean);
-  const xiFields = [
-    "structured.xi_shen",
-    ...(yongAnalysis
-      ? ["structured.bazi_enrichment.yongshen_analysis.elements_han"]
-      : []),
-  ];
-  for (const el of xiSources as string[]) {
-    addManifest(manifest, "favorable_element", xiFields, "role", locale);
-    addManifest(manifest, el, xiFields, "element", locale);
-    xi_shen.push({
-      role_term_id: "favorable_element",
-      element_term_id: el,
-      source_fields: xiFields,
-    });
+  {
+    const enrichXi = (yongAnalysis?.elements_han ?? []).slice(1);
+    if (enrichXi.length > 0) {
+      const fields = [
+        "structured.bazi_enrichment.yongshen_analysis.elements_han",
+      ];
+      for (const raw of enrichXi) {
+        const el = elementSlugExact(raw);
+        addManifest(manifest, "favorable_element", fields, "role", locale);
+        if (el) addManifest(manifest, el, fields, "element", locale);
+        else pushUnresolved(unresolved, String(raw), fields, "xi_element_unmapped");
+        xi_shen.push({
+          role_term_id: "favorable_element",
+          element_term_id: el,
+          source_fields: fields,
+        });
+      }
+    } else {
+      const fields = ["structured.xi_shen"];
+      for (const raw of structured.xi_shen ?? []) {
+        const el = elementSlugExact(raw);
+        if (!String(raw ?? "").trim()) continue;
+        addManifest(manifest, "favorable_element", fields, "role", locale);
+        if (el) addManifest(manifest, el, fields, "element", locale);
+        else pushUnresolved(unresolved, String(raw), fields, "xi_element_unmapped");
+        xi_shen.push({
+          role_term_id: "favorable_element",
+          element_term_id: el,
+          source_fields: fields,
+        });
+      }
+    }
   }
 
   const ji_shen: PfaSemanticRoleBinding[] = [];
-  const jiElements =
-    (yongAnalysis?.ji_elements_han?.length
-      ? yongAnalysis.ji_elements_han.map((e) => elementSlugFromAny(e))
-      : (structured.ji_shen ?? []).map((e) => elementSlugFromAny(e))
-    ).filter(Boolean) as string[];
-  const jiFields = [
-    "structured.ji_shen",
-    ...(yongAnalysis
-      ? ["structured.bazi_enrichment.yongshen_analysis.ji_elements_han"]
-      : []),
-  ];
-  for (const el of jiElements) {
-    addManifest(manifest, "unfavorable_element", jiFields, "role", locale);
-    addManifest(manifest, el, jiFields, "element", locale);
-    ji_shen.push({
-      role_term_id: "unfavorable_element",
-      element_term_id: el,
-      source_fields: jiFields,
-    });
+  {
+    const enrichJi = yongAnalysis?.ji_elements_han ?? [];
+    if (enrichJi.length > 0) {
+      const fields = [
+        "structured.bazi_enrichment.yongshen_analysis.ji_elements_han",
+      ];
+      for (const raw of enrichJi) {
+        const el = elementSlugExact(raw);
+        addManifest(manifest, "unfavorable_element", fields, "role", locale);
+        if (el) addManifest(manifest, el, fields, "element", locale);
+        else pushUnresolved(unresolved, String(raw), fields, "ji_element_unmapped");
+        ji_shen.push({
+          role_term_id: "unfavorable_element",
+          element_term_id: el,
+          source_fields: fields,
+        });
+      }
+    } else {
+      const fields = ["structured.ji_shen"];
+      for (const raw of structured.ji_shen ?? []) {
+        const el = elementSlugExact(raw);
+        if (!String(raw ?? "").trim()) continue;
+        addManifest(manifest, "unfavorable_element", fields, "role", locale);
+        if (el) addManifest(manifest, el, fields, "element", locale);
+        else pushUnresolved(unresolved, String(raw), fields, "ji_element_unmapped");
+        ji_shen.push({
+          role_term_id: "unfavorable_element",
+          element_term_id: el,
+          source_fields: fields,
+        });
+      }
+    }
+  }
+
+  // --- Season element ---
+  let season_element: PfaSemanticSeasonElement | null = null;
+  if (yongAnalysis && "season_element" in yongAnalysis) {
+    const fields = [
+      "structured.bazi_enrichment.yongshen_analysis.season_element",
+    ];
+    const raw = yongAnalysis.season_element;
+    if (raw == null) {
+      season_element = {
+        element_term_id: null,
+        source_fields: fields,
+        unresolved: false,
+      };
+    } else {
+      const el = elementSlugExact(raw);
+      if (el) {
+        addManifest(manifest, el, fields, "element", locale);
+        season_element = {
+          element_term_id: el,
+          source_fields: fields,
+          unresolved: false,
+        };
+      } else {
+        pushUnresolved(unresolved, String(raw), fields, "season_element_unmapped");
+        season_element = {
+          element_term_id: null,
+          source_fields: fields,
+          unresolved: true,
+          unresolved_reason: "season_element_unmapped",
+        };
+      }
+    }
   }
 
   // --- Pillars ---
@@ -506,85 +627,144 @@ export function buildPfaSemanticProjection(input: {
     for (const key of pillarKeys) {
       const p = structured.pillars_detail[key];
       const base = `structured.pillars_detail.${key}`;
-      const fields = [
-        `${base}.stem`,
-        `${base}.branch`,
-        `${base}.ten_god`,
-        `${base}.hidden_stems`,
-        `${base}.shen_sha`,
-      ];
-      const stemId = stemSlug(p.stem);
-      const branchId = branchSlug(p.branch);
-      const tenGodId = tenGodSlug(p.ten_god);
-      if (stemId) addManifest(manifest, stemId, [`${base}.stem`], "stem", locale);
-      else if (p.stem) pushUnresolved(unresolved, p.stem, [`${base}.stem`], "stem_unmapped");
-      if (branchId) addManifest(manifest, branchId, [`${base}.branch`], "branch", locale);
-      else if (p.branch) pushUnresolved(unresolved, p.branch, [`${base}.branch`], "branch_unmapped");
-      if (tenGodId) addManifest(manifest, tenGodId, [`${base}.ten_god`], "ten_god", locale);
-      else if (p.ten_god?.trim() && p.ten_god !== "日主") {
+      const stemId = stemSlugFromSsot(p.stem);
+      const branchId = branchSlugFromSsot(p.branch);
+      const stemEl = stemId ? elementFromStemGlyph(p.stem) : null;
+      const branchEl = branchId ? elementFromBranchGlyph(p.branch) : null;
+      const tenGodId = tenGodSlugFromSsot(p.ten_god);
+
+      if (stemId) {
+        addManifest(manifest, stemId, [`${base}.stem`], "stem", locale);
+        if (stemEl) {
+          addManifest(manifest, stemEl, [`${base}.stem`], "element", locale);
+        }
+      } else if (p.stem) {
+        pushUnresolved(unresolved, p.stem, [`${base}.stem`], "stem_unmapped");
+      }
+
+      if (branchId) {
+        addManifest(manifest, branchId, [`${base}.branch`], "branch", locale);
+        if (branchEl) {
+          addManifest(manifest, branchEl, [`${base}.branch`], "element", locale);
+        }
+      } else if (p.branch) {
+        pushUnresolved(unresolved, p.branch, [`${base}.branch`], "branch_unmapped");
+      }
+
+      if (tenGodId) {
+        addManifest(manifest, tenGodId, [`${base}.ten_god`], "ten_god", locale);
+      } else if (p.ten_god?.trim() && p.ten_god !== "日主") {
         pushUnresolved(unresolved, p.ten_god, [`${base}.ten_god`], "ten_god_unmapped");
       }
-      const hidden: string[] = [];
+
+      const hidden: PfaSemanticHiddenStem[] = [];
       for (const hs of p.hidden_stems ?? []) {
-        const id = stemSlug(String(hs));
+        const hsFields = [`${base}.hidden_stems`];
+        const id = stemSlugFromSsot(String(hs));
+        const el = id ? elementFromStemGlyph(String(hs).trim()) : null;
         if (id) {
-          addManifest(manifest, id, [`${base}.hidden_stems`], "stem", locale);
-          hidden.push(id);
+          addManifest(manifest, id, hsFields, "stem", locale);
+          if (el) addManifest(manifest, el, hsFields, "element", locale);
+          hidden.push({
+            stem_term_id: id,
+            element_term_id: el,
+            source_fields: hsFields,
+          });
         } else if (String(hs).trim()) {
-          pushUnresolved(unresolved, String(hs), [`${base}.hidden_stems`], "hidden_stem_unmapped");
+          pushUnresolved(unresolved, String(hs), hsFields, "hidden_stem_unmapped");
+          hidden.push({
+            stem_term_id: null,
+            element_term_id: null,
+            source_fields: hsFields,
+          });
         }
       }
+
       const shenIds: string[] = [];
       for (const ss of p.shen_sha ?? []) {
         const raw = String(ss).trim();
         if (!raw) continue;
         const byTrad = pojuTermByTraditional(raw, "bazi");
-        if (byTrad?.slug && addManifest(manifest, byTrad.slug, [`${base}.shen_sha`], "shen_sha", locale)) {
+        if (
+          byTrad?.slug &&
+          addManifest(manifest, byTrad.slug, [`${base}.shen_sha`], "shen_sha", locale)
+        ) {
           shenIds.push(byTrad.slug);
         } else {
           pushUnresolved(unresolved, raw, [`${base}.shen_sha`], "shen_sha_unmapped");
         }
       }
+
       let lifeStageId: string | null = null;
       if (p.life_stage_han?.trim()) {
         const byTrad = pojuTermByTraditional(p.life_stage_han, "bazi");
-        if (byTrad?.slug && addManifest(manifest, byTrad.slug, [`${base}.life_stage_han`], "life_stage", locale)) {
+        if (
+          byTrad?.slug &&
+          addManifest(
+            manifest,
+            byTrad.slug,
+            [`${base}.life_stage_han`],
+            "life_stage",
+            locale,
+          )
+        ) {
           lifeStageId = byTrad.slug;
         }
       }
+
       pillars.push({
         pillar: key,
         stem_term_id: stemId,
+        stem_element_term_id: stemEl,
         branch_term_id: branchId,
+        branch_element_term_id: branchEl,
         ten_god_term_id: tenGodId,
-        hidden_stem_term_ids: hidden,
+        hidden_stems: hidden,
         shen_sha_term_ids: shenIds,
         life_stage_term_id: lifeStageId,
-        source_fields: fields,
+        source_fields: [
+          `${base}.stem`,
+          `${base}.branch`,
+          `${base}.ten_god`,
+          `${base}.hidden_stems`,
+          `${base}.shen_sha`,
+        ],
       });
     }
   }
 
   // --- Da yun ---
   const da_yun: PfaSemanticDaYun[] = [];
-  addManifest(manifest, "decade", ["structured.da_yun"], "decade", locale);
+  if ((structured.da_yun ?? []).length > 0) {
+    addManifest(manifest, "decade", ["structured.da_yun"], "decade", locale);
+  }
   (structured.da_yun ?? []).forEach((entry, index) => {
     const ganzhi = String(entry.ganzhi ?? "").trim();
-    const stemId = stemSlug(ganzhi.charAt(0));
-    const branchId = branchSlug(ganzhi.charAt(1));
+    const stemCh = ganzhi.charAt(0);
+    const branchCh = ganzhi.charAt(1);
+    const stemId = stemSlugFromSsot(stemCh);
+    const branchId = branchSlugFromSsot(branchCh);
+    const stemEl = stemId ? elementFromStemGlyph(stemCh) : null;
+    const branchEl = branchId ? elementFromBranchGlyph(branchCh) : null;
     const fields = [
       `structured.da_yun.${index}.ganzhi`,
       `structured.da_yun.${index}.start_age`,
       `structured.da_yun.${index}.start_year`,
-      "structured.da_yun",
     ];
-    if (stemId) addManifest(manifest, stemId, fields, "stem", locale);
-    if (branchId) addManifest(manifest, branchId, fields, "branch", locale);
-    // Ten-god of current decade stem vs day master is not always on entry; skip inventing.
+    if (stemId) {
+      addManifest(manifest, stemId, fields, "stem", locale);
+      if (stemEl) addManifest(manifest, stemEl, fields, "element", locale);
+    }
+    if (branchId) {
+      addManifest(manifest, branchId, fields, "branch", locale);
+      if (branchEl) addManifest(manifest, branchEl, fields, "element", locale);
+    }
     da_yun.push({
       index,
       stem_term_id: stemId,
+      stem_element_term_id: stemEl,
       branch_term_id: branchId,
+      branch_element_term_id: branchEl,
       ganzhi_raw: ganzhi,
       start_age: typeof entry.start_age === "number" ? entry.start_age : null,
       start_year: typeof entry.start_year === "number" ? entry.start_year : null,
@@ -592,31 +772,41 @@ export function buildPfaSemanticProjection(input: {
     });
   });
 
-  // Ensure element SSOT always present when any element role exists
-  for (const el of ["wood", "fire", "earth", "metal", "water"] as const) {
-    if ([...manifest.keys()].includes(el)) {
-      addManifest(manifest, el, ["structured"], "element", locale);
-    }
-  }
-
-  // Silence unused import lint for mapping tables used only as type anchors in comments.
-  void HEAVENLY_STEMS;
-  void EARTHLY_BRANCHES;
-
   return {
     semantic_interpretation: {
       day_master: dayMaster,
       strength,
       pattern,
       roles: { yong_shen, xi_shen, ji_shen },
+      season_element,
       pillars,
       da_yun,
+      ziwei,
       unresolved,
     },
     allowed_term_manifest: [...manifest.values()].sort((a, b) =>
       a.term_id.localeCompare(b.term_id),
     ),
   };
+}
+
+/**
+ * Whether a cited source field is allowed for a term given its manifest sources.
+ * Exact match, or child of a registered parent path. Never ancestor-only.
+ */
+export function isSourceFieldAllowedForTerm(
+  field: string,
+  allowedSources: readonly string[],
+): boolean {
+  const f = field.trim();
+  if (!f) return false;
+  for (const a of allowedSources) {
+    const reg = a.trim();
+    if (!reg) continue;
+    if (f === reg) return true;
+    if (f.startsWith(`${reg}.`)) return true;
+  }
+  return false;
 }
 
 /** True if text contains any Han ideograph. */

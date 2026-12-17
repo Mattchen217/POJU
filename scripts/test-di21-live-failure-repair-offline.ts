@@ -549,6 +549,7 @@ check("PFA prompt follows locale + segments protocol", () => {
 const r3Structured: ProfileStructured = {
   day_master: "丙火日主",
   pattern: "财官同现倾向",
+  pattern_authority: "heuristic",
   pattern_structure: {
     id: "caiguan_shuangxian",
     concepts: ["class_cai_xing", "class_guan_xing"],
@@ -557,7 +558,6 @@ const r3Structured: ProfileStructured = {
     source_fields: [
       "structured.pattern",
       "structured.pattern_structure",
-      "structured.pillars_detail",
       "structured.strength",
     ],
   },

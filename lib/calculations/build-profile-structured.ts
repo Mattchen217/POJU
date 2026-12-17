@@ -55,6 +55,12 @@ export type ProfileDataAvailability = {
   bazi_enrichment: boolean;
 };
 
+/** Which local authority produced structured.pattern (PFA Phase-1-FU1). */
+export type ProfilePatternAuthority =
+  | "heuristic"
+  | "diagnosis"
+  | "fallback_default";
+
 /** Structured pattern semantics retained from inferPatternHeuristic (PFA Phase-1). */
 export type ProfilePatternStructure = {
   id: string;
@@ -67,7 +73,12 @@ export type ProfilePatternStructure = {
 export type ProfileStructured = {
   day_master: string;
   pattern: string;
-  /** When local heuristic produced the pattern label — concept/relation IDs (not Chinese parse). */
+  /** Authority for `pattern` string — must agree with whether `pattern_structure` is present. */
+  pattern_authority?: ProfilePatternAuthority;
+  /**
+   * Present only when `pattern_authority === "heuristic"` (or diagnosis text
+   * exactly equals the heuristic label). Never attach a conflicting heuristic.
+   */
   pattern_structure?: ProfilePatternStructure;
   yong_shen: string;
   xi_shen: string[];
@@ -284,23 +295,43 @@ export function buildProfileStructured(input: {
     /^日主/.test(diagnosisPattern) ||
     diagnosisPattern.length < 4 ||
     /四柱/.test(diagnosisPattern);
-  const pattern = patternLooksGeneric
-    ? (patternHeuristic?.han ?? (diagnosisPattern || "扶抑正格"))
-    : diagnosisPattern;
-  const pattern_structure: ProfilePatternStructure | undefined = patternHeuristic
-    ? {
-        id: patternHeuristic.id,
-        concepts: [...patternHeuristic.concepts],
-        relation: patternHeuristic.relation,
-        qualification: patternHeuristic.qualification,
-        source_fields: [
-          "structured.pattern",
-          "structured.pattern_structure",
-          "structured.pillars_detail",
-          "structured.strength",
-        ],
-      }
-    : undefined;
+  let pattern: string;
+  let pattern_authority: ProfilePatternAuthority;
+  let pattern_structure: ProfilePatternStructure | undefined;
+
+  const heuristicStructure = (): ProfilePatternStructure => ({
+    id: patternHeuristic!.id,
+    concepts: [...patternHeuristic!.concepts],
+    relation: patternHeuristic!.relation,
+    qualification: patternHeuristic!.qualification,
+    // Do not register broad parents like pillars_detail — provenance must stay precise.
+    source_fields: [
+      "structured.pattern",
+      "structured.pattern_structure",
+      "structured.strength",
+    ],
+  });
+
+  if (patternLooksGeneric) {
+    if (patternHeuristic) {
+      pattern = patternHeuristic.han;
+      pattern_authority = "heuristic";
+      pattern_structure = heuristicStructure();
+    } else {
+      pattern = diagnosisPattern || "扶抑正格";
+      pattern_authority = diagnosisPattern ? "diagnosis" : "fallback_default";
+      pattern_structure = undefined;
+    }
+  } else {
+    // Non-generic diagnosis is authoritative prose — do not attach a conflicting heuristic.
+    pattern = diagnosisPattern;
+    pattern_authority = "diagnosis";
+    if (patternHeuristic && patternHeuristic.han === diagnosisPattern) {
+      pattern_structure = heuristicStructure();
+    } else {
+      pattern_structure = undefined;
+    }
+  }
 
   const bazi_enrichment =
     pillars_detail && yongshen
@@ -321,6 +352,7 @@ export function buildProfileStructured(input: {
   return {
     day_master: profile.diagnosis.dayMaster,
     pattern,
+    pattern_authority,
     ...(pattern_structure ? { pattern_structure } : {}),
     yong_shen: favorable[0] ?? profile.diagnosis.dayMaster,
     xi_shen: favorable.length > 1 ? favorable.slice(1) : favorable,

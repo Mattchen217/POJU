@@ -17,10 +17,14 @@ import {
   QA_PERSONAL_FEATURE_ANALYSIS_CALL_TYPE,
   type QaPersonalFeatureLunaCaller,
 } from "@/lib/poju/decision-intake/qa-personal-feature-analysis";
-import { buildPfaSemanticProjection } from "@/lib/poju/decision-intake/pfa-semantic-projection";
+import {
+  buildPfaSemanticProjection,
+  elementSlugExact,
+  isSourceFieldAllowedForTerm,
+  stemSlugFromSsot,
+} from "@/lib/poju/decision-intake/pfa-semantic-projection";
 import { termOf, glossOf } from "@/lib/glossary/pojulife-terms";
 import type { QaGptLunaJsonCallInput } from "@/lib/poju/qa-gpt-luna/call-json";
-
 const NOW = "2026-12-07T18:00:00.000Z";
 
 let passed = 0;
@@ -42,6 +46,7 @@ function structuredFixture(): ProfileStructured {
   return {
     day_master: "丙火日主",
     pattern: "财官同现倾向",
+    pattern_authority: "heuristic",
     pattern_structure: {
       id: "caiguan_shuangxian",
       concepts: ["class_cai_xing", "class_guan_xing"],
@@ -50,7 +55,6 @@ function structuredFixture(): ProfileStructured {
       source_fields: [
         "structured.pattern",
         "structured.pattern_structure",
-        "structured.pillars_detail",
         "structured.strength",
       ],
     },
@@ -199,7 +203,9 @@ function availableSegmentsPayload() {
       {
         type: "term" as const,
         term_id: "yong_shen",
-        source_fields: ["structured.yong_shen"],
+        source_fields: [
+          "structured.bazi_enrichment.yongshen_analysis.elements_han",
+        ],
       },
       { type: "text" as const, text: "取" },
       {
@@ -225,11 +231,10 @@ function availableSegmentsPayload() {
     ],
     source_fields: [
       "structured.day_master",
-      "structured.pattern_structure",
-      "structured.yong_shen",
-      "structured.xi_shen",
-      "structured.bazi_enrichment.yongshen_analysis.elements_han",
       "structured.pillars_detail.day.stem",
+      "structured.pattern_structure",
+      "structured.bazi_enrichment.yongshen_analysis.elements_han",
+      "structured.xi_shen",
     ],
     analysis_notes: [],
   };
@@ -276,10 +281,11 @@ async function main() {
     }
   });
 
-  await check("semantic projection: day master / pattern / yong-xi roles", () => {
+  await check("semantic projection: day master / pattern / yong-xi / season / pillars", () => {
     const proj = buildPfaSemanticProjection({
       structured: structuredFixture(),
       locale: "en",
+      ziwei_closed_set: "命宫：紫微",
     });
     const dm = proj.semantic_interpretation.day_master;
     assert.ok(dm);
@@ -296,18 +302,183 @@ async function main() {
     assert.ok(yong);
     assert.equal(yong!.role_term_id, "yong_shen");
     assert.equal(yong!.element_term_id, "water");
+    assert.deepEqual(yong!.source_fields, [
+      "structured.bazi_enrichment.yongshen_analysis.elements_han",
+    ]);
     const xi = proj.semantic_interpretation.roles.xi_shen[0];
     assert.ok(xi);
     assert.equal(xi!.role_term_id, "favorable_element");
     assert.equal(xi!.element_term_id, "metal");
+    assert.deepEqual(xi!.source_fields, ["structured.xi_shen"]);
+    const season = proj.semantic_interpretation.season_element;
+    assert.ok(season);
+    assert.equal(season!.element_term_id, "wood");
+    const dayPillar = proj.semantic_interpretation.pillars.find((p) => p.pillar === "day");
+    assert.ok(dayPillar);
+    assert.equal(dayPillar!.stem_element_term_id, "fire");
+    assert.equal(dayPillar!.branch_element_term_id, "fire");
     const decade = proj.semantic_interpretation.da_yun[0];
     assert.ok(decade);
     assert.equal(decade!.stem_term_id, "stem_ren");
+    assert.equal(decade!.stem_element_term_id, "water");
     assert.equal(decade!.branch_term_id, "branch_chen");
-    assert.ok(proj.allowed_term_manifest.some((t) => t.term_id === "qi_sha") === false);
+    assert.equal(decade!.branch_element_term_id, "earth");
+    assert.equal(proj.semantic_interpretation.ziwei.status, "closed_set_only");
+    assert.equal(proj.semantic_interpretation.ziwei.unresolved, true);
     assert.ok(proj.allowed_term_manifest.some((t) => t.term_id === "class_cai_xing"));
     assert.ok(proj.allowed_term_manifest.some((t) => t.term_id === "water"));
     assert.equal(termOf("water", "en"), "Water");
+  });
+
+  await check("elementSlugExact rejects prose / last-char guess", () => {
+    assert.equal(elementSlugExact("水"), "water");
+    assert.equal(elementSlugExact("water"), "water");
+    assert.equal(elementSlugExact("Water"), "water");
+    assert.equal(elementSlugExact("用神为水"), null);
+    assert.equal(elementSlugExact("丙火日主"), null);
+    assert.equal(elementSlugExact("水资源"), null);
+    assert.equal(stemSlugFromSsot("丙"), "stem_bing");
+    assert.equal(stemSlugFromSsot("丙火"), null);
+  });
+
+  await check("pattern diagnosis non-generic does not attach conflicting heuristic", () => {
+    const structured = structuredFixture();
+    structured.pattern = "伤官配印专断格局";
+    structured.pattern_authority = "diagnosis";
+    delete structured.pattern_structure;
+    const proj = buildPfaSemanticProjection({
+      structured,
+      locale: "zh",
+    });
+    assert.equal(proj.semantic_interpretation.pattern?.unresolved, true);
+    assert.equal(
+      proj.semantic_interpretation.pattern?.unresolved_reason,
+      "pattern_diagnosis_without_structure",
+    );
+    assert.equal(proj.semantic_interpretation.pattern?.concepts.length, 0);
+  });
+
+  await check("provenance: unrelated / mixed / parent-too-broad rejected", () => {
+    const profile = profileFixture();
+    const proj = buildPfaSemanticProjection({
+      structured: profile.structured,
+      locale: "zh",
+      ziwei_closed_set: profile.ziwei_closed_set,
+    });
+    assert.equal(
+      isSourceFieldAllowedForTerm(
+        "structured.pillars_detail.day.stem",
+        ["structured.pillars_detail.day.stem"],
+      ),
+      true,
+    );
+    assert.equal(
+      isSourceFieldAllowedForTerm("structured.pillars_detail", [
+        "structured.pillars_detail.day.stem",
+      ]),
+      false,
+    );
+    assert.equal(
+      isSourceFieldAllowedForTerm("structured", ["structured.yong_shen"]),
+      false,
+    );
+
+    const ok = validateQaPersonalFeatureModelOutput({
+      profile,
+      locale: "zh",
+      allowed_term_manifest: proj.allowed_term_manifest,
+      output: {
+        status: "available",
+        plain_analysis: "你做选择时更怕把退路一次烧光。",
+        basis_segments: [
+          {
+            type: "term",
+            term_id: "yong_shen",
+            source_fields: [
+              "structured.bazi_enrichment.yongshen_analysis.elements_han",
+            ],
+          },
+        ],
+        source_fields: [
+          "structured.bazi_enrichment.yongshen_analysis.elements_han",
+        ],
+        analysis_notes: [],
+      },
+    });
+    assert.equal(ok.ok, true);
+
+    const mixed = validateQaPersonalFeatureModelOutput({
+      profile,
+      locale: "zh",
+      allowed_term_manifest: proj.allowed_term_manifest,
+      output: {
+        status: "available",
+        plain_analysis: "你做选择时更怕把退路一次烧光。",
+        basis_segments: [
+          {
+            type: "term",
+            term_id: "yong_shen",
+            source_fields: [
+              "structured.bazi_enrichment.yongshen_analysis.elements_han",
+              "structured.pillars_detail.year.shen_sha",
+            ],
+          },
+        ],
+        source_fields: [
+          "structured.bazi_enrichment.yongshen_analysis.elements_han",
+          "structured.pillars_detail.year.shen_sha",
+        ],
+        analysis_notes: [],
+      },
+    });
+    assert.equal(mixed.ok, false);
+    if (!mixed.ok) assert.equal(mixed.reason, "term_source_not_allowed");
+
+    const broad = validateQaPersonalFeatureModelOutput({
+      profile,
+      locale: "zh",
+      allowed_term_manifest: proj.allowed_term_manifest,
+      output: {
+        status: "available",
+        plain_analysis: "你做选择时更怕把退路一次烧光。",
+        basis_segments: [
+          {
+            type: "term",
+            term_id: "stem_bing",
+            source_fields: ["structured.pillars_detail"],
+          },
+        ],
+        source_fields: ["structured.pillars_detail"],
+        analysis_notes: [],
+      },
+    });
+    assert.equal(broad.ok, false);
+
+    const rootExtra = validateQaPersonalFeatureModelOutput({
+      profile,
+      locale: "zh",
+      allowed_term_manifest: proj.allowed_term_manifest,
+      output: {
+        status: "available",
+        plain_analysis: "你做选择时更怕把退路一次烧光。",
+        basis_segments: [
+          {
+            type: "term",
+            term_id: "yong_shen",
+            source_fields: [
+              "structured.bazi_enrichment.yongshen_analysis.elements_han",
+            ],
+          },
+        ],
+        source_fields: [
+          "structured.bazi_enrichment.yongshen_analysis.elements_han",
+          "structured.da_yun",
+        ],
+        analysis_notes: [],
+      },
+    });
+    assert.equal(rootExtra.ok, false);
+    if (!rootExtra.ok) assert.equal(rootExtra.reason, "root_source_fields_mismatch");
   });
 
   await check("parse rejects model-emitted code-owned status", () => {
@@ -463,13 +634,17 @@ async function main() {
         {
           type: "term",
           term_id: "yong_shen",
-          source_fields: ["structured.yong_shen"],
+          source_fields: [
+            "structured.bazi_enrichment.yongshen_analysis.elements_han",
+          ],
         },
         { type: "text", text: " with " },
         {
           type: "term",
           term_id: "water",
-          source_fields: ["structured.yong_shen"],
+          source_fields: [
+            "structured.bazi_enrichment.yongshen_analysis.elements_han",
+          ],
         },
         { type: "text", text: "." },
       ],
@@ -589,19 +764,23 @@ async function main() {
             {
               type: "term",
               term_id: "yong_shen",
-              source_fields: ["structured.yong_shen"],
+              source_fields: [
+                "structured.bazi_enrichment.yongshen_analysis.elements_han",
+              ],
             },
             { type: "text", text: " linked to " },
             {
               type: "term",
               term_id: "water",
-              source_fields: ["structured.yong_shen"],
+              source_fields: [
+                "structured.bazi_enrichment.yongshen_analysis.elements_han",
+              ],
             },
             { type: "text", text: "." },
           ],
           source_fields: [
             "structured.pattern_structure",
-            "structured.yong_shen",
+            "structured.bazi_enrichment.yongshen_analysis.elements_han",
           ],
           analysis_notes: [],
         }),

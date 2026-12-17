@@ -262,6 +262,11 @@ export {
 export {
   buildPfaSemanticProjection,
   containsHanIdeograph,
+  elementSlugExact,
+  isSourceFieldAllowedForTerm,
+  stemSlugFromSsot,
+  branchSlugFromSsot,
+  tenGodSlugFromSsot,
 } from "./pfa-semantic-projection";
 export {
   buildQaPersonalFeatureAnalysisDeveloperPrompt,
