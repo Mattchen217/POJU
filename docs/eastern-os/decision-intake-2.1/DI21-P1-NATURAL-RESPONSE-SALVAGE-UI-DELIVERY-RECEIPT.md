@@ -1,6 +1,6 @@
 # DI21 P1 / P1-FU1 / P1-FU2 — Primary Natural Response Salvage → UI Delivery Receipt
 
-**Scope:** Only repair Primary validated `response.response_text` not reaching chat UI.  
+**Scope:** Only repair Primary validated `response.response_text` not reaching chat UI.
 **No Prompt / PFA / USER compaction / evidence relaxation / Live Model / deploy.**
 
 ## Commits
@@ -11,7 +11,8 @@
 | P1 implementation (mapper fix) | `ffbbe164bb163882bd7d9d7359edb0fc45c356ac` |
 | FU1 integration test | `2b7dfece37ad0adae99f632dcf6271b26b6959db` |
 | FU1 receipt SHA annotation | `2f3f5bf744f11f676eaef93139cb94b71f7ef267` |
-| FU2 (this follow-up) | *(recorded after push; see final origin/main)* |
+| FU2 | `dd3968b77ae163b36ca354364c4b5e27217affd6` |
+| FU2 receipt SHA annotation | *(this commit on origin/main)* |
 
 ## Root cause (P1 — accepted)
 
@@ -28,7 +29,7 @@ New module: `lib/poju/chat-transcript-messages.ts`
 | `filterVisibleChatMessages(session)` | Same filters as former POJUChatUI `visibleMessages` |
 | `sessionToPojuChatMessages({ session, deliveryPageActive, paintPendingUser })` | Exact props shape passed to PojuChat |
 
-`components/poju/POJUChatUI.tsx` now calls these helpers (no parallel inline map).  
+`components/poju/POJUChatUI.tsx` now calls these helpers (no parallel inline map).
 Regression test calls **the same** `sessionToPojuChatMessages` on the authoritative session from `readSseAuthoritativeChat()`.
 
 ### DC persistence spy
@@ -75,9 +76,9 @@ Unchanged.
 
 ## Out of scope
 
-- Primary / PFA prompts  
-- USER compaction  
-- Evidence / ask authorization relaxation  
-- Opening-seed `related_dir_ids` production  
+- Primary / PFA prompts
+- USER compaction
+- Evidence / ask authorization relaxation
+- Opening-seed `related_dir_ids` production
 
 **STOP after FU2. Do not start P2.**
