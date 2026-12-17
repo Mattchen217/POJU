@@ -262,9 +262,11 @@ export {
   QA_PERSONAL_FEATURE_ANALYSIS_TIMEOUT_MS,
 } from "./qa-personal-feature-analysis";
 export {
+  buildInlinedRealityBackgroundForSizeCompare,
   buildLegacyPfaTurnForSizeCompare,
   buildPfaRealityBackgroundReadonly,
   collectPfaUserRefs,
+  measureStatementShareGroupNetSavings,
   PFA_REALITY_STATEMENT_MODEL_SLICE,
   resolvePfaUserFieldRef,
 } from "./pfa-user-turn-payload";

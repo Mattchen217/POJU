@@ -91,6 +91,12 @@ export type ProfileStructured = {
     day: string;
     hour: string;
   };
+  /**
+   * Same-path source used to fill `four_pillars` (never mixed across sources).
+   * `profile_bazi_fallback` is not fresh chart detail — consumers must not treat
+   * it as verified complete 柱位详细 authority.
+   */
+  four_pillars_authority?: FourPillarsAuthoritySource;
   /** Per-pillar 十神 / 藏干 / 神煞 from shunshi chart + local enrichment. */
   pillars_detail?: {
     year: PillarDetail;
@@ -289,27 +295,47 @@ export function fourPillarsFromChartAuthority(input: {
   };
 }
 
-/** Align cached structured.four_pillars to pillars_detail when both exist. */
+/**
+ * Align cached structured.four_pillars to pillars_detail when both exist, and
+ * stamp `four_pillars_authority` from the same rule used at build time.
+ */
 export function reconcileStructuredFourPillars(
   structured: ProfileStructured,
 ): ProfileStructured {
   const d = structured.pillars_detail;
-  if (!d) return structured;
+  if (!d) {
+    // Preserve explicit non-detail authorities (e.g. chart_zhuwei_detail from
+    // the same fourPillarsFromChartAuthority path). Default missing → fallback.
+    if (
+      structured.four_pillars_authority === "profile_bazi_fallback" ||
+      structured.four_pillars_authority === "chart_zhuwei_detail"
+    ) {
+      return structured;
+    }
+    return {
+      ...structured,
+      four_pillars_authority: "profile_bazi_fallback",
+    };
+  }
   const next = {
     year: d.year.ganzhi,
     month: d.month.ganzhi,
     day: d.day.ganzhi,
     hour: d.hour.ganzhi,
   };
-  if (
+  const pillarsMatch =
     structured.four_pillars.year === next.year &&
     structured.four_pillars.month === next.month &&
     structured.four_pillars.day === next.day &&
-    structured.four_pillars.hour === next.hour
-  ) {
+    structured.four_pillars.hour === next.hour;
+  if (pillarsMatch && structured.four_pillars_authority === "pillars_detail") {
     return structured;
   }
-  return { ...structured, four_pillars: next };
+  return {
+    ...structured,
+    four_pillars: next,
+    four_pillars_authority: "pillars_detail",
+  };
 }
 
 /** True when four_pillars ganzhi strings match pillars_detail (or detail absent). */
@@ -422,6 +448,10 @@ export function buildProfileStructured(input: {
           }
         : undefined;
 
+  const four_pillars_authority = resolveFourPillarsAuthoritySource({
+    pillars_detail,
+    chart,
+  });
   return {
     day_master: profile.diagnosis.dayMaster,
     pattern,
@@ -436,6 +466,7 @@ export function buildProfileStructured(input: {
       chart,
       profile,
     }),
+    four_pillars_authority,
     pillars_detail,
     da_yun,
     bazi_enrichment,
