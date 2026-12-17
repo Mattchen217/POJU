@@ -8,7 +8,7 @@
 |---|---|
 | Start HEAD | `3bd0a779b49fea650f9c98e279c31ea937981944` |
 | Code SHA | `84733962895fc89ac3a518c69671c64ebcd1ecb0` |
-| Final HEAD | `84733962895fc89ac3a518c69671c64ebcd1ecb0` |
+| Final HEAD | `c4ae8eeb5a46a21f07bfa621b2612a1322546dd6` (code `84733962`; tip includes annotate) |
 | `public/sw.js` | `37c5141667e127bee1bc17ed424643f6d6791827` (unchanged) |
 
 ## Files changed
