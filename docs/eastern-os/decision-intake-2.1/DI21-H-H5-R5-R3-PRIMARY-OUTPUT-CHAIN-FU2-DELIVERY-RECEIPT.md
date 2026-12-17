@@ -5,7 +5,7 @@
 | **Start HEAD / baseline** | `e7f47ed433776c832bb1a59245abc0f803b06f21` (`origin/main` tip at start) |
 | **FU1 code SHA** | `184a6ee3a9514c5ff882501d2622e6919e648394` |
 | **Code SHA (this FU2)** | `5c8a020b6814e74db1d7893d03ec0429b897a640` |
-| **Final HEAD / `origin/main` tip** | `5c8a020b6814e74db1d7893d03ec0429b897a640` (may advance one docs annotate) |
+| **Final HEAD / `origin/main` tip** | `5af3d624d516bcd3bf29263c854d019f3f7556eb` |
 | **Branch** | `main` (direct) |
 | **Live / Luna / OpenRouter** | **0 requests** |
 | **Deploy** | **not executed** |
