@@ -621,9 +621,9 @@ export function parseReportNeedAssessment(
         );
         continue;
       }
-      // Prefer evidence_anchors when present (incl. invalid forms); else fact_ids.
-      const rawAnchorField =
-        "evidence_anchors" in o ? o.evidence_anchors : o.evidence_fact_ids;
+      // Nullish alias: evidence_anchors ?? evidence_fact_ids (FU5-FU2).
+      // null/undefined primary falls back; non-null malformed primary does not.
+      const rawAnchorField = o.evidence_anchors ?? o.evidence_fact_ids;
       const strictList = parseStrictAlreadySufficientAnchorList(rawAnchorField);
       if (!strictList.ok) {
         items.push(
