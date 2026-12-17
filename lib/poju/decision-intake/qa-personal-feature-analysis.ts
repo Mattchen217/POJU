@@ -10,14 +10,11 @@
 
 import { OPENROUTER_DEFAULT_TIMEOUT_MS } from "@/lib/llm/openrouter-shared";
 import {
-  autoMarkBareTerms,
   bareMingliWordInPlain,
-  dedupeBareTermBeforeMarker,
-  demoteWuxingMarkers,
+  encodeAndPolishDeliveryEvidence,
   encodeTermMarker,
-  prepareTextForGlossaryRender,
-  wrapBarePillars,
-  wrapBareRelations,
+  normalizeTermMarkerIds,
+  rewriteMarkersWithSsotSoft,
 } from "@/lib/llm/sanitize/term-marking";
 import { glossOf, termOf } from "@/lib/glossary/pojulife-terms";
 import { toGlossaryLocale } from "@/lib/glossary/term-glossary";
@@ -268,7 +265,15 @@ function asStringArray(v: unknown, maxItems: number, maxLen: number): string[] {
 
 /**
  * Deterministic evidence-style mark for basis_text.
- * Reuses report term SSOT helpers; never calls runEvidenceSoftGenerate.
+ *
+ * Aligns with DI2 eight-page `encodeAndPolishDeliveryEvidence` (same traditional
+ * → slug → SSOT soft path). Never calls runEvidenceSoftGenerate / locale-polish LLM.
+ *
+ * PFA-only pre/post steps (kept intentionally):
+ * - `markCaiGuanCoPresenceCompositional` before shared polish
+ * - paragraph-preserving wrapper (DI2 helper collapses newlines; PFA evidence
+ *   needs cross-paragraph repeat interactivity)
+ * - `markIsolatedStemBranchChars` for mixed-language bare stems (e.g. 「丙 day master」)
  */
 export function markQaPersonalFeatureBasisText(
   basisText: string,
@@ -276,21 +281,25 @@ export function markQaPersonalFeatureBasisText(
 ): string {
   const raw = basisText.trim();
   if (!raw) return "";
-  let marked = dedupeBareTermBeforeMarker(raw);
-  marked = markCaiGuanCoPresenceCompositional(marked, locale);
-  marked = autoMarkBareTerms(marked, locale, {
-    maxPerPara: Number.POSITIVE_INFINITY,
-    oncePerText: false,
-  });
-  marked = markIsolatedStemBranchChars(marked, locale);
-  marked = wrapBarePillars(marked, locale);
-  marked = wrapBareRelations(marked, locale);
-  marked = dedupeBareTermBeforeMarker(marked);
-  marked = demoteWuxingMarkers(marked);
-  return prepareTextForGlossaryRender(marked, locale, {
-    maxPerPara: Number.POSITIVE_INFINITY,
-    oncePerText: false,
-  });
+  const withCaiGuan = markCaiGuanCoPresenceCompositional(raw, locale);
+  // Preserve paragraph breaks: encodeAndPolishDeliveryEvidence collapses \n.
+  const parts = withCaiGuan.split(/(\n\n+)/);
+  const out: string[] = [];
+  for (const part of parts) {
+    if (/^\n\n+$/.test(part) || !part.trim()) {
+      out.push(part);
+      continue;
+    }
+    let marked = encodeAndPolishDeliveryEvidence(part, locale);
+    marked = markIsolatedStemBranchChars(marked, locale);
+    // Normalize any markers added by the isolated-stem pass (idempotent otherwise).
+    marked = rewriteMarkersWithSsotSoft(
+      normalizeTermMarkerIds(marked, locale),
+      locale,
+    );
+    out.push(marked);
+  }
+  return out.join("").trim();
 }
 
 export function parseQaPersonalFeatureModelOutput(

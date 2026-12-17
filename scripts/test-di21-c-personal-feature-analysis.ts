@@ -242,6 +242,51 @@ await check("available path: one invoke, marked basis, no decision write", async
   );
 });
 
+await check("P3: raw basis_text unchanged; marked soft-ready; one invoke", async () => {
+  const RAW_BASIS =
+    "日主庚金得令，用神壬水制化，与伤官形成表达张力。";
+  const PLAIN =
+    "你做选择时更怕把退路一次烧光，所以会先把安全垫垫厚再动。";
+  const session = testSessionState("s_di21c_p3_raw", NOW, {
+    original_question: "要不要换工作",
+    expires_at: "2027-12-07T18:00:00.000Z",
+    locked_output_locale: "zh",
+  });
+  let invokes = 0;
+  const result = await generateQaPersonalFeatureAnalysis({
+    session,
+    source_turn_id: "turn_p3_raw",
+    attempt_id: "attempt_p3_raw",
+    user_statement: "我更怕把退路一次烧光",
+    current_question: "要不要换工作",
+    now: NOW,
+    __testOnlyProfile: profileFixture(),
+    testLunaCaller: async (input) => {
+      invokes += 1;
+      return mockLuna(
+        JSON.stringify({
+          status: "available",
+          plain_analysis: PLAIN,
+          basis_text: RAW_BASIS,
+          source_fields: ["structured.day_master", "structured.strength"],
+          analysis_notes: [],
+        }),
+      )(input);
+    },
+  });
+  assert.equal(invokes, 1);
+  assert.equal(result.artifact.status, "available");
+  assert.equal(result.artifact.basis_text, RAW_BASIS);
+  assert.equal(result.artifact.plain_analysis, PLAIN);
+  assert.ok(result.artifact.basis_text.includes("日主"));
+  assert.ok(result.artifact.basis_text.includes("庚金"));
+  assert.ok(result.artifact.basis_text.includes("用神"));
+  assert.match(result.artifact.basis_text_marked, /⟦t:day_master\|/);
+  assert.match(result.artifact.basis_text_marked, /⟦t:stem_geng\|/);
+  assert.match(result.artifact.basis_text_marked, /⟦t:yong_shen\|/);
+  assert.match(result.artifact.basis_text_marked, /⟦t:stem_ren\|/);
+});
+
 await check("model none → status none (no fake available body)", async () => {
   const session = testSessionState("s_di21c_model_none", NOW, {
     original_question: "要不要换工作",

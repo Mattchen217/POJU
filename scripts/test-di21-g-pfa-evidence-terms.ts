@@ -1,11 +1,11 @@
 /**
- * DI21-G / G-R1 / G-R2 — PFA basis evidence-layer term hover (RichReadingText SSR).
+ * DI21-G / G-R1 / G-R2 / P3 — PFA basis evidence terminology pipeline.
+ *
+ * P3: align with DI2 encodeAndPolishDeliveryEvidence → soft SSOT display
+ * (白话连接 + POJU 自有术语). No canonical traditional final display.
  *
  * Run:
  *   node -r ./scripts/css-cjs-stub.cjs --import tsx scripts/test-di21-g-pfa-evidence-terms.ts
- *
- * SSR proves interactive nodes exist; browser hover/click/keyboard/portal is
- * NOT verified here.
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -14,7 +14,12 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MarkedInline } from "../components/cross-product/GlossaryText";
 import { RichReadingText } from "../components/cross-product/RichReadingText";
-import { markQaPersonalFeatureBasisText } from "../lib/poju/decision-intake/qa-personal-feature-analysis";
+import {
+  composeCaiGuanAppearTogetherMarked,
+  markQaPersonalFeatureBasisText,
+  visibleSoftLabelsFromMarkedBasis,
+} from "../lib/poju/decision-intake/qa-personal-feature-analysis";
+import { buildQaPersonalFeatureAnalysisDeveloperPrompt } from "../lib/poju/decision-intake/qa-personal-feature-analysis-prompt";
 import { PEEL_SOFT_JOIN } from "../lib/poju/peel-term-cluster";
 import { glossOf, termOf } from "../lib/glossary/pojulife-terms";
 
@@ -58,16 +63,36 @@ const MULTI_PARA_WITH_REPEATS = [
   "同段重复：⟦t:day_master|本元|个性的最深层内核⟧再⟦t:day_master|本元|个性的最深层内核⟧。",
 ].join("\n\n");
 
-/** Adjacent different markers — peel cluster (no vernacular between). */
 const ADJACENT_PEEL_CLUSTER =
   "结构：⟦t:day_master|本元|个性的最深层内核⟧⟦t:strong_self|充沛|自身能量充沛⟧，权衡进取。";
 
-/** Closed-set-unknown raw marker — must not become authoritative button. */
 const UNKNOWN_RAW_MARKER =
   "说明：⟦t:not_a_real_term_xyz|玄玄玄玄|伪造释义⟧不应权威悬停。";
 
+/** Natural-language basis with traditional source terms (DI2-style model output). */
+const NATURAL_TRADITIONAL_BASIS =
+  "日主偏旺，用神取水，喜神助润，庚金外展形成表达锋面；结构张力指向进取与守养的权衡。";
+
 function main() {
-  console.log("DI21-G / R1+R2 PFA evidence terms");
+  console.log("DI21-G / R1+R2 / P3 PFA evidence terminology pipeline");
+
+  // ── P3 Prompt ────────────────────────────────────────────────────────────
+  for (const loc of ["zh", "en", "es", "de", "fr"] as const) {
+    check(`P3 prompt (${loc}): basis_text requires traditional source for marking`, () => {
+      const p = buildQaPersonalFeatureAnalysisDeveloperPrompt(loc);
+      assert.match(p, /规范传统源词|可识别的规范传统源词|供代码打标/);
+      assert.match(p, /不得把每个源词都改写成泛化白话|找不到可打标对象/);
+      assert.match(p, /禁止输出 POJU 自有术语/);
+      assert.match(p, /不得输出.*⟦t:/);
+      assert.match(p, /plain_analysis/);
+      assert.match(p, /白话/);
+      assert.match(p, /不强制固定术语数量/);
+      assert.match(p, /解释连接句必须全部使用该语言/);
+      assert.match(p, /个人特征分析顾问|Personal Feature Analysis/);
+      assert.match(p, /你不是主问答模型/);
+      assert.doesNotMatch(p, /termDisplayMode|canonical-term|正式术语必须保留/);
+    });
+  }
 
   check("server mark path keeps/creates markers for traditional inventory", () => {
     const traditionalHeavy =
@@ -112,11 +137,7 @@ function main() {
       buttons >= 6,
       `expected ≥6 interactive marks across repeats, got ${buttons}`,
     );
-    // Independent of button count — class must actually be present.
-    assert.ok(
-      html.includes("reading-p--evidence"),
-      "missing reading-p--evidence class",
-    );
+    assert.ok(html.includes("reading-p--evidence"));
   });
 
   check("RichReadingText evidence: >2 distinct terms in one paragraph", () => {
@@ -150,7 +171,6 @@ function main() {
       html.includes(joined) || html.includes(PEEL_SOFT_JOIN),
       `expected peel join ${joined}`,
     );
-    // One cluster → one interactive node (not two separate buttons).
     assert.equal(countButtons(html), 1);
     assert.ok(html.includes("reading-p--evidence"));
   });
@@ -166,11 +186,7 @@ function main() {
     assert.equal(html.includes("⟦t:"), false);
     assert.equal(html.includes("not_a_real_term_xyz"), false);
     assert.equal(countButtons(html), 0);
-    // Fallback must surface the unknown marker's visible slot — not surrounding copy alone.
-    assert.ok(
-      html.includes("玄玄玄玄"),
-      "expected unknown-marker soft/fallback text 玄玄玄玄",
-    );
+    assert.ok(html.includes("玄玄玄玄"));
   });
 
   check("legacy still caps repeats / density", () => {
@@ -180,7 +196,6 @@ function main() {
         locale: "zh",
       }),
     );
-    // Default legacy: ≤2 per paragraph and first-occurrence global dedupe.
     assert.ok(countButtons(html) <= 4);
   });
 
@@ -221,20 +236,21 @@ function main() {
     assert.doesNotMatch(out, /⟦t:[^⟧]*玄玄玄玄/);
   });
 
-  check("PFA corner uses evidence; plain_analysis does not", () => {
+  check("PFA corner uses evidence soft display; no canonical mode", () => {
     const corner = readFileSync(
       join(process.cwd(), "components/poju/PersonalFeatureAnalysisCorner.tsx"),
       "utf8",
     );
     assert.match(corner, /layer=["']evidence["']/);
     assert.match(corner, /plain_analysis/);
+    assert.doesNotMatch(corner, /termDisplayMode/);
     assert.doesNotMatch(
       corner,
       /plain_analysis[\s\S]{0,120}layer=["']evidence["']/,
     );
   });
 
-  check("markQaPersonalFeatureBasisText uses Infinity cap", () => {
+  check("markQaPersonalFeatureBasisText reuses DI2 encodeAndPolish; no soft LLM", () => {
     const src = readFileSync(
       join(
         process.cwd(),
@@ -242,12 +258,140 @@ function main() {
       ),
       "utf8",
     );
-    assert.match(src, /maxPerPara:\s*Number\.POSITIVE_INFINITY/);
+    assert.match(src, /encodeAndPolishDeliveryEvidence/);
     assert.doesNotMatch(src, /runEvidenceSoftGenerate\(/);
   });
 
+  // ── P3: raw → mark → soft display ───────────────────────────────────────
+
+  check("P3: natural traditional basis maps to expected slugs", () => {
+    const marked = markQaPersonalFeatureBasisText(NATURAL_TRADITIONAL_BASIS, "zh");
+    assert.match(marked, /⟦t:day_master\|/);
+    assert.match(marked, /⟦t:yong_shen\|/);
+    assert.match(marked, /⟦t:favorable_element\|/);
+    assert.match(marked, /⟦t:stem_geng\|/);
+    // Connective prose survives
+    assert.match(visibleSoftLabelsFromMarkedBasis(marked), /结构张力|权衡/);
+  });
+
+  check("P3: marked basis renders POJU soft labels via termOf (not traditional)", () => {
+    const marked = markQaPersonalFeatureBasisText(
+      "日主与用神、庚金共同构成当前选择的结构张力。",
+      "zh",
+    );
+    const html = renderToStaticMarkup(
+      React.createElement(RichReadingText, {
+        text: marked,
+        locale: "zh",
+        layer: "evidence",
+      }),
+    );
+    const softDay = termOf("day_master", "zh")!;
+    const softYong = termOf("yong_shen", "zh")!;
+    const softGeng = termOf("stem_geng", "zh")!;
+    assert.ok(html.includes(softDay), `expected soft ${softDay}`);
+    assert.ok(html.includes(softYong), `expected soft ${softYong}`);
+    assert.ok(html.includes(softGeng), `expected soft ${softGeng}`);
+    // Branded soft display — not raw traditional as final visible brand
+    assert.equal(html.includes("日主"), false);
+    assert.equal(html.includes("用神"), false);
+    assert.ok(countButtons(html) >= 2);
+    assert.ok(html.includes("结构张力") || html.includes("选择"));
+  });
+
+  check("P3: stem-element 庚金 maps through shared DI2 stem compound path", () => {
+    const marked = markQaPersonalFeatureBasisText(
+      "结构上庚金外展，与壬水制化相关。",
+      "zh",
+    );
+    assert.match(marked, /⟦t:stem_geng\|/);
+    assert.match(marked, /⟦t:stem_ren\|/);
+    const html = renderToStaticMarkup(
+      React.createElement(RichReadingText, {
+        text: marked,
+        locale: "zh",
+        layer: "evidence",
+      }),
+    );
+    assert.ok(html.includes(termOf("stem_geng", "zh")!));
+    assert.ok(html.includes(termOf("stem_ren", "zh")!));
+  });
+
+  check("P3: multi-para marked basis preserves paragraph breaks for repeats", () => {
+    const raw = [
+      "第一段：日主与用神。",
+      "",
+      "第二段再次出现：日主仍须可悬停。",
+    ].join("\n\n");
+    const marked = markQaPersonalFeatureBasisText(raw, "zh");
+    assert.ok(marked.includes("\n\n"), "paragraph breaks must survive");
+    const html = renderToStaticMarkup(
+      React.createElement(RichReadingText, {
+        text: marked,
+        locale: "zh",
+        layer: "evidence",
+      }),
+    );
+    assert.ok(countButtons(html) >= 2);
+    assert.ok(html.includes(termOf("day_master", "zh")!));
+  });
+
+  check("P3: 财官同现 compositional still works", () => {
+    const composed = composeCaiGuanAppearTogetherMarked("zh");
+    assert.ok(composed);
+    assert.match(composed!, /⟦t:class_cai_xing\|/);
+    assert.match(composed!, /⟦t:class_guan_xing\|/);
+    const marked = markQaPersonalFeatureBasisText(
+      "盘面见财官同现倾向，需看资源与责任的同频。",
+      "zh",
+    );
+    assert.match(marked, /⟦t:class_cai_xing\|/);
+    assert.match(marked, /⟦t:class_guan_xing\|/);
+    assert.ok(!marked.includes("财官同现"));
+  });
+
+  check("P3: tooltip gloss resolves from SSOT across locales", () => {
+    for (const loc of ["zh", "en", "es", "de", "fr"] as const) {
+      const soft = termOf("day_master", loc);
+      const gloss = glossOf("day_master", loc);
+      assert.ok(soft && soft.trim(), `termOf day_master ${loc}`);
+      assert.ok(gloss && gloss.trim(), `glossOf day_master ${loc}`);
+      const marked = markQaPersonalFeatureBasisText(
+        "日主偏旺，连接句 stays readable。",
+        loc,
+      );
+      assert.match(marked, /⟦t:day_master\|/);
+      const html = renderToStaticMarkup(
+        React.createElement(MarkedInline, {
+          text: marked,
+          locale: loc,
+          layer: "evidence",
+        }),
+      );
+      assert.ok(html.includes(soft!), `visible soft for ${loc}`);
+      assert.equal(html.includes("日主"), false);
+    }
+  });
+
+  check("P3: unknown term never becomes authoritative button", () => {
+    const marked = markQaPersonalFeatureBasisText(
+      "这里用了玄玄玄玄，不应变成权威术语。",
+      "zh",
+    );
+    const html = renderToStaticMarkup(
+      React.createElement(RichReadingText, {
+        text: marked,
+        locale: "zh",
+        layer: "evidence",
+      }),
+    );
+    assert.doesNotMatch(marked, /⟦t:[^⟧]*玄玄玄玄/);
+    // May appear as plain text, but not as glossary button with forged slug
+    assert.equal(html.includes("not_a_real"), false);
+  });
+
   console.log(
-    `\nDI21-G / R1+R2 PFA evidence terms done: ${passed} passed, ${failed} failed`,
+    `\nDI21-G / R1+R2 / P3 PFA evidence terms done: ${passed} passed, ${failed} failed`,
   );
   if (failed > 0) process.exit(1);
 }
