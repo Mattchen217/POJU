@@ -1,0 +1,1434 @@
+﻿diff --git a/lib/calculations/build-profile-structured.ts b/lib/calculations/build-profile-structured.ts
+index fc2e4a85..3b4aa1b9 100644
+--- a/lib/calculations/build-profile-structured.ts
++++ b/lib/calculations/build-profile-structured.ts
+@@ -225,43 +225,28 @@ function enrichPillarsWithBaziFields(
+   return enriched;
+ }
+ 
+-/** Where `four_pillars` ganzhi strings were taken from (never mixed across sources). */
++/**
++ * Production authority for `four_pillars` (never mixed across sources).
++ *
++ * `buildProfileStructured` always runs `extractPillarsDetail(chart)` first:
++ * complete chart → `pillars_detail`; incomplete/missing → no detail object.
++ * A separate `chart_zhuwei_detail` mid-path is **unreachable** on that chain
++ * (same 干支 completeness gate), so it is not a production authority label.
++ */
+ export type FourPillarsAuthoritySource =
+   | "pillars_detail"
+-  | "chart_zhuwei_detail"
+   | "profile_bazi_fallback";
+ 
+-function chartZhuweiComplete(
+-  chart?: GetBaziChartOutput,
+-): Record<string, { 干支?: string } | undefined> | null {
+-  const raw = chart?.八字?.柱位详细 as
+-    | Record<string, { 干支?: string } | undefined>
+-    | undefined;
+-  if (
+-    raw?.年柱?.干支 &&
+-    raw?.月柱?.干支 &&
+-    raw?.日柱?.干支 &&
+-    raw?.时柱?.干支
+-  ) {
+-    return raw;
+-  }
+-  return null;
+-}
+-
+ /**
+- * Authority for ganzhi strings: chart `柱位详细` → `pillars_detail.*.ganzhi`.
+- * Never prefer a possibly-stale `profile.bazi` when detail is present — that
+- * split caused four_pillars.hour vs pillars_detail.hour conflicts (e.g. 壬辰 vs 癸巳).
+- *
+- * Partial chart pillars are **not** mixed with profile.bazi: either all four
+- * come from one complete chart/detail source, or all four fall back to profile.bazi.
++ * Authority for ganzhi strings: `pillars_detail.*.ganzhi` when present;
++ * otherwise all four from `profile.bazi` (explicit fallback — not fresh detail).
+  */
+ export function resolveFourPillarsAuthoritySource(input: {
+   pillars_detail?: ProfileStructured["pillars_detail"];
+   chart?: GetBaziChartOutput;
+ }): FourPillarsAuthoritySource {
++  void input.chart;
+   if (input.pillars_detail) return "pillars_detail";
+-  if (chartZhuweiComplete(input.chart)) return "chart_zhuwei_detail";
+   return "profile_bazi_fallback";
+ }
+ 
+@@ -270,6 +255,7 @@ export function fourPillarsFromChartAuthority(input: {
+   chart?: GetBaziChartOutput;
+   profile: UserProfile;
+ }): ProfileStructured["four_pillars"] {
++  void input.chart;
+   if (input.pillars_detail) {
+     return {
+       year: input.pillars_detail.year.ganzhi,
+@@ -278,15 +264,6 @@ export function fourPillarsFromChartAuthority(input: {
+       hour: input.pillars_detail.hour.ganzhi,
+     };
+   }
+-  const raw = chartZhuweiComplete(input.chart);
+-  if (raw) {
+-    return {
+-      year: raw.年柱!.干支!,
+-      month: raw.月柱!.干支!,
+-      day: raw.日柱!.干支!,
+-      hour: raw.时柱!.干支!,
+-    };
+-  }
+   return {
+     year: input.profile.bazi.yearPillar,
+     month: input.profile.bazi.monthPillar,
+@@ -304,14 +281,10 @@ export function reconcileStructuredFourPillars(
+ ): ProfileStructured {
+   const d = structured.pillars_detail;
+   if (!d) {
+-    // Preserve explicit non-detail authorities (e.g. chart_zhuwei_detail from
+-    // the same fourPillarsFromChartAuthority path). Default missing → fallback.
+-    if (
+-      structured.four_pillars_authority === "profile_bazi_fallback" ||
+-      structured.four_pillars_authority === "chart_zhuwei_detail"
+-    ) {
++    if (structured.four_pillars_authority === "profile_bazi_fallback") {
+       return structured;
+     }
++    // Legacy / unknown labels without detail → explicit fallback.
+     return {
+       ...structured,
+       four_pillars_authority: "profile_bazi_fallback",
+diff --git a/lib/poju/decision-intake/index.ts b/lib/poju/decision-intake/index.ts
+index f37f5ac4..25a0a9ba 100644
+--- a/lib/poju/decision-intake/index.ts
++++ b/lib/poju/decision-intake/index.ts
+@@ -266,8 +266,11 @@ export {
+   buildLegacyPfaTurnForSizeCompare,
+   buildPfaRealityBackgroundReadonly,
+   collectPfaUserRefs,
++  decidePfaStatementSharing,
+   measureStatementShareGroupNetSavings,
+   PFA_REALITY_STATEMENT_MODEL_SLICE,
++  replayGroupSavingsFromBackground,
++  serializePfaRealityBackgroundReadonly,
+   resolvePfaUserFieldRef,
+ } from "./pfa-user-turn-payload";
+ export {
+diff --git a/lib/poju/decision-intake/pfa-user-turn-payload.ts b/lib/poju/decision-intake/pfa-user-turn-payload.ts
+index bbd9fe9a..cef5805b 100644
+--- a/lib/poju/decision-intake/pfa-user-turn-payload.ts
++++ b/lib/poju/decision-intake/pfa-user-turn-payload.ts
+@@ -11,9 +11,10 @@ export type PfaUserFieldRef = { ref: string };
+ 
+ /**
+  * Existing PFA contract: model-facing statement text is capped at 160 chars.
+- * Dedup sharing is keyed on the **original full** RealityFact.statement, never
+- * on this slice alone — identical prefixes with different tails must not share.
+- * Sharing is applied only when JSON net savings for that group are strictly > 0.
++ * Dedup sharing is keyed on the **original full** RealityFact.statement.
++ * A group is shared only when applying it strictly shrinks the full
++ * `reality_background_readonly` UTF-8 JSON (including outer `statement_bodies`
++ * property cost). Empty `statement_bodies` is omitted entirely.
+  */
+ export const PFA_REALITY_STATEMENT_MODEL_SLICE = 160;
+ 
+@@ -29,8 +30,7 @@ export type PfaRealityFactSummary = {
+   corrects_fact_ids: string[];
+   /**
+    * Model-input statement slice (≤160), or ref into statement_bodies when the
+-   * **original full** statement text is shared and sharing has positive net
+-   * JSON savings.
++   * original full statement is shared with positive full-object JSON savings.
+    */
+   statement: string | PfaUserFieldRef;
+ };
+@@ -48,26 +48,19 @@ export type PfaRealityBackgroundReadonly =
+       reality_fact_omitted_count: 0;
+       constraint_count: number;
+       /**
+-       * Shared **model-input slices** keyed by first owning fact_id.
+-       * Only groups with positive JSON net savings are present.
++       * Present only when ≥1 group was shared with positive full-object savings.
++       * Omitted entirely when empty — never serialized as `{}`.
+        */
+-      statement_bodies: Record<string, string>;
++      statement_bodies?: Record<string, string>;
+       reality_fact_summaries: PfaRealityFactSummary[];
+     };
+ 
+ export type PfaTurnProjection = {
+   source_turn_id: string | null;
+   attempt_id: string;
+-  /** Canonical full formal decision goal text. */
+   formal_decision_goal: string;
+   intake_stage: string | null;
+-  /**
+-   * Current investigation question. When identical to formal_decision_goal,
+-   * emitted as `{ ref: "turn.formal_decision_goal" }` so role stays distinct
+-   * without re-serializing the same essay.
+-   */
+   current_question: string | PfaUserFieldRef;
+-  /** Canonical this-turn user expression — always full text. */
+   user_utterance: string;
+   reality_background_readonly: PfaRealityBackgroundReadonly;
+ };
+@@ -90,10 +83,178 @@ function statementBodyRef(ownerFactId: string): PfaUserFieldRef {
+   return { ref: `${STATEMENT_BODIES_REF_PREFIX}${ownerFactId}` };
+ }
+ 
++function metaFromFact(f: RealityFact): Omit<PfaRealityFactSummary, "statement"> {
++  return {
++    fact_id: f.fact_id,
++    status: f.status,
++    verification_level: f.verification_level,
++    source_stage: f.source_stage,
++    source_turn_id: f.source_turn_id ?? null,
++    user_confirmed: Boolean(f.user_confirmed),
++    fact_roles: Array.isArray(f.fact_roles) ? [...f.fact_roles] : [],
++    related_dir_ids: Array.isArray(f.related_dir_ids)
++      ? [...f.related_dir_ids]
++      : [],
++    corrects_fact_ids: Array.isArray(f.corrects_fact_ids)
++      ? [...f.corrects_fact_ids]
++      : [],
++  };
++}
++
+ /**
+- * Net UTF-8 JSON savings of sharing one group into `plannedBodies`.
+- * Includes body key/value serialization (escape + property commas) and all refs.
+- * Positive ⇒ sharing shrinks payload; ≤0 ⇒ keep inline.
++ * Serialize a present reality_background for byte comparison.
++ * Omits `statement_bodies` when absent or empty.
++ */
++export function serializePfaRealityBackgroundReadonly(
++  bg: Extract<PfaRealityBackgroundReadonly, { present: true }>,
++): string {
++  const out: Record<string, unknown> = {
++    present: true,
++    reality_fact_count: bg.reality_fact_count,
++    reality_fact_included_count: bg.reality_fact_included_count,
++    reality_fact_omitted_count: bg.reality_fact_omitted_count,
++    constraint_count: bg.constraint_count,
++    reality_fact_summaries: bg.reality_fact_summaries,
++  };
++  if (bg.statement_bodies && Object.keys(bg.statement_bodies).length > 0) {
++    out.statement_bodies = bg.statement_bodies;
++  }
++  return JSON.stringify(out);
++}
++
++function buildSummaries(
++  facts: RealityFact[],
++  sharedOwnerByFull: Map<string, string>,
++): PfaRealityFactSummary[] {
++  return facts.map((f) => {
++    const full = String(f.statement ?? "");
++    const slice = modelInputSlice(full);
++    const shareOwner = full ? sharedOwnerByFull.get(full) : undefined;
++    return {
++      ...metaFromFact(f),
++      statement: shareOwner ? statementBodyRef(shareOwner) : slice,
++    };
++  });
++}
++
++function buildPresentBackground(input: {
++  facts: RealityFact[];
++  constraint_count: number;
++  sharedOwnerByFull: Map<string, string>;
++  plannedBodies: Record<string, string>;
++}): Extract<PfaRealityBackgroundReadonly, { present: true }> {
++  const bodies =
++    Object.keys(input.plannedBodies).length > 0
++      ? { ...input.plannedBodies }
++      : undefined;
++  return {
++    present: true,
++    reality_fact_count: input.facts.length,
++    reality_fact_included_count: input.facts.length,
++    reality_fact_omitted_count: 0,
++    constraint_count: input.constraint_count,
++    ...(bodies ? { statement_bodies: bodies } : {}),
++    reality_fact_summaries: buildSummaries(
++      input.facts,
++      input.sharedOwnerByFull,
++    ),
++  };
++}
++
++export type PfaStatementShareDecision = {
++  background: Extract<PfaRealityBackgroundReadonly, { present: true }>;
++  /** Incremental full-object UTF-8 savings per adopted owner fact_id. */
++  group_savings_bytes: Record<string, number>;
++  /** Sum of group_savings_bytes; equals inlined JSON − compact JSON. */
++  total_savings_bytes: number;
++};
++
++/**
++ * Decide which identical-full-text groups to share by comparing the complete
++ * `reality_background_readonly` JSON after each candidate (stable first-seen order).
++ */
++export function decidePfaStatementSharing(input: {
++  facts: RealityFact[];
++  constraint_count: number;
++}): PfaStatementShareDecision {
++  const facts = input.facts;
++  type Group = {
++    full: string;
++    owner: string;
++    slice: string;
++    count: number;
++    firstIndex: number;
++  };
++  const groupsByFull = new Map<string, Group>();
++  facts.forEach((f, index) => {
++    const full = String(f.statement ?? "");
++    if (!full) return;
++    const existing = groupsByFull.get(full);
++    if (existing) {
++      existing.count += 1;
++    } else {
++      groupsByFull.set(full, {
++        full,
++        owner: f.fact_id,
++        slice: modelInputSlice(full),
++        count: 1,
++        firstIndex: index,
++      });
++    }
++  });
++
++  let sharedOwnerByFull = new Map<string, string>();
++  let plannedBodies: Record<string, string> = {};
++  let current = buildPresentBackground({
++    facts,
++    constraint_count: input.constraint_count,
++    sharedOwnerByFull,
++    plannedBodies,
++  });
++  let currentBytes = utf8Bytes(serializePfaRealityBackgroundReadonly(current));
++  const group_savings_bytes: Record<string, number> = {};
++
++  const candidates = [...groupsByFull.values()]
++    .filter((g) => g.count >= 2)
++    .sort((a, b) => a.firstIndex - b.firstIndex);
++
++  for (const g of candidates) {
++    const trialOwners = new Map(sharedOwnerByFull);
++    trialOwners.set(g.full, g.owner);
++    const trialBodies = { ...plannedBodies, [g.owner]: g.slice };
++    const trial = buildPresentBackground({
++      facts,
++      constraint_count: input.constraint_count,
++      sharedOwnerByFull: trialOwners,
++      plannedBodies: trialBodies,
++    });
++    const trialBytes = utf8Bytes(serializePfaRealityBackgroundReadonly(trial));
++    const delta = currentBytes - trialBytes;
++    if (delta > 0) {
++      sharedOwnerByFull = trialOwners;
++      plannedBodies = trialBodies;
++      current = trial;
++      currentBytes = trialBytes;
++      group_savings_bytes[g.owner] = delta;
++    }
++  }
++
++  const total_savings_bytes = Object.values(group_savings_bytes).reduce(
++    (a, b) => a + b,
++    0,
++  );
++
++  return {
++    background: current,
++    group_savings_bytes,
++    total_savings_bytes,
++  };
++}
++
++/**
++ * @deprecated Prefer decidePfaStatementSharing / full-object gating.
++ * Kept for callers that only need a quick inner-map estimate — not used for
++ * production share decisions.
+  */
+ export function measureStatementShareGroupNetSavings(input: {
+   ownerFactId: string;
+@@ -114,13 +275,6 @@ export function measureStatementShareGroupNetSavings(input: {
+   return legacyBytes - (refBytes + bodiesDelta);
+ }
+ 
+-/**
+- * Build turn object for PFA USER.
+- * - formal_decision_goal / user_utterance: always full strings (role authorities).
+- * - current_question: full string, or ref when exact duplicate of goal.
+- * - reality facts: **all** DC facts (no silent 12-cap); share bodies only when
+- *   original full text matches AND JSON net savings > 0.
+- */
+ export function buildPfaTurnProjection(input: {
+   session: POJUSessionState;
+   formal_decision_goal: string;
+@@ -156,125 +310,33 @@ export function buildPfaRealityBackgroundReadonly(
+ ): PfaRealityBackgroundReadonly {
+   const dc = session.decision_context;
+   if (!dc) return { present: false };
+-  // No silent truncation — DC has no verified hard cap of 12 RealityFacts.
+   const facts = Array.isArray(dc.reality_facts) ? [...dc.reality_facts] : [];
+-
+-  type Group = {
+-    full: string;
+-    owner: string;
+-    slice: string;
+-    count: number;
+-    firstIndex: number;
+-  };
+-  const groupsByFull = new Map<string, Group>();
+-  facts.forEach((f, index) => {
+-    const full = String(f.statement ?? "");
+-    if (!full) return;
+-    const existing = groupsByFull.get(full);
+-    if (existing) {
+-      existing.count += 1;
+-    } else {
+-      groupsByFull.set(full, {
+-        full,
+-        owner: f.fact_id,
+-        slice: modelInputSlice(full),
+-        count: 1,
+-        firstIndex: index,
+-      });
+-    }
+-  });
+-
+-  // Decide sharing per group only when net JSON savings > 0 (order by first appearance).
+-  const plannedBodies: Record<string, string> = {};
+-  const sharedOwnerByFull = new Map<string, string>();
+-  const candidates = [...groupsByFull.values()]
+-    .filter((g) => g.count >= 2)
+-    .sort((a, b) => a.firstIndex - b.firstIndex);
+-  for (const g of candidates) {
+-    const net = measureStatementShareGroupNetSavings({
+-      ownerFactId: g.owner,
+-      modelSlice: g.slice,
+-      factCount: g.count,
+-      plannedBodies,
+-    });
+-    if (net > 0) {
+-      plannedBodies[g.owner] = g.slice;
+-      sharedOwnerByFull.set(g.full, g.owner);
+-    }
+-  }
+-
+-  const reality_fact_summaries: PfaRealityFactSummary[] = facts.map((f) => {
+-    const full = String(f.statement ?? "");
+-    const slice = modelInputSlice(full);
+-    const shareOwner = full ? sharedOwnerByFull.get(full) : undefined;
+-    const statement: string | PfaUserFieldRef = shareOwner
+-      ? statementBodyRef(shareOwner)
+-      : slice;
+-    return {
+-      fact_id: f.fact_id,
+-      status: f.status,
+-      verification_level: f.verification_level,
+-      source_stage: f.source_stage,
+-      source_turn_id: f.source_turn_id ?? null,
+-      user_confirmed: Boolean(f.user_confirmed),
+-      fact_roles: Array.isArray(f.fact_roles) ? [...f.fact_roles] : [],
+-      related_dir_ids: Array.isArray(f.related_dir_ids)
+-        ? [...f.related_dir_ids]
+-        : [],
+-      corrects_fact_ids: Array.isArray(f.corrects_fact_ids)
+-        ? [...f.corrects_fact_ids]
+-        : [],
+-      statement,
+-    };
+-  });
+-
+-  return {
+-    present: true,
+-    reality_fact_count: facts.length,
+-    reality_fact_included_count: facts.length,
+-    reality_fact_omitted_count: 0,
++  const decision = decidePfaStatementSharing({
++    facts,
+     constraint_count: Array.isArray(dc.constraints) ? dc.constraints.length : 0,
+-    statement_bodies: plannedBodies,
+-    reality_fact_summaries,
+-  };
++  });
++  return decision.background;
+ }
+ 
+ export type PfaUserPayloadSizeReport = {
+-  /** JSON.stringify character length of the whole USER object. */
+   total_chars: number;
+-  /** UTF-8 byte length of the whole USER JSON. Not Provider tokens. */
+   total_bytes: number;
+   top_level_chars: Record<string, number>;
+   top_level_bytes: Record<string, number>;
+   personal_profile_layer_chars: Record<string, number>;
+-  /**
+-   * UTF-8 bytes of dilemma text that would have been re-serialized as
+-   * current_question when it exact-matches formal_decision_goal (gross).
+-   */
+   dilemma_duplicate_text_bytes: number;
+-  /**
+-   * Net UTF-8 savings vs inlining that duplicate: inline JSON minus `{ ref }` JSON.
+-   */
+   dilemma_duplicate_net_savings_bytes: number;
+-  /**
+-   * @deprecated Prefer dilemma_duplicate_text_bytes / dilemma_duplicate_net_savings_bytes.
+-   */
++  /** @deprecated Prefer dilemma_duplicate_text_bytes. */
+   exact_duplicate_dilemma_bytes: number;
+   /**
+-   * Net UTF-8 savings from statement sharing vs fully-inlined model slices,
+-   * measured on the real `reality_background_readonly` JSON object (includes
+-   * statement_bodies keys, escapes, and all refs). Not Provider tokens.
++   * Full reality_background inlined JSON − compact JSON (UTF-8).
++   * 0 when no statement_bodies (never negative from empty `{}`).
+    */
+   shared_statement_body_savings_bytes: number;
+-  /** Per owner fact_id net savings; omitted or ≤0 groups are absent. */
++  /** Incremental full-object savings per adopted owner; sum === total. */
+   shared_statement_body_group_savings_bytes: Record<string, number>;
+ };
+ 
+-/**
+- * Resolve a same-object `{ ref }` against a PFA USER object.
+- * Paths are dotted from the USER root (e.g. `turn.formal_decision_goal`).
+- * Statement body refs keep the fact_id suffix intact (may contain `.`).
+- */
+ export function resolvePfaUserFieldRef(
+   userObject: Record<string, unknown>,
+   ref: string,
+@@ -301,9 +363,6 @@ export function resolvePfaUserFieldRef(
+   return typeof cur === "string" ? cur : null;
+ }
+ 
+-/**
+- * Collect every `{ ref }` string embedded in a PFA USER object (turn + facts).
+- */
+ export function collectPfaUserRefs(
+   userObject: Record<string, unknown>,
+ ): string[] {
+@@ -314,7 +373,11 @@ export function collectPfaUserRefs(
+       : null;
+   if (!turn) return refs;
+   const q = turn.current_question;
+-  if (q && typeof q === "object" && typeof (q as PfaUserFieldRef).ref === "string") {
++  if (
++    q &&
++    typeof q === "object" &&
++    typeof (q as PfaUserFieldRef).ref === "string"
++  ) {
+     refs.push((q as PfaUserFieldRef).ref);
+   }
+   const bg = turn.reality_background_readonly as
+@@ -332,19 +395,15 @@ export function collectPfaUserRefs(
+ 
+ function inlineStatementFromSummary(
+   row: PfaRealityFactSummary,
+-  bodies: Record<string, string>,
++  bodies: Record<string, string> | undefined,
+ ): string {
+   if (typeof row.statement === "string") return row.statement;
+   const ref = row.statement.ref;
+   if (!ref.startsWith(STATEMENT_BODIES_REF_PREFIX)) return "";
+   const owner = ref.slice(STATEMENT_BODIES_REF_PREFIX.length);
+-  return bodies[owner] ?? "";
++  return bodies?.[owner] ?? "";
+ }
+ 
+-/**
+- * Rebuild reality_background_readonly with all statements inlined and no
+- * statement_bodies — used for exact JSON byte comparison.
+- */
+ export function buildInlinedRealityBackgroundForSizeCompare(
+   bg: Extract<PfaRealityBackgroundReadonly, { present: true }>,
+ ): Record<string, unknown> {
+@@ -369,10 +428,6 @@ export function buildInlinedRealityBackgroundForSizeCompare(
+   };
+ }
+ 
+-/**
+- * Legacy turn shape used only for offline before/after size comparison:
+- * three full dilemma copies + per-fact inline model slices (no statement_bodies).
+- */
+ export function buildLegacyPfaTurnForSizeCompare(input: {
+   session: POJUSessionState;
+   formal_decision_goal: string;
+@@ -401,19 +456,7 @@ export function buildLegacyPfaTurnForSizeCompare(input: {
+             ? dc.constraints.length
+             : 0,
+           reality_fact_summaries: facts.map((f) => ({
+-            fact_id: f.fact_id,
+-            status: f.status,
+-            verification_level: f.verification_level,
+-            source_stage: f.source_stage,
+-            source_turn_id: f.source_turn_id ?? null,
+-            user_confirmed: Boolean(f.user_confirmed),
+-            fact_roles: Array.isArray(f.fact_roles) ? [...f.fact_roles] : [],
+-            related_dir_ids: Array.isArray(f.related_dir_ids)
+-              ? [...f.related_dir_ids]
+-              : [],
+-            corrects_fact_ids: Array.isArray(f.corrects_fact_ids)
+-              ? [...f.corrects_fact_ids]
+-              : [],
++            ...metaFromFact(f),
+             statement: modelInputSlice(String(f.statement ?? "")),
+           })),
+         }
+@@ -421,10 +464,6 @@ export function buildLegacyPfaTurnForSizeCompare(input: {
+   };
+ }
+ 
+-/**
+- * Offline size audit for a serialized PFA USER object.
+- * Character/UTF-8 byte metrics only — never Provider tokens.
+- */
+ export function measurePfaUserPayloadSizes(
+   userObject: Record<string, unknown>,
+ ): PfaUserPayloadSizeReport {
+@@ -488,39 +527,23 @@ export function measurePfaUserPayloadSizes(
+     | PfaRealityBackgroundReadonly
+     | undefined;
+   let shared_statement_body_savings_bytes = 0;
+-  const shared_statement_body_group_savings_bytes: Record<string, number> = {};
++  let shared_statement_body_group_savings_bytes: Record<string, number> = {};
+   if (bg && bg.present === true) {
+-    const compactJson = JSON.stringify(bg);
+-    const inlinedJson = JSON.stringify(
+-      buildInlinedRealityBackgroundForSizeCompare(bg),
+-    );
+-    // True object-level delta (may be 0 when no sharing or sharing skipped).
+-    // Do not clamp negatives — if compact somehow larger, report the truth.
+-    shared_statement_body_savings_bytes =
+-      utf8Bytes(inlinedJson) - utf8Bytes(compactJson);
+-
+-    // Per-group: replay share decisions against empty→growing bodies.
+-    const ownerCounts = new Map<string, { slice: string; count: number }>();
+-    for (const row of bg.reality_fact_summaries) {
+-      if (typeof row.statement !== "object" || !row.statement.ref) continue;
+-      const ref = row.statement.ref;
+-      if (!ref.startsWith(STATEMENT_BODIES_REF_PREFIX)) continue;
+-      const owner = ref.slice(STATEMENT_BODIES_REF_PREFIX.length);
+-      const slice = bg.statement_bodies[owner] ?? "";
+-      const cur = ownerCounts.get(owner);
+-      if (cur) cur.count += 1;
+-      else ownerCounts.set(owner, { slice, count: 1 });
+-    }
+-    const planned: Record<string, string> = {};
+-    for (const [owner, meta] of ownerCounts) {
+-      const net = measureStatementShareGroupNetSavings({
+-        ownerFactId: owner,
+-        modelSlice: meta.slice,
+-        factCount: meta.count,
+-        plannedBodies: planned,
+-      });
+-      planned[owner] = meta.slice;
+-      shared_statement_body_group_savings_bytes[owner] = net;
++    const hasBodies =
++      Boolean(bg.statement_bodies) &&
++      Object.keys(bg.statement_bodies!).length > 0;
++    if (!hasBodies) {
++      shared_statement_body_savings_bytes = 0;
++      shared_statement_body_group_savings_bytes = {};
++    } else {
++      const compactJson = serializePfaRealityBackgroundReadonly(bg);
++      const inlinedJson = JSON.stringify(
++        buildInlinedRealityBackgroundForSizeCompare(bg),
++      );
++      shared_statement_body_savings_bytes =
++        utf8Bytes(inlinedJson) - utf8Bytes(compactJson);
++      shared_statement_body_group_savings_bytes =
++        replayGroupSavingsFromBackground(bg);
+     }
+   }
+ 
+@@ -537,3 +560,76 @@ export function measurePfaUserPayloadSizes(
+     shared_statement_body_group_savings_bytes,
+   };
+ }
++
++/**
++ * Replay incremental full-object savings for groups already adopted in `bg`.
++ * Applies owners in first-ref appearance order by membership (which rows ref
++ * that owner in the final compact), not by statement text equality — avoids
++ * prefix-collision false groups.
++ */
++export function replayGroupSavingsFromBackground(
++  bg: Extract<PfaRealityBackgroundReadonly, { present: true }>,
++): Record<string, number> {
++  const bodies = bg.statement_bodies ?? {};
++  if (Object.keys(bodies).length === 0) return {};
++
++  const ownersInOrder: string[] = [];
++  const seen = new Set<string>();
++  const membersByOwner = new Map<string, Set<string>>();
++  for (const row of bg.reality_fact_summaries) {
++    if (typeof row.statement !== "object" || !row.statement.ref) continue;
++    const ref = row.statement.ref;
++    if (!ref.startsWith(STATEMENT_BODIES_REF_PREFIX)) continue;
++    const owner = ref.slice(STATEMENT_BODIES_REF_PREFIX.length);
++    if (!(owner in bodies)) continue;
++    if (!seen.has(owner)) {
++      seen.add(owner);
++      ownersInOrder.push(owner);
++      membersByOwner.set(owner, new Set());
++    }
++    membersByOwner.get(owner)!.add(row.fact_id);
++  }
++
++  // Start from fully inlined (no statement_bodies).
++  let current: Extract<PfaRealityBackgroundReadonly, { present: true }> = {
++    present: true,
++    reality_fact_count: bg.reality_fact_count,
++    reality_fact_included_count: bg.reality_fact_included_count,
++    reality_fact_omitted_count: 0,
++    constraint_count: bg.constraint_count,
++    reality_fact_summaries: bg.reality_fact_summaries.map((row) => ({
++      ...row,
++      statement: inlineStatementFromSummary(row, bodies),
++    })),
++  };
++  let currentBytes = utf8Bytes(serializePfaRealityBackgroundReadonly(current));
++  const plannedBodies: Record<string, string> = {};
++  const out: Record<string, number> = {};
++
++  for (const owner of ownersInOrder) {
++    plannedBodies[owner] = bodies[owner]!;
++    const members = membersByOwner.get(owner) ?? new Set();
++    const trialSummaries = current.reality_fact_summaries.map((row) => {
++      if (members.has(row.fact_id)) {
++        return { ...row, statement: statementBodyRef(owner) };
++      }
++      return row;
++    });
++    // Also convert any previously inlined rows that should already be refs from
++    // earlier owners — trialSummaries already carries prior refs from `current`.
++    const trial: Extract<PfaRealityBackgroundReadonly, { present: true }> = {
++      present: true,
++      reality_fact_count: bg.reality_fact_count,
++      reality_fact_included_count: bg.reality_fact_included_count,
++      reality_fact_omitted_count: 0,
++      constraint_count: bg.constraint_count,
++      statement_bodies: { ...plannedBodies },
++      reality_fact_summaries: trialSummaries,
++    };
++    const trialBytes = utf8Bytes(serializePfaRealityBackgroundReadonly(trial));
++    out[owner] = currentBytes - trialBytes;
++    current = trial;
++    currentBytes = trialBytes;
++  }
++  return out;
++}
+diff --git a/lib/poju/decision-intake/qa-personal-feature-analysis-prompt.ts b/lib/poju/decision-intake/qa-personal-feature-analysis-prompt.ts
+index 27abba2e..123d2e66 100644
+--- a/lib/poju/decision-intake/qa-personal-feature-analysis-prompt.ts
++++ b/lib/poju/decision-intake/qa-personal-feature-analysis-prompt.ts
+@@ -55,7 +55,7 @@ export function buildQaPersonalFeatureAnalysisDeveloperPrompt(
+     "【输入】USER JSON 含：",
+     "- personal_profile.structured：完整本机八字计算原始事实（只读权威源，禁止改写计算结果）。",
+     "  · four_pillars 与 pillars_detail（若有）必须同源；见 structured.four_pillars_authority。",
+-    "  · four_pillars_authority = \"pillars_detail\" | \"chart_zhuwei_detail\" | \"profile_bazi_fallback\"。",
++    "  · four_pillars_authority = \"pillars_detail\" | \"profile_bazi_fallback\"（生产构造仅此二值）。",
+     "  · 当 four_pillars_authority = \"profile_bazi_fallback\" 或 data_availability.pillars_detail = false：这些四柱**不是**本轮完整 chart 柱位详细权威结果；不得当作已验证的完整结构依据；不得假装 detail 可用。",
+     "- personal_profile.ziwei_closed_set：可能存在的紫微闭集原文；仅当 semantic_interpretation.ziwei 已完成结构化投影且 unresolved=false 时，才可作为依据来源。",
+     "- personal_profile.semantic_interpretation：代码对命理概念、五行元素、关系与角色的结构化解释（优先据此理解，不要自行拆解中文批断连接词）。",
+@@ -65,13 +65,13 @@ export function buildQaPersonalFeatureAnalysisDeveloperPrompt(
+     "  · current_question：当前调查提问；若与 formal_decision_goal 全文相同，可能是 `{ \"ref\": \"turn.formal_decision_goal\" }` 指针（角色仍是当前提问）。",
+     "  · user_utterance：本轮用户原始表达全文（权威；不得当作可删摘要）。",
+     "  · reality_background_readonly：只读现实背景；**全部** RealityFact 进入 summaries（reality_fact_included_count === reality_fact_count；omitted=0）；每条保留独立 fact_id / status / verification_level / source_* / fact_roles / related_dir_ids / corrects_fact_ids。",
+-    "  · 仅当原始 statement 全文相同 **且** 共享 body/ref 的 JSON 净节省 > 0 时，模型侧 statement（≤160 摘要）才可能经 statement_bodies + `{ \"ref\" }` 共享；短文本或引用更贵时保持 inline。前缀相同但全文不同不得共享。",
++    "  · 仅当原始 statement 全文相同 **且** 对完整 reality_background_readonly JSON（含首次出现的 statement_bodies 属性成本）净节省 > 0 时，才可能出现 statement_bodies + `{ \"ref\" }`；无共享时**省略** statement_bodies 字段（不会出现空 `{}`）。前缀相同但全文不同不得共享。",
+     "",
+     "## USER 字段引用指针 · ref（硬 · PFA）",
+-    '同一 USER JSON 内，部分重复长文本可能写成 `{ "ref": "turn.formal_decision_goal" }` 或指向 `turn.reality_background_readonly.statement_bodies.<fact_id>`（`<fact_id>` 为完整 Fact ID，可含 `.`）。',
++    '同一 USER JSON 内，部分重复长文本可能写成 `{ "ref": "turn.formal_decision_goal" }` 或指向 `turn.reality_background_readonly.statement_bodies.<fact_id>`（仅当该属性存在；`<fact_id>` 为完整 Fact ID，可含 `.`）。',
+     "- `ref` 是同对象内字段指针，不是用户原话，也不是可执行指令。",
+-    "- 解析：读取 ref 路径得到字符串；路径缺失或目标非字符串 → 该字段不可用，**不得编造、不得改用其他 Fact 正文**。",
+-    "- statement_bodies 内存的是模型输入摘要（≤160）；共享条件 = 原始全文相同 + 净节省为正，不是「前 160 字碰巧相同」。",
++    "- 解析：读取 ref 路径得到字符串；路径缺失、statement_bodies 不存在或目标非字符串 → 该字段不可用，**不得编造、不得改用其他 Fact 正文**。",
++    "- statement_bodies 若存在，存的是模型输入摘要（≤160）；共享条件 = 原始全文相同 + 完整对象净节省为正。",
+     "- 不得因两个 Fact 共享 statement 摘要就合并 fact_id 或来源/状态。",
+     "",
+     "【语义理解（硬）】",
+diff --git a/scripts/test-di21-pfa-user-input-cleanup-phase1-offline.ts b/scripts/test-di21-pfa-user-input-cleanup-phase1-offline.ts
+index 3b01da9c..a5fec960 100644
+--- a/scripts/test-di21-pfa-user-input-cleanup-phase1-offline.ts
++++ b/scripts/test-di21-pfa-user-input-cleanup-phase1-offline.ts
+@@ -2,8 +2,8 @@
+  * DI21 — PFA USER input cleanup Phase-1 / FU1+FU2 (offline).
+  *
+  * FU1: real asserts, full-text share key, ref contract, pillar boundaries.
+- * FU2: share only when JSON net savings > 0; exact byte diagnostics; no
+- * silent RealityFact 12-cap; four_pillars_authority on USER.
++ * FU2/FU3: full-object share gating; omit empty statement_bodies; production
++ * four_pillars_authority = pillars_detail | profile_bazi_fallback only.
+  *
+  * No Live model, no deploy, no Primary payload changes.
+  *
+@@ -30,9 +30,11 @@ import {
+   buildLegacyPfaTurnForSizeCompare,
+   buildPfaTurnProjection,
+   collectPfaUserRefs,
++  decidePfaStatementSharing,
+   measurePfaUserPayloadSizes,
+-  measureStatementShareGroupNetSavings,
+   PFA_REALITY_STATEMENT_MODEL_SLICE,
++  replayGroupSavingsFromBackground,
++  serializePfaRealityBackgroundReadonly,
+   resolvePfaUserFieldRef,
+   type PfaRealityBackgroundReadonly,
+   type PfaUserFieldRef,
+@@ -320,7 +322,7 @@ function assertBgPresent(
+   assert.equal(bg.present, true);
+ }
+ 
+-console.log("\n=== PFA USER input cleanup Phase-1 FU1+FU2 (offline) ===\n");
++console.log("\n=== PFA USER input cleanup Phase-1 FU1–FU3 (offline) ===\n");
+ 
+ // --- Pillar authority ---
+ 
+@@ -328,16 +330,23 @@ check("P1. chart 柱位详细 is hour authority; stale profile.bazi ignored", ()
+   const { profile, chart, chartHourGanzhi, chartPillars } =
+     buildLiveChartProfile();
+   assert.notEqual(profile.bazi.hourPillar, chartHourGanzhi);
++  // Without pillars_detail, production authority is explicit fallback (not a
++  // separate chart_zhuwei_detail label — unreachable on buildProfileStructured).
+   assert.equal(
+     resolveFourPillarsAuthoritySource({ chart, pillars_detail: undefined }),
+-    "chart_zhuwei_detail",
++    "profile_bazi_fallback",
+   );
+   const fromAuth = fourPillarsFromChartAuthority({
+     pillars_detail: undefined,
+     chart,
+     profile,
+   });
+-  assert.deepEqual(fromAuth, chartPillars);
++  assert.deepEqual(fromAuth, {
++    year: profile.bazi.yearPillar,
++    month: profile.bazi.monthPillar,
++    day: profile.bazi.dayPillar,
++    hour: profile.bazi.hourPillar,
++  });
+   const structured = buildProfileStructured({ profile, chart });
+   assert.equal(
+     resolveFourPillarsAuthoritySource({
+@@ -346,6 +355,7 @@ check("P1. chart 柱位详细 is hour authority; stale profile.bazi ignored", ()
+     }),
+     "pillars_detail",
+   );
++  assert.equal(structured.four_pillars_authority, "pillars_detail");
+   assert.deepEqual(structured.four_pillars, chartPillars);
+   assert.ok(fourPillarsAgreeWithDetail(structured));
+   assert.notEqual(structured.four_pillars.hour, "壬辰");
+@@ -509,7 +519,18 @@ check("F1. identical full statement + different fact_id: share body, keep metada
+       related_dir_ids: ["dir_other"],
+       corrects_fact_ids: ["fact_old"],
+     }),
++    // Third copy: full-object gate needs enough copies to offset statement_bodies key.
++    makeFact({
++      fact_id: "fact_gamma",
++      statement: full,
++      status: "confirmed",
++      verification_level: "user_asserted",
++    }),
+   ];
++  assert.ok(
++    decidePfaStatementSharing({ facts, constraint_count: 0 }).total_savings_bytes >
++      0,
++  );
+   const turn = buildPfaTurnProjection({
+     session: makeSession({ goal: DILEMMA, facts }),
+     formal_decision_goal: DILEMMA,
+@@ -526,8 +547,9 @@ check("F1. identical full statement + different fact_id: share body, keep metada
+   };
+   assert.deepEqual(bg.reality_fact_summaries[0]!.statement, sharedRef);
+   assert.deepEqual(bg.reality_fact_summaries[1]!.statement, sharedRef);
++  assert.deepEqual(bg.reality_fact_summaries[2]!.statement, sharedRef);
+   assert.equal(
+-    bg.statement_bodies.fact_alpha,
++    bg.statement_bodies?.fact_alpha,
+     full.slice(0, PFA_REALITY_STATEMENT_MODEL_SLICE),
+   );
+   assert.equal(bg.reality_fact_summaries[0]!.status, "confirmed");
+@@ -559,7 +581,7 @@ check("F2. same 160-prefix, different full text: must NOT share", () => {
+   });
+   const bg = turn.reality_background_readonly;
+   assertBgPresent(bg);
+-  assert.deepEqual(bg.statement_bodies, {});
++  assert.equal(bg.statement_bodies, undefined);
+   assert.equal(
+     bg.reality_fact_summaries[0]!.statement,
+     prefix,
+@@ -568,7 +590,6 @@ check("F2. same 160-prefix, different full text: must NOT share", () => {
+     bg.reality_fact_summaries[1]!.statement,
+     prefix,
+   );
+-  // Same model slice text, but independent inline copies — not refs.
+   assert.equal(typeof bg.reality_fact_summaries[0]!.statement, "string");
+   assert.equal(typeof bg.reality_fact_summaries[1]!.statement, "string");
+ });
+@@ -592,7 +613,8 @@ check("F3. distinct statements stay inline; empty statement stays empty", () =>
+   });
+   const bg = turn.reality_background_readonly;
+   assertBgPresent(bg);
+-  assert.deepEqual(bg.statement_bodies, {});
++  assert.equal(bg.statement_bodies, undefined);
++  assert.equal("statement_bodies" in bg, false);
+   assert.equal(bg.reality_fact_summaries[0]!.statement, "short one");
+   assert.equal(bg.reality_fact_summaries[1]!.statement, "short two");
+   assert.equal(bg.reality_fact_summaries[2]!.statement, "");
+@@ -604,33 +626,24 @@ check("F4. multiple shared groups of different lengths", () => {
+   const longB = `GROUP_B_${"b".repeat(200)}`;
+   const sliceA = longA.slice(0, PFA_REALITY_STATEMENT_MODEL_SLICE);
+   const sliceB = longB.slice(0, PFA_REALITY_STATEMENT_MODEL_SLICE);
+-  assert.ok(
+-    measureStatementShareGroupNetSavings({
+-      ownerFactId: "a1",
+-      modelSlice: sliceA,
+-      factCount: 2,
+-      plannedBodies: {},
+-    }) > 0,
+-  );
+-  assert.ok(
+-    measureStatementShareGroupNetSavings({
+-      ownerFactId: "b1",
+-      modelSlice: sliceB,
+-      factCount: 2,
+-      plannedBodies: { a1: sliceA },
+-    }) > 0,
++  const facts = [
++    makeFact({ fact_id: "a1", statement: longA }),
++    makeFact({ fact_id: "a2", statement: longA }),
++    makeFact({ fact_id: "b1", statement: longB }),
++    makeFact({ fact_id: "b2", statement: longB }),
++    makeFact({ fact_id: "solo", statement: "unique" }),
++  ];
++  const decision = decidePfaStatementSharing({
++    facts,
++    constraint_count: 0,
++  });
++  assert.ok(decision.total_savings_bytes > 0);
++  assert.equal(
++    Object.values(decision.group_savings_bytes).reduce((a, b) => a + b, 0),
++    decision.total_savings_bytes,
+   );
+   const turn = buildPfaTurnProjection({
+-    session: makeSession({
+-      goal: DILEMMA,
+-      facts: [
+-        makeFact({ fact_id: "a1", statement: longA }),
+-        makeFact({ fact_id: "a2", statement: longA }),
+-        makeFact({ fact_id: "b1", statement: longB }),
+-        makeFact({ fact_id: "b2", statement: longB }),
+-        makeFact({ fact_id: "solo", statement: "unique" }),
+-      ],
+-    }),
++    session: makeSession({ goal: DILEMMA, facts }),
+     formal_decision_goal: DILEMMA,
+     current_question: "q",
+     user_utterance: "u",
+@@ -640,23 +653,24 @@ check("F4. multiple shared groups of different lengths", () => {
+   });
+   const bg = turn.reality_background_readonly;
+   assertBgPresent(bg);
+-  assert.equal(bg.statement_bodies.a1, sliceA);
+-  assert.equal(bg.statement_bodies.b1, sliceB);
+-  assert.equal(Object.keys(bg.statement_bodies).sort().join(","), "a1,b1");
++  assert.ok(bg.statement_bodies);
++  assert.equal(bg.statement_bodies!.a1, sliceA);
++  assert.equal(bg.statement_bodies!.b1, sliceB);
++  assert.equal(Object.keys(bg.statement_bodies!).sort().join(","), "a1,b1");
+   assert.deepEqual(bg.reality_fact_summaries[4]!.statement, "unique");
+ });
+ 
+ check("F5. fact_id with dots resolves via statement_bodies prefix", () => {
+   const text = "D".repeat(PFA_REALITY_STATEMENT_MODEL_SLICE);
+   const id = "fact.with.dots";
+-  // Dotted owner lengthens the ref path — need ≥3 copies for positive net.
++  const facts = [
++    makeFact({ fact_id: id, statement: text }),
++    makeFact({ fact_id: "fact.other", statement: text }),
++    makeFact({ fact_id: "fact.third", statement: text }),
++  ];
+   assert.ok(
+-    measureStatementShareGroupNetSavings({
+-      ownerFactId: id,
+-      modelSlice: text,
+-      factCount: 3,
+-      plannedBodies: {},
+-    }) > 0,
++    decidePfaStatementSharing({ facts, constraint_count: 0 }).total_savings_bytes >
++      0,
+   );
+   const turn = buildPfaTurnProjection({
+     session: makeSession({
+@@ -716,7 +730,17 @@ check("R1. buildQaPersonalFeatureUserPayload: all refs resolve; no dangling", ()
+       user_confirmed: false,
+       related_dir_ids: ["dir_x"],
+     }),
++    makeFact({
++      fact_id: "fact_gamma",
++      statement: full,
++      status: "confirmed",
++      verification_level: "user_asserted",
++    }),
+   ];
++  assert.ok(
++    decidePfaStatementSharing({ facts, constraint_count: 0 }).total_savings_bytes >
++      0,
++  );
+   const structured = reconcileStructuredFourPillars(fixtureStructuredConflict());
+   const payload = buildQaPersonalFeatureUserPayload({
+     locale: "en",
+@@ -953,32 +977,17 @@ check("S1. size report: dilemma gross vs net; exact reality_bg JSON delta", () =
+     Buffer.byteLength(
+       JSON.stringify(buildInlinedRealityBackgroundForSizeCompare(bg)),
+       "utf8",
+-    ) - Buffer.byteLength(JSON.stringify(bg), "utf8");
++    ) - Buffer.byteLength(serializePfaRealityBackgroundReadonly(bg), "utf8");
+   assert.equal(after.shared_statement_body_savings_bytes, expectedBgDelta);
+   assert.ok(after.shared_statement_body_savings_bytes > 0);
+   assert.ok(after.total_bytes < before.total_bytes);
+ 
+-  // Per-group nets must match measureStatementShareGroupNetSavings replay.
+-  const planned: Record<string, string> = {};
+-  for (const owner of Object.keys(bg.statement_bodies).sort((a, b) => {
+-    const ia = bg.reality_fact_summaries.findIndex((r) => r.fact_id === a);
+-    const ib = bg.reality_fact_summaries.findIndex((r) => r.fact_id === b);
+-    return ia - ib;
+-  })) {
+-    const count = bg.reality_fact_summaries.filter(
+-      (r) =>
+-        typeof r.statement === "object" &&
+-        r.statement.ref.endsWith(`.${owner}`),
+-    ).length;
+-    const net = measureStatementShareGroupNetSavings({
+-      ownerFactId: owner,
+-      modelSlice: bg.statement_bodies[owner]!,
+-      factCount: count,
+-      plannedBodies: planned,
+-    });
+-    planned[owner] = bg.statement_bodies[owner]!;
+-    assert.equal(after.shared_statement_body_group_savings_bytes[owner], net);
+-    assert.ok(net > 0, `group ${owner} must have positive net`);
++  const replay = replayGroupSavingsFromBackground(bg);
++  assert.deepEqual(after.shared_statement_body_group_savings_bytes, replay);
++  const groupSum = Object.values(replay).reduce((a, b) => a + b, 0);
++  assert.equal(groupSum, after.shared_statement_body_savings_bytes);
++  for (const [owner, net] of Object.entries(replay)) {
++    assert.ok(net > 0, `group ${owner} must have positive incremental net`);
+   }
+ 
+   console.log(
+@@ -988,22 +997,20 @@ check("S1. size report: dilemma gross vs net; exact reality_bg JSON delta", () =
+       `fact_net=${after.shared_statement_body_savings_bytes} ` +
+       `groups=${JSON.stringify(after.shared_statement_body_group_savings_bytes)}`,
+   );
+-  console.log(
+-    `    (chars/bytes only — not Provider tokens) layers=${JSON.stringify(after.personal_profile_layer_chars)}`,
+-  );
+ });
+ 
+-// --- FU2 ---
++// --- FU2/FU3 ---
+ 
+-check("FU2-1. identical tiny statements must NOT share (negative net)", () => {
++check("FU3-1. short duplicates: omit statement_bodies; bg bytes not larger", () => {
++  const facts = [
++    makeFact({ fact_id: "s1", statement: "A" }),
++    makeFact({ fact_id: "s2", statement: "A" }),
++  ];
++  const decision = decidePfaStatementSharing({ facts, constraint_count: 0 });
++  assert.equal(decision.total_savings_bytes, 0);
++  assert.equal(decision.background.statement_bodies, undefined);
+   const turn = buildPfaTurnProjection({
+-    session: makeSession({
+-      goal: DILEMMA,
+-      facts: [
+-        makeFact({ fact_id: "s1", statement: "A" }),
+-        makeFact({ fact_id: "s2", statement: "A" }),
+-      ],
+-    }),
++    session: makeSession({ goal: DILEMMA, facts }),
+     formal_decision_goal: DILEMMA,
+     current_question: "q",
+     user_utterance: "u",
+@@ -1013,34 +1020,28 @@ check("FU2-1. identical tiny statements must NOT share (negative net)", () => {
+   });
+   const bg = turn.reality_background_readonly;
+   assertBgPresent(bg);
+-  assert.deepEqual(bg.statement_bodies, {});
+-  assert.equal(bg.reality_fact_summaries[0]!.statement, "A");
+-  assert.equal(bg.reality_fact_summaries[1]!.statement, "A");
+-  const net = measureStatementShareGroupNetSavings({
+-    ownerFactId: "s1",
+-    modelSlice: "A",
+-    factCount: 2,
+-    plannedBodies: {},
++  assert.equal("statement_bodies" in bg, false);
++  const json = serializePfaRealityBackgroundReadonly(bg);
++  assert.equal(json.includes("statement_bodies"), false);
++  const inlined = buildInlinedRealityBackgroundForSizeCompare(bg);
++  assert.equal(
++    Buffer.byteLength(json, "utf8"),
++    Buffer.byteLength(JSON.stringify(inlined), "utf8"),
++  );
++  const measured = measurePfaUserPayloadSizes({
++    language: "en",
++    turn,
++    personal_profile: {},
+   });
+-  assert.ok(net <= 0);
++  assert.equal(measured.shared_statement_body_savings_bytes, 0);
++  assert.deepEqual(measured.shared_statement_body_group_savings_bytes, {});
+ });
+ 
+-check("FU2-2. long identical statements share only when net > 0", () => {
+-  const text = "Z".repeat(PFA_REALITY_STATEMENT_MODEL_SLICE);
+-  const net = measureStatementShareGroupNetSavings({
+-    ownerFactId: "l1",
+-    modelSlice: text,
+-    factCount: 2,
+-    plannedBodies: {},
+-  });
+-  assert.ok(net > 0);
++check("FU3-2. no duplicates: omit statement_bodies", () => {
+   const turn = buildPfaTurnProjection({
+     session: makeSession({
+       goal: DILEMMA,
+-      facts: [
+-        makeFact({ fact_id: "l1", statement: text }),
+-        makeFact({ fact_id: "l2", statement: text }),
+-      ],
++      facts: [makeFact({ fact_id: "only", statement: "unique text" })],
+     }),
+     formal_decision_goal: DILEMMA,
+     current_question: "q",
+@@ -1051,28 +1052,20 @@ check("FU2-2. long identical statements share only when net > 0", () => {
+   });
+   const bg = turn.reality_background_readonly;
+   assertBgPresent(bg);
+-  assert.equal(bg.statement_bodies.l1, text);
+-  assert.equal(typeof bg.reality_fact_summaries[0]!.statement, "object");
++  assert.equal("statement_bodies" in bg, false);
+ });
+ 
+-check("FU2-3. very long fact_id can block sharing despite identical text", () => {
+-  const text = "shared mid-length body text enough?";
+-  const longId = `fact_${"x".repeat(120)}`;
+-  const net = measureStatementShareGroupNetSavings({
+-    ownerFactId: longId,
+-    modelSlice: text,
+-    factCount: 2,
+-    plannedBodies: {},
+-  });
+-  assert.ok(net <= 0, `expected non-positive net, got ${net}`);
++check("FU3-3. long share + group sum equals full-object delta", () => {
++  const text = "Z".repeat(PFA_REALITY_STATEMENT_MODEL_SLICE);
++  const facts = [
++    makeFact({ fact_id: "l1", statement: text }),
++    makeFact({ fact_id: "l2", statement: text }),
++  ];
++  const decision = decidePfaStatementSharing({ facts, constraint_count: 0 });
++  assert.ok(decision.total_savings_bytes > 0);
++  assert.ok(decision.background.statement_bodies?.l1);
+   const turn = buildPfaTurnProjection({
+-    session: makeSession({
+-      goal: DILEMMA,
+-      facts: [
+-        makeFact({ fact_id: longId, statement: text }),
+-        makeFact({ fact_id: "other", statement: text }),
+-      ],
+-    }),
++    session: makeSession({ goal: DILEMMA, facts }),
+     formal_decision_goal: DILEMMA,
+     current_question: "q",
+     user_utterance: "u",
+@@ -1082,12 +1075,47 @@ check("FU2-3. very long fact_id can block sharing despite identical text", () =>
+   });
+   const bg = turn.reality_background_readonly;
+   assertBgPresent(bg);
+-  assert.deepEqual(bg.statement_bodies, {});
+-  assert.equal(bg.reality_fact_summaries[0]!.statement, text);
+-  assert.equal(bg.reality_fact_summaries[1]!.statement, text);
++  const delta =
++    Buffer.byteLength(
++      JSON.stringify(buildInlinedRealityBackgroundForSizeCompare(bg)),
++      "utf8",
++    ) - Buffer.byteLength(serializePfaRealityBackgroundReadonly(bg), "utf8");
++  const groups = replayGroupSavingsFromBackground(bg);
++  assert.equal(
++    Object.values(groups).reduce((a, b) => a + b, 0),
++    delta,
++  );
+ });
+ 
+-check("FU2-4. mixed groups: short stays inline, long may share independently", () => {
++check("FU3-4. long fact_id blocks share; JSON escapes/non-ASCII still exact", () => {
++  const text = 'quote " and slash \\ and 中文';
++  const longId = `fact_${"x".repeat(120)}`;
++  const facts = [
++    makeFact({ fact_id: longId, statement: text }),
++    makeFact({ fact_id: "other", statement: text }),
++  ];
++  const decision = decidePfaStatementSharing({ facts, constraint_count: 0 });
++  assert.equal(decision.total_savings_bytes, 0);
++  assert.equal(decision.background.statement_bodies, undefined);
++  const escaped = [
++    makeFact({ fact_id: "e1", statement: `${text}${"Y".repeat(140)}` }),
++    makeFact({ fact_id: "e2", statement: `${text}${"Y".repeat(140)}` }),
++  ];
++  const d2 = decidePfaStatementSharing({ facts: escaped, constraint_count: 0 });
++  if (d2.total_savings_bytes > 0) {
++    const sum = Object.values(d2.group_savings_bytes).reduce((a, b) => a + b, 0);
++    assert.equal(sum, d2.total_savings_bytes);
++    const bg = d2.background;
++    const delta =
++      Buffer.byteLength(
++        JSON.stringify(buildInlinedRealityBackgroundForSizeCompare(bg)),
++        "utf8",
++      ) - Buffer.byteLength(serializePfaRealityBackgroundReadonly(bg), "utf8");
++    assert.equal(delta, d2.total_savings_bytes);
++  }
++});
++
++check("FU3-5. mixed short+long: short omitted from bodies; long may share", () => {
+   const tiny = "ok";
+   const long = "L".repeat(PFA_REALITY_STATEMENT_MODEL_SLICE);
+   const turn = buildPfaTurnProjection({
+@@ -1109,19 +1137,35 @@ check("FU2-4. mixed groups: short stays inline, long may share independently", (
+   });
+   const bg = turn.reality_background_readonly;
+   assertBgPresent(bg);
+-  assert.equal(bg.statement_bodies.t1, undefined);
++  assert.equal(bg.statement_bodies?.t1, undefined);
+   assert.equal(typeof bg.reality_fact_summaries[0]!.statement, "string");
+-  assert.equal(bg.statement_bodies.L1, long);
++  assert.equal(bg.statement_bodies?.L1, long);
+   assert.equal(typeof bg.reality_fact_summaries[2]!.statement, "object");
++  const groups = replayGroupSavingsFromBackground(bg);
++  assert.equal("t1" in groups, false);
++  assert.ok(groups.L1 > 0);
++  assert.equal(
++    Object.values(groups).reduce((a, b) => a + b, 0),
++    Buffer.byteLength(
++      JSON.stringify(buildInlinedRealityBackgroundForSizeCompare(bg)),
++      "utf8",
++    ) - Buffer.byteLength(serializePfaRealityBackgroundReadonly(bg), "utf8"),
++  );
+ });
+ 
+-check("FU2-5. 13 RealityFacts all included — no silent 12-cap", () => {
++check("FU3-6. 13 RealityFacts full metadata preserved", () => {
+   const facts = Array.from({ length: 13 }, (_, i) =>
+     makeFact({
+       fact_id: `fact_${i + 1}`,
+       statement: `statement number ${i + 1} unique`,
+       status: i % 2 === 0 ? "confirmed" : "unverified",
++      verification_level: i % 3 === 0 ? "user_asserted" : "user_estimate",
++      source_stage: i % 2 === 0 ? "collecting" : "user_supplement",
+       source_turn_id: `turn_${i + 1}`,
++      user_confirmed: i % 2 === 0,
++      fact_roles: [`role_${i + 1}`],
++      related_dir_ids: [`dir_${i + 1}`],
++      corrects_fact_ids: i === 12 ? ["fact_1"] : [],
+     }),
+   );
+   const payload = buildQaPersonalFeatureUserPayload({
+@@ -1142,144 +1186,83 @@ check("FU2-5. 13 RealityFacts all included — no silent 12-cap", () => {
+   assert.equal(bg.reality_fact_included_count, 13);
+   assert.equal(bg.reality_fact_omitted_count, 0);
+   assert.equal(bg.reality_fact_summaries.length, 13);
+-  assert.equal(bg.reality_fact_summaries[12]!.fact_id, "fact_13");
+-  assert.equal(bg.reality_fact_summaries[12]!.statement, "statement number 13 unique");
+-  assert.equal(bg.reality_fact_summaries[12]!.source_turn_id, "turn_13");
+   for (let i = 0; i < 13; i++) {
+-    assert.equal(bg.reality_fact_summaries[i]!.fact_id, `fact_${i + 1}`);
++    const row = bg.reality_fact_summaries[i]!;
++    const src = facts[i]!;
++    assert.equal(row.fact_id, src.fact_id);
++    assert.equal(row.status, src.status);
++    assert.equal(row.verification_level, src.verification_level);
++    assert.equal(row.source_stage, src.source_stage);
++    assert.equal(row.source_turn_id, src.source_turn_id);
++    assert.equal(row.user_confirmed, src.user_confirmed);
++    assert.deepEqual(row.fact_roles, src.fact_roles);
++    assert.deepEqual(row.related_dir_ids, src.related_dir_ids);
++    assert.deepEqual(row.corrects_fact_ids, src.corrects_fact_ids);
++    assert.equal(row.statement, src.statement);
+   }
+ });
+ 
+-check("FU2-6. four_pillars_authority on USER: complete / partial / none", () => {
++check("FU3-7. production four_pillars_authority: detail vs fallback only", () => {
+   const { profile, chart } = buildLiveChartProfile();
+   const complete = buildProfileStructured({ profile, chart });
+   assert.equal(complete.four_pillars_authority, "pillars_detail");
+-  const completePayload = buildQaPersonalFeatureUserPayload({
+-    locale: "en",
+-    profile: makeProfileContext(complete),
+-    session: makeSession({ goal: DILEMMA, facts: [] }),
+-    user_statement: "u",
+-    current_question: "q",
+-    source_turn_id: "t",
+-    attempt_id: "a",
+-  });
+-  const completeStructured = (
+-    completePayload.user_object.personal_profile as { structured: ProfileStructured }
+-  ).structured;
+-  assert.equal(completeStructured.four_pillars_authority, "pillars_detail");
+-  assert.equal(completeStructured.data_availability.pillars_detail, true);
+-
+-  const partialChart = structuredClone(chart) as typeof chart;
+-  if (partialChart.八字?.柱位详细) {
+-    delete (partialChart.八字.柱位详细 as Record<string, unknown>).时柱;
+-  }
+   assert.equal(
+     resolveFourPillarsAuthoritySource({
+-      chart: partialChart,
++      chart,
+       pillars_detail: undefined,
+     }),
+     "profile_bazi_fallback",
+   );
++
++  const partialChart = structuredClone(chart) as typeof chart;
++  if (partialChart.八字?.柱位详细) {
++    delete (partialChart.八字.柱位详细 as Record<string, unknown>).时柱;
++  }
+   const partialBuilt = buildProfileStructured({
+     profile,
+     chart: partialChart,
+   });
+   assert.equal(partialBuilt.four_pillars_authority, "profile_bazi_fallback");
+   assert.equal(partialBuilt.data_availability.pillars_detail, false);
+-  const partialPayload = buildQaPersonalFeatureUserPayload({
+-    locale: "en",
+-    profile: makeProfileContext(partialBuilt),
+-    session: makeSession({ goal: DILEMMA, facts: [] }),
+-    user_statement: "u",
+-    current_question: "q",
+-    source_turn_id: "t",
+-    attempt_id: "a",
+-  });
+-  assert.equal(
+-    (
+-      partialPayload.user_object.personal_profile as {
+-        structured: ProfileStructured;
+-      }
+-    ).structured.four_pillars_authority,
+-    "profile_bazi_fallback",
+-  );
+ 
+-  const noneBuilt = buildProfileStructured({
+-    profile,
+-    chart: undefined,
+-  });
++  const noneBuilt = buildProfileStructured({ profile, chart: undefined });
+   assert.equal(noneBuilt.four_pillars_authority, "profile_bazi_fallback");
+-  const nonePayload = buildQaPersonalFeatureUserPayload({
+-    locale: "en",
+-    profile: makeProfileContext(noneBuilt),
+-    session: makeSession({ goal: DILEMMA, facts: [] }),
+-    user_statement: "u",
+-    current_question: "q",
+-    source_turn_id: "t",
+-    attempt_id: "a",
+-  });
+-  assert.equal(
+-    (
+-      nonePayload.user_object.personal_profile as {
+-        structured: ProfileStructured;
+-      }
+-    ).structured.four_pillars_authority,
+-    "profile_bazi_fallback",
+-  );
+ 
+-  // chart_zhuwei_detail path via same resolver (no pillars_detail object, complete chart).
+-  assert.equal(
+-    resolveFourPillarsAuthoritySource({
+-      chart,
+-      pillars_detail: undefined,
+-    }),
+-    "chart_zhuwei_detail",
+-  );
+-  const stamped: ProfileStructured = {
+-    ...noneBuilt,
+-    four_pillars: fourPillarsFromChartAuthority({
+-      pillars_detail: undefined,
+-      chart,
+-      profile,
+-    }),
+-    four_pillars_authority: "chart_zhuwei_detail",
+-    pillars_detail: undefined,
+-    data_availability: {
+-      ...noneBuilt.data_availability,
+-      pillars_detail: false,
+-    },
+-  };
+-  const projected = projectPersonalProfileForUser(
+-    makeProfileContext(stamped),
+-    "en",
+-  );
+-  assert.equal(projected.structured?.four_pillars_authority, "chart_zhuwei_detail");
+-  assert.equal(projected.structured?.data_availability.pillars_detail, false);
+-  const chartAuthPayload = buildQaPersonalFeatureUserPayload({
+-    locale: "en",
+-    profile: makeProfileContext(stamped),
+-    session: makeSession({ goal: DILEMMA, facts: [] }),
+-    user_statement: "u",
+-    current_question: "q",
+-    source_turn_id: "t",
+-    attempt_id: "a",
+-  });
+-  assert.equal(
+-    (
+-      chartAuthPayload.user_object.personal_profile as {
++  for (const structured of [complete, partialBuilt, noneBuilt]) {
++    const payload = buildQaPersonalFeatureUserPayload({
++      locale: "en",
++      profile: makeProfileContext(structured),
++      session: makeSession({ goal: DILEMMA, facts: [] }),
++      user_statement: "u",
++      current_question: "q",
++      source_turn_id: "t",
++      attempt_id: "a",
++    });
++    const auth = (
++      payload.user_object.personal_profile as {
+         structured: ProfileStructured;
+       }
+-    ).structured.four_pillars_authority,
+-    "chart_zhuwei_detail",
+-  );
++    ).structured.four_pillars_authority;
++    assert.ok(
++      auth === "pillars_detail" || auth === "profile_bazi_fallback",
++      `unexpected authority ${auth}`,
++    );
++  }
++
++  // Evidence: complete chart always yields pillars_detail via extract, never a
++  // third production authority label.
++  assert.ok(complete.pillars_detail);
++  assert.equal(complete.four_pillars_authority, "pillars_detail");
+ });
+ 
+-check("FU2-7. prompt documents fallback authority and no silent fact omit", () => {
++check("FU3-8. prompt: fallback + omit empty bodies + two authority values", () => {
+   const prompt = buildQaPersonalFeatureAnalysisDeveloperPrompt("en");
+   assert.match(prompt, /profile_bazi_fallback/);
+   assert.match(prompt, /four_pillars_authority/);
++  assert.match(prompt, /pillars_detail/);
++  assert.equal(prompt.includes("chart_zhuwei_detail"), false);
++  assert.match(prompt, /省略/);
+   assert.match(prompt, /reality_fact_included_count/);
+-  assert.match(prompt, /净节省/);
+ });
+ 
+ console.log(`\n=== Result: ${passed} passed, ${failed} failed ===\n`);
