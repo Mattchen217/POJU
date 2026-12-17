@@ -3,8 +3,8 @@
 | Item | Value |
 |---|---|
 | P3-FU1 baseline | `1a6277dcbb96a38acd085d0f32fe3ede44807ed7` |
-| Implementation commit | *(filled after commit)* |
-| Final origin/main | *(filled after push; chat tip is authoritative if receipt lags)* |
+| Implementation commit | `730bf7ac4b489d7a0f0fb9aa161325b3cccafef9` |
+| Final origin/main | see chat tip after any receipt-annotate commit; implementation SHA above is the FU1 code tip |
 | Live Model | NOT RUN |
 | Provider calls | NOT RUN |
 | Deployment | NOT RUN |
