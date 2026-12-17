@@ -9,7 +9,7 @@
 |---|---|
 | Pre-P1 baseline | `34e91a6330c8593cb2a1ad4c7304694915498923` |
 | P1 implementation (mapper fix) | `ffbbe164bb163882bd7d9d7359edb0fc45c356ac` |
-| P1-FU1 (this follow-up) | *(recorded after push; see GitHub `origin/main`)* |
+| P1-FU1 (this follow-up) | `2b7dfece37ad0adae99f632dcf6271b26b6959db` |
 
 P1 was committed and pushed to `origin/main` for independent review. This FU1 receipt supersedes the earlier draft that incorrectly said “No commit / no push” and listed pre-commit HEAD `34e91a63…`.
 
@@ -73,7 +73,7 @@ Also: `tsc --noEmit`, `pnpm run build` (then restore `public/sw.js`), `git diff 
 
 ## `public/sw.js`
 
-**SHA (git object):** `37c5141667e127bee1bc17ed424643f6d6791827`  
+**SHA (git object):** `37c5141667e127bee1bc17ed424643f6d6791827`
 Unchanged. Restored after build if regenerated.
 
 ## Out of scope
@@ -83,6 +83,6 @@ Unchanged. Restored after build if regenerated.
 - PFA basis_text / Glossary  
 - Primary USER compaction  
 - Evidence / authorization schema relaxation  
-- Opening-seed `related_dir_ids` production  
+- Opening-seed `related_dir_ids` production
 
 **STOP after FU1. Do not start P2.**
