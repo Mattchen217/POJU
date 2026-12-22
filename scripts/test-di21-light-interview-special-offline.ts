@@ -2439,6 +2439,34 @@ async function main() {
       assert.deepEqual(reusedRejected.session, snapshotSession);
       assert.deepEqual(reusedRejected.opening_stash, snapshotStash);
 
+      const afterPartialC = fixture.appendUserAuthoredMessage(cloneJson(snapshotSession), {
+        statement: fixture.MARCUS_PUBLIC_FIRST,
+        sourceTurnId: "turn_fu2_c2",
+        timestamp: afterExpiry,
+      });
+      afterPartialC.original_question = fixture.MARCUS_PUBLIC_FIRST;
+      const partialRecordC = await fixture.captureLightSpecialOpening({
+        label: "fu2_open_partial_record_c",
+        statement: fixture.MARCUS_PUBLIC_FIRST,
+        locale: "en",
+        sessionId: "sess_r3b2_fu2_ab",
+        sourceTurnId: "turn_fu2_c2",
+        session: afterPartialC,
+        openingStash: {
+          session_id: snapshotSession.session_id,
+          rejected_turn_ids: ["turn_fu2_b2"],
+        },
+        now: afterExpiry,
+      });
+      assert.equal(partialRecordC.call_count, 0);
+      assert.deepEqual(partialRecordC.persist_keys, []);
+      assert.equal(
+        partialRecordC.opening_decision,
+        "reject:opening_rejected_record_omits_known_id",
+      );
+      assert.deepEqual(partialRecordC.session, afterPartialC);
+      assert.equal(partialRecordC.session?.decision_context ?? null, null);
+
       const afterB2 = fixture.appendUserAuthoredMessage(cloneJson(snapshotSession), {
         statement: fixture.MARCUS_PUBLIC_FIRST,
         sourceTurnId: "turn_fu2_c2",

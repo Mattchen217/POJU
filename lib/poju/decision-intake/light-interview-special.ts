@@ -1578,18 +1578,11 @@ export function inspectLightSpecialOpeningResumeRecord(input: {
   if (restored.session_id !== input.session.session_id) {
     return { ok: false, reason: "opening_rejected_record_cross_session" };
   }
-  const known = new Set(
-    collectRejectedOpeningTurnIds(input.session),
-  );
-  const lastProcessed = readIntakeProtection(input.session).last_processed_turn_id?.trim() ?? "";
-  const dcStatus = input.session.decision_context?.status ?? null;
-  if (
-    lastProcessed &&
-    dcStatus !== "draft" &&
-    dcStatus !== "final"
-  ) {
-    known.add(lastProcessed);
+  const reconstructed = reconstructConsecutiveRejectedOpeningTurnIds(input.session);
+  if (!reconstructed.ok) {
+    return { ok: false, reason: "opening_rejected_record_unproven" };
   }
+  const known = new Set(reconstructed.ids);
   const recorded = new Set(restored.rejected_turn_ids);
   for (const id of known) {
     if (!recorded.has(id)) {
@@ -1597,6 +1590,47 @@ export function inspectLightSpecialOpeningResumeRecord(input: {
     }
   }
   return { ok: true, stash: restored };
+}
+
+export function reconstructConsecutiveRejectedOpeningTurnIds(
+  session: POJUSessionState,
+): { ok: true; ids: string[] } | { ok: false } {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  const pushId = (raw: string | null | undefined) => {
+    const id = raw?.trim() ?? "";
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    ids.push(id);
+  };
+  for (const message of session.messages ?? []) {
+    if (message.role === "user" && message.is_rejected === true) {
+      const turnId = message.client_id?.trim() ?? "";
+      if (!turnId) return { ok: false };
+      pushId(turnId);
+    }
+  }
+  const dcStatus = session.decision_context?.status ?? null;
+  if (dcStatus === "draft" || dcStatus === "final") {
+    return { ok: true, ids };
+  }
+  const lastProcessed = readIntakeProtection(session).last_processed_turn_id?.trim() ?? "";
+  if (!lastProcessed) {
+    return { ok: true, ids };
+  }
+  let foundLast = false;
+  for (const message of session.messages ?? []) {
+    if (message.role !== "user") continue;
+    const turnId = message.client_id?.trim() ?? "";
+    if (!turnId) return { ok: false };
+    pushId(turnId);
+    if (turnId === lastProcessed) {
+      foundLast = true;
+      break;
+    }
+  }
+  if (!foundLast) return { ok: false };
+  return { ok: true, ids };
 }
 
 export function lightSpecialOpeningRejectedTurnCannotSeed(input: {

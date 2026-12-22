@@ -24,13 +24,13 @@ import {
   applyLightSpecialOpeningDiscard,
   buildLightSpecialInterviewRequest,
   buildLightSpecialOpeningSeedCopy,
-  collectRejectedOpeningTurnIds,
   decideLightSpecialOpeningCommit,
   emptyLightSpecialOpeningStash,
   inspectLightSpecialOpeningEligibility,
   inspectLightSpecialOpeningResumeRecord,
   isPendingControlContext,
   lightSpecialOpeningRejectedTurnCannotSeed,
+  reconstructConsecutiveRejectedOpeningTurnIds,
   parseLightSpecialInterviewOutput,
   recordLightSpecialOpeningReject,
   restoreLightSpecialOpeningAuthoritativeMessages,
@@ -2660,7 +2660,47 @@ export async function captureLightSpecialOpening(input: {
   }
 
   const stash = resume.stash;
-  const rejectedTurnIds = collectRejectedOpeningTurnIds(inbound, stash.rejected_turn_ids);
+  const reconstructed = reconstructConsecutiveRejectedOpeningTurnIds(inbound);
+  if (!reconstructed.ok) {
+    return {
+      label: input.label,
+      chain: "light",
+      init_only: true,
+      locale: input.locale,
+      statement: input.statement,
+      instructions: "",
+      user: {},
+      request: null,
+      special_request: null,
+      binding: null,
+      flow: "opening",
+      opening_decision: "reject:opening_rejected_record_unproven",
+      persist_keys: [],
+      opening_stash: emptyStash,
+      light_output: null,
+      adapted: null,
+      messages: [],
+      synthetic_content: "",
+      request_body: null,
+      call_count: 0,
+      parse_ok: false,
+      authorization_result: null,
+      turn_result: "opening_rejected_record_unproven",
+      persist_error: "opening_rejected_record_unproven",
+      answer_event: null,
+      constructor_error: "opening_rejected_record_unproven",
+      session: inbound,
+      plan: null,
+      answer_source: null,
+      authorized_question: null,
+      selected_need_id: null,
+      eligible_need_count: 0,
+      response_text: null,
+      suggested_replies: null,
+      business: businessFromSession(inbound, null),
+    };
+  }
+  const rejectedTurnIds = reconstructed.ids;
   if (
     lightSpecialOpeningRejectedTurnCannotSeed({
       source_turn_id: input.sourceTurnId,
