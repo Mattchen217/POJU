@@ -19,6 +19,20 @@ import {
   type LightInterviewRequest,
 } from "../../lib/poju/decision-intake/light-interview";
 import {
+  adaptLightSpecialInterviewOutput,
+  applyLightSpecialOpeningDiscard,
+  buildLightSpecialInterviewRequest,
+  buildLightSpecialOpeningSeedCopy,
+  collectRejectedOpeningTurnIds,
+  decideLightSpecialOpeningCommit,
+  inspectLightSpecialOpeningEligibility,
+  isPendingControlContext,
+  parseLightSpecialInterviewOutput,
+  restoreLightSpecialOpeningAuthoritativeMessages,
+  type LightSpecialBindingSnapshot,
+  type LightSpecialInterviewRequest,
+} from "../../lib/poju/decision-intake/light-interview-special";
+import {
   DI21_CONSTRAINT_ROLE,
   DI21_NEED_CONSTRAINTS,
   DI21_PFA_SENTINEL,
@@ -2013,6 +2027,694 @@ export async function buildNeedAuthorizationSession(input: {
         },
       ],
     },
+  };
+}
+
+export type LightSpecialCapturedRound = LightCapturedRound & {
+  special_request: LightSpecialInterviewRequest | null;
+  binding: LightSpecialBindingSnapshot | null;
+  flow: string | null;
+  opening_decision: string | null;
+  persist_keys: string[];
+};
+
+export type LightSpecialModelInjectFn = (input: {
+  request: LightSpecialInterviewRequest;
+  statement: string;
+  locale: string;
+  flow: string;
+}) => unknown;
+
+export type LightSpecialModelInject = unknown | LightSpecialModelInjectFn;
+
+function localeSpecialCopy(locale: string): {
+  understanding: string;
+  reply: string;
+  replies: Array<{ label: string; value: string }>;
+} {
+  const copy = localeCopy(locale);
+  return {
+    understanding: copy.understanding,
+    reply: copy.reply,
+    replies: copy.replies,
+  };
+}
+
+export function syntheticLightSpecialOutput(input: {
+  request: LightSpecialInterviewRequest;
+  statement: string;
+  locale: string;
+  flow?: string;
+  classification?: string;
+  protectionKind?: string;
+  changes?: Array<Record<string, unknown>>;
+  unresolvedAspects?: string[];
+  next?: Record<string, unknown> | null;
+  pending_answer_resolution?: Record<string, unknown> | null;
+  pending_control_resolution?: Record<string, unknown> | null;
+  conflict_clarification_resolution?: Record<string, unknown> | null;
+  goal_change_target_quote?: string | null;
+  correction?: { target_fact_id: string; role_code: string } | null;
+  opening?: { disposition: "usable" | "off_topic" | "unusable"; evidence_summary: string } | null;
+  askMode?: LightAskMode;
+  preferredNeedId?: string | null;
+}): Record<string, unknown> {
+  const copy = localeSpecialCopy(input.locale);
+  const flow = input.flow ?? (input.request.init_only ? "opening" : input.request.special?.mode ?? "ordinary");
+  const dedicated = Boolean(input.request.special);
+  const classification = input.classification ?? "clear_answer";
+  const invalidTurn = classification === "off_topic" || classification === "invalid_input";
+  const ordinary = syntheticLightOutput({
+    request: input.request,
+    statement: input.statement,
+    locale: input.locale,
+    askMode: dedicated || invalidTurn ? "no_ask" : input.askMode ?? "auto",
+    preferredNeedId: input.preferredNeedId,
+    classification,
+    protectionKind: input.protectionKind,
+    changes:
+      dedicated &&
+      !(
+        input.request.special?.mode === "pending_control" &&
+        input.request.special.context &&
+        isPendingControlContext(input.request.special.context) &&
+        input.request.special.context.phase === "clarification"
+      )
+        ? []
+        : input.changes,
+    unresolvedAspects: input.unresolvedAspects,
+  });
+  if (dedicated || classification === "goal_change" || classification === "correction") {
+    ordinary.next = null;
+    ordinary.need_opinions = [];
+    if (
+      !(
+        input.request.special?.mode === "pending_control" &&
+        input.request.special.context &&
+        isPendingControlContext(input.request.special.context) &&
+        input.request.special.context.phase === "clarification"
+      )
+    ) {
+      if (ordinary.answer && typeof ordinary.answer === "object") {
+        (ordinary.answer as { changes: unknown[] }).changes = invalidTurn
+          ? []
+          : input.changes ?? [];
+      }
+    }
+  }
+  if (flow === "opening") {
+    ordinary.answer = null;
+    ordinary.intake_protection = null;
+    ordinary.opening = input.opening ?? {
+      disposition: "usable",
+      evidence_summary: "opening is a usable decision question",
+    };
+  }
+  if (input.pending_answer_resolution !== undefined) {
+    ordinary.pending_answer_resolution = input.pending_answer_resolution;
+  }
+  if (input.pending_control_resolution !== undefined) {
+    ordinary.pending_control_resolution = input.pending_control_resolution;
+  }
+  if (input.conflict_clarification_resolution !== undefined) {
+    ordinary.conflict_clarification_resolution = input.conflict_clarification_resolution;
+  }
+  if (input.goal_change_target_quote !== undefined) {
+    ordinary.goal_change_target_quote = input.goal_change_target_quote;
+  }
+  if (input.correction) ordinary.correction = input.correction;
+  ordinary.understanding = copy.understanding;
+  ordinary.reply = copy.reply;
+  ordinary.suggestions = copy.replies;
+  return ordinary;
+}
+
+export function createIsolatedMemoryPersist(): {
+  persist: (
+    previous: POJUSessionState,
+    next: POJUSessionState,
+    idempotency_key: string,
+  ) => Promise<{ session: POJUSessionState; committed: boolean; error?: string }>;
+  keys: string[];
+  sessions: POJUSessionState[];
+  failNext: boolean;
+} {
+  const state = {
+    persist: memoryDcPersist as (
+      previous: POJUSessionState,
+      next: POJUSessionState,
+      idempotency_key: string,
+    ) => Promise<{ session: POJUSessionState; committed: boolean; error?: string }>,
+    keys: [] as string[],
+    sessions: [] as POJUSessionState[],
+    failNext: false,
+  };
+  state.persist = async (previous, next, key) => {
+    if (state.failNext) {
+      state.failNext = false;
+      return { session: previous, committed: false, error: "persist_failed" };
+    }
+    state.keys.push(key);
+    const committed = await memoryDcPersist(previous, next, key);
+    state.sessions.push(cloneJson(committed.session));
+    return committed;
+  };
+  return state;
+}
+
+export function createLightSpecialPrimaryHook(input: {
+  sourceTurnId: string;
+  injectOutput?: LightSpecialModelInject;
+  outputPatch?: Record<string, unknown>;
+  capture?: {
+    request: LightSpecialInterviewRequest | null;
+    binding: LightSpecialBindingSnapshot | null;
+    flow: string | null;
+    instructions: string;
+    light_output: unknown;
+    adapted: unknown;
+    call_count: number;
+    build_error: string | null;
+  };
+}): PrimaryQaTestHook {
+  return (hookInput) => {
+    if (input.capture) input.capture.call_count += 1;
+    const built = buildLightSpecialInterviewRequest({
+      session: hookInput.session,
+      understanding: hookInput.understanding,
+      locale: hookInput.locale,
+      init_only: hookInput.init_only,
+      current_message: {
+        id: input.sourceTurnId,
+        text: hookInput.user_statement,
+      },
+    });
+    if (!built.ok) {
+      if (input.capture) {
+        input.capture.build_error = `${built.status}:${built.reason}`;
+      }
+      throw new Error(`light_special_${built.status}:${built.reason}`);
+    }
+    const light_output =
+      input.injectOutput === undefined
+        ? {
+            ...syntheticLightSpecialOutput({
+              request: built.request,
+              statement: hookInput.user_statement,
+              locale: hookInput.locale,
+              flow: built.flow,
+            }),
+            ...(input.outputPatch ?? {}),
+          }
+        : typeof input.injectOutput === "function"
+          ? (input.injectOutput as LightSpecialModelInjectFn)({
+              request: built.request,
+              statement: hookInput.user_statement,
+              locale: hookInput.locale,
+              flow: built.flow,
+            })
+          : input.injectOutput;
+    const parsed = parseLightSpecialInterviewOutput(
+      light_output,
+      built.request,
+      hookInput.session,
+      built.binding,
+      hookInput.understanding,
+    );
+    if (!parsed.ok) {
+      if (input.capture) {
+        input.capture.build_error = `${parsed.status}:${parsed.reason}`;
+        input.capture.request = built.request;
+        input.capture.binding = built.binding;
+        input.capture.flow = built.flow;
+        input.capture.instructions = built.instructions;
+        input.capture.light_output = light_output;
+      }
+      throw new Error(`light_special_${parsed.status}:${parsed.reason}`);
+    }
+    const adapted = adaptLightSpecialInterviewOutput({
+      parsed: parsed.output,
+      request: built.request,
+      session: hookInput.session,
+      understanding: hookInput.understanding,
+      binding: built.binding,
+    });
+    if (!adapted.ok) {
+      throw new Error(`light_special_${adapted.status}:${adapted.reason}`);
+    }
+    if (input.capture) {
+      input.capture.request = built.request;
+      input.capture.binding = built.binding;
+      input.capture.flow = built.flow;
+      input.capture.instructions = built.instructions;
+      input.capture.light_output = light_output;
+      input.capture.adapted = adapted.primary;
+      input.capture.build_error = null;
+    }
+    return adapted.primary;
+  };
+}
+
+const rejectedOpeningTurnIdsBySession = new Map<string, string[]>();
+
+export async function attachLightSpecialAuthorizedSend(input: {
+  round: {
+    session: POJUSessionState | null;
+    plan: CapturedPrimaryRound["plan"];
+    authorized_question: string | null;
+    response_text?: string | null;
+    suggested_replies?: unknown;
+  };
+  turnId: string;
+  assistantTurnId: string;
+  locale: string;
+  now?: string;
+}): Promise<{
+  session: POJUSessionState;
+  attached: true;
+  asked_count_before: number;
+  asked_count_after: number;
+}> {
+  const session = input.round.session;
+  const plan = input.round.plan;
+  const authorizedQuestion = input.round.authorized_question;
+  if (!session || !plan || !authorizedQuestion) {
+    throw new Error("attach_missing_round_session_plan_or_authorized_question");
+  }
+  if (authorizedQuestion !== plan.question_text) {
+    throw new Error("attach_authorized_question_mismatch_plan");
+  }
+  const askedBefore =
+    session.decision_understanding?.budget.session_asked_count ?? 0;
+  const assistantBefore = (session.messages ?? []).filter(
+    (row) => row.role === "assistant",
+  ).length;
+  const attached = await attachAuthorizedOrdinarySend({
+    session,
+    plan,
+    turnId: input.turnId,
+    assistantTurnId: input.assistantTurnId,
+    locale: input.locale,
+    model_response_text: input.round.response_text,
+    suggested_replies: input.round.suggested_replies,
+    now: input.now,
+  });
+  if (!attached.attached) {
+    throw new Error(`attach_guard_rejected:${attached.block_reason ?? "unknown"}`);
+  }
+  const lastSent = attached.session.decision_understanding?.last_sent_question;
+  if (!lastSent) {
+    throw new Error("attach_missing_last_sent_question");
+  }
+  if (lastSent.plan_id !== plan.plan_id) {
+    throw new Error("attach_last_sent_plan_id_mismatch");
+  }
+  if (JSON.stringify(lastSent.need_ids ?? []) !== JSON.stringify(plan.need_ids ?? [])) {
+    throw new Error("attach_last_sent_need_ids_mismatch_plan");
+  }
+  if (JSON.stringify(lastSent.dir_ids) !== JSON.stringify(plan.dir_ids)) {
+    throw new Error("attach_last_sent_dir_ids_mismatch_plan");
+  }
+  if (JSON.stringify(lastSent.ddr_ids) !== JSON.stringify(plan.ddr_ids)) {
+    throw new Error("attach_last_sent_ddr_ids_mismatch_plan");
+  }
+  if (
+    JSON.stringify(lastSent.fact_role_codes ?? []) !==
+    JSON.stringify(plan.fact_role_codes ?? [])
+  ) {
+    throw new Error("attach_last_sent_role_codes_mismatch_plan");
+  }
+  const assistantAfter = (attached.session.messages ?? []).filter(
+    (row) => row.role === "assistant" && row.client_id === input.assistantTurnId,
+  );
+  if (assistantAfter.length !== 1) {
+    throw new Error("attach_assistant_message_missing");
+  }
+  if (
+    (attached.session.messages ?? []).filter((row) => row.role === "assistant")
+      .length !==
+    assistantBefore + 1
+  ) {
+    throw new Error("attach_assistant_message_count_mismatch");
+  }
+  if (attached.asked_count_before !== askedBefore) {
+    throw new Error("attach_budget_before_mismatch");
+  }
+  if (attached.asked_count_after < attached.asked_count_before) {
+    throw new Error("attach_budget_regressed");
+  }
+  return {
+    session: attached.session,
+    attached: true,
+    asked_count_before: attached.asked_count_before,
+    asked_count_after: attached.asked_count_after,
+  };
+}
+
+export async function captureLightSpecialOrdinary(input: {
+  label: string;
+  session: POJUSessionState;
+  statement: string;
+  sourceTurnId: string;
+  locale: string;
+  injectOutput?: LightSpecialModelInject;
+  outputPatch?: Record<string, unknown>;
+  appendMessage?: boolean;
+  now?: string;
+  persist?: (
+    previous: POJUSessionState,
+    next: POJUSessionState,
+    idempotency_key: string,
+  ) => Promise<{ session: POJUSessionState; committed: boolean; error?: string }>;
+}): Promise<LightSpecialCapturedRound> {
+  const { runAdaptiveQuestionTurn } = await import(
+    "../../lib/poju/decision-intake/adaptive-turn"
+  );
+  const capture = {
+    request: null as LightSpecialInterviewRequest | null,
+    binding: null as LightSpecialBindingSnapshot | null,
+    flow: null as string | null,
+    instructions: "",
+    light_output: null as unknown,
+    adapted: null as unknown,
+    call_count: 0,
+    build_error: null as string | null,
+  };
+  let constructorError: string | null = null;
+  let session: POJUSessionState | null = null;
+  let plan: CapturedPrimaryRound["plan"] = null;
+  let authorization: string | null = null;
+  let turnResult: string | null = null;
+  let persistError: string | null = null;
+  let answerEvent: unknown = null;
+  let authorizedQuestion: string | null = null;
+  let answerSource: CapturedPrimaryRound["answer_source"] = null;
+  let responseText: string | null = null;
+  let suggestedReplies: unknown = null;
+  const persist = input.persist ?? memoryDcPersist;
+  try {
+    const inbound =
+      input.appendMessage === false
+        ? input.session
+        : appendUserAuthoredMessage(input.session, {
+            statement: input.statement,
+            sourceTurnId: input.sourceTurnId,
+            timestamp: input.now ?? DI21_SYNTH_NOW,
+          });
+    const turn = await runAdaptiveQuestionTurn({
+      session: inbound,
+      statement: input.statement,
+      source_turn_id: input.sourceTurnId,
+      now: input.now ?? DI21_SYNTH_NOW,
+      locale: input.locale,
+      test_hooks: {
+        dcCollectPersist: persist,
+        pendingBindPersist: persist,
+        intakeControlPersist: persist,
+        conflictClarifyPersist: persist,
+        primaryQaModel: createLightSpecialPrimaryHook({
+          sourceTurnId: input.sourceTurnId,
+          injectOutput: input.injectOutput,
+          outputPatch: input.outputPatch,
+          capture,
+        }),
+      },
+    });
+    session = turn.session;
+    plan = turn.plan ?? null;
+    answerSource = answerSourceForTurn(turn.session, input.sourceTurnId);
+    turnResult = turn.outcome;
+    persistError = turn.persist_error ?? null;
+    answerEvent = turn.answer_event ?? null;
+    authorizedQuestion = turn.authorized_question;
+    responseText = turn.model_response_text ?? null;
+    suggestedReplies = turn.suggested_replies ?? null;
+    authorization = turn.authorized_question
+      ? "authorized"
+      : turn.outcome === "ask_authorization_rejected"
+        ? `rejected:${turn.ask_error ?? "unknown"}`
+        : turn.outcome === "ready_no_question"
+          ? "legal_no_ask"
+          : turn.ask_error ?? turn.outcome;
+    if (!capture.request && !capture.build_error) {
+      constructorError = turn.persist_error ?? "missing_light_special_request";
+    }
+    if (capture.build_error) constructorError = capture.build_error;
+  } catch (err) {
+    constructorError = err instanceof Error ? err.message : "light_special_ordinary_threw";
+  }
+
+  return {
+    label: input.label,
+    chain: "light",
+    init_only: false,
+    locale: input.locale,
+    statement: input.statement,
+    instructions: capture.instructions,
+    user: (capture.request ?? {}) as unknown as Record<string, unknown>,
+    request: capture.request,
+    special_request: capture.request,
+    binding: capture.binding,
+    flow: capture.flow,
+    opening_decision: null,
+    persist_keys: [],
+    light_output: capture.light_output,
+    adapted: capture.adapted,
+    messages: capture.request
+      ? [
+          { role: "system", content: capture.instructions },
+          { role: "user", content: JSON.stringify(capture.request) },
+        ]
+      : [],
+    synthetic_content: capture.light_output ? JSON.stringify(capture.light_output) : "",
+    request_body: null,
+    call_count: capture.call_count,
+    parse_ok: Boolean(capture.adapted) && !constructorError,
+    authorization_result: authorization,
+    turn_result: turnResult,
+    persist_error: persistError,
+    answer_event: answerEvent,
+    constructor_error: constructorError,
+    session,
+    plan,
+    answer_source: answerSource,
+    authorized_question: authorizedQuestion,
+    selected_need_id: null,
+    eligible_need_count: 0,
+    response_text: responseText,
+    suggested_replies: suggestedReplies,
+    business: businessFromSession(session, plan),
+  };
+}
+
+export async function captureLightSpecialOpening(input: {
+  label: string;
+  statement: string;
+  locale: string;
+  sessionId: string;
+  sourceTurnId: string;
+  now?: string;
+  session?: POJUSessionState;
+  injectOutput?: LightSpecialModelInject;
+  outputPatch?: Record<string, unknown>;
+  rejectedOpeningTurnIds?: string[];
+}): Promise<LightSpecialCapturedRound> {
+  const { bootstrapFreshSessionMainLoop, __setM1rPersistForTests } = await import(
+    "../../lib/poju/decision-intake/fresh-session-bootstrap"
+  );
+  const start =
+    input.session ??
+    firstTurnSession({
+      sessionId: input.sessionId,
+      statement: input.statement,
+      sourceTurnId: input.sourceTurnId,
+      locale: input.locale,
+    });
+  const inbound = cloneJson(start);
+  const now = input.now ?? DI21_SYNTH_NOW;
+  const preblock = inspectLightSpecialOpeningEligibility({
+    session: inbound,
+    source_turn_id: input.sourceTurnId,
+    now,
+  });
+  const isolated = createIsolatedMemoryPersist();
+  const capture = {
+    request: null as LightSpecialInterviewRequest | null,
+    binding: null as LightSpecialBindingSnapshot | null,
+    flow: null as string | null,
+    instructions: "",
+    light_output: null as unknown,
+    adapted: null as unknown,
+    call_count: 0,
+    build_error: null as string | null,
+  };
+  if (preblock) {
+    return {
+      label: input.label,
+      chain: "light",
+      init_only: true,
+      locale: input.locale,
+      statement: input.statement,
+      instructions: "",
+      user: {},
+      request: null,
+      special_request: null,
+      binding: null,
+      flow: "opening",
+      opening_decision: `${preblock.action}:${preblock.reason}`,
+      persist_keys: [],
+      light_output: null,
+      adapted: null,
+      messages: [],
+      synthetic_content: "",
+      request_body: null,
+      call_count: 0,
+      parse_ok: false,
+      authorization_result: null,
+      turn_result: preblock.reason,
+      persist_error: preblock.reason,
+      answer_event: null,
+      constructor_error: null,
+      session: inbound,
+      plan: null,
+      answer_source: null,
+      authorized_question: null,
+      selected_need_id: null,
+      eligible_need_count: 0,
+      response_text: null,
+      suggested_replies: null,
+      business: businessFromSession(inbound, null),
+    };
+  }
+
+  let constructorError: string | null = null;
+  let candidate: POJUSessionState | null = null;
+  let plan: CapturedPrimaryRound["plan"] = null;
+  let turnResult: string | null = null;
+  let persistError: string | null = null;
+  let authorizedQuestion: string | null = null;
+  let responseText: string | null = null;
+  let suggestedReplies: unknown = null;
+  __setM1rPersistForTests(isolated.persist);
+  try {
+    const rejectedTurnIds = collectRejectedOpeningTurnIds(inbound, [
+      ...(rejectedOpeningTurnIdsBySession.get(inbound.session_id) ?? []),
+      ...(input.rejectedOpeningTurnIds ?? []),
+    ]);
+    const seed = buildLightSpecialOpeningSeedCopy({
+      inbound,
+      statement: input.statement,
+      source_turn_id: input.sourceTurnId,
+      rejected_turn_ids: rejectedTurnIds,
+    });
+    const turn = await bootstrapFreshSessionMainLoop({
+      session: cloneJson(seed),
+      statement: input.statement,
+      source_turn_id: input.sourceTurnId,
+      now,
+      locale: input.locale,
+      test_hooks: {
+        dcCollectPersist: isolated.persist,
+        primaryQaModel: createLightSpecialPrimaryHook({
+          sourceTurnId: input.sourceTurnId,
+          injectOutput: input.injectOutput,
+          outputPatch: input.outputPatch,
+          capture,
+        }),
+      },
+    });
+    candidate = turn.session;
+    plan = turn.plan ?? null;
+    turnResult = turn.outcome;
+    persistError = turn.persist_error ?? null;
+    authorizedQuestion = turn.authorized_question;
+    responseText = turn.model_response_text ?? null;
+    suggestedReplies = turn.suggested_replies ?? null;
+    if (capture.build_error) constructorError = capture.build_error;
+  } catch (err) {
+    constructorError = err instanceof Error ? err.message : "light_special_opening_threw";
+  } finally {
+    __setM1rPersistForTests(null);
+  }
+
+  const decision = decideLightSpecialOpeningCommit({
+    session: inbound,
+    source_turn_id: input.sourceTurnId,
+    now,
+    model_output: capture.light_output,
+    bootstrap_ok: Boolean(candidate) && !constructorError && Boolean(capture.adapted),
+  });
+
+  let authoritative = inbound;
+  if (decision.action === "accept" && candidate) {
+    authoritative = restoreLightSpecialOpeningAuthoritativeMessages({
+      candidate,
+      inbound,
+    });
+  } else if (decision.action === "discard") {
+    const prior = rejectedOpeningTurnIdsBySession.get(inbound.session_id) ?? [];
+    if (!prior.includes(input.sourceTurnId)) {
+      rejectedOpeningTurnIdsBySession.set(inbound.session_id, [
+        ...prior,
+        input.sourceTurnId,
+      ]);
+    }
+    authoritative = applyLightSpecialOpeningDiscard({
+      inbound,
+      source_turn_id: input.sourceTurnId,
+      now,
+      protection_kind: decision.protection_kind,
+      discarded_statement: input.statement,
+    });
+    candidate = null;
+    plan = null;
+    authorizedQuestion = null;
+  } else {
+    candidate = null;
+    plan = null;
+    authorizedQuestion = null;
+  }
+
+  return {
+    label: input.label,
+    chain: "light",
+    init_only: true,
+    locale: input.locale,
+    statement: input.statement,
+    instructions: capture.instructions,
+    user: (capture.request ?? {}) as unknown as Record<string, unknown>,
+    request: capture.request,
+    special_request: capture.request,
+    binding: capture.binding,
+    flow: capture.flow,
+    opening_decision: `${decision.action}:${decision.reason}`,
+    persist_keys: isolated.keys,
+    light_output: capture.light_output,
+    adapted: decision.action === "accept" ? capture.adapted : null,
+    messages: capture.request
+      ? [
+          { role: "system", content: capture.instructions },
+          { role: "user", content: JSON.stringify(capture.request) },
+        ]
+      : [],
+    synthetic_content: capture.light_output ? JSON.stringify(capture.light_output) : "",
+    request_body: null,
+    call_count: capture.call_count,
+    parse_ok: decision.action === "accept" && Boolean(capture.adapted) && !constructorError,
+    authorization_result: authorizedQuestion ? "authorized" : turnResult,
+    turn_result: decision.action === "accept" ? turnResult : decision.reason,
+    persist_error: persistError,
+    answer_event: null,
+    constructor_error: decision.action === "accept" ? constructorError : constructorError,
+    session: authoritative,
+    plan,
+    answer_source: null,
+    authorized_question: authorizedQuestion,
+    selected_need_id: null,
+    eligible_need_count: capture.request?.inquiry.catalog.filter((row) => row.formal_selection_eligible).length ?? 0,
+    response_text: decision.action === "accept" ? responseText : null,
+    suggested_replies: decision.action === "accept" ? suggestedReplies : null,
+    business: businessFromSession(authoritative, plan),
   };
 }
 

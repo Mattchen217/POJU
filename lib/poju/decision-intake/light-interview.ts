@@ -193,6 +193,16 @@ export type LightInterviewAdaptResult =
   | { ok: true; primary: Record<string, unknown> }
   | LightInterviewFailure;
 
+export type LightInterviewParseCompat = {
+  dedicated_session: "reject" | "allow";
+  special_classifications: "reject" | "allow";
+};
+
+const B1_PARSE_COMPAT: LightInterviewParseCompat = {
+  dedicated_session: "reject",
+  special_classifications: "reject",
+};
+
 const CLASS_SET = new Set<string>(MODEL_ANSWER_CLASSIFICATIONS);
 const KIND_SET = new Set<string>(MODEL_SEMANTIC_KINDS);
 const CERT_SET = new Set<string>(MODEL_CERTAINTIES);
@@ -252,15 +262,28 @@ const PLACEHOLDER_UNDERSTANDING = new Set([
   "synthetic",
 ]);
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isLightInterviewPlainObject(
+  value: unknown,
+): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return isLightInterviewPlainObject(value);
+}
+
+export function lightInterviewFail(
+  status: LightInterviewFailure["status"],
+  reason: string,
+): LightInterviewFailure {
+  return { ok: false, status, reason };
 }
 
 function fail(
   status: LightInterviewFailure["status"],
   reason: string,
 ): LightInterviewFailure {
-  return { ok: false, status, reason };
+  return lightInterviewFail(status, reason);
 }
 
 function asTrimmed(value: unknown, max: number): string {
@@ -368,7 +391,7 @@ export function buildLightInterviewInstructions(language: string): string {
   ].join("\n");
 }
 
-function detectUnsupportedSession(
+export function detectLightInterviewUnsupportedSession(
   session: POJUSessionState,
 ): LightInterviewFailure | null {
   if (isActivePendingIntakeControl(session.pending_intake_control)) {
@@ -383,7 +406,13 @@ function detectUnsupportedSession(
   return null;
 }
 
-function projectHistory(
+function detectUnsupportedSession(
+  session: POJUSessionState,
+): LightInterviewFailure | null {
+  return detectLightInterviewUnsupportedSession(session);
+}
+
+export function projectLightInterviewHistory(
   session: POJUSessionState,
   currentMessageId: string | null,
 ): LightInterviewHistoryTurn[] {
@@ -393,6 +422,24 @@ function projectHistory(
     text: shouldOmitHistoryContentForPrimary(row.provenance) ? "" : row.content,
     source: row.provenance.kind,
   }));
+}
+
+function projectHistory(
+  session: POJUSessionState,
+  currentMessageId: string | null,
+): LightInterviewHistoryTurn[] {
+  return projectLightInterviewHistory(session, currentMessageId);
+}
+
+export function projectLightInterviewEvidence(
+  dc: DecisionContext | null | undefined,
+  currentMessageId: string | null,
+  currentText: string,
+  history: readonly LightInterviewHistoryTurn[],
+):
+  | { ok: true; evidence: LightInterviewEvidenceItem[] }
+  | LightInterviewFailure {
+  return projectEvidence(dc, currentMessageId, currentText, history);
 }
 
 function projectEvidence(
@@ -476,6 +523,13 @@ function projectConstraint(
     constraint_category: constraint.category,
     rigidity: constraint.rigidity,
   };
+}
+
+export function lightInterviewFactHasBeenCorrected(
+  dc: DecisionContext | null | undefined,
+  factId: string,
+): boolean {
+  return factHasBeenCorrected(dc, factId);
 }
 
 function factHasBeenCorrected(
@@ -586,16 +640,13 @@ export function restoreLightInterviewText(
   return request.history[index]?.text ?? null;
 }
 
-export function buildLightInterviewRequest(input: {
+export function buildLightInterviewBaseRequest(input: {
   session: POJUSessionState;
   understanding: UnderstandingState;
   locale: string;
   init_only: boolean;
   current_message: { id: string | null; text: string };
 }): LightInterviewBuildResult {
-  const unsupported = detectUnsupportedSession(input.session);
-  if (unsupported) return unsupported;
-
   const language =
     input.locale.trim() ||
     input.session.locked_output_locale ||
@@ -687,6 +738,24 @@ export function buildLightInterviewRequest(input: {
   };
 }
 
+export function buildLightInterviewRequest(input: {
+  session: POJUSessionState;
+  understanding: UnderstandingState;
+  locale: string;
+  init_only: boolean;
+  current_message: { id: string | null; text: string };
+}): LightInterviewBuildResult {
+  const unsupported = detectUnsupportedSession(input.session);
+  if (unsupported) return unsupported;
+  return buildLightInterviewBaseRequest(input);
+}
+
+export function parseLightInterviewSuggestions(
+  raw: unknown,
+): Array<{ label: string; value: string }> | null {
+  return parseSuggestions(raw);
+}
+
 function parseSuggestions(
   raw: unknown,
 ): Array<{ label: string; value: string }> | null {
@@ -704,6 +773,12 @@ function parseSuggestions(
     out.push({ label, value });
   }
   return out;
+}
+
+export function parseLightInterviewUnresolvedAspects(
+  raw: unknown,
+): string[] | LightInterviewFailure {
+  return parseUnresolvedAspects(raw);
 }
 
 function parseUnresolvedAspects(
@@ -729,6 +804,14 @@ function parseUnresolvedAspects(
     aspects.push(text);
   }
   return aspects;
+}
+
+export function parseLightInterviewChanges(
+  raw: unknown,
+  currentText: string,
+  requireOffsets: boolean,
+): LightInterviewChange[] | LightInterviewFailure {
+  return parseChanges(raw, currentText, requireOffsets);
 }
 
 function parseChanges(
@@ -850,6 +933,22 @@ function parseUnsupportedOutput(
   return fail("unsupported", reason as LightInterviewUnsupportedReason);
 }
 
+export function lightInterviewExpectedProtectionKinds(
+  classification: string,
+  protectionKind: IntakeProtectionResolutionKind,
+  allowSpecialClassifications: boolean,
+): boolean {
+  if (allowSpecialClassifications) {
+    if (classification === "correction") {
+      return protectionKind === "valid_correction";
+    }
+    if (classification === "contradiction" || classification === "goal_change") {
+      return protectionKind === "valid_answer" || protectionKind === "valid_uncertain";
+    }
+  }
+  return expectedProtectionKinds(classification, protectionKind);
+}
+
 function expectedProtectionKinds(
   classification: string,
   protectionKind: IntakeProtectionResolutionKind,
@@ -876,16 +975,36 @@ function expectedProtectionKinds(
   return false;
 }
 
+export function validateLightInterviewOrdinaryTurnConsistency(input: {
+  answer: NonNullable<LightInterviewOutput["answer"]>;
+  intake_protection: LightInterviewOutput["intake_protection"];
+  need_opinions: LightInterviewOutput["need_opinions"];
+  next: LightInterviewOutput["next"];
+  allowSpecialClassifications?: boolean;
+}): LightInterviewFailure | null {
+  return validateOrdinaryTurnConsistency({
+    ...input,
+    allowSpecialClassifications: input.allowSpecialClassifications === true,
+  });
+}
+
 function validateOrdinaryTurnConsistency(input: {
   answer: NonNullable<LightInterviewOutput["answer"]>;
   intake_protection: LightInterviewOutput["intake_protection"];
   need_opinions: LightInterviewOutput["need_opinions"];
   next: LightInterviewOutput["next"];
+  allowSpecialClassifications?: boolean;
 }): LightInterviewFailure | null {
   const classification = input.answer.classification;
   const protection = input.intake_protection;
   if (!protection) return fail("invalid", "intake_protection_required");
-  if (!expectedProtectionKinds(classification, protection.kind)) {
+  if (
+    !lightInterviewExpectedProtectionKinds(
+      classification,
+      protection.kind,
+      input.allowSpecialClassifications === true,
+    )
+  ) {
     return fail("invalid", "protection_classification_conflict");
   }
   const unresolved = input.answer.unresolved_aspects ?? [];
@@ -941,9 +1060,12 @@ export function parseLightInterviewOutput(
   raw: unknown,
   request: LightInterviewRequest,
   session: POJUSessionState,
+  compat: LightInterviewParseCompat = B1_PARSE_COMPAT,
 ): LightInterviewParseResult {
-  const unsupported = detectUnsupportedSession(session);
-  if (unsupported) return unsupported;
+  if (compat.dedicated_session !== "allow") {
+    const unsupported = detectUnsupportedSession(session);
+    if (unsupported) return unsupported;
+  }
 
   let value = raw;
   if (typeof raw === "string") {
@@ -970,7 +1092,10 @@ export function parseLightInterviewOutput(
     if (!CLASS_SET.has(classification)) {
       return fail("invalid", "invalid_classification");
     }
-    if (UNSUPPORTED_CLASSIFICATIONS.has(classification)) {
+    if (
+      UNSUPPORTED_CLASSIFICATIONS.has(classification) &&
+      compat.special_classifications !== "allow"
+    ) {
       return fail("unsupported", `classification_${classification}`);
     }
     const unresolved = parseUnresolvedAspects(value.answer.unresolved_aspects);
@@ -1161,6 +1286,7 @@ export function parseLightInterviewOutput(
       intake_protection,
       need_opinions,
       next,
+      allowSpecialClassifications: compat.special_classifications === "allow",
     });
     if (consistency) return consistency;
   }
@@ -1208,9 +1334,12 @@ export function adaptLightInterviewOutput(input: {
   request: LightInterviewRequest;
   session: POJUSessionState;
   understanding: UnderstandingState;
+  allow_dedicated_session?: boolean;
 }): LightInterviewAdaptResult {
-  const unsupported = detectUnsupportedSession(input.session);
-  if (unsupported) return unsupported;
+  if (input.allow_dedicated_session !== true) {
+    const unsupported = detectUnsupportedSession(input.session);
+    if (unsupported) return unsupported;
+  }
 
   let assessment = carryAssessmentItems(input.session, input.understanding);
   for (const opinion of input.parsed.need_opinions) {
@@ -1365,4 +1494,15 @@ export function lightInterviewSourceForMessage(
   const message = (session.messages ?? []).find((row) => row.client_id === clientId);
   if (!message) return null;
   return resolveMessageProvenance(message).kind;
+}
+
+/**
+ * Explicit B2 offline entry. B1 callers keep `buildLightInterviewRequest` /
+ * `parseLightInterviewOutput` / `adaptLightInterviewOutput`. Dedicated flows
+ * stay unsupported on those B1 exports.
+ */
+export async function loadLightInterviewSpecialOfflineEntry(): Promise<
+  typeof import("./light-interview-special")
+> {
+  return import("./light-interview-special");
 }
