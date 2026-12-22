@@ -10,11 +10,12 @@
 import type { POJUMessage, POJUSessionState } from "../../lib/poju/types";
 import type { UnderstandingState } from "../../lib/poju/decision-intake/types";
 import type { PrimaryQaTestHook } from "../../lib/poju/decision-intake/primary-qa-model";
+import { REPORT_INFORMATION_NEEDS_VERSION } from "../../lib/poju/decision-intake/report-information-needs.v1";
+import type { ReportNeedAssessmentStatus } from "../../lib/poju/decision-intake/report-need-primary-contract";
 import {
   adaptLightInterviewOutput,
   buildLightInterviewRequest,
   parseLightInterviewOutput,
-  resolveLightInterviewCurrentMessageId,
   type LightInterviewRequest,
 } from "../../lib/poju/decision-intake/light-interview";
 import {
@@ -89,7 +90,13 @@ export const MARCUS_ROUND2_SYNTHETIC =
   "The written offer expires in three weeks, and I have not yet confirmed the relocation package.";
 
 export const DI21_NEED_ON_TABLE = "need:dc:DIR-OPT-ON-TABLE";
+export const DI21_NEED_OPTION_CONFLICT = "need:dc:05c-option-conflict";
 export const DI21_OPTION_ROLE = "v1/dir/DIR-OPT-ON-TABLE/role/option";
+export const DI21_NEED_AUTH_OPTION_FACT_ID = "fact_r3a_opt_estimate";
+export const DI21_NEED_AUTH_OPTION_QUESTION =
+  "Which options are actually available right now?";
+export const DI21_NEED_AUTH_CONFLICT_QUESTION =
+  "Do any of the current options conflict with each other?";
 export const CONSEC_R1_FORMAL_QUESTION = "目前真正可以选择的方案有哪些？";
 export const CONSEC_R2_OPTION_ANSWER = "我手里有一份可以接受的新工作邀约。";
 export const CONSEC_R2_UNAUTHORIZED_CONSTRAINT =
@@ -178,7 +185,6 @@ export function measureLogicalFixed(input: {
   current_message_utf8: number;
   logical_utf8: number;
   fixed_utf8: number;
-  request_body_utf8: number;
 } {
   const instructions_utf8 = utf8Bytes(input.instructions);
   const userJson = JSON.stringify(input.user);
@@ -193,12 +199,6 @@ export function measureLogicalFixed(input: {
     current_message_utf8,
     logical_utf8,
     fixed_utf8: logical_utf8 - history_utf8 - current_message_utf8,
-    request_body_utf8: utf8Bytes(
-      JSON.stringify({
-        instructions: input.instructions,
-        user: input.user,
-      }),
-    ),
   };
 }
 
@@ -337,6 +337,7 @@ export function syntheticLightOutput(input: {
   useSecondEligible?: boolean;
   extractConstraint?: boolean;
   extractOption?: boolean;
+  extractQuote?: string | null;
   classification?: string;
   protectionKind?: string;
   formalQuestion?: string | null;
@@ -363,25 +364,29 @@ export function syntheticLightOutput(input: {
   }
 
   const classification = input.classification ?? "clear_answer";
+  const extractQuote =
+    typeof input.extractQuote === "string" && input.extractQuote
+      ? input.extractQuote
+      : input.statement.trim();
   const extract =
     input.extractOption && input.statement.trim()
       ? [
           {
             kind: "reality_fact",
-            source_quote: input.statement.trim(),
+            source_quote: extractQuote,
             role_code_hint: DI21_OPTION_ROLE,
             certainty: "explicit",
-            text: input.statement.trim().slice(0, 500),
+            text: extractQuote,
           },
         ]
       : input.extractConstraint && input.statement.trim()
         ? [
             {
               kind: "constraint",
-              source_quote: input.statement.trim(),
+              source_quote: extractQuote,
               role_code_hint: DI21_CONSTRAINT_ROLE,
               certainty: "explicit",
-              text: input.statement.trim().slice(0, 500),
+              text: extractQuote,
               constraint_category: "financial",
               rigidity: "hard",
             },
@@ -433,11 +438,13 @@ function protectionFromClassification(classification: string): string {
 }
 
 export function createLightPrimaryHook(input: {
+  sourceTurnId: string;
   askMode?: LightAskMode;
   preferredNeedId?: string | null;
   useSecondEligible?: boolean;
   extractConstraint?: boolean;
   extractOption?: boolean;
+  extractQuote?: string | null;
   classification?: string;
   protectionKind?: string;
   formalQuestion?: string | null;
@@ -453,17 +460,13 @@ export function createLightPrimaryHook(input: {
 }): PrimaryQaTestHook {
   return (hookInput) => {
     if (input.capture) input.capture.call_count += 1;
-    const currentId = resolveLightInterviewCurrentMessageId(
-      hookInput.session,
-      hookInput.user_statement,
-    );
     const built = buildLightInterviewRequest({
       session: hookInput.session,
       understanding: hookInput.understanding,
       locale: hookInput.locale,
       init_only: hookInput.init_only,
       current_message: {
-        id: currentId,
+        id: input.sourceTurnId,
         text: hookInput.user_statement,
       },
     });
@@ -482,6 +485,7 @@ export function createLightPrimaryHook(input: {
       useSecondEligible: input.useSecondEligible,
       extractConstraint: input.extractConstraint,
       extractOption: input.extractOption,
+      extractQuote: input.extractQuote,
       classification: input.classification,
       protectionKind: input.protectionKind,
       formalQuestion: input.formalQuestion,
@@ -632,6 +636,7 @@ export async function captureLightFirstTurn(input: {
       test_hooks: {
         dcCollectPersist: memoryDcPersist,
         primaryQaModel: createLightPrimaryHook({
+          sourceTurnId: input.sourceTurnId,
           askMode: input.askMode ?? "auto",
           preferredNeedId: input.preferredNeedId,
           useSecondEligible: input.useSecondEligible,
@@ -716,6 +721,7 @@ export async function captureLightOrdinary(input: {
   preferredNeedId?: string | null;
   extractConstraint?: boolean;
   extractOption?: boolean;
+  extractQuote?: string | null;
   classification?: string;
   protectionKind?: string;
   formalQuestion?: string | null;
@@ -760,10 +766,12 @@ export async function captureLightOrdinary(input: {
         intakeControlPersist: memoryDcPersist,
         conflictClarifyPersist: memoryDcPersist,
         primaryQaModel: createLightPrimaryHook({
+          sourceTurnId: input.sourceTurnId,
           askMode: input.askMode ?? "auto",
           preferredNeedId: input.preferredNeedId,
           extractConstraint: input.extractConstraint,
           extractOption: input.extractOption,
+          extractQuote: input.extractQuote,
           classification: input.classification,
           protectionKind: input.protectionKind,
           formalQuestion: input.formalQuestion,
@@ -1397,6 +1405,261 @@ export async function buildUnderstandingFromSession(
 
 export function cloneSession(session: POJUSessionState): POJUSessionState {
   return cloneJson(session);
+}
+
+export function stampCurrentNeedJudgment(
+  session: POJUSessionState,
+  items: Array<{
+    need_id: string;
+    status: string;
+    rationale: string;
+    condition?: string;
+    evidence_anchors?: string[];
+  }>,
+  path?: {
+    already_sufficient_need_ids?: string[];
+    not_relevant_need_ids?: string[];
+    deferred_need_ids?: string[];
+  },
+): POJUSessionState {
+  const next = cloneJson(session);
+  const dc = next.decision_context;
+  const understanding = next.decision_understanding;
+  if (!dc || !understanding) {
+    throw new Error("stamp_need_judgment_requires_dc_and_understanding");
+  }
+  const blueprintVersion = next.decision_blueprint?.blueprint_version ?? -1;
+  understanding.report_need_assessment = {
+    report_information_needs_version: REPORT_INFORMATION_NEEDS_VERSION,
+    context_id: dc.context_id,
+    context_version: dc.version,
+    blueprint_version: blueprintVersion,
+    assessed_at: DI21_SYNTH_NOW,
+    items: items.map((row) => ({
+      need_id: row.need_id,
+      status: row.status as ReportNeedAssessmentStatus,
+      rationale: row.rationale,
+      ...(row.condition ? { condition: row.condition } : {}),
+      ...(row.evidence_anchors ? { evidence_anchors: [...row.evidence_anchors] } : {}),
+    })),
+  };
+  const previousPath = understanding.investigation_path;
+  understanding.investigation_path = {
+    current_focus: previousPath?.current_focus ?? "",
+    selected_need_id: previousPath?.selected_need_id ?? null,
+    formal_question: previousPath?.formal_question ?? null,
+    selection_reason: previousPath?.selection_reason ?? "",
+    deferred_need_ids: [...(path?.deferred_need_ids ?? previousPath?.deferred_need_ids ?? [])],
+    not_relevant_need_ids: [
+      ...(path?.not_relevant_need_ids ?? previousPath?.not_relevant_need_ids ?? []),
+    ],
+    already_sufficient_need_ids: [
+      ...(path?.already_sufficient_need_ids ??
+        previousPath?.already_sufficient_need_ids ??
+        []),
+    ],
+    insufficient_evidence_need_ids: [
+      ...(previousPath?.insufficient_evidence_need_ids ?? []),
+    ],
+    topic_reassessment_required: previousPath?.topic_reassessment_required ?? false,
+    next_focus_hints: [...(previousPath?.next_focus_hints ?? [])],
+    topic_hypothesis: previousPath?.topic_hypothesis ?? null,
+    topic_reassessment_proposal: previousPath?.topic_reassessment_proposal ?? null,
+    report_information_needs_version: REPORT_INFORMATION_NEEDS_VERSION,
+    context_id: dc.context_id,
+    context_version: dc.version,
+    blueprint_version: blueprintVersion,
+    assessed_at: DI21_SYNTH_NOW,
+  };
+  next.decision_understanding = understanding;
+  return next;
+}
+
+export function bumpDecisionContextVersion(
+  session: POJUSessionState,
+): POJUSessionState {
+  const next = cloneJson(session);
+  if (!next.decision_context) throw new Error("bump_requires_dc");
+  next.decision_context = {
+    ...next.decision_context,
+    version: next.decision_context.version + 1,
+  };
+  return next;
+}
+
+function lastSentIds(session: POJUSessionState): {
+  plan_id: string;
+  role_codes: string[];
+  dir_ids: string[];
+} {
+  const last = session.decision_understanding?.last_sent_question;
+  if (!last) throw new Error("dedicated_flow_requires_last_sent");
+  return {
+    plan_id: last.plan_id,
+    role_codes: [...(last.fact_role_codes ?? [])],
+    dir_ids: [...last.dir_ids],
+  };
+}
+
+export function withAwaitingTargetControl(
+  session: POJUSessionState,
+): POJUSessionState {
+  const next = cloneJson(session);
+  const sent = lastSentIds(next);
+  next.pending_intake_control = {
+    status: "pending",
+    source_turn_id: "turn_awaiting_target",
+    original_statement: "我想换一个决策目标。",
+    original_classification: "goal_change",
+    items: [
+      {
+        item_id: "turn_awaiting_target#goal_change",
+        kind: "goal_change",
+        source_turn_id: "turn_awaiting_target",
+        text: "我想换一个决策目标。",
+        sent_question_id: sent.plan_id,
+        authorized_role_codes: sent.role_codes,
+        authorized_dir_ids: sent.dir_ids,
+        status: "pending",
+        source_statement: "我想换一个决策目标。",
+        attempts: 0,
+      },
+    ],
+    clarification_plan: null,
+    clarification_plan_id: null,
+    resolving_item_id: "turn_awaiting_target#goal_change",
+  };
+  return next;
+}
+
+export function withOrdinaryClarificationControl(
+  session: POJUSessionState,
+): POJUSessionState {
+  const next = cloneJson(session);
+  const sent = lastSentIds(next);
+  next.pending_intake_control = {
+    status: "pending",
+    source_turn_id: "turn_ordinary_clarification",
+    original_statement: "这件事我还需要再想一想。",
+    original_classification: "vague_answer",
+    items: [
+      {
+        item_id: "turn_ordinary_clarification#unresolved_aspect",
+        kind: "unresolved_aspect",
+        source_turn_id: "turn_ordinary_clarification",
+        text: "这件事我还需要再想一想。",
+        sent_question_id: sent.plan_id,
+        authorized_role_codes: sent.role_codes,
+        authorized_dir_ids: sent.dir_ids,
+        status: "pending",
+        source_statement: "这件事我还需要再想一想。",
+        attempts: 0,
+      },
+    ],
+    clarification_plan: null,
+    clarification_plan_id: null,
+    resolving_item_id: "turn_ordinary_clarification#unresolved_aspect",
+  };
+  return next;
+}
+
+export function withConflictClarification(
+  session: POJUSessionState,
+  conflictId: string,
+  factIds: [string, string],
+): POJUSessionState {
+  const next = cloneJson(session);
+  const understanding = next.decision_understanding;
+  if (!understanding?.last_sent_question) {
+    throw new Error("conflict_requires_last_sent");
+  }
+  understanding.last_sent_question = {
+    ...understanding.last_sent_question,
+    conflict_clarification: {
+      conflict_id: conflictId,
+      fact_ids: [...factIds],
+    },
+  };
+  next.decision_understanding = understanding;
+  return next;
+}
+
+export function withCoexistingDedicatedFlows(
+  session: POJUSessionState,
+): POJUSessionState {
+  const next = withConflictClarification(
+    withOrdinaryClarificationControl(session),
+    "conflict_coexist",
+    ["fact_coexist_a", "fact_coexist_b"],
+  );
+  const sent = lastSentIds(next);
+  next.pending_answer_resolution = {
+    status: "pending",
+    source_turn_id: "turn_coexist_pending",
+    original_statement: "我目前仍在职，也可能先看看其他选项。",
+    original_classification: "vague_answer",
+    unresolved_items: [
+      {
+        item_id: "turn_coexist_pending#0",
+        source_turn_id: "turn_coexist_pending",
+        text: "我目前仍在职，也可能先看看其他选项。",
+        semantic_kind: "reality_fact",
+        certainty: "unclear",
+        reason: "unclear_certainty",
+        sent_question_id: sent.plan_id,
+        authorized_role_codes: sent.role_codes,
+        authorized_dir_ids: sent.dir_ids,
+        authorized_ddr_ids: [],
+        source_statement: "我目前仍在职，也可能先看看其他选项。",
+        source_quote: "我目前仍在职",
+        attempts: 0,
+      },
+    ],
+    rejected_items: [],
+    authorized_role_codes: sent.role_codes,
+    authorized_dir_ids: sent.dir_ids,
+    sent_question_id: sent.plan_id,
+    clarification_plan: null,
+    clarification_plan_id: null,
+    resolving_item_id: "turn_coexist_pending#0",
+    source_turn_ids: ["turn_coexist_pending"],
+  };
+  return next;
+}
+
+export async function buildNeedAuthorizationSession(input: {
+  sessionId: string;
+  locale: string;
+}): Promise<POJUSessionState> {
+  const session = await buildAnswerSession({
+    sessionId: input.sessionId,
+    locale: input.locale,
+    originalQuestion: "Should I stay or take the offer?",
+    lastQuestion: "Which hard constraints cannot move right now?",
+  });
+  const dc = session.decision_context;
+  if (!dc) throw new Error("need_auth_session_missing_dc");
+  return {
+    ...session,
+    decision_context: {
+      ...dc,
+      reality_facts: [
+        ...dc.reality_facts,
+        {
+          fact_id: DI21_NEED_AUTH_OPTION_FACT_ID,
+          statement:
+            "Staying at the current company and taking the Austin offer are both still being considered.",
+          status: "unverified",
+          verification_level: "user_estimate",
+          source_stage: "collecting",
+          source_turn_id: "turn_r3a_opt_estimate",
+          user_confirmed: false,
+          fact_roles: ["option"],
+          related_dir_ids: ["DIR-OPT-ON-TABLE"],
+        },
+      ],
+    },
+  };
 }
 
 export { parseCapturedUser, fakeLunaResult };

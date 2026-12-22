@@ -37,17 +37,22 @@ import {
   sessionRequiresIntakeProtectionResolution,
   type IntakeProtectionResolutionKind,
 } from "./intake-protection-primary";
-import { resolveAwaitingPendingAnswerItem } from "./pending-answer-resolution-primary";
-import { resolveAwaitingConfirmationControl } from "./pending-control-resolution";
+import { isActivePendingAnswerResolution } from "./pending-answer-resolution";
+import { isActivePendingIntakeControl } from "./pending-intake-control";
 import {
   REPORT_INFORMATION_NEEDS,
   reportInformationNeedById,
 } from "./report-information-needs.v1";
 import {
+  REPORT_NEED_ASSESSMENT_STATUSES,
+  buildEvidenceAnchorContext,
   carryForwardDerivedJudgments,
   computeMustAsk,
   evaluatePrimaryNeedStructuralEligibility,
+  parseStrictAlreadySufficientAnchorList,
+  validateAlreadySufficientAnchors,
   type ReportNeedAssessmentItem,
+  type ReportNeedAssessmentStatus,
 } from "./report-need-primary-contract";
 import type { UnderstandingState } from "./types";
 import { projectConversationHistory } from "./understanding-user-context-projector";
@@ -160,6 +165,7 @@ export type LightInterviewOutput = {
     need_id: string;
     status: ReportNeedAssessmentItem["status"];
     rationale: string;
+    condition?: string;
     evidence_anchors?: string[];
   }>;
 };
@@ -188,13 +194,16 @@ const CERT_SET = new Set<string>(MODEL_CERTAINTIES);
 const CAT_SET = new Set<string>(MODEL_CONSTRAINT_CATEGORIES);
 const RIG_SET = new Set<string>(MODEL_CONSTRAINT_RIGIDITIES);
 const PROTECTION_SET = new Set<string>(INTAKE_PROTECTION_RESOLUTION_KINDS);
-const OPINION_STATUS_SET = new Set<string>([
-  "relevant_now",
-  "relevant_later",
-  "conditional",
+const OPINION_STATUS_SET = new Set<string>(REPORT_NEED_ASSESSMENT_STATUSES);
+const ASK_BLOCKING_OPINION = new Set<ReportNeedAssessmentStatus>([
   "not_relevant",
   "already_sufficient",
-  "insufficient_evidence",
+  "relevant_later",
+]);
+const OPTION_BLOCKING_STATUSES = new Set<string>([
+  "unknown",
+  "declined",
+  "not_applicable",
 ]);
 const UNSUPPORTED_CLASSIFICATIONS = new Set<string>([
   "correction",
@@ -257,18 +266,28 @@ function provenDefinitionField(
   return trimmed ? trimmed : null;
 }
 
-function exactHistoryRef(
+function bindTextRefBySourceId(
   text: string,
+  sourceTurnId: string | null,
+  currentMessageId: string | null,
   currentText: string,
   history: readonly LightInterviewHistoryTurn[],
 ): LightTextRef {
-  if (text === currentText && currentText.length > 0) {
+  if (!text || !sourceTurnId) return text;
+  const historyHits: number[] = [];
+  for (let i = 0; i < history.length; i += 1) {
+    const row = history[i];
+    if (row?.id === sourceTurnId && row.text === text) historyHits.push(i);
+  }
+  const currentHit =
+    Boolean(currentMessageId) &&
+    currentMessageId === sourceTurnId &&
+    currentText === text;
+  if (currentHit && historyHits.length === 0) {
     return { ref: "current_message.text" };
   }
-  for (let i = 0; i < history.length; i += 1) {
-    if (history[i]?.text === text && text.length > 0) {
-      return { ref: `history.${i}.text` };
-    }
+  if (!currentHit && historyHits.length === 1) {
+    return { ref: `history.${historyHits[0]!}.text` };
   }
   return text;
 }
@@ -292,6 +311,13 @@ function locateQuote(quote: string, statement: string): boolean {
 }
 
 export function buildLightInterviewInstructions(language: string): string {
+  const classifications = MODEL_ANSWER_CLASSIFICATIONS.join(",");
+  const kinds = MODEL_SEMANTIC_KINDS.join(",");
+  const certainties = MODEL_CERTAINTIES.join(",");
+  const categories = MODEL_CONSTRAINT_CATEGORIES.join(",");
+  const rigidities = MODEL_CONSTRAINT_RIGIDITIES.join(",");
+  const protections = INTAKE_PROTECTION_RESOLUTION_KINDS.join(",");
+  const opinionStatuses = REPORT_NEED_ASSESSMENT_STATUSES.join(",");
   return [
     "You help the user clarify the decision they face, the result they want, and the information still needed for a reliable judgment.",
     "Read the complete effective conversation and understand what is new this turn. Do not repeat questions about information that is already clear. Distinguish user statements, estimates, unconfirmed items, and unknowns.",
@@ -300,10 +326,10 @@ export function buildLightInterviewInstructions(language: string): string {
     "Quotes used as evidence must be copied from the current user message. Keep facts and constraints as separate identities. Do not invent goals, options, or facts from keyword lists.",
     "When a formal question is needed, choose one real need_id from inquiry.catalog where formal_selection_eligible is true. Never ask about catalog rows that are not eligible. Do not ask when inquiry.can_ask is false. When inquiry.must_ask is true, a formal question is required.",
     "Return only one JSON object with keys: answer, understanding, next, reply, suggestions, intake_protection, need_opinions.",
-    "On the first turn, answer must be null. On later turns, answer.classification must be the actual judgment and answer.changes may contain only this turn's locatable increments.",
+    `answer is null on the first turn. Later answer is {classification, changes}. classification must be one of: ${classifications}. changes is an array; each item is {kind, source_quote, role_code_hint, certainty} and may also include text, constraint_category, rigidity, source_start, source_end. kind must be one of: ${kinds}. certainty must be one of: ${certainties}. constraint_category must be one of: ${categories}. rigidity must be one of: ${rigidities}.`,
     "understanding must be a real summary of the current conversation, not a fixed placeholder. next is either null or one object { need_id, question, reason }. suggestions must be exactly three { label, value } items consistent with the current question.",
-    "intake_protection is null on the first turn. On later turns it must be the actual protection judgment; do not default it to valid_answer.",
-    "need_opinions may include only evidenced incremental judgments. Do not mark every need sufficient or irrelevant.",
+    `intake_protection is null on the first turn. Later it is {kind, evidence_summary} and kind must be one of: ${protections}. Do not default it to valid_answer.`,
+    `need_opinions is an array of {need_id, status, rationale}. status must be one of: ${opinionStatuses}. Include condition when status is conditional. Include evidence_anchors (current fact ids) when status is already_sufficient. need_id must be from inquiry.catalog. Duplicate need_id values are invalid. Do not mark every need sufficient or irrelevant.`,
     "If the turn is a pending control, pending answer, conflict clarification, goal or topic change that needs formal confirmation, or a correction / withdrawal / long write that cannot be bound, return a clear unsupported refusal instead of treating it as an ordinary answer.",
     `Reply language follows the user. Session language hint: ${language}.`,
   ].join("\n");
@@ -312,22 +338,14 @@ export function buildLightInterviewInstructions(language: string): string {
 function detectUnsupportedSession(
   session: POJUSessionState,
 ): LightInterviewFailure | null {
-  if (resolveAwaitingConfirmationControl(session)) {
+  if (isActivePendingIntakeControl(session.pending_intake_control)) {
     return fail("unsupported", "pending_control");
   }
-  if (resolveAwaitingPendingAnswerItem(session)) {
+  if (isActivePendingAnswerResolution(session.pending_answer_resolution)) {
     return fail("unsupported", "pending_answer");
   }
   if (resolveAwaitingConflictClarificationTarget(session)) {
     return fail("unsupported", "conflict_clarification");
-  }
-  const control = session.pending_intake_control;
-  if (
-    control &&
-    typeof control === "object" &&
-    (control as { status?: unknown }).status === "awaiting_confirmation"
-  ) {
-    return fail("unsupported", "pending_control_unresolved");
   }
   return null;
 }
@@ -346,6 +364,7 @@ function projectHistory(
 
 function projectEvidence(
   dc: DecisionContext | null | undefined,
+  currentMessageId: string | null,
   currentText: string,
   history: readonly LightInterviewHistoryTurn[],
 ):
@@ -356,13 +375,15 @@ function projectEvidence(
     if (!fact?.fact_id || typeof fact.statement !== "string") {
       return fail("unsupported", "fact_identity_unprojectable");
     }
-    evidence.push(projectFact(fact, dc, currentText, history));
+    evidence.push(projectFact(fact, dc, currentMessageId, currentText, history));
   }
   for (const constraint of dc?.constraints ?? []) {
     if (!constraint?.constraint_id || typeof constraint.statement !== "string") {
       return fail("unsupported", "constraint_identity_unprojectable");
     }
-    evidence.push(projectConstraint(constraint, currentText, history));
+    evidence.push(
+      projectConstraint(constraint, currentMessageId, currentText, history),
+    );
   }
   return { ok: true, evidence };
 }
@@ -370,6 +391,7 @@ function projectEvidence(
 function projectFact(
   fact: RealityFact,
   dc: DecisionContext | null | undefined,
+  currentMessageId: string | null,
   currentText: string,
   history: readonly LightInterviewHistoryTurn[],
 ): LightInterviewEvidenceItem {
@@ -378,7 +400,13 @@ function projectFact(
     source_turn_id: fact.source_turn_id ?? null,
     status: fact.status,
     roles: [...(fact.fact_roles ?? [])],
-    text_or_ref: exactHistoryRef(fact.statement, currentText, history),
+    text_or_ref: bindTextRefBySourceId(
+      fact.statement,
+      fact.source_turn_id ?? null,
+      currentMessageId,
+      currentText,
+      history,
+    ),
     kind: "reality_fact",
     verification_level: fact.verification_level,
     user_confirmed: fact.user_confirmed === true,
@@ -390,6 +418,7 @@ function projectFact(
 
 function projectConstraint(
   constraint: Constraint,
+  currentMessageId: string | null,
   currentText: string,
   history: readonly LightInterviewHistoryTurn[],
 ): LightInterviewEvidenceItem {
@@ -397,8 +426,14 @@ function projectConstraint(
     id: constraint.constraint_id,
     source_turn_id: constraint.source_turn_id ?? null,
     status: constraint.status,
-    roles: [...(constraint.related_dir_ids ?? [])],
-    text_or_ref: exactHistoryRef(constraint.statement, currentText, history),
+    roles: [],
+    text_or_ref: bindTextRefBySourceId(
+      constraint.statement,
+      constraint.source_turn_id ?? null,
+      currentMessageId,
+      currentText,
+      history,
+    ),
     kind: "constraint",
     verification_level: constraint.verification_level,
     user_confirmed: constraint.user_confirmed === true,
@@ -410,8 +445,32 @@ function projectConstraint(
   };
 }
 
+function factHasBeenCorrected(
+  dc: DecisionContext | null | undefined,
+  factId: string,
+): boolean {
+  return (dc?.reality_facts ?? []).some((row) =>
+    (row.corrects_fact_ids ?? []).includes(factId),
+  );
+}
+
+function factIsCurrentSelectableOption(
+  fact: RealityFact,
+  dc: DecisionContext | null | undefined,
+): boolean {
+  const roles = fact.fact_roles ?? [];
+  const dirs = fact.related_dir_ids ?? [];
+  if (!roles.includes("option") && !dirs.includes("DIR-OPT-ON-TABLE")) {
+    return false;
+  }
+  if (OPTION_BLOCKING_STATUSES.has(fact.status)) return false;
+  if (factHasBeenCorrected(dc, fact.fact_id)) return false;
+  return true;
+}
+
 function projectOptions(
   dc: DecisionContext | null | undefined,
+  currentMessageId: string | null,
   currentText: string,
   history: readonly LightInterviewHistoryTurn[],
 ): Array<{ id: string; text_or_ref: LightTextRef; source_turn_id: string | null }> {
@@ -421,18 +480,26 @@ function projectOptions(
     source_turn_id: string | null;
   }> = [];
   for (const fact of dc?.reality_facts ?? []) {
-    const roles = fact.fact_roles ?? [];
-    const dirs = fact.related_dir_ids ?? [];
-    if (!roles.includes("option") && !dirs.includes("DIR-OPT-ON-TABLE")) {
-      continue;
-    }
+    if (!factIsCurrentSelectableOption(fact, dc)) continue;
     options.push({
       id: fact.fact_id,
-      text_or_ref: exactHistoryRef(fact.statement, currentText, history),
+      text_or_ref: bindTextRefBySourceId(
+        fact.statement,
+        fact.source_turn_id ?? null,
+        currentMessageId,
+        currentText,
+        history,
+      ),
       source_turn_id: fact.source_turn_id ?? null,
     });
   }
   return options;
+}
+
+function markerCannotProveSufficiency(fact: RealityFact | undefined): boolean {
+  if (!fact) return true;
+  if (OPTION_BLOCKING_STATUSES.has(fact.status)) return true;
+  return fact.verification_level === "none";
 }
 
 function buildNeedCatalog(
@@ -504,6 +571,7 @@ export function buildLightInterviewRequest(input: {
   const history = projectHistory(input.session, input.current_message.id);
   const projected = projectEvidence(
     input.session.decision_context,
+    input.current_message.id,
     currentText,
     history,
   );
@@ -547,10 +615,21 @@ export function buildLightInterviewRequest(input: {
     decision: {
       question: provenDefinitionField(dc, "decision_question"),
       desired_outcome: provenDefinitionField(dc, "desired_outcome"),
-      options: projectOptions(dc, currentText, history),
+      options: projectOptions(
+        dc,
+        input.current_message.id,
+        currentText,
+        history,
+      ),
       constraints: (dc?.constraints ?? []).map((constraint) => ({
         id: constraint.constraint_id,
-        text_or_ref: exactHistoryRef(constraint.statement, currentText, history),
+        text_or_ref: bindTextRefBySourceId(
+          constraint.statement,
+          constraint.source_turn_id ?? null,
+          input.current_message.id,
+          currentText,
+          history,
+        ),
         source_turn_id: constraint.source_turn_id ?? null,
         status: constraint.status,
         category: constraint.category,
@@ -771,7 +850,9 @@ export function parseLightInterviewOutput(
     };
   }
 
+  const catalogIds = catalogById(request);
   const need_opinions: LightInterviewOutput["need_opinions"] = [];
+  const seenOpinionIds = new Set<string>();
   if (value.need_opinions != null) {
     if (!Array.isArray(value.need_opinions)) {
       return fail("invalid", "need_opinions_not_array");
@@ -787,18 +868,81 @@ export function parseLightInterviewOutput(
       if (!reportInformationNeedById(need_id)) {
         return fail("rejected", `illegal_need_id:${need_id}`);
       }
+      if (!catalogIds.has(need_id)) {
+        return fail("rejected", `need_opinion_outside_catalog:${need_id}`);
+      }
+      if (seenOpinionIds.has(need_id)) {
+        return fail("rejected", `duplicate_need_opinion:${need_id}`);
+      }
+      seenOpinionIds.add(need_id);
       const opinion: LightInterviewOutput["need_opinions"][number] = {
         need_id,
         status: status as ReportNeedAssessmentItem["status"],
         rationale,
       };
-      if (Array.isArray(row.evidence_anchors)) {
-        opinion.evidence_anchors = row.evidence_anchors
-          .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
-          .map((id) => id.trim())
-          .slice(0, 12);
+      if (status === "conditional") {
+        const condition =
+          typeof row.condition === "string" ? row.condition.trim() : "";
+        if (!condition) {
+          return fail("invalid", `conditional_missing_condition:${need_id}`);
+        }
+        opinion.condition = condition;
+      } else if (typeof row.condition === "string" && row.condition.trim()) {
+        opinion.condition = row.condition.trim();
+      }
+      if (status === "already_sufficient") {
+        const strictList = parseStrictAlreadySufficientAnchorList(
+          row.evidence_anchors,
+        );
+        if (!strictList.ok) {
+          return fail("rejected", `${strictList.reason}:${need_id}`);
+        }
+        const need = reportInformationNeedById(need_id);
+        if (!need) return fail("rejected", `illegal_need_id:${need_id}`);
+        const validated = validateAlreadySufficientAnchors({
+          need,
+          anchors: strictList.anchors,
+          evidence: buildEvidenceAnchorContext(session.decision_context),
+        });
+        if (!validated.ok) {
+          return fail("rejected", `${validated.reason}:${need_id}`);
+        }
+        for (const anchorId of validated.anchors) {
+          const fact = (session.decision_context?.reality_facts ?? []).find(
+            (item) => item.fact_id === anchorId,
+          );
+          if (markerCannotProveSufficiency(fact)) {
+            return fail(
+              "rejected",
+              `already_sufficient_unverified_marker:${anchorId}`,
+            );
+          }
+        }
+        opinion.evidence_anchors = [...validated.anchors];
+      } else if (row.evidence_anchors != null) {
+        if (!Array.isArray(row.evidence_anchors)) {
+          return fail("invalid", "need_opinion_anchors_not_array");
+        }
+        const anchors: string[] = [];
+        for (const item of row.evidence_anchors) {
+          if (typeof item !== "string" || item.length === 0 || item.trim() !== item) {
+            return fail("invalid", "need_opinion_anchor_invalid");
+          }
+          anchors.push(item);
+        }
+        if (anchors.length) opinion.evidence_anchors = anchors;
       }
       need_opinions.push(opinion);
+    }
+  }
+
+  if (next) {
+    const selectedOpinion = need_opinions.find((row) => row.need_id === next.need_id);
+    if (selectedOpinion && ASK_BLOCKING_OPINION.has(selectedOpinion.status)) {
+      return fail(
+        "rejected",
+        `selected_need_status_blocks_ask:${selectedOpinion.status}`,
+      );
     }
   }
 
@@ -856,17 +1000,22 @@ export function adaptLightInterviewOutput(input: {
       status: opinion.status,
       rationale: opinion.rationale,
     };
+    if (opinion.condition) item.condition = opinion.condition;
     if (opinion.evidence_anchors?.length) {
       item.evidence_anchors = [...opinion.evidence_anchors];
     }
     assessment = upsertAssessment(assessment, item);
   }
   if (input.parsed.next) {
-    assessment = upsertAssessment(assessment, {
-      need_id: input.parsed.next.need_id,
-      status: "relevant_now",
-      rationale: input.parsed.next.reason,
-    });
+    const selectedOpinion = input.parsed.need_opinions.find(
+      (row) => row.need_id === input.parsed.next?.need_id,
+    );
+    if (selectedOpinion && ASK_BLOCKING_OPINION.has(selectedOpinion.status)) {
+      return fail(
+        "rejected",
+        `selected_need_status_blocks_ask:${selectedOpinion.status}`,
+      );
+    }
   }
 
   const carried = input.session.decision_context
@@ -879,8 +1028,28 @@ export function adaptLightInterviewOutput(input: {
     : {};
   const previousPath = carried.investigation_path;
   const selected = input.parsed.next?.need_id ?? null;
-  const withoutSelected = (ids: readonly string[] | undefined) =>
-    (ids ?? []).filter((id) => id !== selected);
+  const deferred = [...(previousPath?.deferred_need_ids ?? [])];
+  const notRelevant = [...(previousPath?.not_relevant_need_ids ?? [])];
+  const alreadySufficient = [...(previousPath?.already_sufficient_need_ids ?? [])];
+  const insufficient = [...(previousPath?.insufficient_evidence_need_ids ?? [])];
+  const dropNeed = (ids: string[], needId: string) => {
+    const index = ids.indexOf(needId);
+    if (index >= 0) ids.splice(index, 1);
+  };
+  for (const opinion of input.parsed.need_opinions) {
+    dropNeed(deferred, opinion.need_id);
+    dropNeed(notRelevant, opinion.need_id);
+    dropNeed(alreadySufficient, opinion.need_id);
+    dropNeed(insufficient, opinion.need_id);
+    if (opinion.status === "relevant_later") deferred.push(opinion.need_id);
+    if (opinion.status === "not_relevant") notRelevant.push(opinion.need_id);
+    if (opinion.status === "already_sufficient") {
+      alreadySufficient.push(opinion.need_id);
+    }
+    if (opinion.status === "insufficient_evidence") {
+      insufficient.push(opinion.need_id);
+    }
+  }
 
   const extracted_items = (input.parsed.answer?.changes ?? []).map((change) => ({
     text: (change.text ?? change.source_quote).trim(),
@@ -918,14 +1087,10 @@ export function adaptLightInterviewOutput(input: {
       selected_need_id: selected,
       formal_question: input.parsed.next?.question ?? null,
       selection_reason: input.parsed.next?.reason ?? "",
-      deferred_need_ids: withoutSelected(previousPath?.deferred_need_ids),
-      not_relevant_need_ids: withoutSelected(previousPath?.not_relevant_need_ids),
-      already_sufficient_need_ids: withoutSelected(
-        previousPath?.already_sufficient_need_ids,
-      ),
-      insufficient_evidence_need_ids: withoutSelected(
-        previousPath?.insufficient_evidence_need_ids,
-      ),
+      deferred_need_ids: deferred,
+      not_relevant_need_ids: notRelevant,
+      already_sufficient_need_ids: alreadySufficient,
+      insufficient_evidence_need_ids: insufficient,
       topic_reassessment_required: false,
       next_focus_hints: [],
       topic_hypothesis: null,
@@ -948,16 +1113,14 @@ export function adaptLightInterviewOutput(input: {
 
 export function resolveLightInterviewCurrentMessageId(
   session: POJUSessionState,
-  statement: string,
+  sourceTurnId: string,
 ): string | null {
+  if (!sourceTurnId) return null;
   const messages = session.messages ?? [];
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const message = messages[i];
     if (!message || message.role !== "user") continue;
-    if (String(message.content ?? "") !== statement) continue;
-    if (typeof message.client_id === "string" && message.client_id) {
-      return message.client_id;
-    }
+    if (message.client_id === sourceTurnId) return sourceTurnId;
   }
   return null;
 }

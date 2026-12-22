@@ -18,6 +18,7 @@ import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
 import { join } from "node:path";
+import type { ReportNeedAssessmentItem } from "../lib/poju/decision-intake/report-need-primary-contract";
 
 const OFFLINE_BLOCK = "di21_light_interview_offline_network_blocked";
 
@@ -101,6 +102,7 @@ async function main() {
   const {
     evaluatePrimaryNeedStructuralEligibility,
     resolvePrimarySelectedNeed,
+    decideOrdinaryFormalAskAuthorization,
   } = await import("../lib/poju/decision-intake/report-need-primary-contract");
   const {
     computeReportSectionCoverage,
@@ -1132,8 +1134,10 @@ async function main() {
       originalQuestion: "Should I stay or take the offer?",
       lastQuestion: "Which hard constraints cannot move right now?",
     });
+    const shortQuote = "constraint-window-";
     for (const length of [500, 501, 2000]) {
       const statement = fixture.padToUtf16(length, "constraint-window-");
+      const sourceTurnId = `turn_len_write_${length}`;
       const understanding = await fixture.buildUnderstandingFromSession(start);
       const inbound = fixture.appendUserAuthoredMessage(start, {
         statement,
@@ -1146,29 +1150,71 @@ async function main() {
         init_only: false,
         current_message: { id: `turn_len_${length}`, text: statement },
       });
-      assert.equal(built.ok, true);
-      if (!built.ok) continue;
+      assert.equal(built.ok, true, `len_${length}_build`);
+      if (!built.ok) throw new Error(`len_${length}_build_failed`);
       assert.equal(built.request.current_message.text, statement);
       assert.equal(built.request.current_message.text.length, length);
       const round = await fixture.captureLightOrdinary({
         label: `len_${length}`,
         session: fixture.cloneSession(start),
         statement,
-        sourceTurnId: `turn_len_write_${length}`,
+        sourceTurnId,
         locale: "en",
         askMode: "ask",
-        extractConstraint: length <= 500,
+        extractConstraint: true,
+        extractQuote: length === 500 ? statement : shortQuote,
       });
-      if (length <= 500) {
-        const written = (round.session?.decision_context?.constraints ?? []).find(
-          (row) => row.source_turn_id === `turn_len_write_${length}`,
-        );
-        if (written) assert.ok(written.statement.length <= 500);
+      assert.equal(round.constructor_error, null, String(round.constructor_error));
+      assert.ok(round.request);
+      assert.equal(round.request.current_message.text, statement);
+      assert.equal(round.request.current_message.text.length, length);
+      const changes = (
+        round.light_output as {
+          answer?: { changes?: Array<{ source_quote?: string }> };
+        } | null
+      )?.answer?.changes;
+      assert.ok(Array.isArray(changes) && changes.length >= 1, `len_${length}_extract_attempt`);
+      assert.equal(
+        changes[0]?.source_quote,
+        length === 500 ? statement : shortQuote,
+      );
+      const userMessage = (round.session?.messages ?? []).find(
+        (row) => row.client_id === sourceTurnId,
+      );
+      assert.equal(userMessage?.content, statement);
+      const writtenConstraints = (
+        round.session?.decision_context?.constraints ?? []
+      ).filter((row) => row.source_turn_id === sourceTurnId);
+      const writtenFacts = (
+        round.session?.decision_context?.reality_facts ?? []
+      ).filter((row) => row.source_turn_id === sourceTurnId);
+      if (length === 500) {
+        assert.equal(writtenConstraints.length >= 1, true);
+        assert.equal(writtenConstraints[0]?.statement, statement);
+        assert.equal(writtenConstraints[0]?.statement.length, 500);
       } else {
-        const written = (round.session?.decision_context?.constraints ?? []).filter(
-          (row) => row.source_turn_id === `turn_len_write_${length}`,
+        assert.equal(writtenConstraints.length, 0);
+        assert.equal(
+          writtenFacts.some((row) => row.statement.length <= 500 && row.statement !== statement),
+          false,
         );
-        for (const row of written) assert.ok(row.statement.length <= 500);
+        assert.equal(
+          writtenFacts.some((row) => row.statement === statement.slice(0, 500)),
+          false,
+        );
+        const rejectionReasons = [
+          ...(round.answer_source?.interpretation?.rejections ?? []).map(
+            (row) => row.reason,
+          ),
+          ...(round.answer_source?.interpretation?.unresolved ?? []).map(
+            (row) => row.reason,
+          ),
+        ];
+        assert.equal(
+          rejectionReasons.includes("source_statement_exceeds_fact_limit"),
+          true,
+          `len_${length}_write_rejected:${rejectionReasons.join(",")}`,
+        );
       }
     }
   });
@@ -1297,6 +1343,113 @@ async function main() {
     });
     assert.equal(correctionBuilt.ok, true);
     if (!correctionBuilt.ok) return;
+    const awaitingTarget = fixture.withAwaitingTargetControl(fixture.cloneSession(base));
+    const awaitingUnderstanding = await fixture.buildUnderstandingFromSession(awaitingTarget);
+    const awaitingBuilt = light.buildLightInterviewRequest({
+      session: awaitingTarget,
+      understanding: awaitingUnderstanding,
+      locale: "zh",
+      init_only: false,
+      current_message: { id: "turn_awaiting_target", text: "新目标还没写清楚。" },
+    });
+    assert.equal(awaitingBuilt.ok, false);
+    if (!awaitingBuilt.ok) {
+      assert.equal(awaitingBuilt.status, "unsupported");
+      assert.equal(awaitingBuilt.reason, "pending_control");
+    }
+    const clarification = fixture.withOrdinaryClarificationControl(fixture.cloneSession(base));
+    const clarificationUnderstanding = await fixture.buildUnderstandingFromSession(clarification);
+    const clarificationBuilt = light.buildLightInterviewRequest({
+      session: clarification,
+      understanding: clarificationUnderstanding,
+      locale: "zh",
+      init_only: false,
+      current_message: { id: "turn_ordinary_clarification", text: "我还需要再确认一下。" },
+    });
+    assert.equal(clarificationBuilt.ok, false);
+    if (!clarificationBuilt.ok) {
+      assert.equal(clarificationBuilt.status, "unsupported");
+      assert.equal(clarificationBuilt.reason, "pending_control");
+    }
+    const conflictSession = fixture.withConflictClarification(
+      fixture.cloneSession(base),
+      "conflict_r3a",
+      ["fact_conflict_a", "fact_conflict_b"],
+    );
+    const conflictUnderstanding = await fixture.buildUnderstandingFromSession(conflictSession);
+    const conflictBuilt = light.buildLightInterviewRequest({
+      session: conflictSession,
+      understanding: conflictUnderstanding,
+      locale: "zh",
+      init_only: false,
+      current_message: { id: "turn_conflict", text: "以第一句为准。" },
+    });
+    assert.equal(conflictBuilt.ok, false);
+    if (!conflictBuilt.ok) {
+      assert.equal(conflictBuilt.status, "unsupported");
+      assert.equal(conflictBuilt.reason, "conflict_clarification");
+    }
+    const coexist = fixture.withCoexistingDedicatedFlows(fixture.cloneSession(base));
+    const coexistUnderstanding = await fixture.buildUnderstandingFromSession(coexist);
+    const coexistBuilt = light.buildLightInterviewRequest({
+      session: coexist,
+      understanding: coexistUnderstanding,
+      locale: "zh",
+      init_only: false,
+      current_message: { id: "turn_coexist", text: "这些都先停在专用流程。" },
+    });
+    assert.equal(coexistBuilt.ok, false);
+    if (!coexistBuilt.ok) assert.equal(coexistBuilt.status, "unsupported");
+
+    const ordinaryUnderstanding = await fixture.buildUnderstandingFromSession(base);
+    const ordinaryBuilt = light.buildLightInterviewRequest({
+      session: base,
+      understanding: ordinaryUnderstanding,
+      locale: "zh",
+      init_only: false,
+      current_message: { id: "turn_dedicated_parse", text: "硬限制是当前审查窗口。" },
+    });
+    assert.equal(ordinaryBuilt.ok, true);
+    if (!ordinaryBuilt.ok) throw new Error("ordinary_built_required");
+    const ordinaryOutput = fixture.syntheticLightOutput({
+      request: ordinaryBuilt.request,
+      statement: "硬限制是当前审查窗口。",
+      locale: "zh",
+      askMode: "no_ask",
+    });
+    for (const dedicated of [pendingControl, pendingAnswer, awaitingTarget, clarification, conflictSession, coexist]) {
+      const parsedDedicated = light.parseLightInterviewOutput(
+        ordinaryOutput,
+        ordinaryBuilt.request,
+        dedicated,
+      );
+      assert.equal(parsedDedicated.ok, false);
+      if (!parsedDedicated.ok) assert.equal(parsedDedicated.status, "unsupported");
+      const adaptedDedicated = light.adaptLightInterviewOutput({
+        parsed: {
+          answer: { classification: "clear_answer", changes: [] },
+          understanding: "用户正在回答当前问题，专用流程仍未关闭。",
+          next: null,
+          reply: "这一轮不能按普通访谈继续。",
+          suggestions: [
+            { label: "A", value: "value-a-unique" },
+            { label: "B", value: "value-b-unique" },
+            { label: "C", value: "value-c-unique" },
+          ],
+          intake_protection: {
+            kind: "valid_answer",
+            evidence_summary: "dedicated flow still active",
+          },
+          need_opinions: [],
+        },
+        request: ordinaryBuilt.request,
+        session: dedicated,
+        understanding: ordinaryUnderstanding,
+      });
+      assert.equal(adaptedDedicated.ok, false);
+      if (!adaptedDedicated.ok) assert.equal(adaptedDedicated.status, "unsupported");
+    }
+
     const correction = light.parseLightInterviewOutput(
       {
         answer: { classification: "correction", changes: [] },
@@ -1552,6 +1705,728 @@ async function main() {
     assert.ok(u.readiness);
     assert.ok(u.report_coverage);
     assert.ok(Array.isArray(u.need_to_understand.items));
+  });
+
+  await check("prompt_exposes_machine_enums_without_full_need_matrix", () => {
+    assert.ok(ordinaryLight.instructions);
+    assert.equal(ordinaryLight.instructions.includes("clear_answer"), true);
+    assert.equal(ordinaryLight.instructions.includes("reality_fact"), true);
+    assert.equal(ordinaryLight.instructions.includes("valid_answer"), true);
+    assert.equal(ordinaryLight.instructions.includes("already_sufficient"), true);
+    assert.equal(ordinaryLight.instructions.includes("unsupported"), true);
+    assert.equal(
+      ordinaryLight.instructions.includes("PRIMARY_AGENT_WORK_PROTOCOL_H5_R1"),
+      false,
+    );
+    assert.equal(ordinaryLight.instructions.includes("\"needs\":[{"), false);
+  });
+
+  await check("constraint_roles_are_empty_and_keep_related_dirs", () => {
+    assert.ok(ordinaryLight.request);
+    const constraints = ordinaryLight.request.evidence.filter(
+      (row) => row.kind === "constraint",
+    );
+    assert.ok(constraints.length >= 1);
+    for (const row of constraints) {
+      assert.deepEqual(row.roles, []);
+      assert.ok(Array.isArray(row.related_dir_ids));
+    }
+    const seeded = constraints.find((row) => row.id === "c_r2b_share");
+    assert.ok(seeded);
+    assert.deepEqual(seeded.related_dir_ids, ["DIR-OPT-CONSTRAINTS"]);
+  });
+
+  await check("same_text_cross_turn_binds_by_source_id", async () => {
+    const shared = "The review window is still open.";
+    const session = await fixture.buildAnswerSession({
+      sessionId: "sess_r3a_same_text_turns",
+      locale: "en",
+      originalQuestion: "Should I stay or take the offer?",
+      lastQuestion: "Which hard constraints cannot move right now?",
+      history: [
+        {
+          role: "user",
+          content: shared,
+          timestamp: fixture.DI21_SYNTH_NOW,
+          client_id: "turn_same_a",
+        },
+        {
+          role: "user",
+          content: shared,
+          timestamp: fixture.DI21_SYNTH_NOW,
+          client_id: "turn_same_b",
+        },
+        {
+          role: "assistant",
+          content: "Which hard constraints cannot move right now?",
+          timestamp: fixture.DI21_SYNTH_NOW,
+          client_id: "a_ask",
+        },
+      ],
+      facts: [
+        {
+          fact_id: "fact_same_turn_a",
+          statement: shared,
+          status: "unverified",
+          verification_level: "user_asserted",
+          source_stage: "collecting",
+          source_turn_id: "turn_same_a",
+          user_confirmed: false,
+          fact_roles: ["status_quo"],
+          related_dir_ids: ["DIR-STATUS-QUO"],
+        },
+        {
+          fact_id: "fact_same_turn_b",
+          statement: shared,
+          status: "unverified",
+          verification_level: "user_asserted",
+          source_stage: "collecting",
+          source_turn_id: "turn_same_b",
+          user_confirmed: false,
+          fact_roles: ["option"],
+          related_dir_ids: ["DIR-OPT-ON-TABLE"],
+        },
+      ],
+    });
+    const understanding = await fixture.buildUnderstandingFromSession(session);
+    const built = light.buildLightInterviewRequest({
+      session,
+      understanding,
+      locale: "en",
+      init_only: false,
+      current_message: { id: "turn_now", text: "Please continue." },
+    });
+    assert.equal(built.ok, true);
+    if (!built.ok) throw new Error("same_text_build_failed");
+    const a = built.request.evidence.find((row) => row.id === "fact_same_turn_a");
+    const b = built.request.evidence.find((row) => row.id === "fact_same_turn_b");
+    assert.ok(a && b);
+    assert.equal(a.source_turn_id, "turn_same_a");
+    assert.equal(b.source_turn_id, "turn_same_b");
+    assert.notDeepEqual(a.text_or_ref, b.text_or_ref);
+    assert.equal(light.restoreLightInterviewText(built.request, a.text_or_ref), shared);
+    assert.equal(light.restoreLightInterviewText(built.request, b.text_or_ref), shared);
+    const option = built.request.decision.options.find(
+      (row) => row.id === "fact_same_turn_b",
+    );
+    assert.ok(option);
+    assert.equal(option.source_turn_id, "turn_same_b");
+  });
+
+  await check("unknown_and_corrected_options_stay_out_of_current_options", async () => {
+    const session = await fixture.buildAnswerSession({
+      sessionId: "sess_r3a_option_markers",
+      locale: "en",
+      originalQuestion: "Should I stay or take the offer?",
+      lastQuestion: "Which options are actually on the table?",
+      facts: [
+        {
+          fact_id: "fact_opt_unknown",
+          statement: "I don't know.",
+          status: "unknown",
+          verification_level: "none",
+          source_stage: "collecting",
+          source_turn_id: "turn_opt_unknown",
+          user_confirmed: false,
+          fact_roles: ["option"],
+          related_dir_ids: ["DIR-OPT-ON-TABLE"],
+        },
+        {
+          fact_id: "fact_opt_declined",
+          statement: "I'd rather not say.",
+          status: "declined",
+          verification_level: "none",
+          source_stage: "collecting",
+          source_turn_id: "turn_opt_declined",
+          user_confirmed: false,
+          fact_roles: ["option"],
+          related_dir_ids: ["DIR-OPT-ON-TABLE"],
+        },
+        {
+          fact_id: "fact_opt_na",
+          statement: "No option applies.",
+          status: "not_applicable",
+          verification_level: "none",
+          source_stage: "collecting",
+          source_turn_id: "turn_opt_na",
+          user_confirmed: false,
+          fact_roles: ["option"],
+          related_dir_ids: ["DIR-OPT-ON-TABLE"],
+        },
+        {
+          fact_id: "fact_opt_old",
+          statement: "Stay at the current company.",
+          status: "unverified",
+          verification_level: "user_asserted",
+          source_stage: "collecting",
+          source_turn_id: "turn_opt_old",
+          user_confirmed: false,
+          fact_roles: ["option"],
+          related_dir_ids: ["DIR-OPT-ON-TABLE"],
+        },
+        {
+          fact_id: "fact_opt_new",
+          statement: "Take the Austin offer.",
+          status: "unverified",
+          verification_level: "user_asserted",
+          source_stage: "collecting",
+          source_turn_id: "turn_opt_new",
+          user_confirmed: false,
+          fact_roles: ["option"],
+          related_dir_ids: ["DIR-OPT-ON-TABLE"],
+          corrects_fact_ids: ["fact_opt_old"],
+        },
+      ],
+    });
+    const understanding = await fixture.buildUnderstandingFromSession(session);
+    const built = light.buildLightInterviewRequest({
+      session,
+      understanding,
+      locale: "en",
+      init_only: false,
+      current_message: { id: "turn_now", text: "Please continue." },
+    });
+    assert.equal(built.ok, true);
+    if (!built.ok) throw new Error("option_marker_build_failed");
+    const evidenceIds = built.request.evidence.map((row) => row.id);
+    assert.equal(evidenceIds.includes("fact_opt_unknown"), true);
+    assert.equal(evidenceIds.includes("fact_opt_declined"), true);
+    assert.equal(evidenceIds.includes("fact_opt_na"), true);
+    assert.equal(evidenceIds.includes("fact_opt_old"), true);
+    assert.equal(evidenceIds.includes("fact_opt_new"), true);
+    const optionIds = built.request.decision.options.map((row) => row.id);
+    assert.equal(optionIds.includes("fact_opt_unknown"), false);
+    assert.equal(optionIds.includes("fact_opt_declined"), false);
+    assert.equal(optionIds.includes("fact_opt_na"), false);
+    assert.equal(optionIds.includes("fact_opt_old"), false);
+    assert.equal(optionIds.includes("fact_opt_new"), true);
+  });
+
+  await check("need_opinion_authorization_counterexamples_and_positives", async () => {
+    const start = await fixture.buildNeedAuthorizationSession({
+      sessionId: "sess_r3a_need_auth",
+      locale: "en",
+    });
+    const understanding = await fixture.buildUnderstandingFromSession(start);
+    const statement = "Staying and the Austin offer are both still under consideration.";
+    const built = light.buildLightInterviewRequest({
+      session: start,
+      understanding,
+      locale: "en",
+      init_only: false,
+      current_message: {
+        id: "turn_need_auth",
+        text: statement,
+      },
+    });
+    assert.equal(built.ok, true);
+    if (!built.ok) throw new Error("need_auth_build_failed");
+    const selectedNeed = fixture.DI21_NEED_ON_TABLE;
+    const otherNeed = fixture.DI21_NEED_OPTION_CONFLICT;
+    const anchorId = fixture.DI21_NEED_AUTH_OPTION_FACT_ID;
+    const selectedRow = built.request.inquiry.catalog.find(
+      (row) => row.need_id === selectedNeed,
+    );
+    const otherRow = built.request.inquiry.catalog.find(
+      (row) => row.need_id === otherNeed,
+    );
+    assert.equal(selectedRow?.formal_selection_eligible, true);
+    assert.equal(otherRow?.formal_selection_eligible, true);
+    assert.equal(built.request.inquiry.can_ask, true);
+    const selectedEligibility = evaluatePrimaryNeedStructuralEligibility({
+      need_id: selectedNeed,
+      blueprint: start.decision_blueprint,
+      dc: start.decision_context,
+    });
+    assert.equal(selectedEligibility.eligible, true, selectedNeed);
+    const optionFact = (start.decision_context?.reality_facts ?? []).find(
+      (row) => row.fact_id === anchorId,
+    );
+    assert.ok(optionFact);
+    assert.equal((optionFact?.fact_roles ?? []).includes("option"), true);
+    assert.equal((optionFact?.related_dir_ids ?? []).includes("DIR-OPT-ON-TABLE"), true);
+    const baseOutput = fixture.syntheticLightOutput({
+      request: built.request,
+      statement,
+      locale: "en",
+      askMode: "ask",
+      selectedNeedId: selectedNeed,
+      preferredNeedId: selectedNeed,
+      formalQuestion: fixture.DI21_NEED_AUTH_OPTION_QUESTION,
+    });
+    const otherQuestionOutput = fixture.syntheticLightOutput({
+      request: built.request,
+      statement,
+      locale: "en",
+      askMode: "ask",
+      selectedNeedId: otherNeed,
+      preferredNeedId: otherNeed,
+      formalQuestion: fixture.DI21_NEED_AUTH_CONFLICT_QUESTION,
+    });
+    const conflict = light.parseLightInterviewOutput(
+      {
+        ...baseOutput,
+        need_opinions: [
+          {
+            need_id: selectedNeed,
+            status: "already_sufficient",
+            rationale: "claimed sufficient while still selecting the same need",
+            evidence_anchors: [anchorId],
+          },
+        ],
+      },
+      built.request,
+      start,
+    );
+    assert.equal(conflict.ok, false);
+    if (!conflict.ok) {
+      assert.match(conflict.reason, /selected_need_status_blocks_ask:already_sufficient/);
+    }
+    const duplicate = light.parseLightInterviewOutput(
+      {
+        ...baseOutput,
+        need_opinions: [
+          {
+            need_id: selectedNeed,
+            status: "relevant_now",
+            rationale: "first copy",
+          },
+          {
+            need_id: selectedNeed,
+            status: "relevant_now",
+            rationale: "second copy",
+          },
+        ],
+      },
+      built.request,
+      start,
+    );
+    assert.equal(duplicate.ok, false);
+    if (!duplicate.ok) assert.match(duplicate.reason, /duplicate_need_opinion/);
+    const outside = light.parseLightInterviewOutput(
+      {
+        ...baseOutput,
+        need_opinions: [
+          {
+            need_id: "need:local:02a-profile-relevant",
+            status: "relevant_now",
+            rationale: "ssot need outside the light catalog",
+          },
+        ],
+      },
+      built.request,
+      start,
+    );
+    assert.equal(outside.ok, false);
+    if (!outside.ok) assert.match(outside.reason, /need_opinion_outside_catalog/);
+    const illegalAnchor = light.parseLightInterviewOutput(
+      {
+        ...otherQuestionOutput,
+        need_opinions: [
+          {
+            need_id: selectedNeed,
+            status: "already_sufficient",
+            rationale: "whitespace anchors must fail closed",
+            evidence_anchors: [` ${anchorId}`],
+          },
+        ],
+      },
+      built.request,
+      start,
+    );
+    assert.equal(illegalAnchor.ok, false);
+    if (!illegalAnchor.ok) {
+      assert.match(illegalAnchor.reason, /already_sufficient_anchor_invalid_string/);
+    }
+    const unknownMarkerSession = fixture.cloneSession(start);
+    unknownMarkerSession.decision_context = {
+      ...unknownMarkerSession.decision_context!,
+      reality_facts: [
+        ...(unknownMarkerSession.decision_context?.reality_facts ?? []),
+        {
+          fact_id: "fact_unknown_option",
+          statement: "I don't know.",
+          status: "unknown",
+          verification_level: "none",
+          source_stage: "collecting",
+          source_turn_id: "turn_unknown_option",
+          user_confirmed: false,
+          fact_roles: ["option"],
+          related_dir_ids: ["DIR-OPT-ON-TABLE"],
+        },
+      ],
+    };
+    const unknownMarker = light.parseLightInterviewOutput(
+      {
+        ...otherQuestionOutput,
+        need_opinions: [
+          {
+            need_id: selectedNeed,
+            status: "already_sufficient",
+            rationale: "unknown marker cannot prove sufficiency",
+            evidence_anchors: ["fact_unknown_option"],
+          },
+        ],
+      },
+      built.request,
+      unknownMarkerSession,
+    );
+    assert.equal(unknownMarker.ok, false);
+    if (!unknownMarker.ok) {
+      assert.match(unknownMarker.reason, /already_sufficient_unverified_marker/);
+    }
+    const conditionalMissing = light.parseLightInterviewOutput(
+      {
+        ...otherQuestionOutput,
+        need_opinions: [
+          {
+            need_id: selectedNeed,
+            status: "conditional",
+            rationale: "conditional without a condition must fail",
+          },
+        ],
+      },
+      built.request,
+      start,
+    );
+    assert.equal(conditionalMissing.ok, false);
+    const conditionalOk = light.parseLightInterviewOutput(
+      {
+        ...otherQuestionOutput,
+        need_opinions: [
+          {
+            need_id: selectedNeed,
+            status: "conditional",
+            rationale: "ask only if the written offer remains open",
+            condition: "the written offer is still open",
+          },
+        ],
+      },
+      built.request,
+      start,
+    );
+    assert.equal(conditionalOk.ok, true, conditionalOk.ok ? "" : conditionalOk.reason);
+    if (!conditionalOk.ok) throw new Error("conditional_parse_failed");
+    const conditionalAdapted = light.adaptLightInterviewOutput({
+      parsed: conditionalOk.output,
+      request: built.request,
+      session: start,
+      understanding,
+    });
+    assert.equal(
+      conditionalAdapted.ok,
+      true,
+      conditionalAdapted.ok ? "" : conditionalAdapted.reason,
+    );
+    if (!conditionalAdapted.ok) throw new Error("conditional_adapt_failed");
+    const conditionalItem = (
+      conditionalAdapted.primary.report_need_assessment as Array<{
+        need_id: string;
+        status: string;
+        condition?: string;
+      }>
+    ).find((row) => row.need_id === selectedNeed);
+    assert.equal(conditionalItem?.status, "conditional");
+    assert.equal(conditionalItem?.condition, "the written offer is still open");
+    const originalConditional = parsePrimaryQaModelOutput(conditionalAdapted.primary, {
+      legalCandidateIds: new Set(),
+      readinessCanAsk: true,
+      mustAsk: built.request.inquiry.must_ask === true,
+      ssotNeedIds: new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id)),
+      candidateNeedIds: new Map(),
+      session: start,
+      codeLayer: start.decision_understanding?.current_intake_layer ?? null,
+      init_only: false,
+    });
+    assert.equal(
+      originalConditional.ok,
+      true,
+      originalConditional.ok ? "" : originalConditional.reason,
+    );
+    const conditionalAuthorized = decideOrdinaryFormalAskAuthorization({
+      selected_need_id: otherNeed,
+      formal_question: fixture.DI21_NEED_AUTH_CONFLICT_QUESTION,
+      must_ask: built.request.inquiry.must_ask === true,
+      assessment: conditionalAdapted.primary
+        .report_need_assessment as ReportNeedAssessmentItem[],
+      blueprint: start.decision_blueprint,
+      dc: start.decision_context,
+    });
+    assert.equal(
+      conditionalAuthorized.authorize,
+      true,
+      conditionalAuthorized.authorize ? "" : conditionalAuthorized.reason,
+    );
+
+    const validAnchor = light.parseLightInterviewOutput(
+      {
+        ...otherQuestionOutput,
+        need_opinions: [
+          {
+            need_id: selectedNeed,
+            status: "already_sufficient",
+            rationale: "current option estimate still supports this need",
+            evidence_anchors: [anchorId],
+          },
+        ],
+      },
+      built.request,
+      start,
+    );
+    assert.equal(validAnchor.ok, true, validAnchor.ok ? "" : validAnchor.reason);
+    if (!validAnchor.ok) throw new Error("valid_anchor_parse_failed");
+    const validAdapted = light.adaptLightInterviewOutput({
+      parsed: validAnchor.output,
+      request: built.request,
+      session: start,
+      understanding,
+    });
+    assert.equal(validAdapted.ok, true, validAdapted.ok ? "" : validAdapted.reason);
+    if (!validAdapted.ok) throw new Error("valid_anchor_adapt_failed");
+    const originalValid = parsePrimaryQaModelOutput(validAdapted.primary, {
+      legalCandidateIds: new Set(),
+      readinessCanAsk: true,
+      mustAsk: built.request.inquiry.must_ask === true,
+      ssotNeedIds: new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id)),
+      candidateNeedIds: new Map(),
+      session: start,
+      codeLayer: start.decision_understanding?.current_intake_layer ?? null,
+      init_only: false,
+    });
+    assert.equal(originalValid.ok, true, originalValid.ok ? "" : originalValid.reason);
+    const validAuthorized = decideOrdinaryFormalAskAuthorization({
+      selected_need_id: otherNeed,
+      formal_question: fixture.DI21_NEED_AUTH_CONFLICT_QUESTION,
+      must_ask: built.request.inquiry.must_ask === true,
+      assessment: validAdapted.primary
+        .report_need_assessment as ReportNeedAssessmentItem[],
+      blueprint: start.decision_blueprint,
+      dc: start.decision_context,
+    });
+    assert.equal(
+      validAuthorized.authorize,
+      true,
+      validAuthorized.authorize ? "" : validAuthorized.reason,
+    );
+
+    const stamped = fixture.stampCurrentNeedJudgment(
+      start,
+      [
+        {
+          need_id: selectedNeed,
+          status: "already_sufficient",
+          rationale: "version-valid blocking judgment",
+          evidence_anchors: [anchorId],
+        },
+      ],
+      { already_sufficient_need_ids: [selectedNeed] },
+    );
+    const stampedUnderstanding = await fixture.buildUnderstandingFromSession(stamped);
+    const stampedBuilt = light.buildLightInterviewRequest({
+      session: stamped,
+      understanding: stampedUnderstanding,
+      locale: "en",
+      init_only: false,
+      current_message: {
+        id: "turn_carried_block",
+        text: statement,
+      },
+    });
+    assert.equal(stampedBuilt.ok, true);
+    if (!stampedBuilt.ok) throw new Error("stamped_build_failed");
+    const noReassessOutput = {
+      ...fixture.syntheticLightOutput({
+        request: stampedBuilt.request,
+        statement,
+        locale: "en",
+        askMode: "ask",
+        selectedNeedId: selectedNeed,
+        preferredNeedId: selectedNeed,
+        formalQuestion: fixture.DI21_NEED_AUTH_OPTION_QUESTION,
+      }),
+      need_opinions: [],
+    };
+    const noReassessParsed = light.parseLightInterviewOutput(
+      noReassessOutput,
+      stampedBuilt.request,
+      stamped,
+    );
+    assert.equal(noReassessParsed.ok, true, noReassessParsed.ok ? "" : noReassessParsed.reason);
+    if (!noReassessParsed.ok) throw new Error("no_reassess_parse_failed");
+    const noReassessAdapted = light.adaptLightInterviewOutput({
+      parsed: noReassessParsed.output,
+      request: stampedBuilt.request,
+      session: stamped,
+      understanding: stampedUnderstanding,
+    });
+    assert.equal(noReassessAdapted.ok, true, noReassessAdapted.ok ? "" : noReassessAdapted.reason);
+    if (!noReassessAdapted.ok) throw new Error("no_reassess_adapt_failed");
+    const carriedItems = (
+      noReassessAdapted.primary.report_need_assessment as Array<{
+        need_id: string;
+        status: string;
+      }>
+    ).find((row) => row.need_id === selectedNeed);
+    assert.equal(carriedItems?.status, "already_sufficient");
+    const carriedPath = noReassessAdapted.primary.investigation_path as {
+      already_sufficient_need_ids?: string[];
+      selected_need_id?: string | null;
+    };
+    assert.equal(
+      (carriedPath.already_sufficient_need_ids ?? []).includes(selectedNeed),
+      true,
+    );
+    const originalBlocked = parsePrimaryQaModelOutput(noReassessAdapted.primary, {
+      legalCandidateIds: new Set(),
+      readinessCanAsk: true,
+      mustAsk: stampedBuilt.request.inquiry.must_ask === true,
+      ssotNeedIds: new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id)),
+      candidateNeedIds: new Map(),
+      session: stamped,
+      codeLayer: stamped.decision_understanding?.current_intake_layer ?? null,
+      init_only: false,
+    });
+    assert.equal(originalBlocked.ok, false);
+    if (!originalBlocked.ok) {
+      assert.match(
+        originalBlocked.reason,
+        /selected_need_status_blocks_ask|selected_need_in_contradictory_path_list/,
+      );
+    }
+
+    const expired = fixture.bumpDecisionContextVersion(stamped);
+    const expiredUnderstanding = stampedUnderstanding;
+    const expiredBuilt = light.buildLightInterviewRequest({
+      session: expired,
+      understanding: expiredUnderstanding,
+      locale: "en",
+      init_only: false,
+      current_message: {
+        id: "turn_expired",
+        text: statement,
+      },
+    });
+    assert.equal(expiredBuilt.ok, true);
+    if (!expiredBuilt.ok) throw new Error("expired_build_failed");
+    const expiredParsed = light.parseLightInterviewOutput(
+      {
+        ...fixture.syntheticLightOutput({
+          request: expiredBuilt.request,
+          statement,
+          locale: "en",
+          askMode: "ask",
+          selectedNeedId: selectedNeed,
+          preferredNeedId: selectedNeed,
+          formalQuestion: fixture.DI21_NEED_AUTH_OPTION_QUESTION,
+        }),
+        need_opinions: [],
+      },
+      expiredBuilt.request,
+      expired,
+    );
+    assert.equal(expiredParsed.ok, true, expiredParsed.ok ? "" : expiredParsed.reason);
+    if (!expiredParsed.ok) throw new Error("expired_parse_failed");
+    const expiredAdapted = light.adaptLightInterviewOutput({
+      parsed: expiredParsed.output,
+      request: expiredBuilt.request,
+      session: expired,
+      understanding: expiredUnderstanding,
+    });
+    assert.equal(expiredAdapted.ok, true, expiredAdapted.ok ? "" : expiredAdapted.reason);
+    if (!expiredAdapted.ok) throw new Error("expired_adapt_failed");
+    const expiredItem = (
+      expiredAdapted.primary.report_need_assessment as Array<{
+        need_id: string;
+        status: string;
+      }>
+    ).find((row) => row.need_id === selectedNeed);
+    assert.equal(expiredItem, undefined);
+    const originalExpired = parsePrimaryQaModelOutput(expiredAdapted.primary, {
+      legalCandidateIds: new Set(),
+      readinessCanAsk: true,
+      mustAsk: expiredBuilt.request.inquiry.must_ask === true,
+      ssotNeedIds: new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id)),
+      candidateNeedIds: new Map(),
+      session: expired,
+      codeLayer: expired.decision_understanding?.current_intake_layer ?? null,
+      init_only: false,
+    });
+    assert.equal(originalExpired.ok, true, originalExpired.ok ? "" : originalExpired.reason);
+    const expiredAuthorized = decideOrdinaryFormalAskAuthorization({
+      selected_need_id: selectedNeed,
+      formal_question: fixture.DI21_NEED_AUTH_OPTION_QUESTION,
+      must_ask: expiredBuilt.request.inquiry.must_ask === true,
+      assessment: expiredAdapted.primary
+        .report_need_assessment as ReportNeedAssessmentItem[],
+      blueprint: expired.decision_blueprint,
+      dc: expired.decision_context,
+    });
+    assert.equal(
+      expiredAuthorized.authorize,
+      true,
+      expiredAuthorized.authorize ? "" : expiredAuthorized.reason,
+    );
+
+    const reassessParsed = light.parseLightInterviewOutput(
+      {
+        ...fixture.syntheticLightOutput({
+          request: stampedBuilt.request,
+          statement,
+          locale: "en",
+          askMode: "ask",
+          selectedNeedId: selectedNeed,
+          preferredNeedId: selectedNeed,
+          formalQuestion: fixture.DI21_NEED_AUTH_OPTION_QUESTION,
+        }),
+        need_opinions: [
+          {
+            need_id: selectedNeed,
+            status: "relevant_now",
+            rationale: "new evidence reopens this previously sufficient need",
+          },
+        ],
+      },
+      stampedBuilt.request,
+      stamped,
+    );
+    assert.equal(reassessParsed.ok, true, reassessParsed.ok ? "" : reassessParsed.reason);
+    if (!reassessParsed.ok) throw new Error("reassess_parse_failed");
+    const reassessAdapted = light.adaptLightInterviewOutput({
+      parsed: reassessParsed.output,
+      request: stampedBuilt.request,
+      session: stamped,
+      understanding: stampedUnderstanding,
+    });
+    assert.equal(reassessAdapted.ok, true, reassessAdapted.ok ? "" : reassessAdapted.reason);
+    if (!reassessAdapted.ok) throw new Error("reassess_adapt_failed");
+    const reassessItem = (
+      reassessAdapted.primary.report_need_assessment as Array<{
+        need_id: string;
+        status: string;
+      }>
+    ).find((row) => row.need_id === selectedNeed);
+    assert.equal(reassessItem?.status, "relevant_now");
+    const originalReassess = parsePrimaryQaModelOutput(reassessAdapted.primary, {
+      legalCandidateIds: new Set(),
+      readinessCanAsk: true,
+      mustAsk: stampedBuilt.request.inquiry.must_ask === true,
+      ssotNeedIds: new Set(REPORT_INFORMATION_NEEDS.map((n) => n.need_id)),
+      candidateNeedIds: new Map(),
+      session: stamped,
+      codeLayer: stamped.decision_understanding?.current_intake_layer ?? null,
+      init_only: false,
+    });
+    assert.equal(originalReassess.ok, true, originalReassess.ok ? "" : originalReassess.reason);
+    const authorized = decideOrdinaryFormalAskAuthorization({
+      selected_need_id: selectedNeed,
+      formal_question: fixture.DI21_NEED_AUTH_OPTION_QUESTION,
+      must_ask: stampedBuilt.request.inquiry.must_ask === true,
+      assessment: reassessAdapted.primary
+        .report_need_assessment as ReportNeedAssessmentItem[],
+      blueprint: stamped.decision_blueprint,
+      dc: stamped.decision_context,
+    });
+    assert.equal(authorized.authorize, true, authorized.authorize ? "" : authorized.reason);
   });
 
   await fixture.restoreDi21DateClock();
