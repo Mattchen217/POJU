@@ -1,5 +1,5 @@
 /**
- * DI21 Primary USER — combinatorial lossless projection candidates (R2-B).
+ * DI21 Primary USER — combinatorial lossless projection candidates (R2-B / R2-B-FU1).
  *
  * Pure post-compaction transforms. Offline-only: production request construction,
  * barrels, compactors, and existing tests must not import this module.
@@ -8,7 +8,12 @@
  * is never mutated. No module-level mutable cache.
  */
 
+import { buildOpenRouterResponsesBody } from "../../llm/openrouter-responses";
 import { projectPrimaryDefinitionRefs } from "./primary-qa-definition-ref-projection";
+import {
+  REPORT_INFORMATION_NEEDS,
+  REPORT_INFORMATION_NEEDS_VERSION,
+} from "./report-information-needs.v1";
 
 export const PRIMARY_NEED_ROW_TABLE_VERSION =
   "di21.primary.need.row.v1" as const;
@@ -22,12 +27,31 @@ export const PRIMARY_COVERAGE_ROW_READING_NOTE =
   "Offline candidate V4: understanding_state.report_coverage.items may contain coverage_row_table groups for consecutive items with identical field structure. Expand each group by its fields list before applying coverage rules. Original item order is preserved.";
 
 const MIN_SHARE_UTF16_LENGTH = 80;
+const SSOT_NEED_COUNT = 51;
+const OFFLINE_SESSION_ID = "offline_synth";
+const OFFLINE_MODEL = "openai/gpt-6-luna-pro";
 
 const PENDING_CONTEXT_KEYS = [
   "pending_control_context",
   "pending_answer_context",
   "conflict_clarification_context",
 ] as const;
+
+const NEED_BLOCK_KEYS = [
+  "report_information_needs_version",
+  "needs",
+] as const;
+
+const COVERAGE_BASE_FIELDS = [
+  "page_id",
+  "section_id",
+  "ddr_id",
+  "status",
+  "missing_dir_ids",
+  "asks_user",
+] as const;
+
+const COVERAGE_OPTIONAL_FIELDS = ["unit_id", "need_ids", "resolution"] as const;
 
 /**
  * Production projected Need key order from projectReportInformationNeedsForPrimary.
@@ -65,7 +89,8 @@ export type LosslessVariant =
   | "v4"
   | "v5"
   | "v3_only"
-  | "v4_only";
+  | "v4_only"
+  | "v34_only";
 
 export type LosslessHitCounts = {
   v1_definition_refs: number;
@@ -395,15 +420,27 @@ function sameKeyOrder(actual: string[], expected: readonly string[]): boolean {
   return true;
 }
 
-function needsAreHomogeneousProduction(
-  needs: unknown,
-): needs is Array<Record<string, unknown>> {
-  if (!Array.isArray(needs) || needs.length === 0) return false;
-  for (const row of needs) {
+function sameOrderedKeys(actual: string[], expected: readonly string[]): boolean {
+  return sameKeyOrder(actual, expected);
+}
+
+function needsMatchCurrentSsot(
+  block: Record<string, unknown>,
+): block is Record<string, unknown> & { needs: Array<Record<string, unknown>> } {
+  if (!sameOrderedKeys(keysInOrder(block), NEED_BLOCK_KEYS)) return false;
+  if (block.report_information_needs_version !== REPORT_INFORMATION_NEEDS_VERSION) {
+    return false;
+  }
+  const needs = block.needs;
+  if (!Array.isArray(needs) || needs.length !== SSOT_NEED_COUNT) return false;
+  if (needs.length !== REPORT_INFORMATION_NEEDS.length) return false;
+  for (let i = 0; i < needs.length; i += 1) {
+    const row = needs[i];
     if (!isPlainObject(row)) return false;
     if (!sameKeyOrder(keysInOrder(row), PRODUCTION_PROJECTED_NEED_FIELDS)) {
       return false;
     }
+    if (row.need_id !== REPORT_INFORMATION_NEEDS[i]?.need_id) return false;
   }
   return true;
 }
@@ -420,10 +457,10 @@ function applyV3(user: Record<string, unknown>): {
   if (hasOwn(block, "need_row_table")) {
     return { user, hits: 0, reading_note: null };
   }
-  const needs = block.needs;
-  if (!needsAreHomogeneousProduction(needs)) {
+  if (!needsMatchCurrentSsot(block)) {
     return { user, hits: 0, reading_note: null };
   }
+  const needs = block.needs;
   const fields = [...PRODUCTION_PROJECTED_NEED_FIELDS];
   const rows = needs.map((need) => fields.map((field) => need[field]));
   const nextBlock: Record<string, unknown> = {
@@ -441,8 +478,25 @@ function applyV3(user: Record<string, unknown>): {
   };
 }
 
-function coverageItemSignature(item: Record<string, unknown>): string {
-  return keysInOrder(item).join("\u0001");
+function coverageKeysAreCompact(keys: string[]): boolean {
+  if (keys.length < COVERAGE_BASE_FIELDS.length) return false;
+  for (let i = 0; i < COVERAGE_BASE_FIELDS.length; i += 1) {
+    if (keys[i] !== COVERAGE_BASE_FIELDS[i]) return false;
+  }
+  let optionalCursor = 0;
+  for (let i = COVERAGE_BASE_FIELDS.length; i < keys.length; i += 1) {
+    const key = keys[i]!;
+    let found = -1;
+    for (let j = optionalCursor; j < COVERAGE_OPTIONAL_FIELDS.length; j += 1) {
+      if (COVERAGE_OPTIONAL_FIELDS[j] === key) {
+        found = j;
+        break;
+      }
+    }
+    if (found < 0) return false;
+    optionalCursor = found + 1;
+  }
+  return true;
 }
 
 function isCoverageGroup(value: unknown): boolean {
@@ -473,22 +527,29 @@ function applyV4(user: Record<string, unknown>): {
   while (i < items.length) {
     const current = items[i];
     if (!isPlainObject(current)) {
-      nextItems.push(current);
-      i += 1;
-      continue;
+      return { user, hits: 0, reading_note: null };
     }
-    const signature = coverageItemSignature(current);
+    const fields = keysInOrder(current);
+    if (!coverageKeysAreCompact(fields)) {
+      return { user, hits: 0, reading_note: null };
+    }
     let j = i + 1;
     while (j < items.length) {
       const peek = items[j];
-      if (!isPlainObject(peek) || coverageItemSignature(peek) !== signature) {
+      if (!isPlainObject(peek)) {
+        return { user, hits: 0, reading_note: null };
+      }
+      const peekFields = keysInOrder(peek);
+      if (!coverageKeysAreCompact(peekFields)) {
+        return { user, hits: 0, reading_note: null };
+      }
+      if (!sameOrderedKeys(peekFields, fields)) {
         break;
       }
       j += 1;
     }
     const runLength = j - i;
     if (runLength >= 2) {
-      const fields = keysInOrder(current);
       const rows: unknown[][] = [];
       for (let k = i; k < j; k += 1) {
         const rowObj = items[k] as Record<string, unknown>;
@@ -497,7 +558,7 @@ function applyV4(user: Record<string, unknown>): {
       nextItems.push({
         coverage_row_table: {
           version: PRIMARY_COVERAGE_ROW_TABLE_VERSION,
-          fields,
+          fields: [...fields],
           rows,
         },
       });
@@ -532,25 +593,30 @@ function combineNotes(a: string | null, b: string | null): string | null {
   return a ?? b;
 }
 
-function buildResponsesBody(input: {
+function promptWithNote(developerPrompt: string, note: string | null): string {
+  return note ? `${developerPrompt}\n${note}` : developerPrompt;
+}
+
+export function buildOfflinePrimaryResponsesBody(input: {
   developerPrompt: string;
-  userJson: string;
-  sessionId: string;
+  user: Record<string, unknown>;
+  readingNote?: string | null;
 }): Record<string, unknown> {
-  // Local object construction only. Imported lazily by callers that already
-  // loaded the pure helper; this module stays free of transport.
-  return {
-    model: "openai/gpt-6-luna-pro",
-    stream: true,
-    store: false,
-    input: [{ role: "user", content: input.userJson }],
-    reasoning: { effort: "high", summary: "auto" },
+  return buildOpenRouterResponsesBody({
+    model: OFFLINE_MODEL,
+    messages: [
+      {
+        role: "system",
+        content: promptWithNote(input.developerPrompt, input.readingNote ?? null),
+      },
+      { role: "user", content: JSON.stringify(input.user) },
+    ],
     max_output_tokens: 20_000,
     temperature: 0.2,
-    instructions: input.developerPrompt,
-    text: { format: { type: "json_object" } },
-    session_id: input.sessionId,
-  };
+    json_mode: true,
+    reasoning: { effort: "high", summary: "auto" },
+    session_id: OFFLINE_SESSION_ID,
+  });
 }
 
 function candidateHasNetGain(input: {
@@ -571,33 +637,30 @@ function candidateHasNetGain(input: {
   if (!input.developerPrompt) {
     return input.candidateNote == null;
   }
-  const baselinePrompt = input.baselineNote
-    ? `${input.developerPrompt}\n${input.baselineNote}`
-    : input.developerPrompt;
-  const candidatePrompt = input.candidateNote
-    ? `${input.developerPrompt}\n${input.candidateNote}`
-    : input.developerPrompt;
-  const baselineInstr = utf8ByteLength(baselinePrompt, input.encoder);
-  const candidateInstr = utf8ByteLength(candidatePrompt, input.encoder);
-  const baselineInput = utf8ByteLength(baselineJson, input.encoder);
-  const candidateInput = utf8ByteLength(candidateJson, input.encoder);
-  if (!(candidateInstr + candidateInput < baselineInstr + baselineInput)) {
-    return false;
-  }
   const baselineBody = JSON.stringify(
-    buildResponsesBody({
-      developerPrompt: baselinePrompt,
-      userJson: baselineJson,
-      sessionId: "offline_synth",
+    buildOfflinePrimaryResponsesBody({
+      developerPrompt: input.developerPrompt,
+      user: input.baseline,
+      readingNote: input.baselineNote,
     }),
   );
   const candidateBody = JSON.stringify(
-    buildResponsesBody({
-      developerPrompt: candidatePrompt,
-      userJson: candidateJson,
-      sessionId: "offline_synth",
+    buildOfflinePrimaryResponsesBody({
+      developerPrompt: input.developerPrompt,
+      user: input.candidate,
+      readingNote: input.candidateNote,
     }),
   );
+  const baselinePrompt = promptWithNote(input.developerPrompt, input.baselineNote);
+  const candidatePrompt = promptWithNote(input.developerPrompt, input.candidateNote);
+  if (
+    !(
+      utf8ByteLength(candidatePrompt, input.encoder) + candidateBytes <
+      utf8ByteLength(baselinePrompt, input.encoder) + baselineBytes
+    )
+  ) {
+    return false;
+  }
   return utf8ByteLength(candidateBody, input.encoder) < utf8ByteLength(baselineBody, input.encoder);
 }
 
@@ -620,9 +683,15 @@ function applyVariant(
   const useV1 = variant === "v1" || variant === "v2" || variant === "v5";
   const useV2 = variant === "v2" || variant === "v5";
   const useV3 =
-    variant === "v3" || variant === "v3_only" || variant === "v5";
+    variant === "v3" ||
+    variant === "v3_only" ||
+    variant === "v34_only" ||
+    variant === "v5";
   const useV4 =
-    variant === "v4" || variant === "v4_only" || variant === "v5";
+    variant === "v4" ||
+    variant === "v4_only" ||
+    variant === "v34_only" ||
+    variant === "v5";
 
   if (useV1) {
     const v1 = applyV1(current);
@@ -708,7 +777,8 @@ export function projectPrimaryLosslessCandidate(
     variant === "v4" ||
     variant === "v5" ||
     variant === "v3_only" ||
-    variant === "v4_only";
+    variant === "v4_only" ||
+    variant === "v34_only";
 
   if (
     !candidateHasNetGain({

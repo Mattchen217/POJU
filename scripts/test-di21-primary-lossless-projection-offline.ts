@@ -158,6 +158,106 @@ function isRefObject(value: unknown): value is { ref: string } {
   return isPlainObject(value) && Object.keys(value).length === 1 && typeof value.ref === "string";
 }
 
+/**
+ * Independent restore contract. Must not import candidate-module field
+ * constants as the sole expected-field authority.
+ */
+const INDEPENDENT_NEED_TABLE_VERSION = "di21.primary.need.row.v1";
+const INDEPENDENT_COVERAGE_TABLE_VERSION = "di21.primary.coverage.row.v1";
+const INDEPENDENT_SSOT_VERSION = "1";
+const INDEPENDENT_NEED_COUNT = 51;
+const INDEPENDENT_NEED_OUTER_KEYS = [
+  "report_information_needs_version",
+  "needs",
+] as const;
+const INDEPENDENT_NEED_TABLE_OUTER_KEYS = [
+  "report_information_needs_version",
+  "need_row_table",
+] as const;
+const INDEPENDENT_NEED_FIELDS = [
+  "need_id",
+  "served_by_units",
+  "collection_cluster",
+  "description_zh",
+  "why_it_matters_zh",
+  "source_kind",
+  "necessity",
+  "decision_materiality",
+  "ask_policy",
+  "applicability",
+  "readiness_effect",
+  "missing_behavior",
+  "sufficient_when_zh",
+  "dir_ids",
+  "related_ddr_ids",
+  "fact_role_refs",
+  "code_applicability_active",
+  "user_ask_eligible",
+  "formal_selection_eligible",
+  "formal_selection_block_reason",
+  "fact_summary",
+] as const;
+const INDEPENDENT_COVERAGE_BASE_FIELDS = [
+  "page_id",
+  "section_id",
+  "ddr_id",
+  "status",
+  "missing_dir_ids",
+  "asks_user",
+] as const;
+const INDEPENDENT_COVERAGE_OPTIONAL_FIELDS = [
+  "unit_id",
+  "need_ids",
+  "resolution",
+] as const;
+const INDEPENDENT_TABLE_KEYS = ["version", "fields", "rows"] as const;
+const INDEPENDENT_PLAIN_COMPAT_FIELDS = [
+  "problem_understanding_assessment",
+  "desired_outcome_assessment",
+  "report_coverage_assessment",
+  "current_intake_layer",
+] as const;
+
+function sameKeyList(actual: string[], expected: readonly string[]): boolean {
+  if (actual.length !== expected.length) return false;
+  return actual.every((key, i) => key === expected[i]);
+}
+
+function coverageKeysLegal(keys: string[]): boolean {
+  if (keys.length < INDEPENDENT_COVERAGE_BASE_FIELDS.length) return false;
+  for (let i = 0; i < INDEPENDENT_COVERAGE_BASE_FIELDS.length; i += 1) {
+    if (keys[i] !== INDEPENDENT_COVERAGE_BASE_FIELDS[i]) return false;
+  }
+  let cursor = 0;
+  for (let i = INDEPENDENT_COVERAGE_BASE_FIELDS.length; i < keys.length; i += 1) {
+    const key = keys[i]!;
+    let found = -1;
+    for (let j = cursor; j < INDEPENDENT_COVERAGE_OPTIONAL_FIELDS.length; j += 1) {
+      if (INDEPENDENT_COVERAGE_OPTIONAL_FIELDS[j] === key) {
+        found = j;
+        break;
+      }
+    }
+    if (found < 0) return false;
+    cursor = found + 1;
+  }
+  return true;
+}
+
+function snapshotAuthorities(user: Record<string, unknown>): {
+  user: string;
+  dc: string;
+  blueprint: string;
+  understanding: string;
+} {
+  return {
+    user: JSON.stringify(user),
+    dc: JSON.stringify(user.decision_context ?? null),
+    blueprint: JSON.stringify(user.decision_blueprint ?? null),
+    understanding: JSON.stringify(user.understanding_state ?? null),
+  };
+}
+
 function parseFactRef(path: string): number | null {
   const prefix = "decision_context.reality_facts.";
   const suffix = ".statement";
@@ -196,7 +296,12 @@ function expandCandidateIndependently(
       const definition = cloneDc.definition;
       if (isPlainObject(definition)) {
         for (const key of ["concrete_event", "decision_question"] as const) {
-          if (isRefObject(baseSnap[key])) continue;
+          if (isRefObject(baseSnap[key])) {
+            if (JSON.stringify(cloneSnap[key]) !== JSON.stringify(baseSnap[key])) {
+              throw new Error(`v1_existing_ref_mutated_${key}`);
+            }
+            continue;
+          }
           const expected =
             key === "concrete_event"
               ? "decision_context.definition.concrete_event"
@@ -216,15 +321,28 @@ function expandCandidateIndependently(
     }
   }
 
+  const baseAic = baseline.answer_interpretation_context;
   const cloneAic = clone.answer_interpretation_context;
   const cloneDc = clone.decision_context;
   if (isPlainObject(cloneAic) && isPlainObject(cloneDc)) {
     const aicFacts = cloneAic.related_reality_facts;
     const dcFacts = cloneDc.reality_facts;
+    const baseFacts =
+      isPlainObject(baseAic) && Array.isArray(baseAic.related_reality_facts)
+        ? baseAic.related_reality_facts
+        : [];
     if (Array.isArray(aicFacts) && Array.isArray(dcFacts)) {
       for (let i = 0; i < aicFacts.length; i += 1) {
         const row = aicFacts[i];
-        if (!isPlainObject(row) || !isRefObject(row.statement)) continue;
+        const baseRow = baseFacts[i];
+        if (!isPlainObject(row)) continue;
+        if (isPlainObject(baseRow) && isRefObject(baseRow.statement)) {
+          if (JSON.stringify(row.statement) !== JSON.stringify(baseRow.statement)) {
+            throw new Error("v2_existing_fact_ref_mutated");
+          }
+          continue;
+        }
+        if (!isRefObject(row.statement)) continue;
         const idx = parseFactRef(row.statement.ref);
         if (idx == null || idx >= dcFacts.length) {
           throw new Error("v2_fact_ref_unreadable");
@@ -241,10 +359,22 @@ function expandCandidateIndependently(
     }
     const aicConstraints = cloneAic.related_constraints;
     const dcConstraints = cloneDc.constraints;
+    const baseConstraints =
+      isPlainObject(baseAic) && Array.isArray(baseAic.related_constraints)
+        ? baseAic.related_constraints
+        : [];
     if (Array.isArray(aicConstraints) && Array.isArray(dcConstraints)) {
       for (let i = 0; i < aicConstraints.length; i += 1) {
         const row = aicConstraints[i];
-        if (!isPlainObject(row) || !isRefObject(row.statement)) continue;
+        const baseRow = baseConstraints[i];
+        if (!isPlainObject(row)) continue;
+        if (isPlainObject(baseRow) && isRefObject(baseRow.statement)) {
+          if (JSON.stringify(row.statement) !== JSON.stringify(baseRow.statement)) {
+            throw new Error("v2_existing_constraint_ref_mutated");
+          }
+          continue;
+        }
+        if (!isRefObject(row.statement)) continue;
         const idx = parseConstraintRef(row.statement.ref);
         if (idx == null || idx >= dcConstraints.length) {
           throw new Error("v2_constraint_ref_unreadable");
@@ -262,9 +392,21 @@ function expandCandidateIndependently(
   }
 
   const needsBlock = clone.report_information_needs;
-  if (isPlainObject(needsBlock) && isPlainObject(needsBlock.need_row_table)) {
+  if (isPlainObject(needsBlock) && Object.prototype.hasOwnProperty.call(needsBlock, "need_row_table")) {
+    if (Object.prototype.hasOwnProperty.call(needsBlock, "needs")) {
+      throw new Error("v3_mixed_structure");
+    }
+    if (!sameKeyList(Object.keys(needsBlock), INDEPENDENT_NEED_TABLE_OUTER_KEYS)) {
+      throw new Error("v3_outer_keys");
+    }
+    if (needsBlock.report_information_needs_version !== INDEPENDENT_SSOT_VERSION) {
+      throw new Error("v3_ssot_version");
+    }
     const table = needsBlock.need_row_table;
-    if (table.version !== "di21.primary.need.row.v1") {
+    if (!isPlainObject(table) || !sameKeyList(Object.keys(table), INDEPENDENT_TABLE_KEYS)) {
+      throw new Error("v3_table_wrapper");
+    }
+    if (table.version !== INDEPENDENT_NEED_TABLE_VERSION) {
       throw new Error("v3_unknown_table_version");
     }
     if (!Array.isArray(table.fields) || !Array.isArray(table.rows)) {
@@ -273,6 +415,12 @@ function expandCandidateIndependently(
     const fields = table.fields;
     if (fields.some((field) => typeof field !== "string")) {
       throw new Error("v3_non_string_field");
+    }
+    if (!sameKeyList(fields as string[], INDEPENDENT_NEED_FIELDS)) {
+      throw new Error("v3_field_contract");
+    }
+    if (table.rows.length !== INDEPENDENT_NEED_COUNT) {
+      throw new Error("v3_need_count");
     }
     const needs = table.rows.map((row, rowIndex) => {
       if (!Array.isArray(row) || row.length !== fields.length) {
@@ -284,7 +432,7 @@ function expandCandidateIndependently(
         if (Object.prototype.hasOwnProperty.call(obj, key)) {
           throw new Error("v3_duplicate_field");
         }
-        if (!Object.prototype.hasOwnProperty.call(row, i) && row[i] === undefined) {
+        if (!Object.prototype.hasOwnProperty.call(row, i)) {
           throw new Error("v3_missing_value");
         }
         obj[key] = row[i];
@@ -295,19 +443,36 @@ function expandCandidateIndependently(
       report_information_needs_version: needsBlock.report_information_needs_version,
       needs,
     };
+    if (!sameKeyList(Object.keys(clone.report_information_needs as object), INDEPENDENT_NEED_OUTER_KEYS)) {
+      throw new Error("v3_restored_outer_keys");
+    }
   }
 
   const us = clone.understanding_state;
   if (isPlainObject(us) && isPlainObject(us.report_coverage) && Array.isArray(us.report_coverage.items)) {
+    const hasGroup = us.report_coverage.items.some(
+      (item) =>
+        isPlainObject(item) &&
+        Object.prototype.hasOwnProperty.call(item, "coverage_row_table"),
+    );
     const expanded: unknown[] = [];
     for (const item of us.report_coverage.items) {
-      if (isPlainObject(item) && isPlainObject(item.coverage_row_table)) {
+      if (isPlainObject(item) && Object.prototype.hasOwnProperty.call(item, "coverage_row_table")) {
+        if (Object.keys(item).length !== 1) {
+          throw new Error("v4_extra_wrapper_fields");
+        }
         const table = item.coverage_row_table;
-        if (table.version !== "di21.primary.coverage.row.v1") {
+        if (!isPlainObject(table) || !sameKeyList(Object.keys(table), INDEPENDENT_TABLE_KEYS)) {
+          throw new Error("v4_table_wrapper");
+        }
+        if (table.version !== INDEPENDENT_COVERAGE_TABLE_VERSION) {
           throw new Error("v4_unknown_table_version");
         }
-        if (!Array.isArray(table.fields) || !Array.isArray(table.rows)) {
+        if (!Array.isArray(table.fields) || !Array.isArray(table.rows) || table.rows.length < 2) {
           throw new Error("v4_table_shape");
+        }
+        if (!coverageKeysLegal(table.fields as string[])) {
+          throw new Error("v4_field_contract");
         }
         for (const row of table.rows) {
           if (!Array.isArray(row) || row.length !== table.fields.length) {
@@ -317,10 +482,20 @@ function expandCandidateIndependently(
           for (let i = 0; i < table.fields.length; i += 1) {
             const key = table.fields[i];
             if (typeof key !== "string") throw new Error("v4_non_string_field");
+            if (Object.prototype.hasOwnProperty.call(obj, key)) {
+              throw new Error("v4_duplicate_field");
+            }
             obj[key] = row[i];
           }
           expanded.push(obj);
         }
+      } else if (isPlainObject(item)) {
+        if (hasGroup && !coverageKeysLegal(Object.keys(item))) {
+          throw new Error("v4_mixed_or_unknown_item");
+        }
+        expanded.push(item);
+      } else if (hasGroup) {
+        throw new Error("v4_damaged_item");
       } else {
         expanded.push(item);
       }
@@ -501,9 +676,6 @@ async function main() {
   const { compactPrimaryUserObject } = await import(
     "../lib/poju/decision-intake/primary-qa-user-compact"
   );
-  const { buildOpenRouterResponsesBody } = await import(
-    "../lib/llm/openrouter-responses"
-  );
   const { buildPrimaryQaDeveloperPrompt } = await import(
     "../lib/poju/decision-intake/primary-qa-developer-prompt"
   );
@@ -526,6 +698,7 @@ async function main() {
     "v5",
     "v3_only",
     "v4_only",
+    "v34_only",
   ] as const;
 
   const compositionRows: Array<Record<string, unknown>> = [];
@@ -543,17 +716,10 @@ async function main() {
     messages: Array<{ role: string; content: string }>;
   }) {
     const userJson = JSON.stringify(round.user);
-    const body = buildOpenRouterResponsesBody({
-      model: "openai/gpt-6-luna-pro",
-      messages: round.messages as Array<{
-        role: "user" | "assistant" | "system";
-        content: string;
-      }>,
-      max_output_tokens: 20_000,
-      temperature: 0.2,
-      json_mode: true,
-      reasoning: { effort: "high", summary: "auto" },
-      session_id: "offline_synth",
+    const body = projection.buildOfflinePrimaryResponsesBody({
+      developerPrompt: round.developerPrompt,
+      user: round.user,
+      readingNote: null,
     });
     const bodyJson = JSON.stringify(body);
     const instructions = typeof body.instructions === "string" ? body.instructions : "";
@@ -644,24 +810,20 @@ async function main() {
         { developerPrompt: round.developerPrompt },
       );
       const candidateJson = JSON.stringify(built.user);
-      const notePrompt = built.reading_note
-        ? `${round.developerPrompt}\n${built.reading_note}`
-        : round.developerPrompt;
-      const candidateBody = buildOpenRouterResponsesBody({
-        model: "openai/gpt-6-luna-pro",
-        messages: [
-          { role: "system", content: notePrompt },
-          { role: "user", content: candidateJson },
-        ],
-        max_output_tokens: 20_000,
-        temperature: 0.2,
-        json_mode: true,
-        reasoning: { effort: "high", summary: "auto" },
-        session_id: "offline_synth",
+      const candidateBody = projection.buildOfflinePrimaryResponsesBody({
+        developerPrompt: round.developerPrompt,
+        user: built.user,
+        readingNote: built.reading_note,
       });
       const candidateBodyJson = JSON.stringify(candidateBody);
       const userDelta = utf8Bytes(candidateJson) - utf8Bytes(userJson);
       const bodyDelta = utf8Bytes(candidateBodyJson) - utf8Bytes(baseBody);
+      const readingNoteUtf8 = built.reading_note ? utf8Bytes(built.reading_note) : 0;
+      if (variant === "v0") {
+        assert.equal(userDelta, 0, `${round.label} v0 user_utf8_delta`);
+        assert.equal(bodyDelta, 0, `${round.label} v0 body_utf8_delta`);
+        assert.equal(readingNoteUtf8, 0, `${round.label} v0 reading_note_utf8`);
+      }
       const net =
         accepted.accepted &&
         utf8Bytes(candidateJson) < utf8Bytes(userJson) &&
@@ -673,7 +835,7 @@ async function main() {
         reported_net_gain: net,
         user_utf8_delta: userDelta,
         body_utf8_delta: bodyDelta,
-        reading_note_utf8: built.reading_note ? utf8Bytes(built.reading_note) : 0,
+        reading_note_utf8: readingNoteUtf8,
         hits: built.hits,
       });
       hitRows.push({
@@ -731,7 +893,7 @@ async function main() {
       },
     });
     assert.equal(calls, 1);
-    assert.equal(result.ok, true);
+    assert.equal(result.ok, true, "constructor capture parse_ok");
     const user = fixture.parseCapturedUser(captured);
     const needs = user.report_information_needs as {
       needs: Array<{ need_id: string }>;
@@ -779,6 +941,12 @@ async function main() {
     developerPrompt: string;
     user: Record<string, unknown>;
     messages: Array<{ role: string; content: string }>;
+    constructor_captured?: boolean;
+    parse_ok?: boolean | null;
+    authorization_result?: string | null;
+    turn_result?: string | null;
+    call_count?: number;
+    active_context?: string | null;
     primary_ok: boolean | null;
     constructor_error: string | null;
   }> = [];
@@ -836,11 +1004,15 @@ async function main() {
         sessionId: `sess_${row.label}`,
         sourceTurnId: `turn_${row.label}`,
       });
-      if (captured.constructor_error || !captured.user.init_only) {
+      if (!captured.constructor_captured || !captured.user.init_only) {
         throw new Error(
           `${row.label} first-turn capture failed: ${captured.constructor_error ?? "missing_init_only"}`,
         );
       }
+      assert.equal(captured.call_count, 1, `${row.label} bootstrap primary calls`);
+      assert.equal(captured.parse_ok, true, `${row.label} bootstrap parse_ok`);
+      assert.ok(captured.turn_result, `${row.label} bootstrap turn_result`);
+      assert.ok(captured.authorization_result, `${row.label} bootstrap authorization_result`);
       assert.equal(
         (captured.user.current_user_message as { id?: string } | undefined)?.id,
         `turn_${row.label}`,
@@ -875,13 +1047,27 @@ async function main() {
           fact_id: "fact_role_b",
           statement: shared,
           status: "confirmed",
-          verification_level: "user_stated",
+          verification_level: "independently_verified",
           source_stage: "collecting",
           source_turn_id: "turn_src_b",
           user_confirmed: true,
           fact_roles: ["option"],
           related_dir_ids: ["DIR-OPT-ON-TABLE"],
           corrects_fact_ids: ["fact_role_a"],
+        },
+        {
+          fact_id: "fact_aic_constraint_share",
+          statement: fixture.padToUtf16(
+            96,
+            "synthetic authorized hard-constraint fact visible to AIC this turn ",
+          ),
+          status: "unverified",
+          verification_level: "user_asserted",
+          source_stage: "collecting",
+          source_turn_id: "turn_src_c",
+          user_confirmed: false,
+          fact_roles: ["hard_constraint"],
+          related_dir_ids: ["DIR-OPT-CONSTRAINTS"],
         },
       ],
       constraints: [
@@ -951,11 +1137,16 @@ async function main() {
         },
         {
           role: "assistant",
-          content: "",
+          content: fixture.DI21_PFA_SENTINEL,
           timestamp: fixture.DI21_SYNTH_NOW,
           client_id: "pfa_mirror",
-          conversation_provenance: { kind: "pfa_display_only" },
-        } as never,
+          meta: {
+            conversation_provenance: {
+              kind: "pfa_display_only",
+              fact_authority: "non_user",
+            },
+          },
+        },
       ],
     });
     const captured = await fixture.captureOrdinaryAnswer({
@@ -965,9 +1156,17 @@ async function main() {
       sourceTurnId: "turn_r2b_answer_1",
       locale: "zh",
     });
-    if (captured.constructor_error) {
+    if (!captured.constructor_captured) {
       throw new Error(`ordinary capture failed: ${captured.constructor_error}`);
     }
+    assert.equal(captured.call_count, 1, "ordinary primary calls");
+    assert.equal(captured.parse_ok, true, "ordinary parse_ok");
+    assert.ok(captured.authorization_result, "ordinary authorization_result");
+    assert.ok(captured.turn_result, "ordinary turn_result");
+    assert.equal(captured.active_context, "ordinary");
+    assert.equal(captured.user.pending_control_context, undefined);
+    assert.equal(captured.user.pending_answer_context, undefined);
+    assert.equal(captured.user.conflict_clarification_context, undefined);
     const facts = (
       (captured.user.decision_context as Record<string, unknown>)
         .reality_facts as Array<Record<string, unknown>>
@@ -976,11 +1175,28 @@ async function main() {
     const ids = facts.map((f) => f.fact_id);
     assert.ok(ids.includes("fact_role_a"));
     assert.ok(ids.includes("fact_role_b"));
+    const lastSent = (
+      captured.user.answer_interpretation_context as Record<string, unknown>
+    ).last_sent_question as Record<string, unknown>;
+    assert.deepEqual(lastSent.dir_ids, ["DIR-OPT-CONSTRAINTS"]);
+    assert.ok(Array.isArray(lastSent.ddr_ids) && (lastSent.ddr_ids as string[]).length > 0);
+    assert.equal(
+      (lastSent.ddr_ids as string[]).some((id) => id === "DDR-TEST" || id.startsWith("DDR_FOR_")),
+      false,
+    );
+    assert.deepEqual(lastSent.fact_role_codes, [fixture.DI21_CONSTRAINT_ROLE]);
     const history = captured.user.conversation_history as Array<{
       content: string;
       turn_id: string | null;
+      provenance?: { kind?: string };
     }>;
     assert.ok(history.length >= 3);
+    const pfa = history.find((row) => row.turn_id === "pfa_mirror");
+    assert.ok(pfa, "PFA history identity retained");
+    assert.equal(pfa!.provenance?.kind, "pfa_display_only");
+    assert.equal(pfa!.content, "");
+    const userBlob = JSON.stringify(captured.user);
+    assert.equal(userBlob.includes(fixture.DI21_PFA_SENTINEL), false);
     capturedRounds.push(captured);
 
     const second = await fixture.captureOrdinaryAnswer({
@@ -990,13 +1206,17 @@ async function main() {
       sourceTurnId: "turn_r2b_answer_2",
       locale: "zh",
     });
-    if (second.constructor_error) {
+    if (!second.constructor_captured) {
       throw new Error(`followup capture failed: ${second.constructor_error}`);
     }
+    assert.equal(second.call_count, 1, "followup primary calls");
+    assert.equal(second.parse_ok, true, "followup parse_ok");
+    assert.ok(second.authorization_result, "followup authorization_result");
+    assert.ok(second.turn_result, "followup turn_result");
     capturedRounds.push(second);
   });
 
-  await check("C. dedicated contexts via constructor or labeled local overlay", async () => {
+  await check("C. dedicated contexts via constructor; coexistence stays local overlay", async () => {
     const base = await fixture.buildAnswerSession({
       sessionId: "sess_r2b_dedicated",
       locale: "zh",
@@ -1004,292 +1224,125 @@ async function main() {
       lastQuestion: "有哪些硬性约束绝对不能突破？",
     });
 
-    let pendingControlCaptured = false;
-    try {
-      const { validateTopicHypothesis, evaluateTopicReassessmentProposal } =
-        await import("../lib/poju/decision-intake/topic-hypothesis");
-      const { queueTopicReassessmentControl } = await import(
-        "../lib/poju/decision-intake/topic-reassessment-blueprint-update"
-      );
-      const { REPORT_INFORMATION_NEEDS_VERSION: ver } = await import(
-        "../lib/poju/decision-intake/report-information-needs.v1"
-      );
-      const hyp = validateTopicHypothesis({
-        primary_topic_code: "relocation",
-        secondary_topic_codes: [],
-        confidence: "high",
-        evidence_summary: "synthetic topic shift",
-      });
-      const proposal = evaluateTopicReassessmentProposal({
-        topic_reassessment_required: true,
-        hypothesis: hyp,
-        blueprint: base.decision_blueprint,
-      });
-      const u = base.decision_understanding!;
-      const queued = queueTopicReassessmentControl({
-        session: {
-          ...base,
-          decision_understanding: {
-            ...u,
-            investigation_path: {
-              current_focus: "topic_shift",
-              selected_need_id: null,
-              formal_question: null,
-              selection_reason: "r2b",
-              deferred_need_ids: [],
-              not_relevant_need_ids: [],
-              already_sufficient_need_ids: [],
-              insufficient_evidence_need_ids: [],
-              topic_reassessment_required: true,
-              next_focus_hints: [],
-              topic_hypothesis: hyp,
-              topic_reassessment_proposal: proposal,
-              report_information_needs_version: ver,
-              context_id: u.context_id,
-              context_version: u.context_version,
-              blueprint_version: u.blueprint_version,
-              assessed_at: fixture.DI21_SYNTH_NOW,
-            },
-          },
+    const queued = await fixture.buildPendingControlSession(base);
+    const pendingControl = await fixture.captureOrdinaryAnswer({
+      label: "zh_pending_control",
+      session: queued,
+      statement: "我还在考虑这个主题调整。",
+      sourceTurnId: "turn_r2b_pending_control",
+      locale: "zh",
+    });
+    assert.equal(pendingControl.constructor_captured, true, "pending control constructor_captured");
+    assert.equal(pendingControl.call_count, 1, "pending control call_count");
+    assert.equal(pendingControl.parse_ok, true, "pending control parse_ok");
+    assert.equal(pendingControl.active_context, "pending_control_context");
+    assert.ok(pendingControl.user.pending_control_context != null);
+    assert.ok(pendingControl.turn_result, "pending control turn_result");
+    assert.ok(pendingControl.authorization_result, "pending control authorization_result");
+    pendingControl.coverage = "e2e_constructor";
+    capturedRounds.push(pendingControl);
+
+    const pendingSession = await fixture.buildPendingAnswerSession(base);
+    const pendingAnswer = await fixture.captureOrdinaryAnswer({
+      label: "zh_pending_answer",
+      session: pendingSession,
+      statement: "我还不能确定那句话的角色。",
+      sourceTurnId: "turn_r2b_pending_answer",
+      locale: "zh",
+    });
+    assert.equal(pendingAnswer.constructor_captured, true, "pending answer constructor_captured");
+    assert.equal(pendingAnswer.call_count, 1, "pending answer call_count");
+    assert.equal(pendingAnswer.parse_ok, true, "pending answer parse_ok");
+    assert.equal(pendingAnswer.active_context, "pending_answer_context");
+    assert.ok(pendingAnswer.user.pending_answer_context != null);
+    assert.ok(pendingAnswer.turn_result, "pending answer turn_result");
+    assert.ok(pendingAnswer.authorization_result, "pending answer authorization_result");
+    capturedRounds.push(pendingAnswer);
+
+    const conflictSession = await fixture.buildAnswerSession({
+      sessionId: "sess_r2b_conflict",
+      locale: "zh",
+      originalQuestion: "我是否应该现在换工作？",
+      lastQuestion: "请确认哪一条记录准确。",
+      facts: [
+        {
+          fact_id: "fact_cf_a",
+          statement: fixture.padToUtf16(90, "synthetic conflict statement alpha "),
+          status: "unverified",
+          verification_level: "user_asserted",
+          source_stage: "collecting",
+          source_turn_id: "turn_cf_a",
+          user_confirmed: false,
+          fact_roles: ["hard_constraint"],
+          related_dir_ids: ["DIR-OPT-CONSTRAINTS"],
         },
-        now: fixture.DI21_SYNTH_NOW,
-        source_turn_id: "t_queue_r2b",
-        source_statement: "我想把调查重点改到搬家这件事上",
-      });
-      const captured = await fixture.captureOrdinaryAnswer({
-        label: "zh_pending_control",
-        session: queued,
-        statement: "我还在考虑这个主题调整。",
-        sourceTurnId: "turn_r2b_pending_control",
-        locale: "zh",
-      });
-      if (
-        !captured.constructor_error &&
-        captured.user.pending_control_context != null
-      ) {
-        captured.coverage = "e2e_constructor";
-        capturedRounds.push(captured);
-        pendingControlCaptured = true;
-      }
-    } catch {
-      pendingControlCaptured = false;
-    }
-    if (!pendingControlCaptured) {
-      const ordinary = capturedRounds.find((r) => r.label === "zh_ordinary_answer_multiturn");
-      if (!ordinary) throw new Error("missing ordinary baseline for pending control overlay");
-      capturedRounds.push({
-        ...ordinary,
-        label: "zh_pending_control_local",
-        coverage: "local_user_plus_synthetic_context",
-        user: fixture.overlayDedicatedContext(ordinary.user, "pending_control_context", {
-          requires_pending_control_resolution: true,
-          item_id: "ctrl_synth",
-          kind: "topic_reassessment",
-        }),
-      });
-    }
-
-    let pendingAnswerCaptured = false;
-    try {
-      const { buildClarificationPlan } = await import(
-        "../lib/poju/decision-intake/pending-answer-resolution"
-      );
-      const item = {
-        item_id: "turn_src_a#0",
-        source_turn_id: "turn_src_a",
-        text: "我目前仍在职，也可能先看看其他选项。",
-        semantic_kind: "reality_fact" as const,
-        certainty: "unclear" as const,
-        reason: "unclear_certainty" as const,
-        sent_question_id: "qp_sess_r2b_dedicated",
-        authorized_role_codes: ["v1/dir/DIR-STATUS-QUO/role/status_quo"],
-        authorized_dir_ids: ["DIR-STATUS-QUO"],
-        source_statement: "我目前仍在职，也可能先看看其他选项。",
-        source_quote: "我目前仍在职",
-        attempts: 0,
-      };
-      const seed = {
-        status: "pending" as const,
-        source_turn_id: item.source_turn_id,
-        original_statement: item.source_statement,
-        original_classification: "vague_answer" as const,
-        unresolved_items: [item],
-        rejected_items: [],
-        authorized_role_codes: item.authorized_role_codes,
-        authorized_dir_ids: item.authorized_dir_ids,
-        sent_question_id: item.sent_question_id,
-        clarification_plan: null,
-        clarification_plan_id: null,
-        resolving_item_id: item.item_id,
-        source_turn_ids: [item.source_turn_id],
-      };
-      const plan = buildClarificationPlan({
-        session: base,
-        pending: seed,
-        now: fixture.DI21_SYNTH_NOW,
-        item,
-      });
-      if (plan) {
-        const pendingSession = {
-          ...base,
-          pending_answer_resolution: {
-            ...seed,
-            clarification_plan: plan,
-            clarification_plan_id: plan.plan_id,
-          },
-          adaptive_ask_plan: plan,
-          decision_understanding: {
-            ...base.decision_understanding!,
-            last_sent_question: {
-              question_text: plan.question_text,
-              plan_id: plan.plan_id,
-              direction_id: plan.direction_id,
-              dir_ids: plan.dir_ids,
-              ddr_ids: plan.ddr_ids,
-              fact_role_codes: plan.fact_role_codes,
-              turn_id: "turn_pending_answer",
-              conflict_clarification: null,
+        {
+          fact_id: "fact_cf_b",
+          statement: fixture.padToUtf16(90, "synthetic conflict statement beta "),
+          status: "unverified",
+          verification_level: "user_asserted",
+          source_stage: "collecting",
+          source_turn_id: "turn_cf_b",
+          user_confirmed: false,
+          fact_roles: ["hard_constraint"],
+          related_dir_ids: ["DIR-OPT-CONSTRAINTS"],
+        },
+      ],
+      conflicts: [
+        {
+          conflict_id: "cf_live",
+          fact_ids: ["fact_cf_a", "fact_cf_b"],
+          conflict_field: "hard_constraint",
+          statements_snapshot: [
+            fixture.padToUtf16(90, "synthetic conflict statement alpha "),
+            fixture.padToUtf16(90, "synthetic conflict statement beta "),
+          ],
+          source_refs: [
+            {
+              fact_id: "fact_cf_a",
+              source_stage: "collecting",
+              source_turn_id: "turn_cf_a",
             },
-          },
-        };
-        const captured = await fixture.captureOrdinaryAnswer({
-          label: "zh_pending_answer",
-          session: pendingSession,
-          statement: "我还不能确定那句话的角色。",
-          sourceTurnId: "turn_r2b_pending_answer",
-          locale: "zh",
-        });
-        if (
-          !captured.constructor_error &&
-          captured.user.pending_answer_context != null
-        ) {
-          capturedRounds.push(captured);
-          pendingAnswerCaptured = true;
-        }
-      }
-    } catch {
-      pendingAnswerCaptured = false;
-    }
-    if (!pendingAnswerCaptured) {
-      const ordinary = capturedRounds.find((r) => r.label === "zh_ordinary_answer_multiturn");
-      if (!ordinary) throw new Error("missing ordinary baseline for pending answer overlay");
-      capturedRounds.push({
-        ...ordinary,
-        label: "zh_pending_answer_local",
-        coverage: "local_user_plus_synthetic_context",
-        user: fixture.overlayDedicatedContext(ordinary.user, "pending_answer_context", {
-          requires_pending_answer_resolution: true,
-          item_id: "turn_src_a#0",
-          source_turn_id: "turn_src_a",
-        }),
-      });
-    }
-
-    let conflictCaptured = false;
-    try {
-      const conflictSession = await fixture.buildAnswerSession({
-        sessionId: "sess_r2b_conflict",
-        locale: "zh",
-        originalQuestion: "我是否应该现在换工作？",
-        lastQuestion: "请确认哪一条记录准确。",
-        facts: [
-          {
-            fact_id: "fact_cf_a",
-            statement: fixture.padToUtf16(90, "synthetic conflict statement alpha "),
-            status: "unverified",
-            verification_level: "user_asserted",
-            source_stage: "collecting",
-            source_turn_id: "turn_cf_a",
-            user_confirmed: false,
-            fact_roles: ["status_quo"],
-            related_dir_ids: ["DIR-STATUS-QUO"],
-          },
-          {
-            fact_id: "fact_cf_b",
-            statement: fixture.padToUtf16(90, "synthetic conflict statement beta "),
-            status: "unverified",
-            verification_level: "user_asserted",
-            source_stage: "collecting",
-            source_turn_id: "turn_cf_b",
-            user_confirmed: false,
-            fact_roles: ["status_quo"],
-            related_dir_ids: ["DIR-STATUS-QUO"],
-          },
-        ],
-        conflicts: [
-          {
+            {
+              fact_id: "fact_cf_b",
+              source_stage: "collecting",
+              source_turn_id: "turn_cf_b",
+            },
+          ],
+          state: "open",
+          resolution: null,
+          user_confirmation: false,
+        },
+      ],
+    });
+    const withConflict = {
+      ...conflictSession,
+      decision_understanding: {
+        ...conflictSession.decision_understanding!,
+        last_sent_question: {
+          ...conflictSession.decision_understanding!.last_sent_question!,
+          conflict_clarification: {
             conflict_id: "cf_live",
             fact_ids: ["fact_cf_a", "fact_cf_b"],
-            conflict_field: "status_quo",
-            statements_snapshot: [
-              fixture.padToUtf16(90, "synthetic conflict statement alpha "),
-              fixture.padToUtf16(90, "synthetic conflict statement beta "),
-            ],
-            source_refs: [
-              {
-                fact_id: "fact_cf_a",
-                source_stage: "collecting",
-                source_turn_id: "turn_cf_a",
-              },
-              {
-                fact_id: "fact_cf_b",
-                source_stage: "collecting",
-                source_turn_id: "turn_cf_b",
-              },
-            ],
-            state: "open",
-            resolution: null,
-            user_confirmation: false,
-          },
-        ],
-      });
-      const withConflict = {
-        ...conflictSession,
-        decision_understanding: {
-          ...conflictSession.decision_understanding!,
-          last_sent_question: {
-            ...conflictSession.decision_understanding!.last_sent_question!,
-            conflict_clarification: {
-              conflict_id: "cf_live",
-              fact_ids: ["fact_cf_a", "fact_cf_b"],
-            },
           },
         },
-      };
-      const captured = await fixture.captureOrdinaryAnswer({
-        label: "zh_conflict_clarification",
-        session: withConflict,
-        statement: "我还不能确定哪一条更准确。",
-        sourceTurnId: "turn_r2b_conflict",
-        locale: "zh",
-      });
-      if (
-        !captured.constructor_error &&
-        captured.user.conflict_clarification_context != null
-      ) {
-        capturedRounds.push(captured);
-        conflictCaptured = true;
-      }
-    } catch {
-      conflictCaptured = false;
-    }
-    if (!conflictCaptured) {
-      const ordinary = capturedRounds.find((r) => r.label === "zh_ordinary_answer_multiturn");
-      if (!ordinary) throw new Error("missing ordinary baseline for conflict overlay");
-      capturedRounds.push({
-        ...ordinary,
-        label: "zh_conflict_local",
-        coverage: "local_user_plus_synthetic_context",
-        user: fixture.overlayDedicatedContext(
-          ordinary.user,
-          "conflict_clarification_context",
-          {
-            requires_conflict_clarification_resolution: true,
-            conflict_id: "cf_live",
-          },
-        ),
-      });
-    }
+      },
+    };
+    const conflict = await fixture.captureOrdinaryAnswer({
+      label: "zh_conflict_clarification",
+      session: withConflict,
+      statement: "我还不能确定哪一条更准确。",
+      sourceTurnId: "turn_r2b_conflict",
+      locale: "zh",
+    });
+    assert.equal(conflict.constructor_captured, true, "conflict constructor_captured");
+    assert.equal(conflict.call_count, 1, "conflict call_count");
+    assert.equal(conflict.parse_ok, true, "conflict parse_ok");
+    assert.equal(conflict.active_context, "conflict_clarification_context");
+    assert.ok(conflict.user.conflict_clarification_context != null);
+    assert.ok(conflict.turn_result, "conflict turn_result");
+    assert.ok(conflict.authorization_result, "conflict authorization_result");
+    capturedRounds.push(conflict);
 
     const ordinary = capturedRounds.find((r) => r.label === "zh_ordinary_answer_multiturn");
     if (!ordinary) throw new Error("missing ordinary baseline for coexistence");
@@ -1297,6 +1350,12 @@ async function main() {
       ...ordinary,
       label: "zh_dedicated_coexistence_local",
       coverage: "local_user_plus_synthetic_context",
+      constructor_captured: false,
+      parse_ok: null,
+      authorization_result: null,
+      turn_result: "local_overlay_not_e2e",
+      call_count: 0,
+      active_context: "coexistence_overlay",
       user: {
         ...ordinary.user,
         pending_control_context: { kind: "synthetic_pending_control" },
@@ -1306,56 +1365,48 @@ async function main() {
     });
   });
 
-  await check("D. composition and candidate tables", () => {
-    assert.ok(capturedRounds.length >= 12);
-    for (const round of capturedRounds) {
-      analyzeCaptured(round);
-    }
-    console.log("COMPOSITION_TABLE");
-    console.log(JSON.stringify(compositionRows));
-    console.log("CANDIDATE_TABLE");
-    console.log(JSON.stringify(candidateRows));
-    console.log("HIT_TABLE");
-    console.log(JSON.stringify(hitRows));
-  });
-
   await check("E. V2 positive hits are real replacements", () => {
     const ordinary = capturedRounds.find((r) => r.label === "zh_ordinary_answer_multiturn");
     assert.ok(ordinary);
     const built = projection.buildPrimaryLosslessCandidate(ordinary!.user, "v2");
     const aic = built.user.answer_interpretation_context;
     const baseAic = ordinary!.user.answer_interpretation_context;
-    if (built.hits.v2_aic_fact_refs + built.hits.v2_aic_constraint_refs > 0) {
-      assert.notEqual(built.user, ordinary!.user);
-      assertReversible(ordinary!.user, built.user, "v2-ordinary");
-      if (isPlainObject(aic) && Array.isArray(aic.related_reality_facts)) {
-        for (let i = 0; i < aic.related_reality_facts.length; i += 1) {
-          const row = aic.related_reality_facts[i];
-          const baseRow =
-            isPlainObject(baseAic) && Array.isArray(baseAic.related_reality_facts)
-              ? baseAic.related_reality_facts[i]
-              : null;
-          if (isPlainObject(row) && isRefObject(row.statement)) {
-            const idx = parseFactRef(row.statement.ref);
-            assert.notEqual(idx, null);
-            assert.equal(typeof (baseRow as { statement?: unknown })?.statement, "string");
-          }
-        }
+    assert.ok(built.hits.v2_aic_fact_refs > 0, "V2 fact positive hit required");
+    assert.ok(built.hits.v2_aic_constraint_refs > 0, "V2 constraint positive hit required");
+    assert.notEqual(built.user, ordinary!.user);
+    assertReversible(ordinary!.user, built.user, "v2-ordinary");
+    assert.ok(isPlainObject(aic) && Array.isArray(aic.related_reality_facts));
+    assert.ok(isPlainObject(aic) && Array.isArray(aic.related_constraints));
+    let factHits = 0;
+    for (let i = 0; i < (aic as { related_reality_facts: unknown[] }).related_reality_facts.length; i += 1) {
+      const row = (aic as { related_reality_facts: unknown[] }).related_reality_facts[i];
+      const baseRow =
+        isPlainObject(baseAic) && Array.isArray(baseAic.related_reality_facts)
+          ? baseAic.related_reality_facts[i]
+          : null;
+      if (isPlainObject(row) && isRefObject(row.statement)) {
+        const idx = parseFactRef(row.statement.ref);
+        assert.notEqual(idx, null);
+        assert.equal(typeof (baseRow as { statement?: unknown })?.statement, "string");
+        factHits += 1;
       }
-    } else {
-      assert.equal(built.hits.v2_aic_fact_refs, 0);
-      assert.equal(built.hits.v2_aic_constraint_refs, 0);
     }
+    let constraintHits = 0;
+    for (const row of (aic as { related_constraints: unknown[] }).related_constraints) {
+      if (isPlainObject(row) && isRefObject(row.statement)) {
+        assert.notEqual(parseConstraintRef(row.statement.ref), null);
+        constraintHits += 1;
+      }
+    }
+    assert.equal(factHits, built.hits.v2_aic_fact_refs);
+    assert.equal(constraintHits, built.hits.v2_aic_constraint_refs);
   });
 
   await check("F. dedicated contexts skip V1/V2 new transforms", () => {
     for (const label of [
       "zh_pending_control",
-      "zh_pending_control_local",
       "zh_pending_answer",
-      "zh_pending_answer_local",
       "zh_conflict_clarification",
-      "zh_conflict_local",
       "zh_dedicated_coexistence_local",
     ]) {
       const round = capturedRounds.find((r) => r.label === label);
@@ -1372,37 +1423,48 @@ async function main() {
     const ordinary = capturedRounds.find((r) => r.label === "zh_ordinary_answer_multiturn");
     assert.ok(ordinary);
     const v3 = projection.buildPrimaryLosslessCandidate(ordinary!.user, "v3_only");
-    if (v3.hits.v3_need_rows > 0) {
-      assert.equal(v3.hits.v3_need_rows, 51);
-      const block = v3.user.report_information_needs as Record<string, unknown>;
-      assert.equal(Object.prototype.hasOwnProperty.call(block, "needs"), false);
-      const table = block.need_row_table as Record<string, unknown>;
-      assert.equal(table.version, projection.PRIMARY_NEED_ROW_TABLE_VERSION);
-      assert.deepEqual(table.fields, [...projection.PRODUCTION_PROJECTED_NEED_FIELDS]);
-      assertReversible(ordinary!.user, v3.user, "v3-only");
-      const needs = (
-        expandCandidateIndependently(ordinary!.user, v3.user)
-          .report_information_needs as { needs: Array<Record<string, unknown>> }
-      ).needs;
-      assert.equal(needs.length, 51);
-      for (const need of needs) {
-        assert.equal(typeof need.description_zh, "string");
-        assert.equal(typeof need.why_it_matters_zh, "string");
-        assert.equal(typeof need.sufficient_when_zh, "string");
-        assert.equal(Object.prototype.hasOwnProperty.call(need, "formal_selection_eligible"), true);
-        assert.equal(
-          Object.prototype.hasOwnProperty.call(need, "formal_selection_block_reason"),
-          true,
-        );
-        assert.equal(Object.prototype.hasOwnProperty.call(need, "code_applicability_active"), true);
-        assert.equal(Object.prototype.hasOwnProperty.call(need, "user_ask_eligible"), true);
-        assert.equal(Object.prototype.hasOwnProperty.call(need, "ask_policy"), true);
-      }
+    assert.ok(v3.hits.v3_need_rows > 0, "V3 positive hit required");
+    assert.equal(v3.hits.v3_need_rows, 51);
+    const block = v3.user.report_information_needs as Record<string, unknown>;
+    assert.equal(Object.prototype.hasOwnProperty.call(block, "needs"), false);
+    const table = block.need_row_table as Record<string, unknown>;
+    assert.equal(table.version, INDEPENDENT_NEED_TABLE_VERSION);
+    assert.deepEqual(table.fields, [...INDEPENDENT_NEED_FIELDS]);
+    assert.deepEqual(
+      [...projection.PRODUCTION_PROJECTED_NEED_FIELDS],
+      [...INDEPENDENT_NEED_FIELDS],
+    );
+    assertReversible(ordinary!.user, v3.user, "v3-only");
+    const needs = (
+      expandCandidateIndependently(ordinary!.user, v3.user)
+        .report_information_needs as { needs: Array<Record<string, unknown>> }
+    ).needs;
+    assert.equal(needs.length, 51);
+    assert.deepEqual(
+      needs.map((n) => n.need_id),
+      REPORT_INFORMATION_NEEDS.map((n) => n.need_id),
+    );
+    for (const need of needs) {
+      assert.equal(typeof need.description_zh, "string");
+      assert.equal(typeof need.why_it_matters_zh, "string");
+      assert.equal(typeof need.sufficient_when_zh, "string");
+      assert.equal(Object.prototype.hasOwnProperty.call(need, "formal_selection_eligible"), true);
+      assert.equal(
+        Object.prototype.hasOwnProperty.call(need, "formal_selection_block_reason"),
+        true,
+      );
+      assert.equal(Object.prototype.hasOwnProperty.call(need, "code_applicability_active"), true);
+      assert.equal(Object.prototype.hasOwnProperty.call(need, "user_ask_eligible"), true);
+      assert.equal(Object.prototype.hasOwnProperty.call(need, "ask_policy"), true);
     }
     const v4 = projection.buildPrimaryLosslessCandidate(ordinary!.user, "v4_only");
-    if (v4.hits.v4_coverage_groups > 0) {
-      assertReversible(ordinary!.user, v4.user, "v4-only");
-    }
+    assert.ok(v4.hits.v4_coverage_groups > 0, "V4 positive hit required");
+    assertReversible(ordinary!.user, v4.user, "v4-only");
+    const v34 = projection.buildPrimaryLosslessCandidate(ordinary!.user, "v34_only");
+    assert.ok(v34.hits.v3_need_rows > 0 && v34.hits.v4_coverage_groups > 0);
+    assert.equal(v34.hits.v1_definition_refs, 0);
+    assert.equal(v34.hits.v2_aic_fact_refs, 0);
+    assertReversible(ordinary!.user, v34.user, "v34-only");
   });
 
   await check("H. independent reverse rejects corrupted candidates", () => {
@@ -1440,6 +1502,8 @@ async function main() {
 
     const v2 = projection.buildPrimaryLosslessCandidate(ordinary!.user, "v2");
     const v2Hits = v2.hits.v2_aic_fact_refs + v2.hits.v2_aic_constraint_refs;
+    assert.ok(v2.hits.v2_aic_fact_refs > 0, "H requires V2 fact positive hit");
+    assert.ok(v2.hits.v2_aic_constraint_refs > 0, "H requires V2 constraint positive hit");
     if (v2Hits > 0) {
       const aic = v2.user.answer_interpretation_context;
       if (!isPlainObject(aic)) {
@@ -1590,6 +1654,307 @@ async function main() {
       assert.equal(row.length, (extraTable.fields as string[]).length);
     }
     assertReverseThrowsOrMismatches(extra, "H-v3 unknown extra column");
+
+    const missingCol = cloneJson(v3.user);
+    const missingTable = (missingCol.report_information_needs as Record<string, unknown>)
+      .need_row_table as Record<string, unknown>;
+    (missingTable.fields as string[]).pop();
+    for (let i = 0; i < (missingTable.rows as unknown[][]).length; i += 1) {
+      (missingTable.rows as unknown[][])[i] = (missingTable.rows as unknown[][])[i]!.slice(0, -1);
+    }
+    assertReverseThrows(missingCol, "H-v3 missing column");
+
+    const dupCol = cloneJson(v3.user);
+    const dupTable = (dupCol.report_information_needs as Record<string, unknown>)
+      .need_row_table as Record<string, unknown>;
+    const dupFields = dupTable.fields as string[];
+    dupFields[1] = dupFields[0]!;
+    assertReverseThrows(dupCol, "H-v3 duplicate same-value column");
+
+    const longRow = cloneJson(v3.user);
+    const longTable = (longRow.report_information_needs as Record<string, unknown>)
+      .need_row_table as Record<string, unknown>;
+    (longTable.rows as unknown[][])[0] = [...(longTable.rows as unknown[][])[0]!, "extra"];
+    assertReverseThrows(longRow, "H-v3 long row");
+
+    const badVer = cloneJson(v3.user);
+    ((badVer.report_information_needs as Record<string, unknown>).need_row_table as Record<string, unknown>).version =
+      "di21.primary.need.row.v0";
+    assertReverseThrows(badVer, "H-v3 unknown version");
+
+    const extraWrap = cloneJson(v3.user);
+    (extraWrap.report_information_needs as Record<string, unknown>).extra_wrapper = true;
+    assertReverseThrows(extraWrap, "H-v3 extra wrapper field");
+
+    const mixed = cloneJson(v3.user);
+    (mixed.report_information_needs as Record<string, unknown>).needs = [];
+    assertReverseThrows(mixed, "H-v3 mixed structure");
+
+    const shortCount = cloneJson(v3.user);
+    const shortCountTable = (shortCount.report_information_needs as Record<string, unknown>)
+      .need_row_table as Record<string, unknown>;
+    (shortCountTable.rows as unknown[]).pop();
+    assertReverseThrows(shortCount, "H-v3 need count");
+
+    const unsupported = cloneJson(ordinary!.user);
+    (unsupported.report_information_needs as Record<string, unknown>).report_information_needs_version =
+      "unsupported";
+    const unsupportedBuilt = projection.buildPrimaryLosslessCandidate(unsupported, "v3_only");
+    assert.equal(unsupportedBuilt.user, unsupported);
+    assert.equal(unsupportedBuilt.hits.v3_need_rows, 0);
+
+    const disordered = cloneJson(ordinary!.user);
+    const disorderedNeeds = (
+      disordered.report_information_needs as { needs: Array<Record<string, unknown>> }
+    ).needs;
+    const firstNeed = disorderedNeeds[0]!;
+    disorderedNeeds[0] = disorderedNeeds[1]!;
+    disorderedNeeds[1] = firstNeed;
+    const disorderedBuilt = projection.buildPrimaryLosslessCandidate(disordered, "v3_only");
+    assert.equal(disorderedBuilt.user, disordered);
+    assert.equal(disorderedBuilt.hits.v3_need_rows, 0);
+
+    const missingNeedKey = cloneJson(ordinary!.user);
+    delete (missingNeedKey.report_information_needs as Record<string, unknown>).needs;
+    const missingNeedBuilt = projection.buildPrimaryLosslessCandidate(
+      missingNeedKey,
+      "v3_only",
+    );
+    assert.equal(missingNeedBuilt.user, missingNeedKey);
+    assert.equal(missingNeedBuilt.hits.v3_need_rows, 0);
+
+    const v4 = projection.buildPrimaryLosslessCandidate(ordinary!.user, "v4_only");
+    assert.ok(v4.hits.v4_coverage_groups > 0, "H-v4 requires positive coverage groups");
+    const v4Items = (
+      (v4.user.understanding_state as Record<string, unknown>).report_coverage as Record<string, unknown>
+    ).items as unknown[];
+    const groupIndex = v4Items.findIndex(
+      (item) => isPlainObject(item) && isPlainObject(item.coverage_row_table),
+    );
+    assert.ok(groupIndex >= 0, "H-v4 group present");
+
+    function v4Group(user: Record<string, unknown>): Record<string, unknown> {
+      const items = (
+        (user.understanding_state as Record<string, unknown>).report_coverage as Record<string, unknown>
+      ).items as unknown[];
+      const group = items[groupIndex];
+      if (!isPlainObject(group) || !isPlainObject(group.coverage_row_table)) {
+        throw new Error("missing_v4_group");
+      }
+      return group.coverage_row_table;
+    }
+
+    const v4Order = cloneJson(v4.user);
+    const v4OrderTable = v4Group(v4Order);
+    const v4Fields = [...(v4OrderTable.fields as string[])];
+    const v4tmp = v4Fields[0]!;
+    v4Fields[0] = v4Fields[1]!;
+    v4Fields[1] = v4tmp;
+    v4OrderTable.fields = v4Fields;
+    assertReverseThrowsOrMismatches(v4Order, "H-v4 field order");
+
+    const v4Short = cloneJson(v4.user);
+    const v4ShortRows = v4Group(v4Short).rows as unknown[][];
+    v4ShortRows[0] = v4ShortRows[0]!.slice(0, -1);
+    assertReverseThrows(v4Short, "H-v4 short row");
+
+    const v4Long = cloneJson(v4.user);
+    const v4LongRows = v4Group(v4Long).rows as unknown[][];
+    v4LongRows[0] = [...v4LongRows[0]!, "extra"];
+    assertReverseThrows(v4Long, "H-v4 long row");
+
+    const v4Missing = cloneJson(v4.user);
+    const v4MissingTable = v4Group(v4Missing);
+    const v4MissingFields = v4MissingTable.fields as string[];
+    assert.ok(v4MissingFields.length > 0, "H-v4 missing column requires fields");
+    const droppedV4Column = v4MissingFields[v4MissingFields.length - 1]!;
+    v4MissingFields.pop();
+    for (let i = 0; i < (v4MissingTable.rows as unknown[][]).length; i += 1) {
+      (v4MissingTable.rows as unknown[][])[i] = (v4MissingTable.rows as unknown[][])[i]!.slice(0, -1);
+    }
+    // Popping the last column may remove an optional field and leave a still-legal
+    // compact subsequence. Independent reverse must not refill that column from
+    // baseline; either reject the decode or fail strict structure + JSON order.
+    let v4MissingExpanded: Record<string, unknown> | null = null;
+    try {
+      v4MissingExpanded = expandCandidateIndependently(ordinary!.user, v4Missing);
+    } catch {
+      v4MissingExpanded = null;
+    }
+    if (v4MissingExpanded) {
+      const sameJson =
+        JSON.stringify(v4MissingExpanded) === JSON.stringify(ordinary!.user);
+      const sameDeep = deepEqualSafe(v4MissingExpanded, ordinary!.user);
+      if (sameJson || sameDeep) {
+        throw new Error(
+          "H-v4 missing column: corrupted reverse matched baseline",
+        );
+      }
+      const expandedItems = (
+        (v4MissingExpanded.understanding_state as Record<string, unknown>)
+          .report_coverage as Record<string, unknown>
+      ).items as unknown[];
+      const baselineItems = (
+        (ordinary!.user.understanding_state as Record<string, unknown>)
+          .report_coverage as Record<string, unknown>
+      ).items as unknown[];
+      assert.equal(expandedItems.length, baselineItems.length);
+      let sawBaselineColumn = false;
+      for (let i = 0; i < baselineItems.length; i += 1) {
+        const baseItem = baselineItems[i];
+        const expandedItem = expandedItems[i];
+        if (
+          isPlainObject(baseItem) &&
+          Object.prototype.hasOwnProperty.call(baseItem, droppedV4Column)
+        ) {
+          sawBaselineColumn = true;
+          assert.equal(
+            isPlainObject(expandedItem) &&
+              Object.prototype.hasOwnProperty.call(expandedItem, droppedV4Column),
+            false,
+            "H-v4 missing column: decoder backfilled dropped column from baseline",
+          );
+        }
+      }
+      assert.equal(
+        sawBaselineColumn,
+        true,
+        "H-v4 missing column: baseline must still carry the dropped column",
+      );
+    }
+
+    const v4MissingBase = cloneJson(v4.user);
+    const v4MissingBaseTable = v4Group(v4MissingBase);
+    const v4BaseFields = v4MissingBaseTable.fields as string[];
+    const requiredBase = INDEPENDENT_COVERAGE_BASE_FIELDS[5];
+    assert.equal(requiredBase, "asks_user");
+    const requiredIndex = v4BaseFields.indexOf(requiredBase);
+    assert.equal(requiredIndex, 5, "H-v4 required base column index");
+    v4BaseFields.splice(requiredIndex, 1);
+    for (let i = 0; i < (v4MissingBaseTable.rows as unknown[][]).length; i += 1) {
+      const row = [...(v4MissingBaseTable.rows as unknown[][])[i]!];
+      row.splice(requiredIndex, 1);
+      (v4MissingBaseTable.rows as unknown[][])[i] = row;
+    }
+    assert.equal(
+      coverageKeysLegal(v4BaseFields),
+      false,
+      "H-v4 missing required base column must not remain a legal compact shape",
+    );
+    assertReverseThrows(v4MissingBase, "H-v4 missing required base column");
+
+    const v4Dup = cloneJson(v4.user);
+    const v4DupFields = v4Group(v4Dup).fields as string[];
+    v4DupFields[1] = v4DupFields[0]!;
+    assertReverseThrows(v4Dup, "H-v4 duplicate column");
+
+    const v4UnknownCol = cloneJson(v4.user);
+    const v4UnknownTable = v4Group(v4UnknownCol);
+    (v4UnknownTable.fields as string[]).push("unknown_extra");
+    for (let i = 0; i < (v4UnknownTable.rows as unknown[][]).length; i += 1) {
+      (v4UnknownTable.rows as unknown[][])[i] = [
+        ...(v4UnknownTable.rows as unknown[][])[i]!,
+        "x",
+      ];
+    }
+    assertReverseThrows(v4UnknownCol, "H-v4 unknown column");
+
+    const v4Ver = cloneJson(v4.user);
+    v4Group(v4Ver).version = "di21.primary.coverage.row.v0";
+    assertReverseThrows(v4Ver, "H-v4 unknown version");
+
+    const v4Wrap = cloneJson(v4.user);
+    const wrapItems = (
+      (v4Wrap.understanding_state as Record<string, unknown>).report_coverage as Record<string, unknown>
+    ).items as Array<Record<string, unknown>>;
+    wrapItems[groupIndex] = { ...wrapItems[groupIndex], extra_wrapper: true };
+    assertReverseThrows(v4Wrap, "H-v4 extra wrapper field");
+
+    const v4Damaged = cloneJson(v4.user);
+    v4Group(v4Damaged).rows = "damaged";
+    assertReverseThrows(v4Damaged, "H-v4 damaged group");
+
+    const v4Mixed = cloneJson(v4.user);
+    const v4MixedItems = (
+      (v4Mixed.understanding_state as Record<string, unknown>).report_coverage as Record<
+        string,
+        unknown
+      >
+    ).items as unknown[];
+    v4MixedItems.push({ page_id: "mixed_unknown" });
+    assertReverseThrows(v4Mixed, "H-v4 mixed structure");
+
+    const v4Illegal = cloneJson(ordinary!.user);
+    const v4IllegalItems = (
+      (v4Illegal.understanding_state as Record<string, unknown>).report_coverage as Record<
+        string,
+        unknown
+      >
+    ).items as Array<Record<string, unknown>>;
+    assert.ok(v4IllegalItems[0]);
+    v4IllegalItems[0] = { ...v4IllegalItems[0]!, unknown_extra: true };
+    const v4IllegalBuilt = projection.buildPrimaryLosslessCandidate(v4Illegal, "v4_only");
+    assert.equal(v4IllegalBuilt.user, v4Illegal);
+    assert.equal(v4IllegalBuilt.hits.v4_coverage_groups, 0);
+
+    const v2dup = cloneJson(v2.user);
+    const v2dupDc = v2dup.decision_context as Record<string, unknown>;
+    const v2dupFacts = v2dupDc.reality_facts as Array<Record<string, unknown>>;
+    v2dupFacts.push({ ...v2dupFacts[0]! });
+    assertReverseThrowsOrMismatches(v2dup, "H-v2 duplicate identity");
+
+    const v2ver = cloneJson(v2.user);
+    (v2ver.answer_interpretation_context as Record<string, unknown>).context_version = 99;
+    assertReverseThrowsOrMismatches(v2ver, "H-v2 version mismatch");
+
+    const sameText = cloneJson(v2.user);
+    const sameAic = sameText.answer_interpretation_context as Record<string, unknown>;
+    const sameFacts = sameAic.related_reality_facts as Array<Record<string, unknown>>;
+    const refRow = sameFacts.find((row) => isRefObject(row.statement));
+    assert.ok(refRow);
+    const other = sameFacts.find((row) => row.fact_id !== refRow!.fact_id);
+    if (other && typeof other.statement === "string") {
+      other.statement = (
+        (v2.user.decision_context as Record<string, unknown>).reality_facts as Array<
+          Record<string, unknown>
+        >
+      ).find((row) => row.fact_id === refRow!.fact_id)?.statement;
+    }
+    const dcFactsForSwap = (sameText.decision_context as Record<string, unknown>)
+      .reality_facts as Array<Record<string, unknown>>;
+    if (dcFactsForSwap.length >= 2) {
+      const firstId = dcFactsForSwap[0]!.fact_id;
+      dcFactsForSwap[0]!.fact_id = dcFactsForSwap[1]!.fact_id;
+      dcFactsForSwap[1]!.fact_id = firstId;
+    }
+    assertReverseThrowsOrMismatches(sameText, "H-v2 same text different identity");
+
+    const v2dupConstraint = cloneJson(v2.user);
+    const v2dupConstraintDc = v2dupConstraint.decision_context as Record<string, unknown>;
+    const v2dupConstraints = v2dupConstraintDc.constraints as Array<Record<string, unknown>>;
+    assert.ok(v2dupConstraints[0]);
+    v2dupConstraints.push({ ...v2dupConstraints[0]! });
+    assertReverseThrowsOrMismatches(v2dupConstraint, "H-v2 duplicate constraint identity");
+
+    const sameConstraintText = cloneJson(v2.user);
+    const constraintRows = (sameConstraintText.decision_context as Record<string, unknown>)
+      .constraints as Array<Record<string, unknown>>;
+    const aicConstraintRows = (
+      sameConstraintText.answer_interpretation_context as Record<string, unknown>
+    ).related_constraints as Array<Record<string, unknown>>;
+    const constraintRefRow = aicConstraintRows.find((row) => isRefObject(row.statement));
+    assert.ok(constraintRefRow);
+    if (constraintRows.length >= 2) {
+      const firstConstraintId = constraintRows[0]!.constraint_id;
+      constraintRows[0]!.constraint_id = constraintRows[1]!.constraint_id;
+      constraintRows[1]!.constraint_id = firstConstraintId;
+    } else {
+      constraintRows[0]!.constraint_id = `${String(constraintRefRow!.constraint_id)}__swapped`;
+    }
+    assertReverseThrowsOrMismatches(
+      sameConstraintText,
+      "H-v2 same constraint text different identity",
+    );
   });
 
   await check("I. V2 skip conditions: missing AIC target, duplicate id, version mismatch", () => {
@@ -1617,6 +1982,42 @@ async function main() {
     const staleBuilt = projection.buildPrimaryLosslessCandidate(stale, "v2");
     assert.equal(staleBuilt.hits.v2_aic_fact_refs, 0);
     assert.equal(staleBuilt.hits.v2_aic_constraint_refs, 0);
+
+    const positive = projection.buildPrimaryLosslessCandidate(ordinary!.user, "v2");
+    assert.ok(positive.hits.v2_aic_fact_refs > 0 && positive.hits.v2_aic_constraint_refs > 0);
+    const fromPositiveMissing = cloneJson(ordinary!.user);
+    (fromPositiveMissing.decision_context as Record<string, unknown>).reality_facts = [];
+    assert.equal(
+      projection.buildPrimaryLosslessCandidate(fromPositiveMissing, "v2").hits.v2_aic_fact_refs,
+      0,
+    );
+    const fromPositiveDup = cloneJson(ordinary!.user);
+    const posFacts = (fromPositiveDup.decision_context as Record<string, unknown>)
+      .reality_facts as Array<Record<string, unknown>>;
+    posFacts.push({ ...posFacts[0]! });
+    assert.equal(
+      projection.buildPrimaryLosslessCandidate(fromPositiveDup, "v2").hits.v2_aic_fact_refs,
+      0,
+    );
+    const fromPositiveMissingConstraint = cloneJson(ordinary!.user);
+    (fromPositiveMissingConstraint.decision_context as Record<string, unknown>).constraints =
+      [];
+    assert.equal(
+      projection.buildPrimaryLosslessCandidate(fromPositiveMissingConstraint, "v2").hits
+        .v2_aic_constraint_refs,
+      0,
+    );
+    const fromPositiveDupConstraint = cloneJson(ordinary!.user);
+    const posConstraints = (
+      fromPositiveDupConstraint.decision_context as Record<string, unknown>
+    ).constraints as Array<Record<string, unknown>>;
+    assert.ok(posConstraints[0]);
+    posConstraints.push({ ...posConstraints[0]! });
+    assert.equal(
+      projection.buildPrimaryLosslessCandidate(fromPositiveDupConstraint, "v2").hits
+        .v2_aic_constraint_refs,
+      0,
+    );
   });
 
   await check("J. isolation and prompt block stats", () => {
@@ -1658,16 +2059,40 @@ async function main() {
     const first = capturedRounds[0];
     const second = capturedRounds[1];
     assert.ok(first && second);
+    const beforeFirst = snapshotAuthorities(first!.user);
+    const beforeSecond = snapshotAuthorities(second!.user);
     const a = projection.projectPrimaryLosslessCandidate(first!.user, "v5", {
       developerPrompt: first!.developerPrompt,
     });
     const b = projection.projectPrimaryLosslessCandidate(second!.user, "v5", {
       developerPrompt: second!.developerPrompt,
     });
+    const aAgain = projection.projectPrimaryLosslessCandidate(first!.user, "v5", {
+      developerPrompt: first!.developerPrompt,
+    });
     assert.equal(first!.label === second!.label, false);
     assert.notEqual(JSON.stringify(first!.user), JSON.stringify(second!.user));
-    void a;
-    void b;
+    assert.deepEqual(snapshotAuthorities(first!.user), beforeFirst);
+    assert.deepEqual(snapshotAuthorities(second!.user), beforeSecond);
+    assert.notEqual(JSON.stringify(a.user), JSON.stringify(b.user));
+    assertJsonEqual(aAgain.user, a.user, "isolation reapply first candidate");
+    if (a.accepted) {
+      assert.notEqual(
+        JSON.stringify(a.user.decision_context),
+        JSON.stringify(b.user.decision_context),
+      );
+    }
+    const builtA = projection.buildPrimaryLosslessCandidate(first!.user, "v5");
+    const builtB = projection.buildPrimaryLosslessCandidate(second!.user, "v5");
+    assert.notEqual(JSON.stringify(builtA.user), JSON.stringify(builtB.user));
+    assert.notEqual(
+      JSON.stringify(builtA.user.current_user_message),
+      JSON.stringify(builtB.user.current_user_message),
+    );
+    const secondId = (second!.user.current_user_message as { id?: string } | undefined)
+      ?.id;
+    assert.ok(secondId, "second request current_user_message.id");
+    assert.equal(JSON.stringify(builtA.user).includes(secondId), false);
     let blocked = false;
     try {
       await fetch("https://example.invalid/r2b-offline");
@@ -1675,6 +2100,214 @@ async function main() {
       blocked = err instanceof Error && err.message === OFFLINE_BLOCK;
     }
     assert.equal(blocked, true);
+  });
+
+  await check("L. authorities stay immutable and existing essay refs remain", () => {
+    const sample = capturedRounds.find((r) => r.label === "zh_first_near_pipeline_cap") ?? capturedRounds[0];
+    assert.ok(sample);
+    const before = snapshotAuthorities(sample!.user);
+    const frozen = deepFreeze(cloneJson(sample!.user));
+    const built = projection.buildPrimaryLosslessCandidate(frozen, "v5");
+    projection.projectPrimaryLosslessCandidate(frozen, "v5", {
+      developerPrompt: sample!.developerPrompt,
+    });
+    assert.deepEqual(snapshotAuthorities(sample!.user), before);
+    assert.equal(JSON.stringify(frozen), before.user);
+    if (built.user !== frozen) {
+      assertReversible(sample!.user, built.user, "immutable-v5");
+    }
+    const essayBefore = countEssayRefs(sample!.user);
+    const essayAfter = countEssayRefs(built.user);
+    assert.equal(essayAfter, essayBefore);
+    const essayRounds = capturedRounds.filter((round) => countEssayRefs(round.user) > 0);
+    assert.ok(essayRounds.length > 0, "at least one captured USER already has essay refs");
+    for (const round of essayRounds) {
+      const roundBuilt = projection.buildPrimaryLosslessCandidate(round.user, "v5");
+      assert.equal(
+        countEssayRefs(roundBuilt.user),
+        countEssayRefs(round.user),
+        `${round.label} existing essay refs remain`,
+      );
+    }
+  });
+
+  await check("M. ordinary authorization loop and three ask branches", async () => {
+    const session = await fixture.buildAnswerSession({
+      sessionId: "sess_r2b_auth_loop",
+      locale: "zh",
+      originalQuestion: "我是否应该现在换工作？",
+      lastQuestion: "有哪些硬性约束绝对不能突破？",
+    });
+    const loop = await fixture.captureOrdinaryAnswer({
+      label: "zh_auth_loop",
+      session,
+      statement: "现金储备只够三个月，这是硬约束。",
+      sourceTurnId: "turn_r2b_auth_loop",
+      locale: "zh",
+      askMode: "ask",
+      extractConstraint: true,
+    });
+    assert.equal(loop.constructor_captured, true);
+    assert.equal(loop.parse_ok, true, "auth loop parse_ok");
+    assert.equal(loop.call_count, 1);
+    assert.equal(loop.authorization_result, "authorized");
+    assert.equal(loop.turn_result, "planned");
+    assert.ok(loop.authorized_question);
+    capturedRounds.push(loop);
+
+    const noAskSession = fixture.markBlockingDirsKnown(
+      await fixture.buildAnswerSession({
+        sessionId: "sess_r2b_no_ask",
+        locale: "zh",
+        originalQuestion: "我是否应该现在换工作？",
+        lastQuestion: "有哪些硬性约束绝对不能突破？",
+      }),
+    );
+    const { refreshDecisionUnderstanding } = await import(
+      "../lib/poju/decision-intake/understanding-state"
+    );
+    const noAskReady = refreshDecisionUnderstanding(noAskSession, {
+      now: fixture.DI21_SYNTH_NOW,
+    });
+    const noAsk = await fixture.captureOrdinaryAnswer({
+      label: "zh_legal_no_ask",
+      session: noAskReady,
+      statement: "我暂时没有新的硬约束要补充。",
+      sourceTurnId: "turn_r2b_no_ask",
+      locale: "zh",
+      askMode: "no_ask",
+    });
+    assert.equal(noAsk.constructor_captured, true);
+    assert.equal(noAsk.parse_ok, true, "legal no-ask parse_ok");
+    const noAskMust = (noAsk.user.turn_control as { must_ask?: boolean }).must_ask;
+    if (noAskMust === true) {
+      throw new Error("BLOCKED: legal no-ask fixture still has must_ask true");
+    }
+    assert.equal(noAsk.authorization_result, "legal_no_ask");
+    assert.equal(noAsk.authorized_question, null);
+    capturedRounds.push(noAsk);
+
+    const miss = await fixture.captureOrdinaryAnswer({
+      label: "zh_must_ask_miss",
+      session,
+      statement: "我还需要再想想。",
+      sourceTurnId: "turn_r2b_must_ask_miss",
+      locale: "zh",
+      askMode: "must_ask_miss",
+    });
+    assert.equal(miss.constructor_captured, true);
+    assert.equal((miss.user.turn_control as { must_ask?: boolean }).must_ask, true);
+    assert.equal(miss.parse_ok, true, "must-ask miss still parses");
+    assert.equal(miss.turn_result, "ask_authorization_rejected");
+    assert.match(String(miss.authorization_result), /must_ask_without_primary_selection/);
+    capturedRounds.push(miss);
+
+    const structural = await fixture.captureOrdinaryAnswer({
+      label: "zh_structural_reject",
+      session,
+      statement: "我还需要再想想约束。",
+      sourceTurnId: "turn_r2b_structural",
+      locale: "zh",
+      askMode: "structural_reject",
+    });
+    assert.equal(structural.constructor_captured, true);
+    assert.equal(structural.parse_ok, false, "structural reject parse_ok");
+    assert.notEqual(structural.turn_result, "planned");
+    assert.equal(structural.authorized_question, null);
+    capturedRounds.push(structural);
+  });
+
+  await check("N. Plain A/B omission of four compat fields", async () => {
+    const session = await fixture.buildAnswerSession({
+      sessionId: "sess_r2b_plain_ab",
+      locale: "zh",
+      originalQuestion: "我是否应该现在换工作？",
+      lastQuestion: "有哪些硬性约束绝对不能突破？",
+    });
+    const statement = "现金储备只够三个月，这是硬约束。";
+    const sessionA = cloneJson(session);
+    const sessionB = cloneJson(session);
+    const a = await fixture.captureOrdinaryAnswer({
+      label: "zh_plain_a",
+      session: sessionA,
+      statement,
+      sourceTurnId: "turn_r2b_plain_ab",
+      locale: "zh",
+      askMode: "ask",
+      extractConstraint: true,
+    });
+    const b = await fixture.captureOrdinaryAnswer({
+      label: "zh_plain_b",
+      session: sessionB,
+      statement,
+      sourceTurnId: "turn_r2b_plain_ab",
+      locale: "zh",
+      askMode: "ask",
+      extractConstraint: true,
+      omitPlainCompatFields: true,
+    });
+    assert.equal(a.constructor_captured, true);
+    assert.equal(b.constructor_captured, true);
+    const businessEqual =
+      a.parse_ok === b.parse_ok &&
+      a.authorization_result === b.authorization_result &&
+      a.turn_result === b.turn_result &&
+      a.authorized_question === b.authorized_question &&
+      JSON.stringify(a.business) === JSON.stringify(b.business);
+    console.log("PLAIN_AB_TABLE");
+    console.log(
+      JSON.stringify({
+        fields: [...INDEPENDENT_PLAIN_COMPAT_FIELDS],
+        a_parse_ok: a.parse_ok,
+        b_parse_ok: b.parse_ok,
+        a_authorization: a.authorization_result,
+        b_authorization: b.authorization_result,
+        a_turn: a.turn_result,
+        b_turn: b.turn_result,
+        a_has_question: Boolean(a.authorized_question),
+        b_has_question: Boolean(b.authorized_question),
+        business_equal: businessEqual,
+        compatible_slots_may_differ: [...INDEPENDENT_PLAIN_COMPAT_FIELDS],
+      }),
+    );
+    if (!businessEqual) {
+      throw new Error(
+        "BLOCKED: Plain omission changed a business result; omission plan stopped",
+      );
+    }
+    assert.equal(a.parse_ok, true);
+    assert.equal(b.parse_ok, true);
+    capturedRounds.push(a, b);
+  });
+
+  await check("D. composition and candidate tables", () => {
+    assert.ok(capturedRounds.length >= 12);
+    for (const round of capturedRounds) {
+      analyzeCaptured(round);
+    }
+    console.log("COMPOSITION_TABLE");
+    console.log(JSON.stringify(compositionRows));
+    console.log("CANDIDATE_TABLE");
+    console.log(JSON.stringify(candidateRows));
+    console.log("HIT_TABLE");
+    console.log(JSON.stringify(hitRows));
+    const focus = candidateRows.filter((row) =>
+      ["v3_only", "v4_only", "v34_only", "v5"].includes(String(row.variant)),
+    );
+    console.log("AGGREGATE_V3_V4_V34_V5");
+    console.log(
+      JSON.stringify(
+        focus.map((row) => ({
+          label: row.label,
+          variant: row.variant,
+          accepted: row.accepted,
+          user_utf8_delta: row.user_utf8_delta,
+          body_utf8_delta: row.body_utf8_delta,
+          reading_note_utf8: row.reading_note_utf8,
+          hits: row.hits,
+        })),
+      ),
+    );
   });
 
   console.log(`\n${passed} passed, ${failed} failed`);
