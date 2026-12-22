@@ -722,6 +722,48 @@ function constraintMatchesHoldAuthority(
   return hold.authorized_dir_ids.some((dirId) => dirs.includes(dirId));
 }
 
+function processingAsrWriteMatches(
+  asr: AnswerSourceRecord,
+  input: {
+    kind: "reality_fact" | "constraint";
+    fact_roles?: string[];
+    related_dir_ids?: string[];
+  },
+): boolean {
+  const interpretation = asr.interpretation;
+  if (!interpretation) return false;
+  const roles = input.fact_roles ?? [];
+  const dirs = input.related_dir_ids ?? [];
+  if (input.kind === "reality_fact") {
+    if (
+      !factMatchesHoldAuthority(
+        { fact_roles: roles, related_dir_ids: dirs },
+        {
+          authorized_role_codes: asr.authorized_role_codes,
+          authorized_dir_ids: asr.authorized_dir_ids,
+        },
+      )
+    ) {
+      return false;
+    }
+  } else if (
+    !constraintMatchesHoldAuthority(
+      { related_dir_ids: dirs },
+      { authorized_dir_ids: asr.authorized_dir_ids },
+    )
+  ) {
+    return false;
+  }
+  return interpretation.writes.some((write) => {
+    if (write.kind !== input.kind) return false;
+    if (write.dir_id && !dirs.includes(write.dir_id)) return false;
+    if (input.kind === "reality_fact" && write.fact_role && !roles.includes(write.fact_role)) {
+      return false;
+    }
+    return true;
+  });
+}
+
 function legalAppendedUserMessage(input: {
   baseline: POJUSessionState;
   session: POJUSessionState;
@@ -1417,13 +1459,30 @@ export function createLightInterviewFinalReviewController(input: {
     }
     const existingFacts = new Set(hold.existing_fact_ids);
     const existingConstraints = new Set(hold.existing_constraint_ids);
-    const newFact = (session.decision_context?.reality_facts ?? []).some(
+    const newFacts = (session.decision_context?.reality_facts ?? []).filter(
       (row) => !existingFacts.has(row.fact_id),
     );
-    const newConstraint = (session.decision_context?.constraints ?? []).some(
+    const newConstraints = (session.decision_context?.constraints ?? []).filter(
       (row) => !existingConstraints.has(row.constraint_id),
     );
-    return newFact || newConstraint;
+    if (newFacts.length + newConstraints.length === 0) return false;
+    if (newFacts.some((row) => row.source_turn_id !== processingTurnId)) return false;
+    if (newConstraints.some((row) => row.source_turn_id !== processingTurnId)) return false;
+    return (
+      newFacts.every((row) =>
+        processingAsrWriteMatches(followUpAsr, {
+          kind: "reality_fact",
+          fact_roles: row.fact_roles,
+          related_dir_ids: row.related_dir_ids,
+        }),
+      ) &&
+      newConstraints.every((row) =>
+        processingAsrWriteMatches(followUpAsr, {
+          kind: "constraint",
+          related_dir_ids: row.related_dir_ids,
+        }),
+      )
+    );
   };
 
   const clarificationHoldCompleted = (session: POJUSessionState): boolean => {
@@ -1441,12 +1500,27 @@ export function createLightInterviewFinalReviewController(input: {
           row.turn_kind === "final_review_update",
       );
       if (!heldAsr) return false;
-      const laterClarification = (session.intake_answer_sources ?? []).find(
+      const isHoldClarificationAsr = (row: AnswerSourceRecord): boolean =>
+        row.turn_kind === "pending_clarification" &&
+        row.source_turn_id !== hold.source_turn_id &&
+        row.source_turn_id !== hold.pending_source_turn_id &&
+        row.sent_question_id === hold.clarification_plan_id;
+      const terminal = (session.pending_answer_resolution?.rejected_items ?? []).find(
         (row) =>
-          row.turn_kind === "pending_clarification" &&
-          row.source_turn_id !== hold.source_turn_id &&
-          row.source_turn_id !== hold.pending_source_turn_id &&
-          row.sent_question_id === hold.clarification_plan_id,
+          row.item_id === hold.pending_item_id &&
+          row.source_turn_id === hold.pending_source_turn_id,
+      );
+      if (terminal) {
+        const terminalAsr = (session.intake_answer_sources ?? []).find(
+          (row) =>
+            isHoldClarificationAsr(row) &&
+            row.source_turn_id === terminal.rejected_at_turn_id,
+        );
+        if (!terminalAsr) return false;
+        return pendingAnswerItemCompleted(session, hold, terminal.rejected_at_turn_id);
+      }
+      const laterClarification = (session.intake_answer_sources ?? []).find((row) =>
+        isHoldClarificationAsr(row),
       );
       if (!laterClarification) return false;
       return pendingAnswerItemCompleted(session, hold, laterClarification.source_turn_id);

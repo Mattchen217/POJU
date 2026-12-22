@@ -8904,6 +8904,669 @@ async function main() {
     );
   });
 
+  await check("c_pending_unclear_then_refuse_recovers_same_controller", async () => {
+    const unclearStatement =
+      "A temporary assignment in Austin might also be possible, but I am not sure.";
+    const created = await createVagueCPending({
+      sessionId: "sess_r3c_pending_unclear_refuse",
+      sourceTurnId: "turn_r3c_pending_unclear_refuse",
+      statement: unclearStatement,
+    });
+    const beforeFacts = cloneJson(created.pendingUpdate.session.decision_context?.reality_facts ?? []);
+    const attached = await fixture.attachAuthorizedOrdinarySend({
+      session: created.pendingUpdate.session,
+      plan: created.plan,
+      turnId: "turn_r3c_pending_unclear_refuse_send",
+      assistantTurnId: "asst_r3c_pending_unclear_refuse_send",
+      locale: "en",
+      now: fixture.DI21_SYNTH_NOW,
+    });
+    if (!attached.attached) {
+      throw new Error(
+        `unclear_refuse_clarification_send_blocked:${JSON.stringify({
+          block_reason: attached.block_reason ?? null,
+          plan_id: created.plan.plan_id,
+        })}`,
+      );
+    }
+    const finalized = finalizeClarificationClaimsForDurableCommit(
+      attached.session,
+      fixture.DI21_SYNTH_NOW,
+    );
+    const firstUnclearStatement = "I am still not sure whether that Austin assignment is available.";
+    const firstUnclear = await fixture.captureLightSpecialOrdinary({
+      label: "r3c_pending_unclear_refuse_first",
+      session: finalized,
+      statement: firstUnclearStatement,
+      sourceTurnId: "turn_r3c_pending_unclear_refuse_first",
+      locale: "en",
+      persist: created.store.persist,
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: firstUnclearStatement,
+          locale: "en",
+          classification: "vague_answer",
+          protectionKind: "valid_uncertain",
+          changes: [],
+          unresolvedAspects: [firstUnclearStatement],
+          pending_answer_resolution: {
+            item_id: created.item.item_id,
+            source_turn_id: created.item.source_turn_id,
+            resolution: "unclear",
+            role_code: null,
+            evidence_summary: firstUnclearStatement,
+          },
+        }),
+    });
+    const afterFirst = firstUnclear.session ?? finalized;
+    const firstItem = afterFirst.pending_answer_resolution?.unresolved_items.find(
+      (row) => row.item_id === created.item.item_id,
+    );
+    const firstAsr = (afterFirst.intake_answer_sources ?? []).find(
+      (row) => row.source_turn_id === "turn_r3c_pending_unclear_refuse_first",
+    );
+    if (
+      firstUnclear.constructor_error ||
+      !isActivePendingAnswerResolution(afterFirst.pending_answer_resolution) ||
+      !firstItem ||
+      !firstAsr
+    ) {
+      throw new Error(
+        `unclear_refuse_first_retry_missing:${JSON.stringify({
+          constructor_error: firstUnclear.constructor_error,
+          persist_error: firstUnclear.persist_error,
+          pending_active: isActivePendingAnswerResolution(afterFirst.pending_answer_resolution),
+          attempts: firstItem?.attempts ?? null,
+          first_asr: firstAsr ?? null,
+        })}`,
+      );
+    }
+    assert.equal(firstAsr.turn_kind, "pending_clarification");
+    assert.equal(firstAsr.raw_user_statement, firstUnclearStatement);
+    assert.equal(firstAsr.sent_question_id, created.plan.plan_id);
+    assert.equal(firstItem.attempts ?? 0, 1);
+    assert.equal(firstItem.source_turn_id, created.item.source_turn_id);
+    assert.equal(
+      afterFirst.pending_answer_resolution?.clarification_plan_id ??
+        afterFirst.pending_answer_resolution?.clarification_plan?.plan_id,
+      created.plan.plan_id,
+    );
+    assert.equal(
+      afterFirst.decision_understanding?.last_sent_question?.plan_id ?? null,
+      created.plan.plan_id,
+    );
+    assert.equal(knownFactsFromTurn(afterFirst, "turn_r3c_pending_unclear_refuse").length, 0);
+    const heldAfterFirst = created.controller.buildFinalReview(afterFirst);
+    assert.equal(heldAfterFirst.ok, false);
+
+    const refuseStatement = "I'd rather not clarify that.";
+    const refused = await fixture.captureLightSpecialOrdinary({
+      label: "r3c_pending_unclear_refuse_second",
+      session: afterFirst,
+      statement: refuseStatement,
+      sourceTurnId: "turn_r3c_pending_unclear_refuse_second",
+      locale: "en",
+      persist: created.store.persist,
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: refuseStatement,
+          locale: "en",
+          classification: "declined",
+          protectionKind: "valid_declined",
+          pending_answer_resolution: {
+            item_id: created.item.item_id,
+            source_turn_id: created.item.source_turn_id,
+            resolution: "refuse",
+            role_code: null,
+            evidence_summary: "second clarification reply refuses after the first unclear retry",
+          },
+        }),
+    });
+    const after = refused.session ?? afterFirst;
+    const clarificationAsrs = (after.intake_answer_sources ?? []).filter(
+      (row) =>
+        row.turn_kind === "pending_clarification" &&
+        row.sent_question_id === created.plan.plan_id,
+    );
+    const originalAsr = (after.intake_answer_sources ?? []).find(
+      (row) => row.source_turn_id === "turn_r3c_pending_unclear_refuse",
+    );
+    const rejected = (after.pending_answer_resolution?.rejected_items ?? []).find(
+      (row) =>
+        row.item_id === created.item.item_id &&
+        row.source_turn_id === created.item.source_turn_id,
+    );
+    if (
+      refused.constructor_error ||
+      isActivePendingAnswerResolution(after.pending_answer_resolution) ||
+      originalAsr?.turn_kind !== "final_review_update" ||
+      originalAsr.raw_user_statement !== unclearStatement ||
+      !rejected
+    ) {
+      throw new Error(
+        `unclear_refuse_terminal_evidence_missing:${JSON.stringify({
+          constructor_error: refused.constructor_error,
+          persist_error: refused.persist_error,
+          pending_active: isActivePendingAnswerResolution(after.pending_answer_resolution),
+          original_asr_kind: originalAsr?.turn_kind ?? null,
+          rejected: rejected ?? null,
+          clarification_turns: clarificationAsrs.map((row) => row.source_turn_id),
+        })}`,
+      );
+    }
+    assert.equal(clarificationAsrs.length, 2);
+    assert.equal(clarificationAsrs[0]?.source_turn_id, "turn_r3c_pending_unclear_refuse_first");
+    assert.equal(clarificationAsrs[1]?.source_turn_id, "turn_r3c_pending_unclear_refuse_second");
+    assert.equal(clarificationAsrs[1]?.raw_user_statement, refuseStatement);
+    assert.equal(rejected.rejected_at_turn_id, "turn_r3c_pending_unclear_refuse_second");
+    assert.notEqual(rejected.rejected_at_turn_id, clarificationAsrs[0]?.source_turn_id);
+    assert.equal(rejected.terminal_reason ?? "refused", "refused");
+    assert.equal(knownFactsFromTurn(after, "turn_r3c_pending_unclear_refuse").length, 0);
+    assert.deepEqual(
+      (after.decision_context?.reality_facts ?? []).filter(
+        (row) => row.source_turn_id === "turn_r3c_pending_unclear_refuse",
+      ),
+      beforeFacts.filter((row) => row.source_turn_id === "turn_r3c_pending_unclear_refuse"),
+    );
+    if (!sessionReadyForFinalConfirm(after) || after.decision_understanding?.last_sent_question) {
+      throw new Error(
+        `unclear_refuse_not_at_legal_stop:${JSON.stringify({
+          ready: sessionReadyForFinalConfirm(after),
+          last_sent: after.decision_understanding?.last_sent_question ?? null,
+          verdict: after.decision_understanding?.readiness.verdict ?? null,
+        })}`,
+      );
+    }
+    const recovered = created.controller.buildFinalReview(after);
+    if (!recovered.ok) {
+      throw new Error(
+        `unclear_refuse_recovery_blocked:${recovered.reason}:${JSON.stringify({
+          rejected_at_turn_id: rejected.rejected_at_turn_id,
+          first_clarification_turn_id: clarificationAsrs[0]?.source_turn_id ?? null,
+          known_facts: knownFactsFromTurn(after, "turn_r3c_pending_unclear_refuse"),
+        })}`,
+      );
+    }
+    assert.equal(recovered.review.confirmable, true);
+    const oldClick = await created.controller.confirmCurrentFinalReview({
+      event: {
+        type: "confirm_and_generate_report",
+        session_id: created.snapshot.session_id,
+        review_id: created.built.review.review_id,
+        review_revision: created.built.review.review_revision,
+      },
+      loadSession: () => after,
+    });
+    assert.equal(oldClick.ok, false);
+    assertNoSideEffects(after, "pending_unclear_refuse");
+  });
+
+  await check("c_pending_unclear_then_unclear_after_retries_recovers_same_controller", async () => {
+    const unclearStatement =
+      "A temporary assignment in Austin might also be possible, but I am not sure.";
+    const created = await createVagueCPending({
+      sessionId: "sess_r3c_pending_unclear_retries",
+      sourceTurnId: "turn_r3c_pending_unclear_retries",
+      statement: unclearStatement,
+    });
+    const beforeFacts = cloneJson(created.pendingUpdate.session.decision_context?.reality_facts ?? []);
+    const attached = await fixture.attachAuthorizedOrdinarySend({
+      session: created.pendingUpdate.session,
+      plan: created.plan,
+      turnId: "turn_r3c_pending_unclear_retries_send",
+      assistantTurnId: "asst_r3c_pending_unclear_retries_send",
+      locale: "en",
+      now: fixture.DI21_SYNTH_NOW,
+    });
+    if (!attached.attached) {
+      throw new Error(
+        `unclear_retries_clarification_send_blocked:${JSON.stringify({
+          block_reason: attached.block_reason ?? null,
+          plan_id: created.plan.plan_id,
+        })}`,
+      );
+    }
+    const finalized = finalizeClarificationClaimsForDurableCommit(
+      attached.session,
+      fixture.DI21_SYNTH_NOW,
+    );
+    const firstUnclearStatement = "I am still not sure whether that Austin assignment is available.";
+    const firstUnclear = await fixture.captureLightSpecialOrdinary({
+      label: "r3c_pending_unclear_retries_first",
+      session: finalized,
+      statement: firstUnclearStatement,
+      sourceTurnId: "turn_r3c_pending_unclear_retries_first",
+      locale: "en",
+      persist: created.store.persist,
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: firstUnclearStatement,
+          locale: "en",
+          classification: "vague_answer",
+          protectionKind: "valid_uncertain",
+          changes: [],
+          unresolvedAspects: [firstUnclearStatement],
+          pending_answer_resolution: {
+            item_id: created.item.item_id,
+            source_turn_id: created.item.source_turn_id,
+            resolution: "unclear",
+            role_code: null,
+            evidence_summary: firstUnclearStatement,
+          },
+        }),
+    });
+    const afterFirst = firstUnclear.session ?? finalized;
+    const firstItem = afterFirst.pending_answer_resolution?.unresolved_items.find(
+      (row) => row.item_id === created.item.item_id,
+    );
+    const firstAsr = (afterFirst.intake_answer_sources ?? []).find(
+      (row) => row.source_turn_id === "turn_r3c_pending_unclear_retries_first",
+    );
+    if (
+      firstUnclear.constructor_error ||
+      !isActivePendingAnswerResolution(afterFirst.pending_answer_resolution) ||
+      !firstItem ||
+      !firstAsr
+    ) {
+      throw new Error(
+        `unclear_retries_first_retry_missing:${JSON.stringify({
+          constructor_error: firstUnclear.constructor_error,
+          persist_error: firstUnclear.persist_error,
+          pending_active: isActivePendingAnswerResolution(afterFirst.pending_answer_resolution),
+          attempts: firstItem?.attempts ?? null,
+          first_asr: firstAsr ?? null,
+        })}`,
+      );
+    }
+    assert.equal(firstAsr.turn_kind, "pending_clarification");
+    assert.equal(firstAsr.sent_question_id, created.plan.plan_id);
+    assert.equal(firstItem.attempts ?? 0, 1);
+    assert.equal(
+      afterFirst.pending_answer_resolution?.clarification_plan_id ??
+        afterFirst.pending_answer_resolution?.clarification_plan?.plan_id,
+      created.plan.plan_id,
+    );
+    assert.equal(
+      afterFirst.decision_understanding?.last_sent_question?.plan_id ?? null,
+      created.plan.plan_id,
+    );
+    const heldAfterFirst = created.controller.buildFinalReview(afterFirst);
+    assert.equal(heldAfterFirst.ok, false);
+
+    const secondUnclearStatement = "I still cannot tell whether that Austin assignment is available.";
+    const secondUnclear = await fixture.captureLightSpecialOrdinary({
+      label: "r3c_pending_unclear_retries_second",
+      session: afterFirst,
+      statement: secondUnclearStatement,
+      sourceTurnId: "turn_r3c_pending_unclear_retries_second",
+      locale: "en",
+      persist: created.store.persist,
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: secondUnclearStatement,
+          locale: "en",
+          classification: "vague_answer",
+          protectionKind: "valid_uncertain",
+          changes: [],
+          unresolvedAspects: [secondUnclearStatement],
+          pending_answer_resolution: {
+            item_id: created.item.item_id,
+            source_turn_id: created.item.source_turn_id,
+            resolution: "unclear",
+            role_code: null,
+            evidence_summary: secondUnclearStatement,
+          },
+        }),
+    });
+    const after = secondUnclear.session ?? afterFirst;
+    const clarificationAsrs = (after.intake_answer_sources ?? []).filter(
+      (row) =>
+        row.turn_kind === "pending_clarification" &&
+        row.sent_question_id === created.plan.plan_id,
+    );
+    const originalAsr = (after.intake_answer_sources ?? []).find(
+      (row) => row.source_turn_id === "turn_r3c_pending_unclear_retries",
+    );
+    const rejected = (after.pending_answer_resolution?.rejected_items ?? []).find(
+      (row) =>
+        row.item_id === created.item.item_id &&
+        row.source_turn_id === created.item.source_turn_id,
+    );
+    if (
+      secondUnclear.constructor_error ||
+      isActivePendingAnswerResolution(after.pending_answer_resolution) ||
+      originalAsr?.turn_kind !== "final_review_update" ||
+      originalAsr.raw_user_statement !== unclearStatement ||
+      !rejected
+    ) {
+      throw new Error(
+        `unclear_retries_terminal_evidence_missing:${JSON.stringify({
+          constructor_error: secondUnclear.constructor_error,
+          persist_error: secondUnclear.persist_error,
+          pending_active: isActivePendingAnswerResolution(after.pending_answer_resolution),
+          original_asr_kind: originalAsr?.turn_kind ?? null,
+          rejected: rejected ?? null,
+          clarification_turns: clarificationAsrs.map((row) => row.source_turn_id),
+        })}`,
+      );
+    }
+    assert.equal(clarificationAsrs.length, 2);
+    assert.equal(clarificationAsrs[0]?.source_turn_id, "turn_r3c_pending_unclear_retries_first");
+    assert.equal(clarificationAsrs[1]?.source_turn_id, "turn_r3c_pending_unclear_retries_second");
+    assert.equal(clarificationAsrs[1]?.raw_user_statement, secondUnclearStatement);
+    assert.equal(rejected.rejected_at_turn_id, "turn_r3c_pending_unclear_retries_second");
+    assert.notEqual(rejected.rejected_at_turn_id, clarificationAsrs[0]?.source_turn_id);
+    assert.equal(rejected.terminal_reason, "unclear_after_retries");
+    assert.equal(knownFactsFromTurn(after, "turn_r3c_pending_unclear_retries").length, 0);
+    assert.deepEqual(
+      (after.decision_context?.reality_facts ?? []).filter(
+        (row) => row.source_turn_id === "turn_r3c_pending_unclear_retries",
+      ),
+      beforeFacts.filter((row) => row.source_turn_id === "turn_r3c_pending_unclear_retries"),
+    );
+    if (!sessionReadyForFinalConfirm(after) || after.decision_understanding?.last_sent_question) {
+      throw new Error(
+        `unclear_retries_not_at_legal_stop:${JSON.stringify({
+          ready: sessionReadyForFinalConfirm(after),
+          last_sent: after.decision_understanding?.last_sent_question ?? null,
+          verdict: after.decision_understanding?.readiness.verdict ?? null,
+        })}`,
+      );
+    }
+    const recovered = created.controller.buildFinalReview(after);
+    if (!recovered.ok) {
+      throw new Error(
+        `unclear_retries_recovery_blocked:${recovered.reason}:${JSON.stringify({
+          rejected_at_turn_id: rejected.rejected_at_turn_id,
+          first_clarification_turn_id: clarificationAsrs[0]?.source_turn_id ?? null,
+          terminal_reason: rejected.terminal_reason ?? null,
+          known_facts: knownFactsFromTurn(after, "turn_r3c_pending_unclear_retries"),
+        })}`,
+      );
+    }
+    assert.equal(recovered.review.confirmable, true);
+    const oldClick = await created.controller.confirmCurrentFinalReview({
+      event: {
+        type: "confirm_and_generate_report",
+        session_id: created.snapshot.session_id,
+        review_id: created.built.review.review_id,
+        review_revision: created.built.review.review_revision,
+      },
+      loadSession: () => after,
+    });
+    assert.equal(oldClick.ok, false);
+    assertNoSideEffects(after, "pending_unclear_retries");
+  });
+
+  await check("pending_control_new_evidence_unrelated_source_blocks_recovery", async () => {
+    const group = await optionStopController("sess_r3c_pending_control_source_tamper");
+    const quoteA = "Staying in Chicago is still an available option.";
+    const quoteB = "A temporary assignment in Austin might also be possible, but I am not sure.";
+    const statement = `${quoteA} ${quoteB}`;
+    const offsetsA = fixture.quoteOffsetsAgainstTrimmed(statement, quoteA);
+    const began = group.controller.beginFinalReviewUpdate(group.snapshot);
+    assert.equal(began.ok, true);
+    const inbound = fixture.appendUserAuthoredMessage(group.snapshot, {
+      statement,
+      sourceTurnId: "turn_r3c_pending_control_source_tamper",
+    });
+    const controlUpdate = await group.controller.completeFinalReviewUpdate({
+      session: inbound,
+      statement,
+      source_turn_id: "turn_r3c_pending_control_source_tamper",
+      locale: "en",
+      operation_id: began.ok ? began.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement,
+          locale: "en",
+          classification: "partial_answer",
+          protectionKind: "valid_uncertain",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: quoteA,
+              role_code_hint: group.source.role_code,
+              certainty: "explicit",
+              text: quoteA,
+              ...offsetsA,
+            },
+          ],
+          unresolvedAspects: [
+            "Whether a temporary assignment in Austin is actually available remains unclear.",
+          ],
+        }),
+    });
+    assert.equal(controlUpdate.ok, true, controlUpdate.ok ? "" : controlUpdate.reason);
+    if (!controlUpdate.ok) throw new Error(controlUpdate.reason);
+    const control = controlUpdate.session.pending_intake_control;
+    const controlItem = control?.items.find(
+      (row) => row.status === "pending" || row.status === "uncertain",
+    );
+    if (
+      !isActivePendingIntakeControl(control) ||
+      !controlItem ||
+      isActivePendingAnswerResolution(controlUpdate.session.pending_answer_resolution)
+    ) {
+      throw new Error(
+        `pending_control_source_tamper_unavailable:${JSON.stringify({
+          pending_answer: isActivePendingAnswerResolution(
+            controlUpdate.session.pending_answer_resolution,
+          ),
+          pending_control: isActivePendingIntakeControl(control),
+          control_items: control?.items ?? [],
+        })}`,
+      );
+    }
+    const existingFactIds = new Set(
+      (controlUpdate.session.decision_context?.reality_facts ?? []).map((row) => row.fact_id),
+    );
+    const existingConstraintIds = new Set(
+      (controlUpdate.session.decision_context?.constraints ?? []).map((row) => row.constraint_id),
+    );
+    const controlPlan = control!.clarification_plan;
+    if (!controlPlan) throw new Error("pending_control_source_tamper_plan_missing");
+    const attached = await fixture.attachAuthorizedOrdinarySend({
+      session: controlUpdate.session,
+      plan: controlPlan,
+      turnId: "turn_r3c_pending_control_source_tamper_send",
+      assistantTurnId: "asst_r3c_pending_control_source_tamper_send",
+      locale: "en",
+      now: fixture.DI21_SYNTH_NOW,
+    });
+    if (!attached.attached) {
+      throw new Error(
+        `pending_control_source_tamper_send_blocked:${JSON.stringify({
+          block_reason: attached.block_reason ?? null,
+          plan_id: controlPlan.plan_id,
+        })}`,
+      );
+    }
+    const finalized = finalizeClarificationClaimsForDurableCommit(
+      attached.session,
+      fixture.DI21_SYNTH_NOW,
+    );
+    const role =
+      attached.session.decision_understanding?.last_sent_question?.fact_role_codes?.[0] ??
+      controlItem.authorized_role_codes[0];
+    if (!role) throw new Error("pending_control_source_tamper_role_missing");
+    const clarifyStatement = "The temporary Austin assignment is definitely available.";
+    const bound = await fixture.captureLightSpecialOrdinary({
+      label: "r3c_pending_control_source_tamper",
+      session: finalized,
+      statement: clarifyStatement,
+      sourceTurnId: "turn_r3c_pending_control_source_tamper_clarify",
+      locale: "en",
+      persist: group.store.persist,
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: clarifyStatement,
+          locale: "en",
+          classification: "clear_answer",
+          protectionKind: "valid_answer",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: clarifyStatement,
+              role_code_hint: role,
+              certainty: "explicit",
+              text: clarifyStatement,
+            },
+          ],
+        }),
+    });
+    const after = bound.session;
+    const resolvedItem = after?.pending_intake_control?.items.find(
+      (row) => row.item_id === controlItem.item_id,
+    );
+    if (
+      bound.constructor_error ||
+      !after ||
+      isActivePendingIntakeControl(after.pending_intake_control) ||
+      isActivePendingAnswerResolution(after.pending_answer_resolution) ||
+      resolvedItem?.status !== "clarified"
+    ) {
+      throw new Error(
+        `pending_control_source_tamper_resolution_blocked:${JSON.stringify({
+          constructor_error: bound.constructor_error,
+          persist_error: bound.persist_error,
+          pending_control: isActivePendingIntakeControl(after?.pending_intake_control),
+          pending_answer: isActivePendingAnswerResolution(after?.pending_answer_resolution),
+          resolved_status: resolvedItem?.status ?? null,
+        })}`,
+      );
+    }
+    const processingTurnId = "turn_r3c_pending_control_source_tamper_clarify";
+    const followUpAsr = (after.intake_answer_sources ?? []).find(
+      (row) => row.source_turn_id === processingTurnId,
+    );
+    if (!followUpAsr) throw new Error("pending_control_source_tamper_follow_up_asr_missing");
+    assert.equal(followUpAsr.turn_kind, "intake_control_follow_up");
+    assert.equal(followUpAsr.sent_question_id, controlPlan.plan_id);
+    assert.equal(after.pending_intake_control?.last_resolved_turn_id, processingTurnId);
+    const newFacts = (after.decision_context?.reality_facts ?? []).filter(
+      (row) => !existingFactIds.has(row.fact_id),
+    );
+    const newConstraints = (after.decision_context?.constraints ?? []).filter(
+      (row) => !existingConstraintIds.has(row.constraint_id),
+    );
+    if (newFacts.length + newConstraints.length < 1) {
+      throw new Error(
+        `pending_control_source_tamper_new_evidence_missing:${JSON.stringify({
+          new_facts: newFacts,
+          new_constraints: newConstraints,
+        })}`,
+      );
+    }
+    assert.equal(
+      newFacts.every((row) => row.source_turn_id === processingTurnId),
+      true,
+    );
+    assert.equal(
+      newConstraints.every((row) => row.source_turn_id === processingTurnId),
+      true,
+    );
+    if (!sessionReadyForFinalConfirm(after) || after.decision_understanding?.last_sent_question) {
+      throw new Error(
+        `pending_control_source_tamper_not_at_legal_stop:${JSON.stringify({
+          ready: sessionReadyForFinalConfirm(after),
+          last_sent: after.decision_understanding?.last_sent_question ?? null,
+        })}`,
+      );
+    }
+    const unrelatedTurn = (after.intake_answer_sources ?? []).find(
+      (row) =>
+        row.source_turn_id !== processingTurnId &&
+        row.source_turn_id !== "turn_r3c_pending_control_source_tamper",
+    );
+    if (!unrelatedTurn) {
+      throw new Error(
+        `pending_control_source_tamper_unrelated_turn_missing:${JSON.stringify({
+          asr_turns: (after.intake_answer_sources ?? []).map((row) => row.source_turn_id),
+        })}`,
+      );
+    }
+    const tampered = cloneJson(after);
+    for (const fact of tampered.decision_context?.reality_facts ?? []) {
+      if (!existingFactIds.has(fact.fact_id)) fact.source_turn_id = unrelatedTurn.source_turn_id;
+    }
+    for (const constraint of tampered.decision_context?.constraints ?? []) {
+      if (!existingConstraintIds.has(constraint.constraint_id)) {
+        constraint.source_turn_id = unrelatedTurn.source_turn_id;
+      }
+    }
+    const tamperedNewFacts = (tampered.decision_context?.reality_facts ?? []).filter(
+      (row) => !existingFactIds.has(row.fact_id),
+    );
+    const tamperedNewConstraints = (tampered.decision_context?.constraints ?? []).filter(
+      (row) => !existingConstraintIds.has(row.constraint_id),
+    );
+    assert.deepEqual(
+      tamperedNewFacts.map((row) => row.fact_id).sort(),
+      newFacts.map((row) => row.fact_id).sort(),
+    );
+    assert.deepEqual(
+      tamperedNewConstraints.map((row) => row.constraint_id).sort(),
+      newConstraints.map((row) => row.constraint_id).sort(),
+    );
+    assert.equal(
+      tamperedNewFacts.every((row) => row.source_turn_id === unrelatedTurn.source_turn_id),
+      true,
+    );
+    assert.equal(
+      tamperedNewConstraints.every((row) => row.source_turn_id === unrelatedTurn.source_turn_id),
+      true,
+    );
+    const tamperedAsr = (tampered.intake_answer_sources ?? []).find(
+      (row) => row.source_turn_id === processingTurnId,
+    );
+    assert.equal(tamperedAsr?.turn_kind, "intake_control_follow_up");
+    assert.equal(tamperedAsr?.sent_question_id, controlPlan.plan_id);
+    assert.equal(tampered.pending_intake_control?.last_resolved_turn_id, processingTurnId);
+    assert.equal(
+      tampered.pending_intake_control?.items.find((row) => row.item_id === controlItem.item_id)
+        ?.status,
+      "clarified",
+    );
+    if (
+      !sessionReadyForFinalConfirm(tampered) ||
+      tampered.decision_understanding?.last_sent_question
+    ) {
+      throw new Error(
+        `pending_control_source_tamper_clone_not_at_legal_stop:${JSON.stringify({
+          ready: sessionReadyForFinalConfirm(tampered),
+          last_sent: tampered.decision_understanding?.last_sent_question ?? null,
+        })}`,
+      );
+    }
+    const blocked = group.controller.buildFinalReview(tampered);
+    assert.equal(blocked.ok, false);
+    const staleRebuild = group.controller.buildFinalReview(group.snapshot);
+    if (staleRebuild.ok) {
+      assert.equal(staleRebuild.review.confirmable, false);
+    } else {
+      assert.equal(staleRebuild.ok, false);
+    }
+    const recovered = group.controller.buildFinalReview(after);
+    if (!recovered.ok) {
+      throw new Error(
+        `pending_control_source_tamper_original_recovery_blocked:${recovered.reason}:${JSON.stringify({
+          resolved_status: resolvedItem?.status ?? null,
+          processing_turn_id: processingTurnId,
+          new_fact_ids: newFacts.map((row) => row.fact_id),
+        })}`,
+      );
+    }
+    assert.equal(recovered.review.confirmable, true);
+    assertNoSideEffects(after, "pending_control_source_tamper");
+  });
+
   console.log(`\n${passed} passed, ${failed} failed`);
   if (failed > 0) process.exitCode = 1;
 }
