@@ -1185,6 +1185,15 @@ async function main() {
       false,
     );
     assert.deepEqual(lastSent.fact_role_codes, [fixture.DI21_CONSTRAINT_ROLE]);
+    assert.deepEqual(
+      captured.answer_source?.authorized_need_ids,
+      [fixture.DI21_NEED_CONSTRAINTS],
+      "ordinary ASR need_ids must copy the successfully sent plan",
+    );
+    assert.equal(
+      captured.answer_source?.sent_question_id,
+      captured.session?.decision_understanding?.last_sent_question?.plan_id,
+    );
     const history = captured.user.conversation_history as Array<{
       content: string;
       turn_id: string | null;
@@ -1199,21 +1208,80 @@ async function main() {
     assert.equal(userBlob.includes(fixture.DI21_PFA_SENTINEL), false);
     capturedRounds.push(captured);
 
-    const second = await fixture.captureOrdinaryAnswer({
-      label: "zh_ordinary_answer_followup",
-      session,
-      statement: "家庭照护也不能中断，这也是硬约束。",
-      sourceTurnId: "turn_r2b_answer_2",
+    const consecutive = await fixture.captureConsecutiveOrdinaryRounds({
+      session: cloneJson(session),
       locale: "zh",
+      round1Statement: "现金储备只够三个月，这是硬约束。",
+      round1TurnId: "turn_r2c_follow_r1",
+      round2Statement: "家庭照护也不能中断，这也是硬约束。",
+      round2TurnId: "turn_r2c_follow_r2",
+      assistantTurnId: "a_r2c_follow_ask",
+      extractConstraint: true,
+      askMode: "ask",
     });
-    if (!second.constructor_captured) {
-      throw new Error(`followup capture failed: ${second.constructor_error}`);
+    assert.equal(consecutive.attached, true, "followup attached");
+    assert.equal(
+      consecutive.asked_count_after_attach,
+      consecutive.asked_count_before_attach + 1,
+      "followup attach charges budget once",
+    );
+    const sentPlan = consecutive.round1.plan;
+    assert.ok(sentPlan, "followup round1 plan");
+    assert.ok((sentPlan!.need_ids ?? []).length > 0, "followup round1 plan need_ids");
+    const r2Asr = consecutive.round2.answer_source;
+    assert.ok(r2Asr, "followup round2 ASR");
+    assert.equal(r2Asr!.sent_question_id, sentPlan!.plan_id);
+    assert.deepEqual(r2Asr!.authorized_need_ids, sentPlan!.need_ids);
+    assert.deepEqual(r2Asr!.authorized_dir_ids, sentPlan!.dir_ids);
+    assert.deepEqual(r2Asr!.authorized_ddr_ids, sentPlan!.ddr_ids);
+    assert.deepEqual(r2Asr!.authorized_role_codes, sentPlan!.fact_role_codes);
+    assert.equal(r2Asr!.raw_user_statement, "家庭照护也不能中断，这也是硬约束。");
+    const r1Facts = consecutive.round1.business?.facts ?? [];
+    const r2Facts = consecutive.round2.business?.facts ?? [];
+    assert.ok(r1Facts.length > 0, "round1 facts retained into round2");
+    for (const fact of r1Facts) {
+      assert.ok(
+        r2Facts.some((row) => row.fact_id === fact.fact_id),
+        `round2 retained fact ${String(fact.fact_id)}`,
+      );
     }
-    assert.equal(second.call_count, 1, "followup primary calls");
-    assert.equal(second.parse_ok, true, "followup parse_ok");
-    assert.ok(second.authorization_result, "followup authorization_result");
-    assert.ok(second.turn_result, "followup turn_result");
-    capturedRounds.push(second);
+    const r1Constraints = consecutive.round1.business?.constraints ?? [];
+    const r2Constraints = consecutive.round2.business?.constraints ?? [];
+    for (const constraint of r1Constraints) {
+      assert.ok(
+        r2Constraints.some((row) => row.constraint_id === constraint.constraint_id),
+        `round2 retained constraint ${String(constraint.constraint_id)}`,
+      );
+    }
+    const round2History = consecutive.round2.user.conversation_history as Array<{
+      role?: string;
+      content?: string;
+      turn_id?: string | null;
+    }>;
+    assert.ok(
+      round2History.some(
+        (row) =>
+          row.role === "assistant" &&
+          typeof row.content === "string" &&
+          row.content.includes(String(sentPlan!.question_text)),
+      ),
+      "round2 history keeps round1 assistant formal question",
+    );
+    assert.equal(
+      (consecutive.round2.user.current_user_message as { text?: string } | undefined)
+        ?.text,
+      "家庭照护也不能中断，这也是硬约束。",
+    );
+    if (!consecutive.round2.constructor_captured) {
+      throw new Error(
+        `followup capture failed: ${consecutive.round2.constructor_error}`,
+      );
+    }
+    assert.equal(consecutive.round2.call_count, 1, "followup primary calls");
+    assert.equal(consecutive.round2.parse_ok, true, "followup parse_ok");
+    assert.equal(consecutive.round2.authorization_result, "authorized");
+    assert.equal(consecutive.round2.turn_result, "planned");
+    capturedRounds.push(consecutive.round1, consecutive.round2);
   });
 
   await check("C. dedicated contexts via constructor; coexistence stays local overlay", async () => {
@@ -1237,8 +1305,20 @@ async function main() {
     assert.equal(pendingControl.parse_ok, true, "pending control parse_ok");
     assert.equal(pendingControl.active_context, "pending_control_context");
     assert.ok(pendingControl.user.pending_control_context != null);
-    assert.ok(pendingControl.turn_result, "pending control turn_result");
-    assert.ok(pendingControl.authorization_result, "pending control authorization_result");
+    assert.equal(pendingControl.turn_result, "planned", "pending control outcome");
+    assert.equal(
+      pendingControl.persist_error,
+      "pending_intake_control_uncertain",
+      "pending control persist_error",
+    );
+    assert.ok(
+      pendingControl.session?.pending_intake_control,
+      "pending control remains active",
+    );
+    assert.ok(
+      pendingControl.authorized_question,
+      "pending control authorized clarification question",
+    );
     pendingControl.coverage = "e2e_constructor";
     capturedRounds.push(pendingControl);
 
@@ -1255,8 +1335,21 @@ async function main() {
     assert.equal(pendingAnswer.parse_ok, true, "pending answer parse_ok");
     assert.equal(pendingAnswer.active_context, "pending_answer_context");
     assert.ok(pendingAnswer.user.pending_answer_context != null);
-    assert.ok(pendingAnswer.turn_result, "pending answer turn_result");
-    assert.ok(pendingAnswer.authorization_result, "pending answer authorization_result");
+    assert.equal(pendingAnswer.turn_result, "planned", "pending answer outcome");
+    assert.equal(
+      pendingAnswer.persist_error,
+      "pending_answer_resolution_unresolved",
+      "pending answer persist_error",
+    );
+    assert.equal(
+      pendingAnswer.session?.pending_answer_resolution?.status,
+      "pending",
+      "pending answer remains pending",
+    );
+    assert.ok(
+      pendingAnswer.authorized_question,
+      "pending answer authorized clarification question",
+    );
     capturedRounds.push(pendingAnswer);
 
     const conflictSession = await fixture.buildAnswerSession({
@@ -1340,8 +1433,20 @@ async function main() {
     assert.equal(conflict.parse_ok, true, "conflict parse_ok");
     assert.equal(conflict.active_context, "conflict_clarification_context");
     assert.ok(conflict.user.conflict_clarification_context != null);
-    assert.ok(conflict.turn_result, "conflict turn_result");
-    assert.ok(conflict.authorization_result, "conflict authorization_result");
+    assert.equal(conflict.turn_result, "planned", "conflict outcome");
+    assert.equal(
+      conflict.persist_error,
+      "conflict_clarification_uncertain",
+      "conflict persist_error",
+    );
+    assert.equal(
+      conflict.session?.decision_context?.conflicts?.find(
+        (row) => row.conflict_id === "cf_live",
+      )?.state,
+      "open",
+      "conflict remains open",
+    );
+    assert.ok(conflict.authorized_question, "conflict authorized question");
     capturedRounds.push(conflict);
 
     const ordinary = capturedRounds.find((r) => r.label === "zh_ordinary_answer_multiturn");
@@ -2219,65 +2324,249 @@ async function main() {
 
   await check("N. Plain A/B omission of four compat fields", async () => {
     const session = await fixture.buildAnswerSession({
-      sessionId: "sess_r2b_plain_ab",
+      sessionId: "sess_r2c_plain_ab",
       locale: "zh",
       originalQuestion: "我是否应该现在换工作？",
       lastQuestion: "有哪些硬性约束绝对不能突破？",
     });
-    const statement = "现金储备只够三个月，这是硬约束。";
     const sessionA = cloneJson(session);
     const sessionB = cloneJson(session);
-    const a = await fixture.captureOrdinaryAnswer({
-      label: "zh_plain_a",
-      session: sessionA,
-      statement,
-      sourceTurnId: "turn_r2b_plain_ab",
-      locale: "zh",
-      askMode: "ask",
-      extractConstraint: true,
-    });
-    const b = await fixture.captureOrdinaryAnswer({
-      label: "zh_plain_b",
-      session: sessionB,
-      statement,
-      sourceTurnId: "turn_r2b_plain_ab",
-      locale: "zh",
-      askMode: "ask",
-      extractConstraint: true,
-      omitPlainCompatFields: true,
-    });
-    assert.equal(a.constructor_captured, true);
-    assert.equal(b.constructor_captured, true);
+    const PLAIN_AB_IGNORABLE_FIELDS = [] as const;
+    const PLAIN_AB_PROTECTED_FIELDS = [
+      "investigation_path.assessed_at",
+      "answer_source.sent_question_id",
+      "last_sent_plan_id",
+      "plan_id",
+      "need_ids",
+      "authorized_need_ids",
+    ] as const;
+
+    function collectDiffPaths(
+      left: unknown,
+      right: unknown,
+      prefix: string,
+    ): string[] {
+      if (JSON.stringify(left) === JSON.stringify(right)) return [];
+      if (
+        left === null ||
+        right === null ||
+        typeof left !== "object" ||
+        typeof right !== "object"
+      ) {
+        return [prefix];
+      }
+      if (Array.isArray(left) || Array.isArray(right)) {
+        if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) {
+          return [prefix];
+        }
+        const paths: string[] = [];
+        for (let i = 0; i < left.length; i += 1) {
+          paths.push(...collectDiffPaths(left[i], right[i], `${prefix}[${i}]`));
+        }
+        return paths;
+      }
+      const leftObj = left as Record<string, unknown>;
+      const rightObj = right as Record<string, unknown>;
+      const keys = new Set([...Object.keys(leftObj), ...Object.keys(rightObj)]);
+      const paths: string[] = [];
+      for (const key of keys) {
+        const path = `${prefix}.${key}`;
+        if (!(key in leftObj) || !(key in rightObj)) {
+          paths.push(path);
+          continue;
+        }
+        paths.push(...collectDiffPaths(leftObj[key], rightObj[key], path));
+      }
+      return paths;
+    }
+
+    function plainRoundSnapshot(
+      round: Awaited<ReturnType<typeof fixture.captureOrdinaryAnswer>>,
+    ) {
+      return {
+        parse_ok: round.parse_ok,
+        authorization_result: round.authorization_result,
+        turn_result: round.turn_result,
+        persist_error: round.persist_error,
+        authorized_question: round.authorized_question,
+        answer_source: round.answer_source,
+        plan_id: round.plan?.plan_id ?? null,
+        plan_candidate_id: round.plan?.candidate_id ?? null,
+        plan_need_ids: round.plan?.need_ids ?? null,
+        plan_built_at: round.plan?.built_at ?? null,
+        facts: round.business?.facts ?? null,
+        constraints: round.business?.constraints ?? null,
+        investigation_path: round.business?.investigation_path ?? null,
+        current_intake_layer: round.business?.current_intake_layer ?? null,
+        dc_version: round.business?.dc_version ?? null,
+        blueprint_version: round.business?.blueprint_version ?? null,
+        readiness_verdict: round.business?.readiness_verdict ?? null,
+        can_ask: round.business?.can_ask ?? null,
+        report_coverage: round.business?.report_coverage ?? null,
+        last_sent_plan_id: round.business?.last_sent_plan_id ?? null,
+        last_sent_need_ids: round.business?.last_sent_need_ids ?? null,
+        last_sent_dir_ids: round.business?.last_sent_dir_ids ?? null,
+        last_sent_ddr_ids: round.business?.last_sent_ddr_ids ?? null,
+        last_sent_role_codes: round.business?.last_sent_role_codes ?? null,
+        last_sent_question_text: round.business?.last_sent_question_text ?? null,
+        next_plan_need_ids: round.business?.next_plan_need_ids ?? null,
+        next_plan_dir_ids: round.business?.next_plan_dir_ids ?? null,
+        next_plan_ddr_ids: round.business?.next_plan_ddr_ids ?? null,
+        next_plan_role_codes: round.business?.next_plan_role_codes ?? null,
+        next_plan_question_text: round.business?.next_plan_question_text ?? null,
+        response_text: round.business?.response_text ?? null,
+        suggested_replies: round.business?.suggested_replies ?? null,
+        asked_count: round.asked_count,
+      };
+    }
+
+    let a: Awaited<ReturnType<typeof fixture.captureConsecutiveOrdinaryRounds>> | null =
+      null;
+    let b: Awaited<ReturnType<typeof fixture.captureConsecutiveOrdinaryRounds>> | null =
+      null;
+    try {
+      await fixture.enableDi21DateClock(fixture.DI21_SYNTH_NOW_R1);
+      fixture.assertDi21DateClock(fixture.DI21_SYNTH_NOW_R1);
+      a = await fixture.captureConsecutiveOrdinaryRounds({
+        session: sessionA,
+        locale: "zh",
+        round1Statement: "现金储备只够三个月，这是硬约束。",
+        round1TurnId: "turn_r2c_plain_r1",
+        round2Statement: "家庭照护也不能中断，这也是硬约束。",
+        round2TurnId: "turn_r2c_plain_r2",
+        assistantTurnId: "a_r2c_plain_ask",
+        extractConstraint: true,
+        askMode: "ask",
+      });
+      await fixture.enableDi21DateClock(fixture.DI21_SYNTH_NOW_R1);
+      fixture.assertDi21DateClock(fixture.DI21_SYNTH_NOW_R1);
+      b = await fixture.captureConsecutiveOrdinaryRounds({
+        session: sessionB,
+        locale: "zh",
+        round1Statement: "现金储备只够三个月，这是硬约束。",
+        round1TurnId: "turn_r2c_plain_r1",
+        round2Statement: "家庭照护也不能中断，这也是硬约束。",
+        round2TurnId: "turn_r2c_plain_r2",
+        assistantTurnId: "a_r2c_plain_ask",
+        extractConstraint: true,
+        askMode: "ask",
+        omitPlainCompatFields: true,
+      });
+    } finally {
+      await fixture.restoreDi21DateClock();
+    }
+    if (!a || !b) {
+      throw new Error("plain_ab_capture_missing");
+    }
+
+    await fixture.assertOrdinarySentPlanIdentityLoop({ group: "A", capture: a });
+    await fixture.assertOrdinarySentPlanIdentityLoop({ group: "B", capture: b });
+    assert.equal(
+      a.round1.plan?.plan_id,
+      b.round1.plan?.plan_id,
+      "A/B round1 original plan_id",
+    );
+    assert.equal(
+      a.round2.plan?.plan_id ?? null,
+      b.round2.plan?.plan_id ?? null,
+      "A/B round2 original plan_id",
+    );
+
+    const aSnap = {
+      attached: a.attached,
+      asked_count_after_attach: a.asked_count_after_attach,
+      round1: plainRoundSnapshot(a.round1),
+      round2: plainRoundSnapshot(a.round2),
+    };
+    const bSnap = {
+      attached: b.attached,
+      asked_count_after_attach: b.asked_count_after_attach,
+      round1: plainRoundSnapshot(b.round1),
+      round2: plainRoundSnapshot(b.round2),
+    };
     const businessEqual =
-      a.parse_ok === b.parse_ok &&
-      a.authorization_result === b.authorization_result &&
-      a.turn_result === b.turn_result &&
-      a.authorized_question === b.authorized_question &&
-      JSON.stringify(a.business) === JSON.stringify(b.business);
+      JSON.stringify(aSnap) === JSON.stringify(bSnap);
+    const diffPaths = businessEqual
+      ? []
+      : [
+          ...collectDiffPaths(aSnap.round1, bSnap.round1, "round1"),
+          ...collectDiffPaths(aSnap.round2, bSnap.round2, "round2"),
+          ...(a.attached === b.attached ? [] : ["attached"]),
+          ...(a.asked_count_after_attach === b.asked_count_after_attach
+            ? []
+            : ["asked_count_after_attach"]),
+        ];
     console.log("PLAIN_AB_TABLE");
     console.log(
       JSON.stringify({
         fields: [...INDEPENDENT_PLAIN_COMPAT_FIELDS],
-        a_parse_ok: a.parse_ok,
-        b_parse_ok: b.parse_ok,
-        a_authorization: a.authorization_result,
-        b_authorization: b.authorization_result,
-        a_turn: a.turn_result,
-        b_turn: b.turn_result,
-        a_has_question: Boolean(a.authorized_question),
-        b_has_question: Boolean(b.authorized_question),
+        consecutive_rounds: ["round1", "round2"],
+        ignorable_runtime_fields: [...PLAIN_AB_IGNORABLE_FIELDS],
+        protected_identity_fields: [...PLAIN_AB_PROTECTED_FIELDS],
+        a_r1_parse_ok: a.round1.parse_ok,
+        b_r1_parse_ok: b.round1.parse_ok,
+        a_r2_parse_ok: a.round2.parse_ok,
+        b_r2_parse_ok: b.round2.parse_ok,
+        a_r1_authorization: a.round1.authorization_result,
+        b_r1_authorization: b.round1.authorization_result,
+        a_r2_authorization: a.round2.authorization_result,
+        b_r2_authorization: b.round2.authorization_result,
+        a_attached: a.attached,
+        b_attached: b.attached,
         business_equal: businessEqual,
+        diff_paths: diffPaths,
         compatible_slots_may_differ: [...INDEPENDENT_PLAIN_COMPAT_FIELDS],
       }),
     );
-    if (!businessEqual) {
+    if (!businessEqual || businessEqual !== true) {
       throw new Error(
-        "BLOCKED: Plain omission changed a business result; omission plan stopped",
+        `BLOCKED: Plain omission changed a business result; omission plan stopped; paths=${diffPaths.join(",")}`,
       );
     }
-    assert.equal(a.parse_ok, true);
-    assert.equal(b.parse_ok, true);
-    capturedRounds.push(a, b);
+    assert.equal(businessEqual, true);
+    assert.equal(a.round1.parse_ok, true);
+    assert.equal(b.round1.parse_ok, true);
+    assert.equal(a.round2.parse_ok, true);
+    assert.equal(b.round2.parse_ok, true);
+    assert.equal(a.attached, true);
+    assert.equal(b.attached, true);
+    assert.deepEqual(
+      a.round2.answer_source?.authorized_need_ids,
+      a.round1.plan?.need_ids,
+    );
+    assert.deepEqual(
+      b.round2.answer_source?.authorized_need_ids,
+      b.round1.plan?.need_ids,
+    );
+
+    const tamperedA = cloneJson(a);
+    if (!tamperedA.round2.answer_source) {
+      throw new Error("negative_identity_missing_cloned_asr");
+    }
+    const originalSentQuestionId = a.round2.answer_source?.sent_question_id;
+    tamperedA.round2.answer_source.sent_question_id = `${originalSentQuestionId}_tampered`;
+    let negativeFailed = false;
+    try {
+      await fixture.assertOrdinarySentPlanIdentityLoop({
+        group: "A",
+        capture: tamperedA,
+      });
+    } catch (err) {
+      negativeFailed =
+        err instanceof Error && err.message.startsWith("identity_A_plan_loop:");
+    }
+    assert.equal(
+      negativeFailed,
+      true,
+      "tampered ASR sent_question_id must break the identity loop",
+    );
+    assert.equal(
+      a.round2.answer_source?.sent_question_id,
+      originalSentQuestionId,
+      "negative clone must not mutate the normal comparison sample",
+    );
+
+    capturedRounds.push(a.round1, a.round2, b.round1, b.round2);
   });
 
   await check("D. composition and candidate tables", () => {

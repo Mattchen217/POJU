@@ -1,16 +1,79 @@
 /**
- * DI21 R2-B / R2-B-FU1 synthetic Primary USER capture helpers.
+ * DI21 R2-B / R2-C synthetic Primary USER capture helpers.
  * scripts/** only. Never import from production modules.
  *
  * Constructs compacted USER payloads through the real production constructors.
- * Does not call OpenRouter / Luna / PFA transport.
+ * Cross-turn ordinary Need identity comes from a real send transition via
+ * guardAndAttachAuthorizedQuestion. Does not call OpenRouter / Luna / PFA transport.
  */
 
 import type { DecisionContext, DIR, RealityFact } from "../../lib/poju/decision-context/types";
-import type { POJUSessionState } from "../../lib/poju/types";
+import type { AdaptiveQuestionPlan, AnswerSourceRecord } from "../../lib/poju/decision-intake/types";
+import type { POJUMessage, POJUSessionState } from "../../lib/poju/types";
 import { testSessionState } from "./intake-r6-session";
 
 export const DI21_SYNTH_NOW = "2026-12-11T10:00:00.000Z";
+export const DI21_SYNTH_NOW_R1 = DI21_SYNTH_NOW;
+export const DI21_SYNTH_NOW_R2 = "2026-12-11T10:01:00.000Z";
+export const DI21_S2_COMPLEX_FIRST_STATEMENT =
+  "我在现在的公司做了五年，最近拿到一家创业公司的邀请，收入高约三成，但需要搬家。我还有房贷，伴侣暂时无法换城市。我想知道该不该接受，以及怎样做风险更低。";
+
+let di21DateClockEnabled = false;
+
+export async function enableDi21DateClock(iso: string): Promise<void> {
+  const { mock } = await import("node:test");
+  if (typeof mock?.timers?.enable !== "function" || typeof mock.timers.reset !== "function") {
+    throw new Error(
+      `BLOCKED: Date-only mock unsupported on node ${process.version}`,
+    );
+  }
+  try {
+    if (di21DateClockEnabled) mock.timers.reset();
+    mock.timers.enable({ apis: ["Date"], now: Date.parse(iso) });
+    di21DateClockEnabled = true;
+  } catch (err) {
+    try {
+      mock.timers.reset();
+    } catch {
+      // keep the original mock failure
+    }
+    di21DateClockEnabled = false;
+    throw new Error(
+      `BLOCKED: Date-only mock failed on node ${process.version}: ${
+        err instanceof Error ? err.message : "unknown"
+      }`,
+    );
+  }
+  assertDi21DateClock(iso);
+}
+
+export async function setDi21DateClock(iso: string): Promise<void> {
+  if (!di21DateClockEnabled) {
+    await enableDi21DateClock(iso);
+    return;
+  }
+  const { mock } = await import("node:test");
+  mock.timers.setTime(Date.parse(iso));
+  assertDi21DateClock(iso);
+}
+
+export function assertDi21DateClock(iso: string): void {
+  const expectedMs = Date.parse(iso);
+  if (Date.now() !== expectedMs) {
+    throw new Error(`clock_mismatch_date_now:${Date.now()}:${expectedMs}`);
+  }
+  if (new Date().toISOString() !== iso) {
+    throw new Error(`clock_mismatch_iso:${new Date().toISOString()}:${iso}`);
+  }
+}
+
+export async function restoreDi21DateClock(): Promise<void> {
+  if (!di21DateClockEnabled) return;
+  const { mock } = await import("node:test");
+  mock.timers.reset();
+  di21DateClockEnabled = false;
+}
+
 export const DI21_PIPELINE_STATEMENT_SLICE = 2000;
 export const DI21_PFA_SENTINEL =
   "PFA_SENTINEL_R2B_FU1_MUST_NOT_ENTER_PRIMARY_BODY";
@@ -44,19 +107,44 @@ export type CapturedPrimaryRound = {
   constructor_error: string | null;
   authorized_question: string | null;
   selected_need_id: string | null;
-  business: {
-    fact_ids: string[];
-    constraint_ids: string[];
-    fact_sources: Array<{ fact_id: string; source_turn_id: string | null }>;
-    investigation_selected_need_id: string | null;
-    investigation_formal_question: string | null;
-    last_sent_plan_id: string | null;
-    response_text: string | null;
-    suggested_replies: unknown;
-    readiness_verdict: string | null;
-    can_ask: boolean | null;
-    report_coverage: unknown;
-  } | null;
+  persist_error: string | null;
+  ask_error: string | null;
+  session: POJUSessionState | null;
+  plan: AdaptiveQuestionPlan | null;
+  answer_source: AnswerSourceRecord | null;
+  asked_count: number | null;
+  business: CapturedBusinessSnapshot | null;
+};
+
+export type CapturedBusinessSnapshot = {
+  fact_ids: string[];
+  constraint_ids: string[];
+  fact_sources: Array<{ fact_id: string; source_turn_id: string | null }>;
+  facts: Array<Record<string, unknown>>;
+  constraints: Array<Record<string, unknown>>;
+  investigation_selected_need_id: string | null;
+  investigation_formal_question: string | null;
+  investigation_path: unknown;
+  last_sent_plan_id: string | null;
+  last_sent_need_ids: string[];
+  last_sent_dir_ids: string[];
+  last_sent_ddr_ids: string[];
+  last_sent_role_codes: string[];
+  last_sent_question_text: string | null;
+  next_plan_need_ids: string[];
+  next_plan_dir_ids: string[];
+  next_plan_ddr_ids: string[];
+  next_plan_role_codes: string[];
+  next_plan_question_text: string | null;
+  response_text: string | null;
+  suggested_replies: unknown;
+  readiness_verdict: string | null;
+  can_ask: boolean | null;
+  report_coverage: unknown;
+  current_intake_layer: string | null;
+  dc_version: number | null;
+  blueprint_version: number | null;
+  asked_count: number | null;
 };
 
 export function padToUtf16(length: number, seed: string): string {
@@ -449,6 +537,9 @@ function matchingLastSentFromBlueprint(
     dir_ids: ["DIR-OPT-CONSTRAINTS"],
     ddr_ids,
     fact_role_codes: [DI21_CONSTRAINT_ROLE],
+    // Seed identity is the same need_ids later copied onto the seed plan.
+    // Never reverse-map Need IDs from DIR / DDR / role codes.
+    need_ids: [DI21_NEED_CONSTRAINTS],
     turn_id: "turn_last",
     conflict_clarification: null,
   };
@@ -608,8 +699,11 @@ export async function buildAnswerSession(input: {
     question_text: input.lastQuestion,
     built_at: DI21_SYNTH_NOW,
     scoring_path: "test_seed",
-    need_ids: [DI21_NEED_CONSTRAINTS],
+    need_ids: [...(lastSent.need_ids ?? [])],
   };
+  if (JSON.stringify(plan.need_ids) !== JSON.stringify(lastSent.need_ids ?? [])) {
+    throw new Error("seed_last_sent_need_ids_must_match_seed_plan");
+  }
   return refreshDecisionUnderstanding(
     {
       ...withBp.session,
@@ -708,18 +802,42 @@ function emptyCapture(
     constructor_error: error,
     authorized_question: null,
     selected_need_id: null,
+    persist_error: error,
+    ask_error: null,
+    session: null,
+    plan: null,
+    answer_source: null,
+    asked_count: null,
     business: null,
   };
 }
 
+function cloneJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function answerSourceForTurn(
+  session: POJUSessionState,
+  sourceTurnId: string,
+): AnswerSourceRecord | null {
+  return (
+    (session.intake_answer_sources ?? []).find(
+      (row) => row.source_turn_id === sourceTurnId,
+    ) ?? null
+  );
+}
+
 function businessFromTurn(turn: {
   session: POJUSessionState;
+  plan?: AdaptiveQuestionPlan | null;
   authorized_question: string | null;
   model_response_text?: string;
   suggested_replies?: unknown;
 }): CapturedPrimaryRound["business"] {
   const dc = turn.session.decision_context;
   const understanding = turn.session.decision_understanding;
+  const last = understanding?.last_sent_question ?? null;
+  const nextPlan = turn.plan ?? understanding?.next_question_plan ?? null;
   return {
     fact_ids: (dc?.reality_facts ?? []).map((f) => f.fact_id),
     constraint_ids: (dc?.constraints ?? []).map((c) => c.constraint_id),
@@ -727,16 +845,33 @@ function businessFromTurn(turn: {
       fact_id: f.fact_id,
       source_turn_id: f.source_turn_id ?? null,
     })),
+    facts: cloneJson(dc?.reality_facts ?? []) as Array<Record<string, unknown>>,
+    constraints: cloneJson(dc?.constraints ?? []) as Array<Record<string, unknown>>,
     investigation_selected_need_id:
       understanding?.investigation_path?.selected_need_id ?? null,
     investigation_formal_question:
       understanding?.investigation_path?.formal_question ?? null,
-    last_sent_plan_id: understanding?.last_sent_question?.plan_id ?? null,
+    investigation_path: cloneJson(understanding?.investigation_path ?? null),
+    last_sent_plan_id: last?.plan_id ?? null,
+    last_sent_need_ids: [...(last?.need_ids ?? [])],
+    last_sent_dir_ids: [...(last?.dir_ids ?? [])],
+    last_sent_ddr_ids: [...(last?.ddr_ids ?? [])],
+    last_sent_role_codes: [...(last?.fact_role_codes ?? [])],
+    last_sent_question_text: last?.question_text ?? null,
+    next_plan_need_ids: [...(nextPlan?.need_ids ?? [])],
+    next_plan_dir_ids: [...(nextPlan?.dir_ids ?? [])],
+    next_plan_ddr_ids: [...(nextPlan?.ddr_ids ?? [])],
+    next_plan_role_codes: [...(nextPlan?.fact_role_codes ?? [])],
+    next_plan_question_text: nextPlan?.question_text ?? null,
     response_text: turn.model_response_text ?? null,
     suggested_replies: turn.suggested_replies ?? null,
     readiness_verdict: understanding?.readiness?.verdict ?? null,
     can_ask: understanding?.readiness?.can_ask ?? null,
-    report_coverage: understanding?.report_coverage ?? null,
+    report_coverage: cloneJson(understanding?.report_coverage ?? null),
+    current_intake_layer: understanding?.current_intake_layer ?? null,
+    dc_version: dc?.version ?? null,
+    blueprint_version: turn.session.decision_blueprint?.blueprint_version ?? null,
+    asked_count: understanding?.budget?.session_asked_count ?? null,
   };
 }
 
@@ -747,6 +882,7 @@ export async function captureFirstTurn(input: {
   sessionId: string;
   sourceTurnId: string;
   askMode?: SyntheticAskMode;
+  now?: string;
 }): Promise<CapturedPrimaryRound> {
   const { bootstrapFreshSessionMainLoop, __setM1rPersistForTests } = await import(
     "../../lib/poju/decision-intake/fresh-session-bootstrap"
@@ -770,6 +906,12 @@ export async function captureFirstTurn(input: {
   let authorizedQuestion: string | null = null;
   let parseSession: POJUSessionState | null = null;
   let business: CapturedPrimaryRound["business"] = null;
+  let persistError: string | null = null;
+  let askError: string | null = null;
+  let capturedSession: POJUSessionState | null = null;
+  let capturedPlan: AdaptiveQuestionPlan | null = null;
+  let capturedSource: AnswerSourceRecord | null = null;
+  let askedCount: number | null = null;
   __setM1rPersistForTests(memoryDcPersist);
   try {
     const session = firstTurnSession(input);
@@ -780,7 +922,7 @@ export async function captureFirstTurn(input: {
       session,
       statement: input.statement,
       source_turn_id: input.sourceTurnId,
-      now: DI21_SYNTH_NOW,
+      now: input.now ?? DI21_SYNTH_NOW,
       locale: input.locale,
       test_hooks: {
         dcCollectPersist: memoryDcPersist,
@@ -804,8 +946,15 @@ export async function captureFirstTurn(input: {
       },
     });
     parseSession = turn.session;
+    capturedSession = turn.session;
+    capturedPlan = turn.plan ?? null;
+    capturedSource = answerSourceForTurn(turn.session, input.sourceTurnId);
+    askedCount =
+      turn.session.decision_understanding?.budget.session_asked_count ?? null;
     business = businessFromTurn(turn);
     turnResult = turn.outcome;
+    persistError = turn.persist_error ?? null;
+    askError = turn.ask_error ?? null;
     authorizedQuestion = turn.authorized_question;
     authorization = turn.authorized_question
       ? "authorized"
@@ -860,6 +1009,12 @@ export async function captureFirstTurn(input: {
         .selected_need_id === "string"
         ? ((user.investigation_path as { selected_need_id: string }).selected_need_id)
         : null,
+    persist_error: persistError,
+    ask_error: askError,
+    session: capturedSession,
+    plan: capturedPlan,
+    answer_source: capturedSource,
+    asked_count: askedCount,
     business,
   };
 }
@@ -873,6 +1028,7 @@ export async function captureOrdinaryAnswer(input: {
   askMode?: SyntheticAskMode;
   extractConstraint?: boolean;
   omitPlainCompatFields?: boolean;
+  now?: string;
 }): Promise<CapturedPrimaryRound> {
   const { runAdaptiveQuestionTurn } = await import(
     "../../lib/poju/decision-intake/adaptive-turn"
@@ -895,12 +1051,18 @@ export async function captureOrdinaryAnswer(input: {
   let authorization: string | null = null;
   let authorizedQuestion: string | null = null;
   let business: CapturedPrimaryRound["business"] = null;
+  let persistError: string | null = null;
+  let askError: string | null = null;
+  let capturedSession: POJUSessionState | null = null;
+  let capturedPlan: AdaptiveQuestionPlan | null = null;
+  let capturedSource: AnswerSourceRecord | null = null;
+  let askedCount: number | null = null;
   try {
     const turn = await runAdaptiveQuestionTurn({
       session: input.session,
       statement: input.statement,
       source_turn_id: input.sourceTurnId,
-      now: DI21_SYNTH_NOW,
+      now: input.now ?? DI21_SYNTH_NOW,
       locale: input.locale,
       test_hooks: {
         dcCollectPersist: memoryDcPersist,
@@ -930,6 +1092,13 @@ export async function captureOrdinaryAnswer(input: {
     });
     turnResult = turn.outcome;
     authorizedQuestion = turn.authorized_question;
+    persistError = turn.persist_error ?? null;
+    askError = turn.ask_error ?? null;
+    capturedSession = turn.session;
+    capturedPlan = turn.plan ?? null;
+    capturedSource = answerSourceForTurn(turn.session, input.sourceTurnId);
+    askedCount =
+      turn.session.decision_understanding?.budget.session_asked_count ?? null;
     business = businessFromTurn(turn);
     authorization = turn.authorized_question
       ? "authorized"
@@ -987,6 +1156,12 @@ export async function captureOrdinaryAnswer(input: {
     constructor_error: constructorError,
     authorized_question: authorizedQuestion,
     selected_need_id: business?.investigation_selected_need_id ?? null,
+    persist_error: persistError,
+    ask_error: askError,
+    session: capturedSession,
+    plan: capturedPlan,
+    answer_source: capturedSource,
+    asked_count: askedCount,
     business,
   };
 }
@@ -1130,6 +1305,13 @@ export async function buildPendingAnswerSession(
         dir_ids: plan.dir_ids,
         ddr_ids: plan.ddr_ids,
         fact_role_codes: plan.fact_role_codes,
+        // Copy Need identity from the clarification plan, else from the
+        // previously sent ordinary last_sent. Never reverse-map from DIR/DDR.
+        need_ids: [
+          ...(plan.need_ids ??
+            base.decision_understanding?.last_sent_question?.need_ids ??
+            []),
+        ],
         turn_id: "turn_pending_answer",
         conflict_clarification: null,
       },
@@ -1170,4 +1352,443 @@ export function markBlockingDirsKnown(session: POJUSessionState): POJUSessionSta
       ],
     },
   };
+}
+
+export function appendUserAuthoredMessage(
+  session: POJUSessionState,
+  input: { statement: string; sourceTurnId: string; timestamp?: string },
+): POJUSessionState {
+  const messages = [...(session.messages ?? [])];
+  const last = messages[messages.length - 1];
+  if (
+    last?.role === "user" &&
+    last.content.trim() === input.statement.trim() &&
+    last.client_id === input.sourceTurnId
+  ) {
+    return session;
+  }
+  const next: POJUMessage = {
+    role: "user",
+    content: input.statement,
+    timestamp: input.timestamp ?? DI21_SYNTH_NOW,
+    client_id: input.sourceTurnId,
+    meta: {
+      conversation_provenance: {
+        kind: "user_authored",
+        fact_authority: "user",
+      },
+    },
+  };
+  return { ...session, messages: [...messages, next] };
+}
+
+export async function attachAuthorizedOrdinarySend(input: {
+  session: POJUSessionState;
+  plan: AdaptiveQuestionPlan;
+  turnId: string;
+  assistantTurnId: string;
+  locale: string;
+  model_response_text?: string | null;
+  suggested_replies?: unknown;
+  now?: string;
+}): Promise<{
+  session: POJUSessionState;
+  attached: boolean;
+  block_reason?: string;
+  asked_count_before: number;
+  asked_count_after: number;
+}> {
+  const { guardAndAttachAuthorizedQuestion } = await import(
+    "../../lib/poju/decision-intake/adaptive-turn"
+  );
+  const { composeCollectingAssistantContent } = await import(
+    "../../lib/poju/decision-intake/resolve-authorized-ask-bubble"
+  );
+  const { finalizeCollectingAssistantMessage } = await import(
+    "../../lib/poju/decision-intake/collecting-assistant-finalize"
+  );
+  const askedBefore =
+    input.session.decision_understanding?.budget.session_asked_count ?? 0;
+  const guarded = guardAndAttachAuthorizedQuestion(
+    input.session,
+    input.plan,
+    input.turnId,
+    input.now ?? DI21_SYNTH_NOW,
+  );
+  const askedAfterFail =
+    guarded.session.decision_understanding?.budget.session_asked_count ?? askedBefore;
+  if (!guarded.attached) {
+    return {
+      session: guarded.session,
+      attached: false,
+      block_reason: guarded.block_reason,
+      asked_count_before: askedBefore,
+      asked_count_after: askedAfterFail,
+    };
+  }
+  const lastSent = guarded.session.decision_understanding?.last_sent_question;
+  const planNeedIds = [...(input.plan.need_ids ?? [])];
+  if (!lastSent) {
+    throw new Error("attach_missing_last_sent_question");
+  }
+  if (JSON.stringify(lastSent.need_ids ?? []) !== JSON.stringify(planNeedIds)) {
+    throw new Error("attach_last_sent_need_ids_mismatch_plan");
+  }
+  if (JSON.stringify(lastSent.dir_ids) !== JSON.stringify(input.plan.dir_ids)) {
+    throw new Error("attach_last_sent_dir_ids_mismatch_plan");
+  }
+  if (JSON.stringify(lastSent.ddr_ids) !== JSON.stringify(input.plan.ddr_ids)) {
+    throw new Error("attach_last_sent_ddr_ids_mismatch_plan");
+  }
+  if (
+    JSON.stringify(lastSent.fact_role_codes ?? []) !==
+    JSON.stringify(input.plan.fact_role_codes)
+  ) {
+    throw new Error("attach_last_sent_role_codes_mismatch_plan");
+  }
+  const replies = Array.isArray(input.suggested_replies)
+    ? input.suggested_replies
+        .map((row) =>
+          row && typeof row === "object" && "value" in row
+            ? String((row as { value?: unknown }).value ?? "").trim()
+            : "",
+        )
+        .filter(Boolean)
+    : [];
+  const composed = composeCollectingAssistantContent({
+    model_response_text: input.model_response_text,
+    ask_bubble: { kind: "ask", text: input.plan.question_text },
+    locale: input.locale,
+  });
+  const withAssistant: POJUSessionState = {
+    ...guarded.session,
+    messages: [
+      ...(guarded.session.messages ?? []),
+      {
+        role: "assistant",
+        content: composed.content,
+        timestamp: input.now ?? DI21_SYNTH_NOW,
+        client_id: input.assistantTurnId,
+        ...(replies.length === 3 ? { options: replies } : {}),
+      },
+    ],
+  };
+  const stamped = finalizeCollectingAssistantMessage({
+    session: withAssistant,
+    session_id: withAssistant.session_id,
+    authorized_ask_displayed: true,
+    authorized_ask_plan_id: input.plan.plan_id,
+    natural_reply_displayed: composed.natural_reply_displayed,
+  });
+  const askedAfter =
+    stamped.decision_understanding?.budget.session_asked_count ?? askedBefore;
+  return {
+    session: stamped,
+    attached: true,
+    asked_count_before: askedBefore,
+    asked_count_after: askedAfter,
+  };
+}
+
+export type ConsecutiveOrdinaryCapture = {
+  round1: CapturedPrimaryRound;
+  round2: CapturedPrimaryRound;
+  attached: boolean;
+  session_after_attach: POJUSessionState;
+  asked_count_before_attach: number;
+  asked_count_after_attach: number;
+  session_before_round2: POJUSessionState;
+};
+
+export async function captureConsecutiveOrdinaryRounds(input: {
+  session: POJUSessionState;
+  locale: string;
+  round1Statement: string;
+  round1TurnId: string;
+  round2Statement: string;
+  round2TurnId: string;
+  assistantTurnId: string;
+  omitPlainCompatFields?: boolean;
+  extractConstraint?: boolean;
+  askMode?: SyntheticAskMode;
+  round1Now?: string;
+  round2Now?: string;
+}): Promise<ConsecutiveOrdinaryCapture> {
+  const round1Now = input.round1Now ?? DI21_SYNTH_NOW_R1;
+  const round2Now = input.round2Now ?? DI21_SYNTH_NOW_R2;
+  await enableDi21DateClock(round1Now);
+  try {
+    assertDi21DateClock(round1Now);
+    const inbound = appendUserAuthoredMessage(input.session, {
+      statement: input.round1Statement,
+      sourceTurnId: input.round1TurnId,
+      timestamp: round1Now,
+    });
+    const round1 = await captureOrdinaryAnswer({
+      label: "zh_ordinary_consecutive_r1",
+      session: inbound,
+      statement: input.round1Statement,
+      sourceTurnId: input.round1TurnId,
+      locale: input.locale,
+      askMode: input.askMode ?? "ask",
+      extractConstraint: input.extractConstraint ?? true,
+      omitPlainCompatFields: input.omitPlainCompatFields,
+      now: round1Now,
+    });
+    if (!round1.session || !round1.plan) {
+      throw new Error(
+        `consecutive_r1_missing_session_or_plan:${round1.constructor_error ?? round1.turn_result ?? "unknown"}`,
+      );
+    }
+    if (round1.authorization_result !== "authorized" || !round1.authorized_question) {
+      throw new Error(
+        `consecutive_r1_not_authorized:${round1.authorization_result ?? "null"}:${round1.turn_result ?? "null"}`,
+      );
+    }
+    const attached = await attachAuthorizedOrdinarySend({
+      session: round1.session,
+      plan: round1.plan,
+      turnId: input.round1TurnId,
+      assistantTurnId: input.assistantTurnId,
+      locale: input.locale,
+      model_response_text: round1.business?.response_text ?? null,
+      suggested_replies: round1.business?.suggested_replies,
+      now: round1Now,
+    });
+    if (attached.attached !== true) {
+      throw new Error(
+        `consecutive_attach_failed:${attached.block_reason ?? "unknown"}`,
+      );
+    }
+    await setDi21DateClock(round2Now);
+    assertDi21DateClock(round2Now);
+    const sessionBeforeRound2 = appendUserAuthoredMessage(attached.session, {
+      statement: input.round2Statement,
+      sourceTurnId: input.round2TurnId,
+      timestamp: round2Now,
+    });
+    const assistant = [...(sessionBeforeRound2.messages ?? [])]
+      .reverse()
+      .find((row) => row.role === "assistant");
+    const user = [...(sessionBeforeRound2.messages ?? [])]
+      .reverse()
+      .find((row) => row.role === "user");
+    if (!assistant || assistant.client_id !== input.assistantTurnId) {
+      throw new Error("consecutive_missing_round1_assistant_question");
+    }
+    if (!user || user.client_id !== input.round2TurnId) {
+      throw new Error("consecutive_missing_round2_user_answer");
+    }
+    if (!assistant.content.includes(round1.plan.question_text)) {
+      throw new Error("consecutive_assistant_missing_formal_question");
+    }
+    const round2 = await captureOrdinaryAnswer({
+      label: "zh_ordinary_consecutive_r2",
+      session: sessionBeforeRound2,
+      statement: input.round2Statement,
+      sourceTurnId: input.round2TurnId,
+      locale: input.locale,
+      askMode: input.askMode ?? "ask",
+      extractConstraint: false,
+      omitPlainCompatFields: input.omitPlainCompatFields,
+      now: round2Now,
+    });
+    return {
+      round1,
+      round2,
+      attached: attached.attached,
+      session_after_attach: attached.session,
+      asked_count_before_attach: attached.asked_count_before,
+      asked_count_after_attach: attached.asked_count_after,
+      session_before_round2: sessionBeforeRound2,
+    };
+  } finally {
+    await restoreDi21DateClock();
+  }
+}
+
+function lastSentQuestion(
+  session: POJUSessionState | null | undefined,
+): NonNullable<
+  NonNullable<POJUSessionState["decision_understanding"]>["last_sent_question"]
+> | null {
+  return session?.decision_understanding?.last_sent_question ?? null;
+}
+
+function investigationAssessedAt(round: CapturedPrimaryRound): string | null {
+  const path = round.business?.investigation_path;
+  if (!isPlainObject(path) || typeof path.assessed_at !== "string") return null;
+  return path.assessed_at;
+}
+
+export async function assertOrdinarySentPlanIdentityLoop(input: {
+  group: "A" | "B";
+  capture: ConsecutiveOrdinaryCapture;
+  round1Now?: string;
+  round2Now?: string;
+}): Promise<void> {
+  const round1Now = input.round1Now ?? DI21_SYNTH_NOW_R1;
+  const round2Now = input.round2Now ?? DI21_SYNTH_NOW_R2;
+  const { primaryNeedInternalCandidateId } = await import(
+    "../../lib/poju/decision-intake/report-need-primary-contract"
+  );
+  const { capture } = input;
+  const round1Plan = capture.round1.plan;
+  if (!round1Plan) {
+    throw new Error(`identity_${input.group}_r1_missing_plan`);
+  }
+  const selectedNeedId =
+    capture.round1.selected_need_id ??
+    capture.round1.business?.investigation_selected_need_id ??
+    round1Plan.need_ids?.[0] ??
+    null;
+  if (!selectedNeedId) {
+    throw new Error(`identity_${input.group}_r1_missing_selected_need`);
+  }
+  if (!(round1Plan.need_ids ?? []).includes(selectedNeedId)) {
+    throw new Error(`identity_${input.group}_r1_plan_need_mismatch_selected`);
+  }
+  const expectedCandidateId = primaryNeedInternalCandidateId(selectedNeedId);
+  if (round1Plan.candidate_id !== expectedCandidateId) {
+    throw new Error(
+      `identity_${input.group}_r1_candidate_id:${round1Plan.candidate_id}:${expectedCandidateId}`,
+    );
+  }
+  if (round1Plan.built_at !== round1Now) {
+    throw new Error(
+      `identity_${input.group}_r1_built_at:${round1Plan.built_at}:${round1Now}`,
+    );
+  }
+  const expectedPlanId = `qp_${expectedCandidateId}_${round1Plan.built_at}`.slice(
+    0,
+    120,
+  );
+  if (round1Plan.plan_id !== expectedPlanId) {
+    throw new Error(
+      `identity_${input.group}_r1_plan_id_formula:${round1Plan.plan_id}:${expectedPlanId}`,
+    );
+  }
+  if (round1Plan.plan_id.length > 120) {
+    throw new Error(`identity_${input.group}_r1_plan_id_over_120`);
+  }
+
+  const attachedLastSent = lastSentQuestion(capture.session_after_attach);
+  const round2InputLastSent = lastSentQuestion(capture.session_before_round2);
+  const round2ProcessedLastSent = lastSentQuestion(capture.round2.session);
+  const round2Asr = capture.round2.answer_source;
+  if (!attachedLastSent || !round2InputLastSent || !round2ProcessedLastSent) {
+    throw new Error(`identity_${input.group}_missing_last_sent`);
+  }
+  if (!round2Asr) {
+    throw new Error(`identity_${input.group}_missing_r2_asr`);
+  }
+
+  const returnedPlanId = round1Plan.plan_id;
+  const attachedPlanId = attachedLastSent.plan_id;
+  const round2InputPlanId = round2InputLastSent.plan_id;
+  const r2SentQuestionId = round2Asr.sent_question_id;
+  const r2PostLastSentPlanId = round2ProcessedLastSent.plan_id;
+  if (
+    returnedPlanId !== attachedPlanId ||
+    attachedPlanId !== round2InputPlanId ||
+    round2InputPlanId !== r2SentQuestionId ||
+    r2SentQuestionId !== r2PostLastSentPlanId
+  ) {
+    throw new Error(
+      `identity_${input.group}_plan_loop:${returnedPlanId}|${attachedPlanId}|${round2InputPlanId}|${r2SentQuestionId}|${r2PostLastSentPlanId}`,
+    );
+  }
+  const planNeedIds = [...(round1Plan.need_ids ?? [])];
+  if (JSON.stringify(attachedLastSent.need_ids ?? []) !== JSON.stringify(planNeedIds)) {
+    throw new Error(`identity_${input.group}_attached_need_ids`);
+  }
+  if (
+    JSON.stringify(round2InputLastSent.need_ids ?? []) !== JSON.stringify(planNeedIds)
+  ) {
+    throw new Error(`identity_${input.group}_r2_input_need_ids`);
+  }
+  if (JSON.stringify(round2Asr.authorized_need_ids ?? []) !== JSON.stringify(planNeedIds)) {
+    throw new Error(`identity_${input.group}_r2_asr_need_ids`);
+  }
+  if (
+    JSON.stringify(round2ProcessedLastSent.need_ids ?? []) !==
+    JSON.stringify(planNeedIds)
+  ) {
+    throw new Error(`identity_${input.group}_r2_post_need_ids`);
+  }
+
+  const planDirIds = [...round1Plan.dir_ids];
+  const planDdrIds = [...round1Plan.ddr_ids];
+  const planRoleCodes = [...round1Plan.fact_role_codes];
+  const planQuestion = round1Plan.question_text;
+  if (JSON.stringify(attachedLastSent.dir_ids) !== JSON.stringify(planDirIds)) {
+    throw new Error(`identity_${input.group}_attached_dir_ids`);
+  }
+  if (JSON.stringify(round2InputLastSent.dir_ids) !== JSON.stringify(planDirIds)) {
+    throw new Error(`identity_${input.group}_r2_input_dir_ids`);
+  }
+  if (JSON.stringify(round2Asr.authorized_dir_ids) !== JSON.stringify(planDirIds)) {
+    throw new Error(`identity_${input.group}_r2_asr_dir_ids`);
+  }
+  if (JSON.stringify(round2ProcessedLastSent.dir_ids) !== JSON.stringify(planDirIds)) {
+    throw new Error(`identity_${input.group}_r2_post_dir_ids`);
+  }
+  if (JSON.stringify(attachedLastSent.ddr_ids) !== JSON.stringify(planDdrIds)) {
+    throw new Error(`identity_${input.group}_attached_ddr_ids`);
+  }
+  if (JSON.stringify(round2InputLastSent.ddr_ids) !== JSON.stringify(planDdrIds)) {
+    throw new Error(`identity_${input.group}_r2_input_ddr_ids`);
+  }
+  if (JSON.stringify(round2Asr.authorized_ddr_ids) !== JSON.stringify(planDdrIds)) {
+    throw new Error(`identity_${input.group}_r2_asr_ddr_ids`);
+  }
+  if (JSON.stringify(round2ProcessedLastSent.ddr_ids) !== JSON.stringify(planDdrIds)) {
+    throw new Error(`identity_${input.group}_r2_post_ddr_ids`);
+  }
+  if (
+    JSON.stringify(attachedLastSent.fact_role_codes ?? []) !==
+    JSON.stringify(planRoleCodes)
+  ) {
+    throw new Error(`identity_${input.group}_attached_role_codes`);
+  }
+  if (
+    JSON.stringify(round2InputLastSent.fact_role_codes ?? []) !==
+    JSON.stringify(planRoleCodes)
+  ) {
+    throw new Error(`identity_${input.group}_r2_input_role_codes`);
+  }
+  if (JSON.stringify(round2Asr.authorized_role_codes) !== JSON.stringify(planRoleCodes)) {
+    throw new Error(`identity_${input.group}_r2_asr_role_codes`);
+  }
+  if (
+    JSON.stringify(round2ProcessedLastSent.fact_role_codes ?? []) !==
+    JSON.stringify(planRoleCodes)
+  ) {
+    throw new Error(`identity_${input.group}_r2_post_role_codes`);
+  }
+  if (attachedLastSent.question_text !== planQuestion) {
+    throw new Error(`identity_${input.group}_attached_question_text`);
+  }
+  if (round2InputLastSent.question_text !== planQuestion) {
+    throw new Error(`identity_${input.group}_r2_input_question_text`);
+  }
+  if (round2Asr.sent_question_text !== planQuestion) {
+    throw new Error(`identity_${input.group}_r2_asr_question_text`);
+  }
+  if (round2ProcessedLastSent.question_text !== planQuestion) {
+    throw new Error(`identity_${input.group}_r2_post_question_text`);
+  }
+
+  const r1AssessedAt = investigationAssessedAt(capture.round1);
+  const r2AssessedAt = investigationAssessedAt(capture.round2);
+  if (r1AssessedAt !== round1Now) {
+    throw new Error(
+      `identity_${input.group}_r1_assessed_at:${r1AssessedAt}:${round1Now}`,
+    );
+  }
+  if (r2AssessedAt !== round2Now) {
+    throw new Error(
+      `identity_${input.group}_r2_assessed_at:${r2AssessedAt}:${round2Now}`,
+    );
+  }
 }
