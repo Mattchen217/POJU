@@ -21,7 +21,7 @@ import {
   answerEventFromFinalReviewDraft,
   answerEventFromModelDraft,
   correctableFactIds,
-  correctablePriorAnswers,
+  correctableFinalReviewPriorAnswers,
   locateSourceQuote,
 } from "./answer-interpretation";
 import { recordAnswerInterpretation } from "./answer-source-record";
@@ -42,7 +42,7 @@ import { lightInterviewFactHasBeenCorrected } from "./light-interview";
 import {
   buildLightSpecialInterviewRequest,
   latestValidLightSpecialUserMessage,
-  parseLightSpecialInterviewOutput,
+  parseLightSpecialInterviewOutputForFinalReview,
   selectLightSpecialFlow,
   type LightSpecialInterviewOutput,
   type LightSpecialInterviewRequest,
@@ -53,7 +53,10 @@ import {
   pendingFromAnswerEvent,
   withPendingAnswerResolution,
 } from "./pending-answer-resolution";
-import { isActivePendingIntakeControl } from "./pending-intake-control";
+import {
+  attachIntakeControlFromEvent,
+  isActivePendingIntakeControl,
+} from "./pending-intake-control";
 import {
   REPORT_INFORMATION_NEEDS,
   reportInformationNeedById,
@@ -190,6 +193,7 @@ type ControllerState = {
   review_revision: number;
   operation_id: number;
   confirm_consumed: boolean;
+  clarification_hold: boolean;
   destroyed: boolean;
   update_open: boolean;
   last_success: boolean;
@@ -205,6 +209,133 @@ type ControllerState = {
 
 function cloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function sameJson(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function persistResultMatchesWorking(input: {
+  working: POJUSessionState;
+  persisted: POJUSessionState;
+  source_turn_id: string;
+  expected_context_id: string;
+  session_id: string;
+}): boolean {
+  const { working, persisted, source_turn_id } = input;
+  if (persisted.session_id !== input.session_id) return false;
+  if (persisted.decision_context?.context_id !== input.expected_context_id) return false;
+  if (persisted.decision_context?.version !== working.decision_context?.version) return false;
+  const workingFacts = (working.decision_context?.reality_facts ?? []).filter(
+    (row) => row.source_turn_id === source_turn_id,
+  );
+  const persistedFacts = (persisted.decision_context?.reality_facts ?? []).filter(
+    (row) => row.source_turn_id === source_turn_id,
+  );
+  if (workingFacts.length === 0 && (working.decision_context?.constraints ?? []).every((row) => row.source_turn_id !== source_turn_id)) {
+    return false;
+  }
+  if (workingFacts.length !== persistedFacts.length) return false;
+  for (const fact of workingFacts) {
+    const match = persistedFacts.find((row) => row.fact_id === fact.fact_id);
+    if (!match) return false;
+    if (match.statement !== fact.statement) return false;
+    if (match.status !== fact.status) return false;
+    if (match.verification_level !== fact.verification_level) return false;
+    if (match.source_turn_id !== fact.source_turn_id) return false;
+    if (!sameJson(match.fact_roles ?? [], fact.fact_roles ?? [])) return false;
+    if (!sameJson(match.related_dir_ids ?? [], fact.related_dir_ids ?? [])) return false;
+    if (!sameJson(match.corrects_fact_ids ?? [], fact.corrects_fact_ids ?? [])) return false;
+  }
+  const workingConstraints = (working.decision_context?.constraints ?? []).filter(
+    (row) => row.source_turn_id === source_turn_id,
+  );
+  const persistedConstraints = (persisted.decision_context?.constraints ?? []).filter(
+    (row) => row.source_turn_id === source_turn_id,
+  );
+  if (workingConstraints.length !== persistedConstraints.length) return false;
+  for (const constraint of workingConstraints) {
+    const match = persistedConstraints.find((row) => row.constraint_id === constraint.constraint_id);
+    if (!match) return false;
+    if (match.statement !== constraint.statement) return false;
+    if (match.verification_level !== constraint.verification_level) return false;
+    if (match.source_turn_id !== constraint.source_turn_id) return false;
+    if (!sameJson(match.related_dir_ids ?? [], constraint.related_dir_ids ?? [])) return false;
+  }
+  const workingAsr = (working.intake_answer_sources ?? []).find(
+    (row) => row.source_turn_id === source_turn_id && row.turn_kind === "final_review_update",
+  );
+  const persistedAsr = (persisted.intake_answer_sources ?? []).find(
+    (row) => row.source_turn_id === source_turn_id && row.turn_kind === "final_review_update",
+  );
+  if (!workingAsr || !persistedAsr) return false;
+  if (persistedAsr.raw_user_statement !== workingAsr.raw_user_statement) return false;
+  if (!sameJson(persistedAsr.final_review_update ?? null, workingAsr.final_review_update ?? null)) {
+    return false;
+  }
+  if (
+    !sameJson(
+      persistedAsr.interpretation?.writes ?? null,
+      workingAsr.interpretation?.writes ?? null,
+    )
+  ) {
+    return false;
+  }
+  const workingPending = working.pending_answer_resolution;
+  const persistedPending = persisted.pending_answer_resolution;
+  if (isActivePendingAnswerResolution(workingPending) || isActivePendingAnswerResolution(persistedPending)) {
+    if (!isActivePendingAnswerResolution(workingPending) || !isActivePendingAnswerResolution(persistedPending)) {
+      return false;
+    }
+    if (
+      !sameJson(
+        (workingPending?.unresolved_items ?? []).map((row) => ({
+          item_id: row.item_id,
+          text: row.text,
+          source_quote: row.source_quote ?? null,
+          located_start: row.located_start ?? null,
+          located_end: row.located_end ?? null,
+        })),
+        (persistedPending?.unresolved_items ?? []).map((row) => ({
+          item_id: row.item_id,
+          text: row.text,
+          source_quote: row.source_quote ?? null,
+          located_start: row.located_start ?? null,
+          located_end: row.located_end ?? null,
+        })),
+      )
+    ) {
+      return false;
+    }
+  }
+  const workingControl = working.pending_intake_control;
+  const persistedControl = persisted.pending_intake_control;
+  if (isActivePendingIntakeControl(workingControl) || isActivePendingIntakeControl(persistedControl)) {
+    if (!isActivePendingIntakeControl(workingControl) || !isActivePendingIntakeControl(persistedControl)) {
+      return false;
+    }
+    if (
+      !sameJson(
+        (workingControl?.items ?? []).map((row) => ({
+          item_id: row.item_id,
+          kind: row.kind,
+          text: row.text,
+          status: row.status,
+          source_turn_id: row.source_turn_id,
+        })),
+        (persistedControl?.items ?? []).map((row) => ({
+          item_id: row.item_id,
+          kind: row.kind,
+          text: row.text,
+          status: row.status,
+          source_turn_id: row.source_turn_id,
+        })),
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function fail(
@@ -710,7 +841,7 @@ function validateCorrectionForReview(input: {
       row.id === correction.target_fact_id,
   );
   if (!inReview) return { ok: false, reason: "correction_target_not_in_current_review" };
-  const priors = correctablePriorAnswers(input.session, input.source_turn_id);
+  const priors = correctableFinalReviewPriorAnswers(input.session, input.source_turn_id);
   const prior = priors.find((row) => row.role_code === correction.role_code);
   if (!prior) return { ok: false, reason: "correction_role_not_historically_authorized" };
   if (!prior.fact_ids.includes(correction.target_fact_id)) {
@@ -971,6 +1102,7 @@ export function createLightInterviewFinalReviewController(input: {
     review_revision: 0,
     operation_id: 0,
     confirm_consumed: false,
+    clarification_hold: false,
     destroyed: false,
     update_open: false,
     last_success: true,
@@ -990,7 +1122,8 @@ export function createLightInterviewFinalReviewController(input: {
 
   const nowMs = () => Date.parse(nowIso());
 
-  const closeFailedUpdate = () => {
+  const closeFailedUpdate = (operationId?: number) => {
+    if (operationId != null && operationId !== state.operation_id) return;
     state.update_open = false;
     state.last_success = true;
     state.review = null;
@@ -1013,6 +1146,11 @@ export function createLightInterviewFinalReviewController(input: {
       return fail("session_mismatch", sessionInput);
     }
     const session = currentSession(sessionInput);
+    if (state.clarification_hold) {
+      state.review = null;
+      state.snapshot = null;
+      return fail("pending_answer", session);
+    }
     const blocked = reviewEligible(session, state.last_success && !state.update_open, nowMs());
     if (blocked) {
       state.review = null;
@@ -1020,12 +1158,27 @@ export function createLightInterviewFinalReviewController(input: {
       return fail(blocked, session);
     }
     const snapshot = authoritySnapshot(session);
-    if (state.confirm_consumed && state.snapshot === snapshot && state.review) {
-      const frozen = { ...cloneJson(state.review), confirmable: false };
-      state.review = frozen;
-      return { ok: true, review: cloneJson(frozen), session };
+    if (state.confirm_consumed) {
+      if (state.snapshot === snapshot && state.review) {
+        const frozen = { ...cloneJson(state.review), confirmable: false };
+        state.review = frozen;
+        return { ok: true, review: cloneJson(frozen), session };
+      }
+      state.review_revision += 1;
+      const frozenReview = {
+        ...projectReview({
+          session,
+          revision: state.review_revision,
+          operation_id: state.operation_id,
+          instance_id: instanceId,
+        }),
+        confirmable: false,
+      };
+      state.review = cloneJson(frozenReview);
+      state.snapshot = snapshot;
+      return { ok: true, review: cloneJson(frozenReview), session };
     }
-    if (state.snapshot === snapshot && state.review && !state.confirm_consumed) {
+    if (state.snapshot === snapshot && state.review) {
       return { ok: true, review: cloneJson(state.review), session };
     }
     state.review_revision += 1;
@@ -1037,7 +1190,6 @@ export function createLightInterviewFinalReviewController(input: {
     });
     state.review = cloneJson(review);
     state.snapshot = snapshot;
-    state.confirm_consumed = false;
     return { ok: true, review: cloneJson(review), session };
   };
 
@@ -1058,6 +1210,9 @@ export function createLightInterviewFinalReviewController(input: {
     }
     if (state.confirm_consumed) {
       return fail("confirm_already_consumed", session);
+    }
+    if (state.clarification_hold) {
+      return fail("pending_answer", session);
     }
     if (!state.review.confirmable) {
       return fail("review_not_confirmable", session);
@@ -1110,22 +1265,36 @@ export function createLightInterviewFinalReviewController(input: {
     if (operationId !== state.operation_id) {
       return fail("late_update_rejected", args.session);
     }
+    const capturedBaseline = cloneJson(state.baseline);
+    state.persisting = true;
+    const stillOwns = (): boolean =>
+      !state.destroyed &&
+      operationId === state.operation_id &&
+      state.baseline?.operation_id === operationId;
     let session = currentSession(args.session);
     const statement = args.statement.trim();
-    if (!statement) return fail("empty_statement", args.session);
+    if (!statement) {
+      closeFailedUpdate(operationId);
+      return fail("empty_statement", args.session);
+    }
     if (session.session_id !== state.session_id) {
+      closeFailedUpdate(operationId);
       return fail("session_mismatch", args.session);
     }
-    if (dcAuthoritySnapshot(session) !== dcAuthoritySnapshot(state.baseline.session)) {
+    if (dcAuthoritySnapshot(session) !== dcAuthoritySnapshot(capturedBaseline.session)) {
+      closeFailedUpdate(operationId);
       return fail("stale_authority_snapshot", args.session);
     }
     const appendIssue = legalAppendedUserMessage({
-      baseline: state.baseline.session,
+      baseline: capturedBaseline.session,
       session,
       source_turn_id: args.source_turn_id,
       statement,
     });
-    if (appendIssue) return fail(appendIssue, args.session);
+    if (appendIssue) {
+      closeFailedUpdate(operationId);
+      return fail(appendIssue, args.session);
+    }
     if (
       (session.decision_context?.reality_facts ?? []).some(
         (row) => row.source_turn_id === args.source_turn_id,
@@ -1134,15 +1303,13 @@ export function createLightInterviewFinalReviewController(input: {
         (row) => row.source_turn_id === args.source_turn_id,
       )
     ) {
-      state.update_open = false;
-      state.last_success = true;
-      state.review = null;
-      state.baseline = null;
+      closeFailedUpdate(operationId);
       return fail("replay_rejected", args.session);
     }
 
     const latest = latestValidLightSpecialUserMessage(session);
     if (!latest || latest.id !== args.source_turn_id || latest.text !== statement) {
+      closeFailedUpdate(operationId);
       return fail("current_message_unbound", args.session);
     }
 
@@ -1152,7 +1319,7 @@ export function createLightInterviewFinalReviewController(input: {
       source_turn_id: args.source_turn_id,
     });
     if (flow !== "ordinary") {
-      closeFailedUpdate();
+      closeFailedUpdate(operationId);
       return {
         ok: true,
         status: "special_flow",
@@ -1164,7 +1331,7 @@ export function createLightInterviewFinalReviewController(input: {
 
     const understanding = session.decision_understanding;
     if (!understanding) {
-      closeFailedUpdate();
+      closeFailedUpdate(operationId);
       return fail("understanding_missing", args.session);
     }
     const built = buildLightSpecialInterviewRequest({
@@ -1175,15 +1342,16 @@ export function createLightInterviewFinalReviewController(input: {
       current_message: { id: args.source_turn_id, text: statement },
     });
     if (!built.ok) {
-      closeFailedUpdate();
+      closeFailedUpdate(operationId);
       return fail(`b2_${built.status}:${built.reason}`, args.session);
     }
-    const reviewForRefs = state.baseline.review;
-    if (!reviewForRefs || reviewForRefs.review_id !== state.baseline.review_id) {
+    const reviewForRefs = capturedBaseline.review;
+    if (!reviewForRefs || reviewForRefs.review_id !== capturedBaseline.review_id) {
+      closeFailedUpdate(operationId);
       return fail("bound_review_missing", args.session);
     }
     const references = buildFinalReviewEditReferences({
-      session: state.baseline.session,
+      session: capturedBaseline.session,
       review: reviewForRefs,
     });
     const lightOutput = args.interpret({
@@ -1194,21 +1362,24 @@ export function createLightInterviewFinalReviewController(input: {
       locale: args.locale,
       references,
     });
-    const parsed = parseLightSpecialInterviewOutput(
+    const parsed = parseLightSpecialInterviewOutputForFinalReview(
       lightOutput,
       built.request,
       session,
       built.binding,
       understanding,
     );
+    if (!stillOwns()) {
+      return fail(state.destroyed ? "controller_destroyed" : "late_update_rejected", args.session);
+    }
     if (!parsed.ok) {
-      closeFailedUpdate();
+      closeFailedUpdate(operationId);
       return fail(`b2_parse_${parsed.status}:${parsed.reason}`, args.session);
     }
 
     const classification = parsed.output.answer?.classification ?? "invalid_input";
     if (classification === "goal_change" || classification === "insight_mismatch") {
-      closeFailedUpdate();
+      closeFailedUpdate(operationId);
       return {
         ok: true,
         status: "special_flow",
@@ -1218,18 +1389,18 @@ export function createLightInterviewFinalReviewController(input: {
       };
     }
     if (classification === "off_topic" || classification === "invalid_input") {
-      closeFailedUpdate();
+      closeFailedUpdate(operationId);
       return fail(`update_${classification}`, args.session);
     }
 
     const draft = draftFromSpecialOutput(parsed.output);
     if (!draft) {
-      closeFailedUpdate();
+      closeFailedUpdate(operationId);
       return fail("missing_answer_draft", args.session);
     }
 
     if (statement.length > FACT_STATEMENT_MAX_CHARS) {
-      closeFailedUpdate();
+      closeFailedUpdate(operationId);
       return {
         ok: true,
         status: "needs_clarification",
@@ -1249,7 +1420,7 @@ export function createLightInterviewFinalReviewController(input: {
         parsed: parsed.output,
       });
       if (!checked.ok) {
-        closeFailedUpdate();
+        closeFailedUpdate(operationId);
         return fail(checked.reason, args.session);
       }
       const match = ROLE_CODE_RE.exec(checked.role_code)!;
@@ -1296,17 +1467,17 @@ export function createLightInterviewFinalReviewController(input: {
         (classification === "unknown" || classification === "declined") &&
         draft.extracted_items.length === 0
       ) {
-        closeFailedUpdate();
+        closeFailedUpdate(operationId);
         return fail("boundary_requires_explicit_target", args.session);
       }
       const authorized = authorizeSupplementTargets({
-        session: state.baseline.session,
+        session: capturedBaseline.session,
         review: reviewForRefs,
         references,
         draft,
       });
       if (!authorized.ok) {
-        closeFailedUpdate();
+        closeFailedUpdate(operationId);
         return {
           ok: true,
           status: "needs_clarification",
@@ -1368,20 +1539,22 @@ export function createLightInterviewFinalReviewController(input: {
         links.length !== 1 ||
         links[0] !== binding.target_fact_id
       ) {
-        closeFailedUpdate();
+        closeFailedUpdate(operationId);
         return fail("correction_link_mismatch", args.session);
       }
     }
 
     const unresolved = continuableUnresolvedItems(event.unresolved_items);
+    const hasUnresolvedAspects =
+      event.unresolved_aspects.length > 0 ||
+      event.control_items.some((row) => row.kind === "unresolved_aspect");
     if (
       event.classification === "invalid_input" ||
-      (event.proposed_writes.length === 0 && unresolved.length === 0)
+      (event.proposed_writes.length === 0 &&
+        unresolved.length === 0 &&
+        !hasUnresolvedAspects)
     ) {
-      state.update_open = false;
-      state.last_success = true;
-      state.review = null;
-      state.baseline = null;
+      closeFailedUpdate(operationId);
       const reason =
         event.notes.find((note) => note.startsWith("missing_")) ??
         event.notes[0] ??
@@ -1412,10 +1585,33 @@ export function createLightInterviewFinalReviewController(input: {
 
     if (unresolved.length > 0 && event.proposed_writes.length === 0) {
       session = attachPendingFromEvent(session);
+      if (hasUnresolvedAspects) {
+        session = attachIntakeControlFromEvent(session, event, statement, nowIso());
+      }
       state.update_open = false;
       state.last_success = true;
       state.review = null;
+      state.snapshot = null;
       state.baseline = null;
+      state.persisting = false;
+      state.clarification_hold = true;
+      return {
+        ok: true,
+        status: "needs_clarification",
+        session,
+        review: null,
+        reason: "unresolved_supplement",
+      };
+    }
+    if (hasUnresolvedAspects && event.proposed_writes.length === 0) {
+      session = attachIntakeControlFromEvent(session, event, statement, nowIso());
+      state.update_open = false;
+      state.last_success = true;
+      state.review = null;
+      state.snapshot = null;
+      state.baseline = null;
+      state.persisting = false;
+      state.clarification_hold = true;
       return {
         ok: true,
         status: "needs_clarification",
@@ -1428,8 +1624,11 @@ export function createLightInterviewFinalReviewController(input: {
     const applied = await applyAnswerEventToSessionDc(session, event, {
       now: nowIso(),
     });
+    if (!stillOwns()) {
+      return fail(state.destroyed ? "controller_destroyed" : "late_update_rejected", args.session);
+    }
     if (!applied.applied) {
-      closeFailedUpdate();
+      closeFailedUpdate(operationId);
       return fail(applied.skipped_reason ?? "write_not_applied", args.session);
     }
 
@@ -1457,19 +1656,21 @@ export function createLightInterviewFinalReviewController(input: {
     if (unresolved.length > 0) {
       working = attachPendingFromEvent(working);
     }
+    if (hasUnresolvedAspects) {
+      working = attachIntakeControlFromEvent(working, event, statement, nowIso());
+    }
 
     const key = `dc_final_review:${working.session_id}:${args.source_turn_id}`;
-    const expectedVersion = state.baseline.session.decision_context?.version;
-    const expectedContextId = state.baseline.session.decision_context?.context_id;
+    const expectedVersion = capturedBaseline.session.decision_context?.version;
+    const expectedContextId = capturedBaseline.session.decision_context?.context_id;
     if (
       expectedVersion == null ||
       !expectedContextId ||
       args.session.decision_context?.version !== expectedVersion
     ) {
-      closeFailedUpdate();
+      closeFailedUpdate(operationId);
       return fail("stale_persist_version", args.session);
     }
-    state.persisting = true;
     let persistResult: {
       session: POJUSessionState;
       committed: boolean;
@@ -1484,68 +1685,49 @@ export function createLightInterviewFinalReviewController(input: {
             error: "controller_destroyed",
           };
         }
-        if (operationId !== state.operation_id || !state.baseline) {
+        if (operationId !== state.operation_id) {
           return {
             session: args.session,
             committed: false,
             error: "late_update_rejected",
           };
         }
-        if (state.baseline.session.decision_context?.version !== expectedVersion) {
+        if (capturedBaseline.session.decision_context?.version !== expectedVersion) {
           return {
             session: args.session,
             committed: false,
             error: "stale_persist_version",
           };
         }
-        return await input.persist(state.baseline.session, working, key, {
+        return await input.persist(capturedBaseline.session, working, key, {
           context_id: expectedContextId,
           context_version: expectedVersion,
-          session_revision: state.baseline.session.session_revision,
+          session_revision: capturedBaseline.session.session_revision,
         });
       });
     } catch {
-      closeFailedUpdate();
+      closeFailedUpdate(operationId);
       return fail("persist_threw", args.session);
     }
-    if (state.destroyed) {
-      closeFailedUpdate();
-      state.destroyed = true;
-      return fail("controller_destroyed", args.session);
-    }
-    if (operationId !== state.operation_id) {
-      state.persisting = false;
-      return fail("late_update_rejected", args.session);
+    if (!stillOwns() || state.destroyed) {
+      if (operationId === state.operation_id) closeFailedUpdate(operationId);
+      return fail(state.destroyed ? "controller_destroyed" : "late_update_rejected", args.session);
     }
     if (!persistResult.committed) {
-      closeFailedUpdate();
+      closeFailedUpdate(operationId);
       return fail(persistResult.error ?? "persist_failed", args.session);
     }
     const persisted = persistResult.session;
-    const wroteFact = (persisted.decision_context?.reality_facts ?? []).some(
-      (row) => row.source_turn_id === args.source_turn_id,
-    );
-    const wroteConstraint = (persisted.decision_context?.constraints ?? []).some(
-      (row) => row.source_turn_id === args.source_turn_id,
-    );
-    const wroteAsr = (persisted.intake_answer_sources ?? []).some(
-      (row) =>
-        row.source_turn_id === args.source_turn_id &&
-        row.turn_kind === "final_review_update",
-    );
-    const persistedPendingCount =
-      persisted.pending_answer_resolution?.unresolved_items.length ?? 0;
     if (
-      persisted.session_id !== state.session_id ||
-      persisted.decision_context?.context_id !== expectedContextId ||
-      (persisted.decision_context?.version ?? 0) <= expectedVersion ||
-      (!wroteFact && !wroteConstraint) ||
-      !wroteAsr ||
-      (unresolved.length > 0 &&
-        (!isActivePendingAnswerResolution(persisted.pending_answer_resolution) ||
-          persistedPendingCount < 1))
+      !persistResultMatchesWorking({
+        working,
+        persisted,
+        source_turn_id: args.source_turn_id,
+        expected_context_id: expectedContextId,
+        session_id: state.session_id,
+      })
     ) {
-      closeFailedUpdate();
+      closeFailedUpdate(operationId);
       return fail("persist_result_incomplete", args.session);
     }
 
@@ -1555,11 +1737,14 @@ export function createLightInterviewFinalReviewController(input: {
     state.baseline = null;
     if (
       unresolved.length > 0 ||
-      isActivePendingAnswerResolution(session.pending_answer_resolution)
+      hasUnresolvedAspects ||
+      isActivePendingAnswerResolution(session.pending_answer_resolution) ||
+      isActivePendingIntakeControl(session.pending_intake_control)
     ) {
       state.last_success = true;
       state.review = null;
       state.snapshot = null;
+      state.clarification_hold = true;
       return {
         ok: true,
         status: "needs_clarification",
@@ -1614,6 +1799,7 @@ export function createLightInterviewFinalReviewController(input: {
     if (state.persisting) return fail("controller_busy", loaded);
     if (state.update_open) return fail("update_in_progress", loaded);
     if (state.confirm_consumed) return fail("confirm_already_consumed", loaded);
+    if (state.clarification_hold) return fail("pending_answer", loaded);
     if (!state.review || !state.snapshot) return fail("no_current_review", loaded);
     if (!state.last_success) return fail("operation_incomplete", loaded);
     const event = args.event;
@@ -1679,6 +1865,7 @@ export function createLightInterviewFinalReviewController(input: {
       state.review = null;
       state.snapshot = null;
       state.confirm_consumed = false;
+      state.clarification_hold = false;
       state.update_open = false;
       state.baseline = null;
       state.persisting = false;

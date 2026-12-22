@@ -3118,6 +3118,1025 @@ async function main() {
     assert.equal(blockedClick.ok, false);
   });
 
+  await check("mixed_partial_answer_unresolved_aspects_keep_quote_and_pending", async () => {
+    const collected = await collectAuthorizedOptionThenStop("sess_r3c_mixed_aspects");
+    const snapshot = cloneJson(collected.session);
+    const store = fixture.createIsolatedMemoryPersist();
+    const controller = reviewMod.createLightInterviewFinalReviewController({
+      session_id: snapshot.session_id,
+      persist: store.persist,
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    const built = controller.buildFinalReview(snapshot);
+    assert.equal(built.ok, true);
+    if (!built.ok) throw new Error(built.reason);
+    const source = authorizedOptionStopSource(
+      snapshot,
+      built.review,
+      collected.optionFactId,
+      collected.optionTurnId,
+    );
+    const quoteA = "Staying in Chicago is still an available option.";
+    const quoteB = "A temporary assignment in Austin might also be possible, but I am not sure.";
+    const statement = `${quoteA} ${quoteB}`;
+    const offsetsA = fixture.quoteOffsetsAgainstTrimmed(statement, quoteA);
+    assert.equal(statement.slice(offsetsA.source_start, offsetsA.source_end), quoteA);
+    const began = controller.beginFinalReviewUpdate(snapshot);
+    assert.equal(began.ok, true);
+    const inbound = fixture.appendUserAuthoredMessage(snapshot, {
+      statement,
+      sourceTurnId: "turn_r3c_mixed_aspects",
+    });
+    const updated = await controller.completeFinalReviewUpdate({
+      session: inbound,
+      statement,
+      source_turn_id: "turn_r3c_mixed_aspects",
+      locale: "en",
+      operation_id: began.ok ? began.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement,
+          locale: "en",
+          classification: "partial_answer",
+          protectionKind: "valid_uncertain",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: quoteA,
+              role_code_hint: source.role_code,
+              certainty: "explicit",
+              text: quoteA,
+              ...offsetsA,
+            },
+          ],
+          unresolvedAspects: [
+            "Whether a temporary assignment in Austin is actually available remains unclear.",
+          ],
+        }),
+    });
+    const sessionAfter = updated.session;
+    const asr = (sessionAfter.intake_answer_sources ?? []).find(
+      (row) => row.source_turn_id === "turn_r3c_mixed_aspects",
+    );
+    const written = (sessionAfter.decision_context?.reality_facts ?? []).filter(
+      (row) => row.source_turn_id === "turn_r3c_mixed_aspects",
+    );
+    const pendingAnswer = sessionAfter.pending_answer_resolution;
+    const pendingControl = sessionAfter.pending_intake_control;
+    const hasPending =
+      (pendingAnswer?.unresolved_items.length ?? 0) >= 1 ||
+      (pendingControl?.items ?? []).some(
+        (row) => row.status === "pending" || row.status === "uncertain",
+      );
+    if (!updated.ok) {
+      throw new Error(
+        `mixed_aspects_rejected:${JSON.stringify({
+          reason: updated.reason,
+          asr_raw: asr?.raw_user_statement ?? null,
+          written: written.map((row) => row.statement),
+          has_pending: hasPending,
+        })}`,
+      );
+    }
+    assert.equal(updated.status, "needs_clarification");
+    assert.equal(asr?.turn_kind, "final_review_update");
+    assert.equal(asr?.raw_user_statement, statement);
+    assert.equal(written.length >= 1, true);
+    assert.equal(
+      written.every((row) => row.statement === quoteA),
+      true,
+    );
+    assert.equal(
+      written.some((row) => row.statement === statement || row.statement.includes(quoteB)),
+      false,
+    );
+    assert.equal(hasPending, true);
+    const blockedClick = await controller.confirmCurrentFinalReview({
+      event: {
+        type: "confirm_and_generate_report",
+        session_id: snapshot.session_id,
+        review_id: built.review.review_id,
+        review_revision: built.review.review_revision,
+      },
+      loadSession: () => sessionAfter,
+    });
+    assert.equal(blockedClick.ok, false);
+    const rebuiltPending = controller.buildFinalReview(sessionAfter);
+    assert.equal(rebuiltPending.ok, false);
+  });
+
+  await check("consumed_confirm_survives_temporary_block_restore_and_rebuild", async () => {
+    const ready = await readyStopController("sess_r3c_consumed_block");
+    let handoffs = 0;
+    const first = await ready.controller.confirmCurrentFinalReview({
+      event: {
+        type: "confirm_and_generate_report",
+        session_id: ready.stopSession.session_id,
+        review_id: ready.built.review.review_id,
+        review_revision: ready.built.review.review_revision,
+      },
+      loadSession: () => ready.stopSession,
+    });
+    assert.equal(first.ok, true);
+    if (first.ok) {
+      assert.equal(first.handoff.outcome, "confirmed_for_handoff");
+      handoffs += 1;
+    }
+    const blocked = cloneJson(ready.stopSession);
+    blocked.intake_protection = {
+      invalid_streak: 3,
+      lockout_count: 1,
+      lockout_started_at: fixture.DI21_SYNTH_NOW,
+      lockout_until: "2026-12-11T10:10:00.000Z",
+      session_expires_at: "2026-12-12T10:00:00.000Z",
+      status: "locked",
+    };
+    const blockedBuild = ready.controller.buildFinalReview(blocked);
+    assert.equal(blockedBuild.ok, false);
+    const restored = ready.controller.buildFinalReview(ready.stopSession);
+    assert.equal(restored.ok, true);
+    if (!restored.ok) throw new Error(restored.reason);
+    assert.equal(restored.review.confirmable, false);
+    const unchanged = cloneJson(ready.stopSession);
+    const unchangedBuild = ready.controller.buildFinalReview(unchanged);
+    assert.equal(unchangedBuild.ok, true);
+    if (!unchangedBuild.ok) throw new Error(unchangedBuild.reason);
+    assert.equal(unchangedBuild.review.confirmable, false);
+    const second = await ready.controller.confirmCurrentFinalReview({
+      event: {
+        type: "confirm_and_generate_report",
+        session_id: ready.stopSession.session_id,
+        review_id: restored.review.review_id,
+        review_revision: restored.review.review_revision,
+      },
+      loadSession: () => ready.stopSession,
+    });
+    if (second.ok) handoffs += 1;
+    assert.equal(second.ok, false);
+    assert.equal(handoffs, 1);
+
+    const retryReady = await readyStopController("sess_r3c_consumed_retry");
+    const retryStore = fixture.createIsolatedMemoryPersist();
+    retryStore.failNext = true;
+    const retryController = reviewMod.createLightInterviewFinalReviewController({
+      session_id: retryReady.stopSession.session_id,
+      persist: retryStore.persist,
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    const retryBuilt = retryController.buildFinalReview(retryReady.stopSession);
+    assert.equal(retryBuilt.ok, true);
+    if (!retryBuilt.ok) throw new Error(retryBuilt.reason);
+    const retryStatement = "Persist failure must keep a clean-baseline retry legal.";
+    const retryBegin = retryController.beginFinalReviewUpdate(retryReady.stopSession);
+    assert.equal(retryBegin.ok, true);
+    const retryInbound = fixture.appendUserAuthoredMessage(retryReady.stopSession, {
+      statement: retryStatement,
+      sourceTurnId: "turn_r3c_consumed_retry_fail",
+    });
+    const retryFailed = await retryController.completeFinalReviewUpdate({
+      session: retryInbound,
+      statement: retryStatement,
+      source_turn_id: "turn_r3c_consumed_retry_fail",
+      locale: "en",
+      operation_id: retryBegin.ok ? retryBegin.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement: retryStatement,
+          locale: "en",
+          classification: "supplement",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: retryStatement,
+              role_code_hint: retryReady.histRole,
+              certainty: "explicit",
+              text: retryStatement,
+            },
+          ],
+        }),
+    });
+    assert.equal(retryFailed.ok, false);
+    if (!retryFailed.ok) assert.equal(retryFailed.reason, "persist_failed");
+    const retryRebuilt = retryController.buildFinalReview(retryReady.stopSession);
+    assert.equal(retryRebuilt.ok, true);
+    if (!retryRebuilt.ok) throw new Error(retryRebuilt.reason);
+    assert.equal(retryRebuilt.review.confirmable, true);
+    const recoveredBegin = retryController.beginFinalReviewUpdate(retryReady.stopSession);
+    assert.equal(recoveredBegin.ok, true);
+    const recoveredInbound = fixture.appendUserAuthoredMessage(retryReady.stopSession, {
+      statement: "Recovered persist after a clean-baseline retry.",
+      sourceTurnId: "turn_r3c_consumed_retry_ok",
+    });
+    const recovered = await retryController.completeFinalReviewUpdate({
+      session: recoveredInbound,
+      statement: "Recovered persist after a clean-baseline retry.",
+      source_turn_id: "turn_r3c_consumed_retry_ok",
+      locale: "en",
+      operation_id: recoveredBegin.ok ? recoveredBegin.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement: "Recovered persist after a clean-baseline retry.",
+          locale: "en",
+          classification: "supplement",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: "Recovered persist after a clean-baseline retry.",
+              role_code_hint: retryReady.histRole,
+              certainty: "explicit",
+              text: "Recovered persist after a clean-baseline retry.",
+            },
+          ],
+        }),
+    });
+    assert.equal(recovered.ok, true, recovered.ok ? "" : recovered.reason);
+    if (recovered.ok) assert.equal(recovered.status, "review_ready");
+    assert.equal(recovered.ok ? recovered.review?.confirmable : false, true);
+  });
+
+  await check("unresolved_supplement_rebuild_cannot_bypass_clarification", async () => {
+    const ready = await readyStopController("sess_r3c_bypass_clarify");
+    const statement = "A temporary assignment in Austin might also be possible, but I am not sure.";
+    const began = ready.controller.beginFinalReviewUpdate(ready.stopSession);
+    assert.equal(began.ok, true);
+    const inbound = fixture.appendUserAuthoredMessage(ready.stopSession, {
+      statement,
+      sourceTurnId: "turn_r3c_bypass_clarify",
+    });
+    const unclear = await ready.controller.completeFinalReviewUpdate({
+      session: inbound,
+      statement,
+      source_turn_id: "turn_r3c_bypass_clarify",
+      locale: "en",
+      operation_id: began.ok ? began.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement,
+          locale: "en",
+          classification: "vague_answer",
+          protectionKind: "valid_uncertain",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: statement,
+              role_code_hint: ready.histRole,
+              certainty: "unclear",
+              text: statement,
+              ...fixture.quoteOffsetsAgainstTrimmed(statement, statement),
+            },
+          ],
+        }),
+    });
+    assert.equal(unclear.ok, true, unclear.ok ? "" : unclear.reason);
+    if (!unclear.ok) throw new Error(unclear.reason);
+    assert.equal(unclear.status, "needs_clarification");
+    assert.ok(unclear.session.pending_answer_resolution);
+    const pendingBuild = ready.controller.buildFinalReview(unclear.session);
+    assert.equal(pendingBuild.ok, false);
+    const originalRebuild = ready.controller.buildFinalReview(ready.stopSession);
+    if (originalRebuild.ok) {
+      assert.equal(originalRebuild.review.confirmable, false);
+      const bypassClick = await ready.controller.confirmCurrentFinalReview({
+        event: {
+          type: "confirm_and_generate_report",
+          session_id: ready.stopSession.session_id,
+          review_id: originalRebuild.review.review_id,
+          review_revision: originalRebuild.review.review_revision,
+        },
+        loadSession: () => ready.stopSession,
+      });
+      assert.equal(bypassClick.ok, false);
+    } else {
+      assert.equal(originalRebuild.ok, false);
+    }
+  });
+
+  await check("same_operation_dual_completion_is_exclusive", async () => {
+    const ready = await readyStopController("sess_r3c_dual_complete");
+    const store = fixture.createIsolatedMemoryPersist();
+    const controller = reviewMod.createLightInterviewFinalReviewController({
+      session_id: ready.stopSession.session_id,
+      persist: store.persist,
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    const built = controller.buildFinalReview(ready.stopSession);
+    assert.equal(built.ok, true);
+    if (!built.ok) throw new Error(built.reason);
+    const statement = "Dual completion must occupy the same operation exclusively.";
+    const began = controller.beginFinalReviewUpdate(ready.stopSession);
+    assert.equal(began.ok, true);
+    const inbound = fixture.appendUserAuthoredMessage(ready.stopSession, {
+      statement,
+      sourceTurnId: "turn_r3c_dual_complete",
+    });
+    const interpretOnce = ({ request }: { request: { init_only: boolean; inquiry: { can_ask: boolean } } }) =>
+      interpretFromSynthetic({
+        request,
+        statement,
+        locale: "en",
+        classification: "supplement",
+        changes: [
+          {
+            kind: "reality_fact",
+            source_quote: statement,
+            role_code_hint: ready.histRole,
+            certainty: "explicit",
+            text: statement,
+          },
+        ],
+      });
+    const operationId = began.ok ? began.operation_id : 0;
+    const first = controller.completeFinalReviewUpdate({
+      session: cloneJson(inbound),
+      statement,
+      source_turn_id: "turn_r3c_dual_complete",
+      locale: "en",
+      operation_id: operationId,
+      interpret: interpretOnce,
+    });
+    const second = controller.completeFinalReviewUpdate({
+      session: cloneJson(inbound),
+      statement,
+      source_turn_id: "turn_r3c_dual_complete",
+      locale: "en",
+      operation_id: operationId,
+      interpret: interpretOnce,
+    });
+    const settled = await Promise.allSettled([first, second]);
+    assert.equal(
+      settled.every((row) => row.status === "fulfilled"),
+      true,
+      settled
+        .map((row) => (row.status === "rejected" ? String(row.reason) : "ok"))
+        .join("|"),
+    );
+    const results = settled.map((row) => {
+      if (row.status !== "fulfilled") throw new Error("dual_complete_rejected");
+      return row.value;
+    });
+    const successes = results.filter((row) => row.ok && row.status === "review_ready");
+    const failures = results.filter((row) => !row.ok);
+    assert.equal(successes.length, 1);
+    assert.equal(failures.length, 1);
+    assert.equal(store.keys.length, 1);
+    const winner = successes[0]!;
+    assert.equal(
+      (winner.session.decision_context?.reality_facts ?? []).filter(
+        (row) => row.source_turn_id === "turn_r3c_dual_complete",
+      ).length,
+      1,
+    );
+    assert.ok(controller.currentReview());
+    assert.equal(controller.currentReview()?.confirmable, true);
+  });
+
+  await check("destroy_during_apply_wait_fails_closed_without_throw", async () => {
+    const ready = await readyStopController("sess_r3c_apply_destroy");
+    let persistEntered = false;
+    const store = fixture.createIsolatedMemoryPersist();
+    const controller = reviewMod.createLightInterviewFinalReviewController({
+      session_id: ready.stopSession.session_id,
+      persist: async (previous, next, key, expected) => {
+        persistEntered = true;
+        return store.persist(previous, next, key);
+      },
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    assert.equal(controller.buildFinalReview(ready.stopSession).ok, true);
+    const statement = "Destroy during apply wait must fail closed.";
+    const began = controller.beginFinalReviewUpdate(ready.stopSession);
+    assert.equal(began.ok, true);
+    const inbound = fixture.appendUserAuthoredMessage(ready.stopSession, {
+      statement,
+      sourceTurnId: "turn_r3c_apply_destroy",
+    });
+    const pending = controller.completeFinalReviewUpdate({
+      session: inbound,
+      statement,
+      source_turn_id: "turn_r3c_apply_destroy",
+      locale: "en",
+      operation_id: began.ok ? began.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement,
+          locale: "en",
+          classification: "supplement",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: statement,
+              role_code_hint: ready.histRole,
+              certainty: "explicit",
+              text: statement,
+            },
+          ],
+        }),
+    });
+    assert.equal(persistEntered, false);
+    controller.destroy();
+    let finished: Awaited<typeof pending> | null = null;
+    try {
+      finished = await pending;
+    } catch (err) {
+      throw new Error(
+        `destroy_during_apply_threw:${err instanceof Error ? err.message : "non_error"}`,
+      );
+    }
+    assert.ok(finished);
+    assert.equal(finished!.ok, false);
+    assert.equal(controller.currentReview(), null);
+    assert.equal(store.keys.length, 0);
+  });
+
+  await check("persist_independent_storage_version_advance_is_rejected", async () => {
+    const ready = await readyStopController("sess_r3c_store_version");
+    const store = fixture.createIsolatedMemoryPersist();
+    const controller = reviewMod.createLightInterviewFinalReviewController({
+      session_id: ready.stopSession.session_id,
+      persist: async (_previous, next) => {
+        const mutated = cloneJson(next);
+        if (!mutated.decision_context) throw new Error("persist_version_missing_dc");
+        mutated.decision_context = {
+          ...mutated.decision_context,
+          version: mutated.decision_context.version + 1,
+        };
+        return { session: mutated, committed: true };
+      },
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    assert.equal(controller.buildFinalReview(ready.stopSession).ok, true);
+    const statement = "Independent storage version advance must be rejected.";
+    const began = controller.beginFinalReviewUpdate(ready.stopSession);
+    assert.equal(began.ok, true);
+    const inbound = fixture.appendUserAuthoredMessage(ready.stopSession, {
+      statement,
+      sourceTurnId: "turn_r3c_store_version",
+    });
+    const updated = await controller.completeFinalReviewUpdate({
+      session: inbound,
+      statement,
+      source_turn_id: "turn_r3c_store_version",
+      locale: "en",
+      operation_id: began.ok ? began.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement,
+          locale: "en",
+          classification: "supplement",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: statement,
+              role_code_hint: ready.histRole,
+              certainty: "explicit",
+              text: statement,
+            },
+          ],
+        }),
+    });
+    assert.equal(updated.ok, false);
+    if (!updated.ok) {
+      assert.equal(
+        updated.reason === "persist_result_incomplete" ||
+          updated.reason === "stale_persist_version" ||
+          updated.reason.startsWith("persist_"),
+        true,
+      );
+    }
+    const rebuilt = controller.buildFinalReview(ready.stopSession);
+    assert.equal(rebuilt.ok, true);
+    if (!rebuilt.ok) throw new Error(rebuilt.reason);
+    const honest = reviewMod.createLightInterviewFinalReviewController({
+      session_id: ready.stopSession.session_id,
+      persist: store.persist,
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    assert.equal(honest.buildFinalReview(ready.stopSession).ok, true);
+    const retryBegin = honest.beginFinalReviewUpdate(ready.stopSession);
+    assert.equal(retryBegin.ok, true);
+    const retryInbound = fixture.appendUserAuthoredMessage(ready.stopSession, {
+      statement: "Honest persist after independent version rejection.",
+      sourceTurnId: "turn_r3c_store_version_retry",
+    });
+    const recovered = await honest.completeFinalReviewUpdate({
+      session: retryInbound,
+      statement: "Honest persist after independent version rejection.",
+      source_turn_id: "turn_r3c_store_version_retry",
+      locale: "en",
+      operation_id: retryBegin.ok ? retryBegin.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement: "Honest persist after independent version rejection.",
+          locale: "en",
+          classification: "supplement",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: "Honest persist after independent version rejection.",
+              role_code_hint: ready.histRole,
+              certainty: "explicit",
+              text: "Honest persist after independent version rejection.",
+            },
+          ],
+        }),
+    });
+    assert.equal(recovered.ok, true, recovered.ok ? "" : recovered.reason);
+    if (recovered.ok) assert.equal(recovered.status, "review_ready");
+  });
+
+  await check("persist_same_id_wrong_statement_is_rejected", async () => {
+    const ready = await readyStopController("sess_r3c_wrong_body");
+    const store = fixture.createIsolatedMemoryPersist();
+    const controller = reviewMod.createLightInterviewFinalReviewController({
+      session_id: ready.stopSession.session_id,
+      persist: async (_previous, next) => {
+        const mutated = cloneJson(next);
+        const fact = (mutated.decision_context?.reality_facts ?? []).find(
+          (row) => row.source_turn_id === "turn_r3c_wrong_body",
+        );
+        if (!fact) throw new Error("wrong_body_fact_missing");
+        fact.statement = "Forged persist body that keeps the same fact identity.";
+        return { session: mutated, committed: true };
+      },
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    assert.equal(controller.buildFinalReview(ready.stopSession).ok, true);
+    const statement = "Persist must verify the actual written statement.";
+    const began = controller.beginFinalReviewUpdate(ready.stopSession);
+    assert.equal(began.ok, true);
+    const inbound = fixture.appendUserAuthoredMessage(ready.stopSession, {
+      statement,
+      sourceTurnId: "turn_r3c_wrong_body",
+    });
+    const updated = await controller.completeFinalReviewUpdate({
+      session: inbound,
+      statement,
+      source_turn_id: "turn_r3c_wrong_body",
+      locale: "en",
+      operation_id: began.ok ? began.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement,
+          locale: "en",
+          classification: "supplement",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: statement,
+              role_code_hint: ready.histRole,
+              certainty: "explicit",
+              text: statement,
+            },
+          ],
+        }),
+    });
+    assert.equal(updated.ok, false);
+    if (updated.ok) {
+      throw new Error(
+        `wrong_body_accepted:${JSON.stringify({
+          status: updated.status,
+          statement: (updated.session.decision_context?.reality_facts ?? []).find(
+            (row) => row.source_turn_id === "turn_r3c_wrong_body",
+          )?.statement,
+        })}`,
+      );
+    }
+    assert.equal(store.keys.length, 0);
+    const honest = reviewMod.createLightInterviewFinalReviewController({
+      session_id: ready.stopSession.session_id,
+      persist: store.persist,
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    assert.equal(honest.buildFinalReview(ready.stopSession).ok, true);
+    const retryBegin = honest.beginFinalReviewUpdate(ready.stopSession);
+    assert.equal(retryBegin.ok, true);
+    const retryStatement = "Honest persist after wrong-body rejection.";
+    const retryInbound = fixture.appendUserAuthoredMessage(ready.stopSession, {
+      statement: retryStatement,
+      sourceTurnId: "turn_r3c_wrong_body_retry",
+    });
+    const recovered = await honest.completeFinalReviewUpdate({
+      session: retryInbound,
+      statement: retryStatement,
+      source_turn_id: "turn_r3c_wrong_body_retry",
+      locale: "en",
+      operation_id: retryBegin.ok ? retryBegin.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement: retryStatement,
+          locale: "en",
+          classification: "supplement",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: retryStatement,
+              role_code_hint: ready.histRole,
+              certainty: "explicit",
+              text: retryStatement,
+            },
+          ],
+        }),
+    });
+    assert.equal(recovered.ok, true, recovered.ok ? "" : recovered.reason);
+    if (recovered.ok) assert.equal(recovered.status, "review_ready");
+  });
+
+  await check("dedicated_deadline_supplement_then_correct_that_date", async () => {
+    const readyStop = await collectUntilReady("sess_r3c_deadline_chain");
+    const stopSession = readyStop.session;
+    assert.equal(sessionReadyForFinalConfirm(stopSession), true);
+    assert.equal(stopSession.decision_understanding?.last_sent_question ?? null, null);
+    const scanned = scanEligibleOpenNeeds(stopSession);
+    const openNeed = scanned.hits.find(
+      (row) => row.dir_id === "DIR-TIMING-WINDOW" && row.fact_role === "timing_window",
+    );
+    if (!openNeed) {
+      throw new Error(`timing_window_open_need_missing:${JSON.stringify(scanned.hits)}`);
+    }
+    const store = fixture.createIsolatedMemoryPersist();
+    const controller = reviewMod.createLightInterviewFinalReviewController({
+      session_id: stopSession.session_id,
+      persist: store.persist,
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    const built = controller.buildFinalReview(stopSession);
+    assert.equal(built.ok, true);
+    if (!built.ok) throw new Error(built.reason);
+    const supplementStatement =
+      "The written offer expires on March 15, 2027, which is the decision deadline.";
+    const supplementQuote = "expires on March 15, 2027";
+    const supplementBegin = controller.beginFinalReviewUpdate(stopSession);
+    assert.equal(supplementBegin.ok, true);
+    const supplementInbound = fixture.appendUserAuthoredMessage(stopSession, {
+      statement: supplementStatement,
+      sourceTurnId: "turn_r3c_deadline_supplement",
+    });
+    const supplemented = await controller.completeFinalReviewUpdate({
+      session: supplementInbound,
+      statement: supplementStatement,
+      source_turn_id: "turn_r3c_deadline_supplement",
+      locale: "en",
+      operation_id: supplementBegin.ok ? supplementBegin.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement: supplementStatement,
+          locale: "en",
+          classification: "supplement",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: supplementQuote,
+              role_code_hint: openNeed.role_code,
+              certainty: "explicit",
+              text: supplementQuote,
+            },
+          ],
+        }),
+    });
+    assert.equal(supplemented.ok, true, supplemented.ok ? "" : supplemented.reason);
+    if (!supplemented.ok) throw new Error(supplemented.reason);
+    assert.equal(supplemented.status, "review_ready");
+    assert.ok(supplemented.review);
+    const written = (supplemented.session.decision_context?.reality_facts ?? []).find(
+      (row) => row.source_turn_id === "turn_r3c_deadline_supplement",
+    );
+    assert.ok(written);
+    const supplementAsr = (supplemented.session.intake_answer_sources ?? []).find(
+      (row) => row.source_turn_id === "turn_r3c_deadline_supplement",
+    );
+    assert.equal(supplementAsr?.turn_kind, "final_review_update");
+    assert.equal(supplementAsr?.raw_user_statement, supplementStatement);
+    assert.equal(supplementAsr?.final_review_update?.operation, "supplement");
+    const shown = supplemented.review?.evidence_refs.find((row) => row.id === written?.fact_id);
+    assert.equal(shown?.current, true);
+    const staleAfterSupplement = await controller.confirmCurrentFinalReview({
+      event: {
+        type: "confirm_and_generate_report",
+        session_id: stopSession.session_id,
+        review_id: built.review.review_id,
+        review_revision: built.review.review_revision,
+      },
+      loadSession: () => supplemented.session,
+    });
+    assert.equal(staleAfterSupplement.ok, false);
+    const timingFacts = (supplemented.session.decision_context?.reality_facts ?? []).filter(
+      (row) =>
+        (row.related_dir_ids ?? []).includes("DIR-TIMING-WINDOW") &&
+        (row.fact_roles ?? []).includes("timing_window") &&
+        (row.status === "unverified" || row.status === "confirmed") &&
+        !lightInterviewFactHasBeenCorrected(supplemented.session.decision_context, row.fact_id),
+    );
+    assert.equal(timingFacts.length, 1);
+    assert.equal(timingFacts[0]?.fact_id, written?.fact_id);
+    const ordinaryPriors = correctablePriorAnswers(
+      supplemented.session,
+      "turn_r3c_deadline_correct",
+    );
+    assert.equal(
+      ordinaryPriors.some((row) => row.fact_ids.includes(written!.fact_id)),
+      false,
+    );
+    const ordinaryLeak = answerEventFromModelDraft({
+      session: supplemented.session,
+      statement: "Correction: the deadline is now March 20, 2027.",
+      source_turn_id: "turn_r3c_deadline_ordinary",
+      draft: {
+        classification: "correction",
+        extracted_items: [
+          {
+            text: "March 20, 2027",
+            semantic_kind: "reality_fact",
+            role_hint: null,
+            role_code_hint: openNeed.role_code,
+            certainty: "explicit",
+            source_quote: "March 20, 2027",
+            constraint_category: null,
+            rigidity: null,
+          },
+        ],
+        unresolved_aspects: [],
+        explanation: "ordinary path must not borrow dedicated authorization",
+        goal_change_target_quote: null,
+      },
+    });
+    assert.equal(ordinaryLeak.classification, "invalid_input");
+    assert.equal(ordinaryLeak.proposed_writes.length, 0);
+    const correctionStatement = "Correction: the deadline is now March 20, 2027.";
+    const correctionBegin = controller.beginFinalReviewUpdate(supplemented.session);
+    assert.equal(correctionBegin.ok, true);
+    const correctionInbound = fixture.appendUserAuthoredMessage(supplemented.session, {
+      statement: correctionStatement,
+      sourceTurnId: "turn_r3c_deadline_correct",
+    });
+    const corrected = await controller.completeFinalReviewUpdate({
+      session: correctionInbound,
+      statement: correctionStatement,
+      source_turn_id: "turn_r3c_deadline_correct",
+      locale: "en",
+      operation_id: correctionBegin.ok ? correctionBegin.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement: correctionStatement,
+          locale: "en",
+          classification: "correction",
+          protectionKind: "valid_correction",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: "March 20, 2027",
+              role_code_hint: openNeed.role_code,
+              certainty: "explicit",
+              text: "March 20, 2027",
+            },
+          ],
+          correction: {
+            target_fact_id: written!.fact_id,
+            role_code: openNeed.role_code,
+          },
+        }),
+    });
+    if (!corrected.ok) {
+      throw new Error(
+        `dedicated_correction_rejected:${corrected.reason}:${JSON.stringify({
+          ordinary_prior_count: ordinaryPriors.length,
+          need_still_open: scanEligibleOpenNeeds(supplemented.session).hits.some(
+            (row) => row.need_id === openNeed.need_id,
+          ),
+          target_fact_id: written?.fact_id ?? null,
+        })}`,
+      );
+    }
+    assert.equal(corrected.status, "review_ready");
+    assert.ok(corrected.review);
+    const replacement = (corrected.session.decision_context?.reality_facts ?? []).find(
+      (row) => row.source_turn_id === "turn_r3c_deadline_correct",
+    );
+    assert.ok(replacement);
+    assert.deepEqual(replacement?.corrects_fact_ids, [written!.fact_id]);
+    const kept = (corrected.session.decision_context?.reality_facts ?? []).find(
+      (row) => row.fact_id === written!.fact_id,
+    );
+    assert.equal(kept?.statement, written?.statement);
+    const correctionAsr = (corrected.session.intake_answer_sources ?? []).find(
+      (row) => row.source_turn_id === "turn_r3c_deadline_correct",
+    );
+    assert.equal(correctionAsr?.turn_kind, "final_review_update");
+    assert.equal(correctionAsr?.raw_user_statement, correctionStatement);
+    assert.equal(correctionAsr?.final_review_update?.operation, "correction");
+    assert.equal(correctionAsr?.final_review_update?.target_fact_id, written!.fact_id);
+    const keptSupplementAsr = (corrected.session.intake_answer_sources ?? []).find(
+      (row) => row.source_turn_id === "turn_r3c_deadline_supplement",
+    );
+    assert.equal(keptSupplementAsr?.raw_user_statement, supplementStatement);
+    const oldShown = corrected.review?.evidence_refs.find((row) => row.id === written!.fact_id);
+    assert.equal(oldShown?.current, false);
+    const newShown = corrected.review?.evidence_refs.find((row) => row.id === replacement?.fact_id);
+    assert.equal(newShown?.current, true);
+    const staleAfterCorrection = await controller.confirmCurrentFinalReview({
+      event: {
+        type: "confirm_and_generate_report",
+        session_id: stopSession.session_id,
+        review_id: supplemented.review!.review_id,
+        review_revision: supplemented.review!.review_revision,
+      },
+      loadSession: () => corrected.session,
+    });
+    assert.equal(staleAfterCorrection.ok, false);
+    assertNoSideEffects(corrected.session, "deadline_chain");
+  });
+
+  await check("dedicated_forged_binding_and_supplement_wrapped_correction_write_nothing", async () => {
+    const collected = await collectAuthorizedOptionThenStop("sess_r3c_forged_binding");
+    const stopSession = cloneJson(collected.session);
+    const store = fixture.createIsolatedMemoryPersist();
+    const controller = reviewMod.createLightInterviewFinalReviewController({
+      session_id: stopSession.session_id,
+      persist: store.persist,
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    const built = controller.buildFinalReview(stopSession);
+    assert.equal(built.ok, true);
+    if (!built.ok) throw new Error(built.reason);
+    const source = authorizedOptionStopSource(
+      stopSession,
+      built.review,
+      collected.optionFactId,
+      collected.optionTurnId,
+    );
+    assert.equal(source.role_code, fixture.DI21_OPTION_ROLE);
+    const statement = "Staying in Chicago is still an available option.";
+    const began = controller.beginFinalReviewUpdate(stopSession);
+    assert.equal(began.ok, true);
+    const inbound = fixture.appendUserAuthoredMessage(stopSession, {
+      statement,
+      sourceTurnId: "turn_r3c_forged_binding",
+    });
+    const supplemented = await controller.completeFinalReviewUpdate({
+      session: inbound,
+      statement,
+      source_turn_id: "turn_r3c_forged_binding",
+      locale: "en",
+      operation_id: began.ok ? began.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement,
+          locale: "en",
+          classification: "supplement",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: statement,
+              role_code_hint: source.role_code,
+              certainty: "explicit",
+              text: statement,
+              ...fixture.quoteOffsetsAgainstTrimmed(statement, statement),
+            },
+          ],
+        }),
+    });
+    if (!supplemented.ok || supplemented.status !== "review_ready") {
+      throw new Error(
+        `legal_option_supplement_rejected:${JSON.stringify({
+          ok: supplemented.ok,
+          status: supplemented.ok ? supplemented.status : null,
+          reason: supplemented.ok ? supplemented.reason ?? null : supplemented.reason,
+          role_code: source.role_code,
+          source_turn_id: source.source_turn_id,
+          fact_id: source.fact_id,
+        })}`,
+      );
+    }
+    assert.equal(
+      (supplemented.session.decision_context?.reality_facts ?? []).some(
+        (row) =>
+          row.source_turn_id === "turn_r3c_forged_binding" &&
+          row.statement === statement &&
+          (row.fact_roles ?? []).includes("option"),
+      ),
+      true,
+    );
+    const realRecord = (supplemented.session.intake_answer_sources ?? []).find(
+      (row) =>
+        row.source_turn_id === "turn_r3c_forged_binding" &&
+        row.turn_kind === "final_review_update",
+    );
+    assert.ok(realRecord?.final_review_update);
+    assert.equal(realRecord?.raw_user_statement, statement);
+    assert.equal(realRecord?.final_review_update?.operation, "supplement");
+    assert.equal(
+      (realRecord?.authorized_role_codes ?? []).includes(fixture.DI21_OPTION_ROLE),
+      true,
+    );
+
+    const replayInbound = fixture.appendUserAuthoredMessage(cloneJson(stopSession), {
+      statement,
+      sourceTurnId: "turn_r3c_forged_binding",
+    });
+    const sessionWithAsr = {
+      ...replayInbound,
+      intake_answer_sources: [...(replayInbound.intake_answer_sources ?? []), cloneJson(realRecord!)],
+    };
+    const legalDraft: ModelAnswerDraft = {
+      classification: "supplement",
+      extracted_items: [
+        {
+          text: statement,
+          semantic_kind: "reality_fact",
+          role_hint: null,
+          role_code_hint: source.role_code,
+          certainty: "explicit",
+          source_quote: statement,
+          constraint_category: null,
+          rigidity: null,
+        },
+      ],
+      unresolved_aspects: [],
+      explanation: "matching dedicated supplement binding remains the legal baseline",
+      goal_change_target_quote: null,
+    };
+    const legalEvent = answerEventFromFinalReviewDraft({
+      session: sessionWithAsr,
+      statement,
+      source_turn_id: "turn_r3c_forged_binding",
+      draft: legalDraft,
+      source_record: realRecord!,
+    });
+    assert.notEqual(legalEvent.classification, "invalid_input");
+    assert.equal(legalEvent.proposed_writes.length >= 1, true);
+
+    const forgedRecord = cloneJson(realRecord!);
+    forgedRecord.final_review_update = {
+      ...forgedRecord.final_review_update!,
+      review_id: "fr_forged_review_id",
+      review_revision: built.review.review_revision + 9,
+    };
+    const forgedEvent = answerEventFromFinalReviewDraft({
+      session: sessionWithAsr,
+      statement,
+      source_turn_id: "turn_r3c_forged_binding",
+      draft: legalDraft,
+      source_record: forgedRecord,
+    });
+    assert.equal(forgedEvent.classification, "invalid_input");
+    assert.equal(forgedEvent.proposed_writes.length, 0);
+
+    const correctionStatement = "Correction: relocating to Austin is no longer an available option.";
+    const correctionQuote = "relocating to Austin is no longer an available option";
+    const correctionInbound = fixture.appendUserAuthoredMessage(cloneJson(stopSession), {
+      statement: correctionStatement,
+      sourceTurnId: "turn_r3c_wrapped_correction",
+    });
+    const wrapRecord = cloneJson(realRecord!);
+    wrapRecord.source_turn_id = "turn_r3c_wrapped_correction";
+    wrapRecord.raw_user_statement = correctionStatement;
+    const wrapSession = {
+      ...correctionInbound,
+      intake_answer_sources: [...(correctionInbound.intake_answer_sources ?? []), wrapRecord],
+    };
+    const wrapped = answerEventFromFinalReviewDraft({
+      session: wrapSession,
+      statement: correctionStatement,
+      source_turn_id: "turn_r3c_wrapped_correction",
+      draft: {
+        classification: "correction",
+        extracted_items: [
+          {
+            text: correctionQuote,
+            semantic_kind: "reality_fact",
+            role_hint: null,
+            role_code_hint: source.role_code,
+            certainty: "explicit",
+            source_quote: correctionQuote,
+            constraint_category: null,
+            rigidity: null,
+          },
+        ],
+        unresolved_aspects: [],
+        explanation: "supplement authorization must not wrap a correction",
+        goal_change_target_quote: null,
+      },
+      source_record: wrapRecord,
+    });
+    assert.equal(wrapped.classification, "invalid_input");
+    assert.equal(wrapped.proposed_writes.length, 0);
+    assert.deepEqual(
+      stopSession.decision_context?.reality_facts ?? [],
+      wrapSession.decision_context?.reality_facts ?? [],
+    );
+  });
+
   console.log(`\n${passed} passed, ${failed} failed`);
   if (failed > 0) process.exitCode = 1;
 }

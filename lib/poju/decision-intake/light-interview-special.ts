@@ -11,6 +11,7 @@ import type { POJUSessionState } from "@/lib/poju/types";
 import {
   FACT_STATEMENT_MAX_CHARS,
   correctableFactIds,
+  correctableFinalReviewPriorAnswers,
   correctablePriorAnswers,
   extractGroundedProposedDecisionTarget,
   locateSourceQuote,
@@ -899,12 +900,47 @@ function validateDedicatedJudgmentConsistency(input: {
   return null;
 }
 
+export function parseLightSpecialInterviewOutputForFinalReview(
+  raw: unknown,
+  request: LightSpecialInterviewRequest,
+  session: POJUSessionState,
+  binding: LightSpecialBindingSnapshot,
+  understanding: UnderstandingState,
+): LightSpecialParseResult {
+  return parseLightSpecialInterviewOutputCore(
+    raw,
+    request,
+    session,
+    binding,
+    understanding,
+    "final_review",
+  );
+}
+
 export function parseLightSpecialInterviewOutput(
   raw: unknown,
   request: LightSpecialInterviewRequest,
   session: POJUSessionState,
   binding: LightSpecialBindingSnapshot,
   understanding: UnderstandingState,
+): LightSpecialParseResult {
+  return parseLightSpecialInterviewOutputCore(
+    raw,
+    request,
+    session,
+    binding,
+    understanding,
+    "ordinary",
+  );
+}
+
+function parseLightSpecialInterviewOutputCore(
+  raw: unknown,
+  request: LightSpecialInterviewRequest,
+  session: POJUSessionState,
+  binding: LightSpecialBindingSnapshot,
+  understanding: UnderstandingState,
+  correctionMode: "ordinary" | "final_review",
 ): LightSpecialParseResult {
   const stale = verifyLightSpecialBinding({
     binding,
@@ -1105,12 +1141,20 @@ export function parseLightSpecialInterviewOutput(
       return parsedCorrection;
     }
     correction = parsedCorrection as LightSpecialCorrectionBinding;
-    const checked = validateCorrectionBinding({
-      session,
-      request,
-      output: ordinary.output,
-      correction,
-    });
+    const checked =
+      correctionMode === "final_review"
+        ? validateFinalReviewCorrectionBinding({
+            session,
+            request,
+            output: ordinary.output,
+            correction,
+          })
+        : validateCorrectionBinding({
+            session,
+            request,
+            output: ordinary.output,
+            correction,
+          });
     if (checked) return checked;
   } else if (flow === "ordinary" && value.correction != null) {
     return fail("invalid", "inactive_special_field:correction");
@@ -1171,6 +1215,74 @@ function validateCorrectionBinding(input: {
 }): LightInterviewFailure | null {
   const sourceTurnId = input.request.current_message.id ?? "";
   const priors = correctablePriorAnswers(input.session, sourceTurnId);
+  const prior = priors.find((row) => row.role_code === input.correction.role_code);
+  if (!prior) return fail("rejected", "correction_role_not_historically_authorized");
+  const oldFact = (input.session.decision_context?.reality_facts ?? []).find(
+    (row) => row.fact_id === input.correction.target_fact_id,
+  );
+  if (!oldFact) return fail("rejected", "correction_target_missing");
+  if (!prior.fact_ids.includes(input.correction.target_fact_id)) {
+    return fail("rejected", "correction_target_not_in_session_history");
+  }
+  const roleMatch = ROLE_CODE_RE.exec(input.correction.role_code);
+  if (!roleMatch) return fail("rejected", "correction_role_illegal");
+  if (
+    !(oldFact.related_dir_ids ?? []).includes(roleMatch[1]!) ||
+    !(oldFact.fact_roles ?? []).includes(roleMatch[2]!)
+  ) {
+    return fail("rejected", "correction_role_mismatch");
+  }
+  if (oldFact.source_turn_id === sourceTurnId) {
+    return fail("rejected", "correction_target_not_independent");
+  }
+  if (lightInterviewFactHasBeenCorrected(input.session.decision_context, input.correction.target_fact_id)) {
+    return fail("rejected", "correction_target_superseded");
+  }
+  const corrected = correctableFactIds(
+    input.session,
+    sourceTurnId,
+    roleMatch[1]!,
+    roleMatch[2]!,
+  );
+  if (corrected.length > 1) {
+    return fail("unsupported", "correction_multiple_targets");
+  }
+  if (corrected.length !== 1 || corrected[0] !== input.correction.target_fact_id) {
+    return fail("rejected", "correction_target_not_in_session_history");
+  }
+  const changes = input.output.answer?.changes ?? [];
+  if (changes.length !== 1) {
+    return fail("unsupported", "correction_requires_single_replacement");
+  }
+  const change = changes[0]!;
+  if (change.kind !== "reality_fact") {
+    return fail("unsupported", "correction_constraint_overwrite_unsupported");
+  }
+  if (change.role_code_hint !== input.correction.role_code) {
+    return fail("rejected", "correction_role_mismatch");
+  }
+  const located = locateSourceQuote(
+    change.source_quote,
+    input.request.current_message.text.trim(),
+    change.source_start != null && change.source_end != null
+      ? { source_start: change.source_start, source_end: change.source_end }
+      : undefined,
+  );
+  if (!located.ok) return fail("invalid", `correction_source_${located.reason}`);
+  if (oldFact.statement === located.text && oldFact.source_turn_id === sourceTurnId) {
+    return fail("rejected", "correction_identity_not_independent");
+  }
+  return null;
+}
+
+function validateFinalReviewCorrectionBinding(input: {
+  session: POJUSessionState;
+  request: LightSpecialInterviewRequest;
+  output: LightInterviewOutput;
+  correction: LightSpecialCorrectionBinding;
+}): LightInterviewFailure | null {
+  const sourceTurnId = input.request.current_message.id ?? "";
+  const priors = correctableFinalReviewPriorAnswers(input.session, sourceTurnId);
   const prior = priors.find((row) => row.role_code === input.correction.role_code);
   if (!prior) return fail("rejected", "correction_role_not_historically_authorized");
   const oldFact = (input.session.decision_context?.reality_facts ?? []).find(

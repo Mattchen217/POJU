@@ -799,6 +799,53 @@ export function correctablePriorAnswers(
 }
 
 /**
+ * C-only correction history. Ordinary B2 keeps using correctablePriorAnswers,
+ * which continues to exclude final_review_update sources.
+ */
+export function correctableFinalReviewPriorAnswers(
+  session: POJUSessionState,
+  sourceTurnId: string,
+): CorrectablePriorAnswer[] {
+  const sources = new Map(
+    (session.intake_answer_sources ?? []).map((r) => [r.source_turn_id, r] as const),
+  );
+  const out = new Map<string, CorrectablePriorAnswer>();
+  for (const f of session.decision_context?.reality_facts ?? []) {
+    if (f.source_turn_id === sourceTurnId) continue;
+    if (f.status !== "unverified" && f.status !== "confirmed") continue;
+    if (lightInterviewFactHasBeenCorrectedSafe(session, f.fact_id)) continue;
+    const record = f.source_turn_id ? sources.get(f.source_turn_id) : undefined;
+    if (!record) continue;
+    if (record.raw_user_statement.trim().length === 0) continue;
+    for (const dirId of f.related_dir_ids ?? []) {
+      for (const role of f.fact_roles ?? []) {
+        const code = `v1/dir/${dirId}/role/${role}`;
+        if (!record.authorized_role_codes.includes(code)) continue;
+        if (record.turn_kind === "final_review_update" || record.final_review_update) {
+          if (!storedFinalReviewRecordAuthorizesLaterCorrection(session, record, code)) {
+            continue;
+          }
+        }
+        const entry = out.get(code) ?? { role_code: code, fact_ids: [], statement: "" };
+        entry.fact_ids.push(f.fact_id);
+        entry.statement = f.statement.slice(0, 300);
+        out.set(code, entry);
+      }
+    }
+  }
+  return [...out.values()];
+}
+
+function lightInterviewFactHasBeenCorrectedSafe(
+  session: POJUSessionState,
+  factId: string,
+): boolean {
+  return (session.decision_context?.reality_facts ?? []).some((row) =>
+    (row.corrects_fact_ids ?? []).includes(factId),
+  );
+}
+
+/**
  * Convert a validated ModelAnswerDraft into a formal AnswerEvent.
  *
  * Source authority: every persistable write carries the raw user statement
@@ -939,9 +986,20 @@ function roleBindingLegalOnSession(
     if (fact.source_turn_id && fact.source_turn_id !== (binding.source_turn_id ?? null)) {
       return false;
     }
+    const sourceTurnId = fact.source_turn_id ?? binding.source_turn_id ?? "";
+    const source = (session.intake_answer_sources ?? []).find(
+      (row) => row.source_turn_id === sourceTurnId,
+    );
+    if (source && (source.turn_kind === "final_review_update" || source.final_review_update)) {
+      return storedFinalReviewRecordAuthorizesLaterCorrection(
+        session,
+        source,
+        binding.role_code,
+      );
+    }
     return historicalRecordAuthorizesRole(
       session,
-      fact.source_turn_id ?? binding.source_turn_id ?? "",
+      sourceTurnId,
       binding.role_code,
       currentTurnId,
     );
@@ -971,6 +1029,57 @@ function revalidateStoredFinalReviewRecord(
   return roleBindings.every((row) =>
     roleBindingLegalOnSession(session, row, record.source_turn_id, binding.operation),
   );
+}
+
+function storedFinalReviewRecordAuthorizesLaterCorrection(
+  session: POJUSessionState,
+  record: AnswerSourceRecord,
+  roleCode: string,
+): boolean {
+  const binding = record.final_review_update;
+  if (!binding) return false;
+  if (record.raw_user_statement.trim().length === 0) return false;
+  if (record.sent_question_id !== "" || record.sent_question_text !== "") return false;
+  if (record.turn_kind !== "final_review_update") return false;
+  if (!record.authorized_role_codes.includes(roleCode)) return false;
+  const roleBindings = binding.role_bindings ?? [];
+  const matched = roleBindings.find((row) => row.role_code === roleCode);
+  if (!matched) return false;
+  const match = ROLE_CODE_RE.exec(roleCode);
+  if (!match) return false;
+  if (matched.dir_id !== match[1]) return false;
+  const catalog = dirDefinitionById(match[1]!);
+  if (!catalog?.required_fact_roles.includes(match[2]!)) return false;
+  const ddrs = resolveDdrIdsForDir(match[1]!, session.decision_blueprint ?? null);
+  if (!ddrs.length || ddrs.some((id) => id.startsWith("DDR_FOR_"))) return false;
+  if (!sameStringSet(matched.ddr_ids, ddrs)) return false;
+  if (matched.kind === "open_need") {
+    const needId = matched.need_id ?? "";
+    const need = reportInformationNeedById(needId);
+    if (!need) return false;
+    if (!need.dir_ids.includes(match[1]!)) return false;
+    return need.fact_role_refs.some(
+      (row) => row.dir_id === match[1] && row.fact_role === match[2],
+    );
+  }
+  if (matched.kind === "historical_asr" || matched.kind === "correction_target") {
+    const sourceTurnId = matched.source_turn_id ?? "";
+    if (!sourceTurnId || sourceTurnId === record.source_turn_id) return false;
+    const source = (session.intake_answer_sources ?? []).find(
+      (row) => row.source_turn_id === sourceTurnId,
+    );
+    if (!source || source.raw_user_statement.trim().length === 0) return false;
+    return source.authorized_role_codes.includes(roleCode);
+  }
+  return false;
+}
+
+function sameFinalReviewUpdateBinding(
+  left: AnswerSourceRecord["final_review_update"],
+  right: AnswerSourceRecord["final_review_update"],
+): boolean {
+  if (!left || !right) return false;
+  return JSON.stringify(left) === JSON.stringify(right);
 }
 
 function finalReviewTargetsFromRecord(
@@ -1003,7 +1112,20 @@ function finalReviewTargetsFromRecord(
   if (
     !sessionRecord ||
     sessionRecord.raw_user_statement !== record.raw_user_statement ||
-    sessionRecord.turn_kind !== "final_review_update"
+    sessionRecord.turn_kind !== "final_review_update" ||
+    sessionRecord.sent_question_id !== record.sent_question_id ||
+    sessionRecord.sent_question_text !== record.sent_question_text ||
+    !sameStringList(sessionRecord.authorized_role_codes, record.authorized_role_codes) ||
+    !sameStringList(sessionRecord.authorized_dir_ids, record.authorized_dir_ids) ||
+    !sameStringList(sessionRecord.authorized_ddr_ids, record.authorized_ddr_ids) ||
+    !sameStringList(
+      sessionRecord.authorized_need_ids ?? [],
+      record.authorized_need_ids ?? [],
+    ) ||
+    !sameFinalReviewUpdateBinding(
+      sessionRecord.final_review_update,
+      record.final_review_update,
+    )
   ) {
     return { auth_error: "missing_authorized_answer_target" };
   }
@@ -1100,6 +1222,12 @@ export function answerEventFromFinalReviewDraft(input: {
   ) {
     return fail("missing_authorized_answer_target");
   }
+  const operation = record.final_review_update?.operation;
+  if (
+    (operation === "correction") !== (input.draft.classification === "correction")
+  ) {
+    return fail("missing_authorized_answer_target");
+  }
   const targets = finalReviewTargetsFromRecord(input.session, record);
   const authError = "auth_error" in targets ? targets.auth_error : undefined;
   if (
@@ -1186,7 +1314,11 @@ function separateFinalReviewMixedWriteFragments(
   const legalWrites = event.proposed_writes.filter(
     (row) => row.kind === "reality_fact" || row.kind === "constraint",
   );
-  if (legalWrites.length === 0 || event.unresolved_items.length === 0) {
+  const hasUnresolvedItems = event.unresolved_items.length > 0;
+  const hasUnresolvedAspects =
+    event.unresolved_aspects.length > 0 ||
+    event.control_items.some((row) => row.kind === "unresolved_aspect");
+  if (legalWrites.length === 0 || (!hasUnresolvedItems && !hasUnresolvedAspects)) {
     return event;
   }
   const unresolvedRanges: Array<{ start: number; end: number }> = [];
