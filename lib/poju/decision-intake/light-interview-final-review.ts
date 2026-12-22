@@ -20,12 +20,15 @@ import {
   FACT_STATEMENT_MAX_CHARS,
   answerEventFromFinalReviewDraft,
   answerEventFromModelDraft,
-  correctableFactIds,
+  correctableFinalReviewFactIds,
   correctableFinalReviewPriorAnswers,
   locateSourceQuote,
 } from "./answer-interpretation";
 import { recordAnswerInterpretation } from "./answer-source-record";
-import { applyAnswerEventToSessionDc } from "./apply-answer-to-dc";
+import {
+  applyAnswerEventToSessionDc,
+  type ApplyAnswerResult,
+} from "./apply-answer-to-dc";
 import { resolveDdrIdsForDir } from "./blueprint";
 import {
   bumpCoreAfterMaterialWrite,
@@ -63,6 +66,7 @@ import {
 } from "./report-information-needs.v1";
 import { evaluatePrimaryNeedStructuralEligibility } from "./report-need-primary-contract";
 import type {
+  AnswerEvent,
   AnswerSourceRecord,
   FinalReviewRoleBinding,
   FinalReviewUpdateBinding,
@@ -186,6 +190,24 @@ export type FinalReviewInterpret = (input: {
   references: FinalReviewEditReference[];
 }) => unknown;
 
+export type FinalReviewTestOnlyApply = (
+  session: POJUSessionState,
+  event: AnswerEvent,
+  opts?: {
+    now?: string;
+    allow_incremental_same_turn?: boolean;
+  },
+) => Promise<ApplyAnswerResult>;
+
+type ClarificationHold = {
+  source_turn_id: string;
+  context_id: string;
+  context_version: number;
+  pending_item_id: string | null;
+  pending_source_turn_id: string | null;
+  clarification_plan_id: string | null;
+};
+
 type ControllerState = {
   session_id: string;
   review: FinalReviewProjection | null;
@@ -193,7 +215,7 @@ type ControllerState = {
   review_revision: number;
   operation_id: number;
   confirm_consumed: boolean;
-  clarification_hold: boolean;
+  clarification_hold: ClarificationHold | null;
   destroyed: boolean;
   update_open: boolean;
   last_success: boolean;
@@ -243,6 +265,7 @@ function persistResultMatchesWorking(input: {
     if (match.status !== fact.status) return false;
     if (match.verification_level !== fact.verification_level) return false;
     if (match.source_turn_id !== fact.source_turn_id) return false;
+    if (match.user_confirmed !== fact.user_confirmed) return false;
     if (!sameJson(match.fact_roles ?? [], fact.fact_roles ?? [])) return false;
     if (!sameJson(match.related_dir_ids ?? [], fact.related_dir_ids ?? [])) return false;
     if (!sameJson(match.corrects_fact_ids ?? [], fact.corrects_fact_ids ?? [])) return false;
@@ -260,6 +283,7 @@ function persistResultMatchesWorking(input: {
     if (match.statement !== constraint.statement) return false;
     if (match.verification_level !== constraint.verification_level) return false;
     if (match.source_turn_id !== constraint.source_turn_id) return false;
+    if (match.user_confirmed !== constraint.user_confirmed) return false;
     if (!sameJson(match.related_dir_ids ?? [], constraint.related_dir_ids ?? [])) return false;
   }
   const workingAsr = (working.intake_answer_sources ?? []).find(
@@ -270,6 +294,9 @@ function persistResultMatchesWorking(input: {
   );
   if (!workingAsr || !persistedAsr) return false;
   if (persistedAsr.raw_user_statement !== workingAsr.raw_user_statement) return false;
+  if (!sameJson(persistedAsr.authorized_role_codes ?? [], workingAsr.authorized_role_codes ?? [])) {
+    return false;
+  }
   if (!sameJson(persistedAsr.final_review_update ?? null, workingAsr.final_review_update ?? null)) {
     return false;
   }
@@ -287,11 +314,24 @@ function persistResultMatchesWorking(input: {
     if (!isActivePendingAnswerResolution(workingPending) || !isActivePendingAnswerResolution(persistedPending)) {
       return false;
     }
+    if (workingPending?.source_turn_id !== persistedPending?.source_turn_id) return false;
+    if ((workingPending?.resolving_item_id ?? null) !== (persistedPending?.resolving_item_id ?? null)) {
+      return false;
+    }
+    if (
+      !sameJson(
+        workingPending?.authorized_role_codes ?? [],
+        persistedPending?.authorized_role_codes ?? [],
+      )
+    ) {
+      return false;
+    }
     if (
       !sameJson(
         (workingPending?.unresolved_items ?? []).map((row) => ({
           item_id: row.item_id,
           text: row.text,
+          source_turn_id: row.source_turn_id,
           source_quote: row.source_quote ?? null,
           located_start: row.located_start ?? null,
           located_end: row.located_end ?? null,
@@ -299,6 +339,7 @@ function persistResultMatchesWorking(input: {
         (persistedPending?.unresolved_items ?? []).map((row) => ({
           item_id: row.item_id,
           text: row.text,
+          source_turn_id: row.source_turn_id,
           source_quote: row.source_quote ?? null,
           located_start: row.located_start ?? null,
           located_end: row.located_end ?? null,
@@ -862,7 +903,7 @@ function validateCorrectionForReview(input: {
   if (lightInterviewFactHasBeenCorrected(input.session.decision_context, oldFact.fact_id)) {
     return { ok: false, reason: "correction_target_superseded" };
   }
-  const corrected = correctableFactIds(
+  const corrected = correctableFinalReviewFactIds(
     input.session,
     input.source_turn_id,
     roleMatch[1]!,
@@ -1091,8 +1132,10 @@ export function createLightInterviewFinalReviewController(input: {
   session_id: string;
   persist: FinalReviewPersist;
   nowIso?: () => string;
+  testOnlyApply?: FinalReviewTestOnlyApply;
 }) {
   const nowIso = input.nowIso ?? (() => new Date().toISOString());
+  const applyEvent = input.testOnlyApply ?? applyAnswerEventToSessionDc;
   finalReviewControllerSeq += 1;
   const instanceId = `c${finalReviewControllerSeq}`;
   const state: ControllerState = {
@@ -1102,7 +1145,7 @@ export function createLightInterviewFinalReviewController(input: {
     review_revision: 0,
     operation_id: 0,
     confirm_consumed: false,
-    clarification_hold: false,
+    clarification_hold: null,
     destroyed: false,
     update_open: false,
     last_success: true,
@@ -1132,6 +1175,62 @@ export function createLightInterviewFinalReviewController(input: {
     state.persisting = false;
   };
 
+  const enterClarificationHold = (
+    operationId: number,
+    baseline: POJUSessionState,
+    sourceTurnId: string,
+    pendingSession: POJUSessionState,
+  ) => {
+    closeFailedUpdate(operationId);
+    const pending = pendingSession.pending_answer_resolution;
+    const item = pending?.unresolved_items[0];
+    state.clarification_hold = {
+      source_turn_id: sourceTurnId,
+      context_id: baseline.decision_context?.context_id ?? "",
+      context_version: baseline.decision_context?.version ?? 0,
+      pending_item_id: item?.item_id ?? pending?.resolving_item_id ?? null,
+      pending_source_turn_id: item?.source_turn_id ?? pending?.source_turn_id ?? null,
+      clarification_plan_id:
+        pending?.clarification_plan_id ?? pending?.clarification_plan?.plan_id ?? null,
+    };
+  };
+
+  const clarificationHoldBlocks = (session: POJUSessionState): boolean => {
+    const hold = state.clarification_hold;
+    if (!hold) return false;
+    if (isActivePendingAnswerResolution(session.pending_answer_resolution)) return true;
+    if (isActivePendingIntakeControl(session.pending_intake_control)) return true;
+    if (
+      !hold.pending_item_id ||
+      !hold.pending_source_turn_id ||
+      !hold.clarification_plan_id
+    ) {
+      return true;
+    }
+    const heldAsr = (session.intake_answer_sources ?? []).find(
+      (row) =>
+        row.source_turn_id === hold.source_turn_id &&
+        row.turn_kind === "final_review_update",
+    );
+    if (!heldAsr) return true;
+    const laterClarification = (session.intake_answer_sources ?? []).find(
+      (row) =>
+        row.turn_kind === "pending_clarification" &&
+        row.source_turn_id !== hold.source_turn_id &&
+        row.source_turn_id !== hold.pending_source_turn_id &&
+        row.sent_question_id === hold.clarification_plan_id,
+    );
+    if (!laterClarification) return true;
+    const processedOriginal = (session.decision_context?.reality_facts ?? []).some(
+      (row) => row.source_turn_id === hold.pending_source_turn_id,
+    );
+    if (!processedOriginal) return true;
+    if (session.decision_context?.context_id !== hold.context_id) return true;
+    if ((session.decision_context?.version ?? 0) < hold.context_version) return true;
+    state.clarification_hold = null;
+    return false;
+  };
+
   const currentSession = (session: POJUSessionState): POJUSessionState => {
     if (session.decision_understanding) return session;
     const now = nowIso();
@@ -1146,7 +1245,7 @@ export function createLightInterviewFinalReviewController(input: {
       return fail("session_mismatch", sessionInput);
     }
     const session = currentSession(sessionInput);
-    if (state.clarification_hold) {
+    if (clarificationHoldBlocks(session)) {
       state.review = null;
       state.snapshot = null;
       return fail("pending_answer", session);
@@ -1211,7 +1310,7 @@ export function createLightInterviewFinalReviewController(input: {
     if (state.confirm_consumed) {
       return fail("confirm_already_consumed", session);
     }
-    if (state.clarification_hold) {
+    if (clarificationHoldBlocks(session)) {
       return fail("pending_answer", session);
     }
     if (!state.review.confirmable) {
@@ -1271,6 +1370,7 @@ export function createLightInterviewFinalReviewController(input: {
       !state.destroyed &&
       operationId === state.operation_id &&
       state.baseline?.operation_id === operationId;
+    try {
     let session = currentSession(args.session);
     const statement = args.statement.trim();
     if (!statement) {
@@ -1400,7 +1500,12 @@ export function createLightInterviewFinalReviewController(input: {
     }
 
     if (statement.length > FACT_STATEMENT_MAX_CHARS) {
-      closeFailedUpdate(operationId);
+      enterClarificationHold(
+        operationId,
+        capturedBaseline.session,
+        args.source_turn_id,
+        args.session,
+      );
       return {
         ok: true,
         status: "needs_clarification",
@@ -1477,7 +1582,12 @@ export function createLightInterviewFinalReviewController(input: {
         draft,
       });
       if (!authorized.ok) {
-        closeFailedUpdate(operationId);
+        enterClarificationHold(
+          operationId,
+          capturedBaseline.session,
+          args.source_turn_id,
+          args.session,
+        );
         return {
           ok: true,
           status: "needs_clarification",
@@ -1588,13 +1698,12 @@ export function createLightInterviewFinalReviewController(input: {
       if (hasUnresolvedAspects) {
         session = attachIntakeControlFromEvent(session, event, statement, nowIso());
       }
-      state.update_open = false;
-      state.last_success = true;
-      state.review = null;
-      state.snapshot = null;
-      state.baseline = null;
-      state.persisting = false;
-      state.clarification_hold = true;
+      enterClarificationHold(
+        operationId,
+        capturedBaseline.session,
+        args.source_turn_id,
+        session,
+      );
       return {
         ok: true,
         status: "needs_clarification",
@@ -1605,13 +1714,12 @@ export function createLightInterviewFinalReviewController(input: {
     }
     if (hasUnresolvedAspects && event.proposed_writes.length === 0) {
       session = attachIntakeControlFromEvent(session, event, statement, nowIso());
-      state.update_open = false;
-      state.last_success = true;
-      state.review = null;
-      state.snapshot = null;
-      state.baseline = null;
-      state.persisting = false;
-      state.clarification_hold = true;
+      enterClarificationHold(
+        operationId,
+        capturedBaseline.session,
+        args.source_turn_id,
+        session,
+      );
       return {
         ok: true,
         status: "needs_clarification",
@@ -1621,7 +1729,7 @@ export function createLightInterviewFinalReviewController(input: {
       };
     }
 
-    const applied = await applyAnswerEventToSessionDc(session, event, {
+    const applied = await applyEvent(session, event, {
       now: nowIso(),
     });
     if (!stillOwns()) {
@@ -1660,6 +1768,7 @@ export function createLightInterviewFinalReviewController(input: {
       working = attachIntakeControlFromEvent(working, event, statement, nowIso());
     }
 
+    const expectedWorking = cloneJson(working);
     const key = `dc_final_review:${working.session_id}:${args.source_turn_id}`;
     const expectedVersion = capturedBaseline.session.decision_context?.version;
     const expectedContextId = capturedBaseline.session.decision_context?.context_id;
@@ -1720,7 +1829,7 @@ export function createLightInterviewFinalReviewController(input: {
     const persisted = persistResult.session;
     if (
       !persistResultMatchesWorking({
-        working,
+        working: expectedWorking,
         persisted,
         source_turn_id: args.source_turn_id,
         expected_context_id: expectedContextId,
@@ -1741,10 +1850,12 @@ export function createLightInterviewFinalReviewController(input: {
       isActivePendingAnswerResolution(session.pending_answer_resolution) ||
       isActivePendingIntakeControl(session.pending_intake_control)
     ) {
-      state.last_success = true;
-      state.review = null;
-      state.snapshot = null;
-      state.clarification_hold = true;
+      enterClarificationHold(
+        operationId,
+        capturedBaseline.session,
+        args.source_turn_id,
+        session,
+      );
       return {
         ok: true,
         status: "needs_clarification",
@@ -1785,6 +1896,13 @@ export function createLightInterviewFinalReviewController(input: {
       session: rebuilt.session,
       review: rebuilt.review,
     };
+    } catch {
+      if (state.destroyed) {
+        return fail("controller_destroyed", args.session);
+      }
+      if (stillOwns()) closeFailedUpdate(operationId);
+      return fail("update_threw", args.session);
+    }
   };
 
   const confirmCurrentFinalReview = async (args: {
@@ -1799,7 +1917,9 @@ export function createLightInterviewFinalReviewController(input: {
     if (state.persisting) return fail("controller_busy", loaded);
     if (state.update_open) return fail("update_in_progress", loaded);
     if (state.confirm_consumed) return fail("confirm_already_consumed", loaded);
-    if (state.clarification_hold) return fail("pending_answer", loaded);
+    if (clarificationHoldBlocks(currentSession(loaded))) {
+      return fail("pending_answer", loaded);
+    }
     if (!state.review || !state.snapshot) return fail("no_current_review", loaded);
     if (!state.last_success) return fail("operation_incomplete", loaded);
     const event = args.event;
@@ -1865,7 +1985,7 @@ export function createLightInterviewFinalReviewController(input: {
       state.review = null;
       state.snapshot = null;
       state.confirm_consumed = false;
-      state.clarification_hold = false;
+      state.clarification_hold = null;
       state.update_open = false;
       state.baseline = null;
       state.persisting = false;

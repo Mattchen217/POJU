@@ -9,15 +9,18 @@ import type { POJUSessionState } from "@/lib/poju/types";
 import type {
   AdaptiveQuestionPlan,
   AnswerEvent,
+  AnswerSourceRecord,
   ModelAnswerDraft,
   PendingAnswerResolution,
   PendingRejectedItem,
+  ProposedWrite,
   UnresolvedAnswerItem,
   UnresolvedAnswerReason,
 } from "./types";
 import {
   answerEventFromModelDraft,
   isValidConstraintMetadata,
+  locateSourceQuote,
   unresolvedItemId,
 } from "./answer-interpretation";
 
@@ -1013,6 +1016,12 @@ export function answerEventFromPendingBind(input: {
   const metaOk =
     semantic_kind !== "constraint" ||
     isValidConstraintMetadata({ constraint_category, rigidity });
+  const cBind = inspectFinalReviewPendingBind({
+    session: input.session,
+    pending: input.pending,
+    item,
+    sourceStatement,
+  });
   const draft: ModelAnswerDraft = {
     classification,
     extracted_items: [
@@ -1033,6 +1042,12 @@ export function answerEventFromPendingBind(input: {
                 ? "missing_rigidity"
                 : "invalid_category"
             : null,
+        ...(cBind.identified && cBind.ok
+          ? {
+              source_start: cBind.located_start,
+              source_end: cBind.located_end,
+            }
+          : {}),
       },
     ],
     unresolved_aspects: [],
@@ -1068,7 +1083,281 @@ export function answerEventFromPendingBind(input: {
         : {}),
     }));
   }
-  return event;
+  if (!cBind.identified) return event;
+  if (!cBind.ok) return failClosedFinalReviewPendingBind(event, cBind.reason);
+  return projectFinalReviewPendingBindFragments({
+    event,
+    item,
+    sourceStatement,
+    located_start: cBind.located_start,
+    located_end: cBind.located_end,
+    source_quote: cBind.source_quote,
+    extracted_index: cBind.extracted_index,
+    allowed_role_codes: cBind.allowed_role_codes,
+    allowed_dir_ids: cBind.allowed_dir_ids,
+  });
+}
+
+function sameStringSet(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  const expected = new Set(left);
+  return right.every((value) => expected.has(value)) && expected.size === new Set(right).size;
+}
+
+function failClosedFinalReviewPendingBind(event: AnswerEvent, reason: string): AnswerEvent {
+  return {
+    ...event,
+    proposed_writes: [],
+    notes: [...event.notes, `c_pending_bind_rejected:${reason}`].slice(0, 40),
+  };
+}
+
+function legalFinalReviewUpdateBinding(
+  session: POJUSessionState,
+  record: AnswerSourceRecord,
+): boolean {
+  const binding = record.final_review_update;
+  if (!binding) return false;
+  if (record.turn_kind !== "final_review_update") return false;
+  if (record.sent_question_id !== "" || record.sent_question_text !== "") return false;
+  if (binding.operation !== "supplement" && binding.operation !== "correction") return false;
+  const roleBindings = binding.role_bindings ?? [];
+  if (roleBindings.length === 0) return false;
+  const codes = roleBindings.map((row) => row.role_code);
+  if (!sameStringSet(record.authorized_role_codes, codes)) return false;
+  if (!session.decision_context || !session.decision_blueprint) return false;
+  return roleBindings.every((row) => {
+    const match = ROLE_CODE_RE.exec(row.role_code);
+    return Boolean(match && row.dir_id === match[1]);
+  });
+}
+
+function inspectFinalReviewPendingBind(input: {
+  session: POJUSessionState;
+  pending: PendingAnswerResolution;
+  item: UnresolvedAnswerItem;
+  sourceStatement: string;
+}):
+  | { identified: false }
+  | { identified: true; ok: false; reason: string }
+  | {
+      identified: true;
+      ok: true;
+      located_start: number;
+      located_end: number;
+      source_quote: string;
+      extracted_index: number;
+      allowed_role_codes: string[];
+      allowed_dir_ids: string[];
+    } {
+  const records = (input.session.intake_answer_sources ?? []).filter(
+    (row) => row.source_turn_id === input.item.source_turn_id,
+  );
+  const dedicated = records.filter(
+    (row) => row.turn_kind === "final_review_update" || Boolean(row.final_review_update),
+  );
+  if (dedicated.length === 0) return { identified: false };
+  if (records.length !== 1 || dedicated.length !== 1) {
+    return { identified: true, ok: false, reason: "c_source_not_unique" };
+  }
+  const record = dedicated[0]!;
+  if (!legalFinalReviewUpdateBinding(input.session, record)) {
+    return { identified: true, ok: false, reason: "c_source_binding_illegal" };
+  }
+  const pendingItem = input.pending.unresolved_items.find(
+    (row) => row.item_id === input.item.item_id,
+  );
+  if (!pendingItem) {
+    return { identified: true, ok: false, reason: "pending_item_missing" };
+  }
+  if (
+    input.pending.resolving_item_id &&
+    input.pending.resolving_item_id !== input.item.item_id
+  ) {
+    return { identified: true, ok: false, reason: "pending_resolving_mismatch" };
+  }
+  if (pendingItem.source_turn_id !== input.item.source_turn_id) {
+    return { identified: true, ok: false, reason: "pending_source_mismatch" };
+  }
+  if (record.raw_user_statement !== input.sourceStatement) {
+    return { identified: true, ok: false, reason: "c_source_statement_mismatch" };
+  }
+  if (
+    !(record.interpretation?.unresolved ?? []).some(
+      (row) => row.item_id === input.item.item_id,
+    )
+  ) {
+    return { identified: true, ok: false, reason: "c_interpretation_item_missing" };
+  }
+  const lastSent = input.session.decision_understanding?.last_sent_question ?? null;
+  if (!lastSent) {
+    return { identified: true, ok: false, reason: "clarification_not_sent" };
+  }
+  if (
+    !input.pending.clarification_plan_id ||
+    lastSent.plan_id !== input.pending.clarification_plan_id
+  ) {
+    return { identified: true, ok: false, reason: "clarification_plan_mismatch" };
+  }
+  const itemRoles = [...(input.item.authorized_role_codes ?? [])];
+  const itemDirs = [...(input.item.authorized_dir_ids ?? [])];
+  const asrRoles = [...(record.authorized_role_codes ?? [])];
+  const asrDirs = [...(record.authorized_dir_ids ?? [])];
+  const sentRoles = [...(lastSent.fact_role_codes ?? [])];
+  const sentDirs = [...(lastSent.dir_ids ?? [])];
+  if (
+    itemRoles.length === 0 ||
+    itemDirs.length === 0 ||
+    !sameStringSet(itemRoles, asrRoles) ||
+    !sameStringSet(itemDirs, asrDirs) ||
+    !sameStringSet(itemRoles, sentRoles) ||
+    !sameStringSet(itemDirs, sentDirs)
+  ) {
+    return { identified: true, ok: false, reason: "c_authorization_inconsistent" };
+  }
+  const extracted = /^(.+)#(\d+)$/.exec(input.item.item_id);
+  if (!extracted || extracted[1] !== input.item.source_turn_id) {
+    return { identified: true, ok: false, reason: "c_item_identity_conflict" };
+  }
+  const extractedIndex = Number(extracted[2]);
+  if (!Number.isInteger(extractedIndex) || extractedIndex < 0) {
+    return { identified: true, ok: false, reason: "c_item_identity_conflict" };
+  }
+  const quote = input.item.source_quote ?? null;
+  const start = input.item.located_start;
+  const end = input.item.located_end;
+  if (
+    typeof quote !== "string" ||
+    quote.length === 0 ||
+    start == null ||
+    end == null ||
+    !Number.isInteger(start) ||
+    !Number.isInteger(end)
+  ) {
+    return { identified: true, ok: false, reason: "c_fragment_location_missing" };
+  }
+  const located = locateSourceQuote(quote, input.sourceStatement, {
+    source_start: start,
+    source_end: end,
+  });
+  if (!located.ok) {
+    return { identified: true, ok: false, reason: `c_fragment_${located.reason}` };
+  }
+  if (input.sourceStatement.slice(start, end) !== quote) {
+    return { identified: true, ok: false, reason: "c_fragment_slice_mismatch" };
+  }
+  if (located.start !== start || located.end !== end || located.text !== quote) {
+    return { identified: true, ok: false, reason: "c_fragment_locate_mismatch" };
+  }
+  const allowedRoleCodes = itemRoles.filter(
+    (code) => asrRoles.includes(code) && sentRoles.includes(code),
+  );
+  const allowedDirIds = itemDirs.filter(
+    (dirId) => asrDirs.includes(dirId) && sentDirs.includes(dirId),
+  );
+  if (allowedRoleCodes.length === 0 || allowedDirIds.length === 0) {
+    return { identified: true, ok: false, reason: "c_authorization_intersection_empty" };
+  }
+  return {
+    identified: true,
+    ok: true,
+    located_start: start,
+    located_end: end,
+    source_quote: quote,
+    extracted_index: extractedIndex,
+    allowed_role_codes: allowedRoleCodes,
+    allowed_dir_ids: allowedDirIds,
+  };
+}
+
+function projectFinalReviewPendingBindFragments(input: {
+  event: AnswerEvent;
+  item: UnresolvedAnswerItem;
+  sourceStatement: string;
+  located_start: number;
+  located_end: number;
+  source_quote: string;
+  extracted_index: number;
+  allowed_role_codes: string[];
+  allowed_dir_ids: string[];
+}): AnswerEvent {
+  if (input.event.raw_text !== input.sourceStatement.slice(0, 2000)) {
+    return failClosedFinalReviewPendingBind(input.event, "c_raw_text_mismatch");
+  }
+  const legalWrites = input.event.proposed_writes.filter(
+    (row) => row.kind === "reality_fact" || row.kind === "constraint",
+  );
+  if (legalWrites.length === 0) {
+    return failClosedFinalReviewPendingBind(input.event, "c_bind_zero_writes");
+  }
+  const projected: ProposedWrite[] = [];
+  for (const write of input.event.proposed_writes) {
+    if (write.kind !== "reality_fact" && write.kind !== "constraint") {
+      projected.push(write);
+      continue;
+    }
+    const provenances = write.provenance ?? [];
+    if (provenances.length === 0) {
+      return failClosedFinalReviewPendingBind(input.event, "c_provenance_missing");
+    }
+    for (const row of provenances) {
+      if (row.statement_basis !== "raw_user_statement") {
+        return failClosedFinalReviewPendingBind(input.event, "c_provenance_basis_mismatch");
+      }
+      if (row.source_turn_id !== input.item.source_turn_id) {
+        return failClosedFinalReviewPendingBind(input.event, "c_provenance_source_mismatch");
+      }
+      if (row.source_quote !== input.source_quote) {
+        return failClosedFinalReviewPendingBind(input.event, "c_provenance_quote_mismatch");
+      }
+      if (
+        row.located_start !== input.located_start ||
+        row.located_end !== input.located_end
+      ) {
+        return failClosedFinalReviewPendingBind(input.event, "c_provenance_location_mismatch");
+      }
+      if (
+        input.sourceStatement.slice(input.located_start, input.located_end) !==
+        input.source_quote
+      ) {
+        return failClosedFinalReviewPendingBind(input.event, "c_fragment_slice_mismatch");
+      }
+    }
+    if (
+      !write.fact_roles.every((role) =>
+        input.allowed_role_codes.some(
+          (code) => code === role || code.endsWith(`/role/${role}`),
+        ),
+      ) ||
+      !write.related_dir_ids.every((dirId) => input.allowed_dir_ids.includes(dirId))
+    ) {
+      return failClosedFinalReviewPendingBind(input.event, "c_write_role_outside_intersection");
+    }
+    projected.push({
+      ...write,
+      statement: input.source_quote,
+      provenance: provenances.map((row) => ({
+        ...row,
+        extracted_index: input.extracted_index,
+        source_quote: input.source_quote,
+        located_start: input.located_start,
+        located_end: input.located_end,
+      })),
+    });
+  }
+  if (
+    projected.some(
+      (write) =>
+        (write.kind === "reality_fact" || write.kind === "constraint") &&
+        write.statement !== input.source_quote,
+    )
+  ) {
+    return failClosedFinalReviewPendingBind(input.event, "c_fragment_not_unique");
+  }
+  return {
+    ...input.event,
+    proposed_writes: projected,
+  };
 }
 
 /**

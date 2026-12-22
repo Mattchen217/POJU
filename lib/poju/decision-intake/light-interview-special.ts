@@ -11,6 +11,7 @@ import type { POJUSessionState } from "@/lib/poju/types";
 import {
   FACT_STATEMENT_MAX_CHARS,
   correctableFactIds,
+  correctableFinalReviewFactIds,
   correctableFinalReviewPriorAnswers,
   correctablePriorAnswers,
   extractGroundedProposedDecisionTarget,
@@ -1306,7 +1307,7 @@ function validateFinalReviewCorrectionBinding(input: {
   if (lightInterviewFactHasBeenCorrected(input.session.decision_context, input.correction.target_fact_id)) {
     return fail("rejected", "correction_target_superseded");
   }
-  const corrected = correctableFactIds(
+  const corrected = correctableFinalReviewFactIds(
     input.session,
     sourceTurnId,
     roleMatch[1]!,

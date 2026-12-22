@@ -757,6 +757,18 @@ export function correctableFactIds(
     .map((f) => f.fact_id);
 }
 
+/** C-only current correction targets: historically eligible and not superseded. */
+export function correctableFinalReviewFactIds(
+  session: POJUSessionState,
+  sourceTurnId: string,
+  dirId: string,
+  role: string,
+): string[] {
+  return correctableFactIds(session, sourceTurnId, dirId, role).filter(
+    (factId) => !lightInterviewFactHasBeenCorrectedSafe(session, factId),
+  );
+}
+
 export type CorrectablePriorAnswer = {
   role_code: string;
   fact_ids: string[];
@@ -1239,7 +1251,7 @@ export function answerEventFromFinalReviewDraft(input: {
   if (!("dir_ids" in targets) || !("fact_role_codes" in targets)) {
     return fail("missing_authorized_answer_target");
   }
-  return separateFinalReviewMixedWriteFragments(
+  const event = separateFinalReviewMixedWriteFragments(
     assembleAnswerEventFromDraft({
       session: input.session,
       statement,
@@ -1253,6 +1265,24 @@ export function answerEventFromFinalReviewDraft(input: {
     }),
     statement,
   );
+  if (input.draft.classification !== "correction") return event;
+  const writes = event.proposed_writes.map((write) => {
+    if (write.kind !== "reality_fact") return write;
+    const dirId = write.related_dir_ids[0];
+    const role = write.fact_roles[0];
+    if (!dirId || !role) return { ...write, corrects_fact_ids: [] };
+    const current = correctableFinalReviewFactIds(
+      input.session,
+      input.source_turn_id,
+      dirId,
+      role,
+    );
+    return {
+      ...write,
+      corrects_fact_ids: current.length === 1 ? [current[0]!] : current,
+    };
+  });
+  return { ...event, proposed_writes: writes };
 }
 
 function rangesOverlap(
