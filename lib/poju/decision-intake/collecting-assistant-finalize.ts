@@ -24,6 +24,13 @@ export type CollectingAssistantFinalizeInput = {
   session_id: string;
   /** True only when the final displayed content is an authorized formal ask. */
   authorized_ask_displayed: boolean;
+  /**
+   * Plan id of the formal ask actually selected for this Assistant display.
+   * Stamped as `meta.di2_authorized_ask_plan_id` when authorized — UI binds
+   * formal_question_sent to last_sent_question via exact plan_id equality.
+   * Display-provenance metadata only; does not change send-guard policy.
+   */
+  authorized_ask_plan_id?: string | null;
   /** True when the final displayed content is the validated natural reply. */
   natural_reply_displayed: boolean;
   primary_partial?: PrimaryPartialSubstatus | null;
@@ -117,8 +124,26 @@ export async function finalizeCollectingAssistantTurn(
 }
 
 /**
+ * Valid display-binding plan id: non-empty and not whitespace-only.
+ * Returns the original string bytes (no trim/rewrite) when valid; else null.
+ */
+export function resolveAuthorizedAskPlanIdForStamp(
+  raw: string | null | undefined,
+): string | null {
+  if (typeof raw !== "string") return null;
+  if (raw.length === 0) return null;
+  if (raw.trim().length === 0) return null;
+  return raw;
+}
+
+/**
  * Stamp the last assistant message after content + authority are settled.
  * Does not mutate budget or last_sent_question.
+ *
+ * D1-FU2: association metadata is recomputed from this call's inputs only —
+ * never inherit stale `di2_authorized_ask_plan_id` / `m1_authorized_question`
+ * from the provisional Assistant row. New messages without a valid plan id
+ * must not look like legacy rows (no m1_authorized_question stamp).
  */
 export function finalizeCollectingAssistantMessage(
   input: CollectingAssistantFinalizeInput,
@@ -136,6 +161,13 @@ export function finalizeCollectingAssistantMessage(
   const natural = input.natural_reply_displayed === true;
   const readinessStop =
     !authorized && lastMsg.meta?.m21_readiness_stop === true;
+  const authorizedPlanId = authorized
+    ? resolveAuthorizedAskPlanIdForStamp(input.authorized_ask_plan_id)
+    : null;
+  // Formal UI binding (plan_id + legacy m1) requires a valid plan id on newly
+  // finalized messages. Without it: do not stamp m1_authorized_question so a
+  // new row cannot enter the legacy turn_id fallback path.
+  const formalBindingOk = authorized && authorizedPlanId != null;
   const provenance = deriveProvenance({
     authorized_ask_displayed: authorized,
     natural_reply_displayed: natural,
@@ -163,6 +195,8 @@ export function finalizeCollectingAssistantMessage(
   const primaryPartial = input.primary_partial
     ? {
         ...input.primary_partial,
+        // Authorization result follows actual authorized display — never plan-id
+        // binding completeness. formalBindingOk only controls UI association keys.
         formal_ask: authorized
           ? ("authorized" as const)
           : input.primary_partial.formal_ask === "pending_send"
@@ -171,15 +205,31 @@ export function finalizeCollectingAssistantMessage(
       }
     : null;
 
+  // Strip prior association keys before merge so this finalization cannot
+  // inherit a stale plan id or legacy m1 marker from the provisional row.
+  const {
+    di2_authorized_ask_plan_id: _dropPriorPlanId,
+    m1_authorized_question: _dropPriorLegacy,
+    ...priorMetaRest
+  } = (lastMsg.meta ?? {}) as Record<string, unknown> & {
+    di2_authorized_ask_plan_id?: unknown;
+    m1_authorized_question?: unknown;
+  };
+
   const stamped: POJUMessage = {
     ...lastMsg,
     meta: {
-      ...(lastMsg.meta ?? {}),
+      ...(priorMetaRest as POJUMessage["meta"]),
       conversation_provenance: provenance,
       di2_natural_reply_displayed: natural,
+      // Display-intent flag follows the caller (authorized). Association keys
+      // (plan id + m1 legacy) only when formalBindingOk.
       di2_authorized_ask_displayed: authorized,
-      ...(authorized
-        ? { m1_authorized_question: true as const }
+      ...(formalBindingOk
+        ? {
+            m1_authorized_question: true as const,
+            di2_authorized_ask_plan_id: authorizedPlanId,
+          }
         : {}),
       ...(primaryPartial ? { di2_primary_partial: primaryPartial } : {}),
       ...(audit ? { di2_formal_ask_audit: audit } : {}),
@@ -188,14 +238,6 @@ export function finalizeCollectingAssistantMessage(
         : {}),
     },
   };
-
-  if (!authorized && stamped.meta) {
-    const { m1_authorized_question: _drop, ...rest } = stamped.meta as Record<
-      string,
-      unknown
-    > & { m1_authorized_question?: unknown };
-    stamped.meta = rest as POJUMessage["meta"];
-  }
 
   return {
     ...input.session,

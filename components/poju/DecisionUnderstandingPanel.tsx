@@ -50,7 +50,12 @@ export function DecisionUnderstandingPanel({
   const understoodTitle = isZh
     ? "\u5df2\u7ecf\u660e\u786e\u7684\u51b3\u7b56\u4fe1\u606f"
     : "Decision information already clear";
-  const needTitle = isZh ? "\u8fd8\u9700\u8981\u4e86\u89e3" : "Still need to understand";
+  const needTitle = isZh
+    ? "\u5f85\u4e86\u89e3\u7684\u4fe1\u606f\u9886\u57df"
+    : "Information areas to understand";
+  const formalQuestionTitle = isZh
+    ? "\u672c\u8f6e\u5df2\u53d1\u9001\u7684\u6b63\u5f0f\u95ee\u9898"
+    : "Formal question sent";
   const focusTitle = isZh ? "\u5f53\u524d\u7126\u70b9" : "Current focus";
   const conflictTitle = isZh ? "\u5c1a\u5f85\u6f84\u6e05\u7684\u77db\u76fe" : "Open conflicts";
   const naMarker = isZh ? "\u5df2\u786e\u8ba4\u4e0d\u9002\u7528" : "Not applicable";
@@ -59,24 +64,14 @@ export function DecisionUnderstandingPanel({
     : "Share of currently applicable required information items that have a response or explicit disposition. 100% means collection coverage only — not report delivery readiness.";
   const expandLabel = isZh ? "\u5c55\u5f00\u8be6\u60c5" : "Show details";
   const collapseLabel = isZh ? "\u6536\u8d77\u8be6\u60c5" : "Hide details";
-  const layerHint = (() => {
-    const focus = box.current_focus_label?.trim();
-    if (focus) return `${focusTitle}\uff1a${focus}`;
-    const layer = box.current_intake_layer;
-    if (!layer) return null;
-    if (isZh) {
-      if (layer === "problem_understanding") return "\u5f53\u524d\u7126\u70b9\uff1a\u5148\u628a\u95ee\u9898\u5f04\u6e05\u695a";
-      if (layer === "desired_outcome") return "\u5f53\u524d\u7126\u70b9\uff1a\u5f04\u6e05\u4f60\u671f\u671b\u7684\u7ed3\u679c";
-      if (layer === "report_details") return "\u5f53\u524d\u7126\u70b9\uff1a\u6309\u62a5\u544a\u9700\u8981\u8865\u9f50\u5173\u952e\u7ec6\u8282";
-      if (layer === "final_understanding_review") return "\u5f53\u524d\u7126\u70b9\uff1a\u786e\u8ba4\u7406\u89e3\u540e\u53ef\u8fdb\u5165\u4ea4\u4ed8";
-      return null;
-    }
-    if (layer === "problem_understanding") return "Focus: clarify the real problem";
-    if (layer === "desired_outcome") return "Focus: clarify desired outcomes";
-    if (layer === "report_details") return "Focus: gather report-critical details";
-    if (layer === "final_understanding_review") return "Focus: confirm understanding before delivery";
-    return null;
-  })();
+  const formalQuestionSent = box.formal_question_sent?.length
+    ? box.formal_question_sent
+    : null;
+  const focusLabel =
+    formalQuestionSent && box.current_focus_label?.trim()
+      ? box.current_focus_label.trim()
+      : null;
+  const focusHint = focusLabel ? `${focusTitle}\uff1a${focusLabel}` : null;
   const confirmHint =
     session?.agent_v2?.current_phase === "awaiting_confirmation" &&
     session.decision_understanding?.readiness.can_ask === false
@@ -147,7 +142,7 @@ export function DecisionUnderstandingPanel({
             <div className="pchat__understanding-box__hint">{progressHint}</div>
           </div>
         ) : null}
-        {layerHint ? <div className="pchat__understanding-box__hint">{layerHint}</div> : null}
+        {focusHint ? <div className="pchat__understanding-box__hint">{focusHint}</div> : null}
         <button
           type="button"
           className="pchat__understanding-box__details-toggle"
@@ -180,14 +175,20 @@ export function DecisionUnderstandingPanel({
               <div className="pchat__understanding-box__text">{"\u2014"}</div>
             )}
           </div>
-          {needGroups.length > 0 || box.conflicts.length > 0 ? (
+          {formalQuestionSent ? (
+            <div>
+              <div className="pchat__understanding-box__label">{formalQuestionTitle}</div>
+              <div className="pchat__understanding-box__text">{formalQuestionSent}</div>
+            </div>
+          ) : null}
+          {needGroups.length > 0 || box.conflicts.length > 0 || focusLabel ? (
             <div>
               <div className="pchat__understanding-box__label">{needTitle}</div>
-              {box.current_focus_label ? (
+              {focusLabel ? (
                 <div className="pchat__understanding-box__text">
                   <strong>{focusTitle}</strong>
                   {"\uff1a"}
-                  {box.current_focus_label}
+                  {focusLabel}
                 </div>
               ) : null}
               {needGroups.map((group) => (
@@ -212,7 +213,7 @@ export function DecisionUnderstandingPanel({
             </div>
           ) : null}
           {/* DI21-E: live personal-pattern / PPI removed — MessageBubble corner owns DI2.1 analysis. */}
-          {/* Current question lives in the chat bubble (model response), not duplicated here. */}
+          {/* Formal question also remains in the assistant chat bubble; labelled field is status only. */}
           {confirmHint ? <div className="pchat__understanding-box__hint">{confirmHint}</div> : null}
         </div>
       ) : null}

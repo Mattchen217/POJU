@@ -3,7 +3,12 @@
  * No re-inference of facts; no progress-from-question-count.
  */
 
-import type { POJUSessionState } from "@/lib/poju/types";
+import type { POJUMessage, POJUSessionState } from "@/lib/poju/types";
+import { resolveMessageProvenance } from "./conversation-provenance";
+import {
+  resolveUiCollectionCluster,
+  type ReportCollectionCluster,
+} from "./report-need-ui-collection-cluster";
 
 export type AlreadyUnderstoodKind =
   | "decision_theme"
@@ -28,8 +33,25 @@ export type StillNeedGroupView = {
   items: string[];
 };
 
+/** Need inventory row preserved through UI projection (identity + SSOT cluster). */
+export type NeedDetailUiProjection = {
+  label: string;
+  priority: string;
+  direction_id: string | null;
+  gap_type: string;
+  need_id: string | null;
+  dir_id: string | null;
+  collection_cluster: ReportCollectionCluster | null;
+};
+
 export type AdaptiveQuestionUiProjection = {
+  /**
+   * Alias of formal_question_sent — only a current-turn authorized formal ask.
+   * Never falls back to unsent plan text.
+   */
   current_question: string | null;
+  /** Exact last_sent_question.question_text when current-turn formal ask is proven. */
+  formal_question_sent: string | null;
   understanding_summary: string | null;
   understood_labels: string[];
   need_labels: string[];
@@ -45,7 +67,7 @@ export type AdaptiveQuestionUiProjection = {
   readiness_reasons: string[];
   readiness_can_ask: boolean | null;
   budget_remaining: number | null;
-  need_details: Array<{ label: string; priority: string; direction_id: string | null; gap_type: string }>;
+  need_details: NeedDetailUiProjection[];
   personal_pattern_insights: Array<{ text: string; source: string; related_dir_ids: string[] }>;
   readiness_progress_percent: number | null;
   readiness_progress_complete: boolean | null;
@@ -255,23 +277,15 @@ function mergeUnderstood(
   return [...byLabel.values()];
 }
 
-/** Presentation grouping only — backend need inventory stays unchanged. */
-function classifyStillNeedGroup(label: string): StillNeedGroupId {
-  const t = label.toLowerCase();
-  if (
-    /期望|目标|想要|希望改变|长期|未来|outcome|goal|want|hope|aspir|expect|resultado|objectif|souhait/i.test(
-      t,
-    )
-  ) {
-    return "want";
-  }
-  if (
-    /约束|承受|损失|最差|不可接受|风险|时间窗口|房贷|预算|deadline|constraint|risk|worst|unaccept|stake|plazo|presupuesto|contrainte|risque/i.test(
-      t,
-    )
-  ) {
+/** Map SSOT collection_cluster → UI group. Never infer from label wording. */
+function stillNeedGroupFromCluster(
+  cluster: ReportCollectionCluster | null | undefined,
+): StillNeedGroupId {
+  if (cluster === "desired_outcome") return "want";
+  if (cluster === "constraints_and_resources" || cluster === "risk_and_exit") {
     return "bear";
   }
+  // problem / options / experience / validation / topic_specific / none / unmatched
   return "face";
 }
 
@@ -281,8 +295,9 @@ function stillNeedGroupTitle(id: StillNeedGroupId, isZh: boolean): string {
   return isZh ? "你目前面临什么" : "What you are facing";
 }
 
+/** Presentation grouping only — backend need inventory stays unchanged. */
 function buildStillNeedGroups(
-  labels: string[],
+  items: Array<{ label: string; collection_cluster: ReportCollectionCluster | null }>,
   isZh: boolean,
 ): StillNeedGroupView[] {
   const buckets: Record<StillNeedGroupId, string[]> = {
@@ -290,8 +305,8 @@ function buildStillNeedGroups(
     face: [],
     bear: [],
   };
-  for (const label of labels) {
-    buckets[classifyStillNeedGroup(label)].push(label);
+  for (const item of items) {
+    buckets[stillNeedGroupFromCluster(item.collection_cluster)].push(item.label);
   }
   const order: StillNeedGroupId[] = ["want", "face", "bear"];
   return order
@@ -304,16 +319,144 @@ function buildStillNeedGroups(
 }
 
 /**
- * Current focus must match the authorized / actually-sent ask plan — not merely
- * the highest-priority open need (which may differ from this turn's question).
+ * Latest non-rejected user turn index. Formal-ask proof is scoped after this.
  */
-function focusLabelFromPlanLike(
+function findLatestNonRejectedUserIndex(
+  messages: POJUSessionState["messages"] | undefined,
+): number {
+  if (!messages?.length) return -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m && m.role === "user" && !m.is_rejected) return i;
+  }
+  return -1;
+}
+
+function hasAuthorizedAskDisplayMarker(
+  meta: POJUMessage["meta"] | undefined,
+): boolean {
+  return meta?.di2_authorized_ask_displayed === true || meta?.m1_authorized_question === true;
+}
+
+type LastSentQuestionRecord = {
+  question_text: string;
+  plan_id: string;
+  direction_id: string;
+  dir_ids: string[];
+  ddr_ids: string[];
+  need_ids?: string[];
+  fact_role_codes?: string[];
+  turn_id: string;
+  conflict_clarification?: unknown;
+};
+
+function isValidLastSentRecord(
+  last: unknown,
+): last is LastSentQuestionRecord {
+  if (!last || typeof last !== "object") return false;
+  const rec = last as Record<string, unknown>;
+  if (typeof rec.plan_id !== "string" || rec.plan_id.length === 0) return false;
+  if (typeof rec.question_text !== "string" || rec.question_text.length === 0) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Bind a current-turn formal Assistant display to the exact last_sent_question.
+ * Prefer explicit di2_authorized_ask_plan_id === last_sent.plan_id.
+ * Legacy m1_authorized_question (no plan meta): turn_id === latest user client_id.
+ * Never infer from question wording. Fail closed when association is unproven.
+ */
+function assistantAssociatesWithLastSent(input: {
+  assistant: POJUMessage;
+  lastSent: LastSentQuestionRecord;
+  latestUser: POJUMessage;
+}): boolean {
+  const meta = input.assistant.meta;
+  const metaPlanId = meta?.di2_authorized_ask_plan_id;
+  if (typeof metaPlanId === "string" && metaPlanId.length > 0) {
+    return metaPlanId === input.lastSent.plan_id;
+  }
+  // Legacy display rows without plan-id metadata.
+  if (meta?.m1_authorized_question === true) {
+    const turnId = input.lastSent.turn_id;
+    const userClientId = input.latestUser.client_id;
+    return (
+      typeof turnId === "string" &&
+      turnId.length > 0 &&
+      typeof userClientId === "string" &&
+      userClientId.length > 0 &&
+      turnId === userClientId
+    );
+  }
+  return false;
+}
+
+/**
+ * Current-turn formal Assistant that is bound to a valid last_sent_question.
+ * Marker + assistant_formal_question provenance + explicit sent-record association.
+ */
+export function findCurrentTurnBoundLastSentQuestion(
+  session: POJUSessionState,
+): LastSentQuestionRecord | null {
+  const last = session.decision_understanding?.last_sent_question;
+  if (!isValidLastSentRecord(last)) return null;
+  const messages = session.messages;
+  const userIdx = findLatestNonRejectedUserIndex(messages);
+  if (userIdx < 0 || !messages) return null;
+  const latestUser = messages[userIdx];
+  if (!latestUser) return null;
+  for (let i = userIdx + 1; i < messages.length; i += 1) {
+    const m = messages[i];
+    if (!m || m.role !== "assistant" || m.is_rejected) continue;
+    if (!hasAuthorizedAskDisplayMarker(m.meta)) continue;
+    if (resolveMessageProvenance(m).kind !== "assistant_formal_question") continue;
+    if (
+      !assistantAssociatesWithLastSent({
+        assistant: m,
+        lastSent: last,
+        latestUser,
+      })
+    ) {
+      continue;
+    }
+    return last;
+  }
+  return null;
+}
+
+/**
+ * True only when a current-turn Assistant formal display is bound to the
+ * exact last_sent_question record (plan_id meta or legacy turn_id).
+ */
+export function hasCurrentTurnAuthorizedFormalQuestion(
+  session: POJUSessionState,
+): boolean {
+  return findCurrentTurnBoundLastSentQuestion(session) != null;
+}
+
+/**
+ * Exact last_sent_question.question_text when current-turn formal ask is proven
+ * and bound to that record. No plan / layer / open-Need fallback.
+ * Preserve string bytes (no trim/rewrite).
+ */
+export function projectFormalQuestionSent(
+  session: POJUSessionState,
+): string | null {
+  return findCurrentTurnBoundLastSentQuestion(session)?.question_text ?? null;
+}
+
+/**
+ * Focus domain for the actually-sent formal question — Need/DIR association only.
+ * Never strip punctuation from the question text; never use unsent plans or layer defaults.
+ */
+function focusLabelFromSentAssociation(
   session: POJUSessionState,
   plan: {
     missing_info?: string | null;
     expected_info?: string | null;
     decision_value?: string | null;
-    question_text?: string | null;
     dir_ids?: string[] | null;
     need_ids?: string[] | null;
   } | null,
@@ -348,73 +491,60 @@ function focusLabelFromPlanLike(
       dirIds.includes(item.dir_id)
     ) {
       const dirNeed = (dc?.dirs ?? []).find((d) => d.dir_id === item.dir_id)?.need;
-      // Check each candidate — a placeholder "unknown" must not block missing_content.
       const label = firstDisplayableLabel(dirNeed, item.missing_content, item.why);
       if (label) return label;
     }
   }
-  const q = userFacingText(plan.question_text);
-  if (isDisplayableNeedLabel(q) && q.length >= 8 && q.length <= 120) {
-    return q.replace(/[?？]\s*$/, "").trim();
+  // Also resolve labels from DC DIR need text when inventory row is absent.
+  for (const dirId of dirIds) {
+    const dirNeed = (dc?.dirs ?? []).find((d) => d.dir_id === dirId)?.need;
+    const label = firstDisplayableLabel(dirNeed);
+    if (label) return label;
   }
   return null;
 }
 
-function projectCurrentFocusLabel(
+function matchingSentPlan(
   session: POJUSessionState,
-  stillNeed: string[],
-): string | null {
-  const isZh = localeIsZh(session);
+  planId: string,
+): {
+  missing_info?: string | null;
+  expected_info?: string | null;
+  decision_value?: string | null;
+  dir_ids?: string[] | null;
+  need_ids?: string[] | null;
+  plan_id?: string;
+} | null {
   const u = session.decision_understanding;
-  const plan = session.adaptive_ask_plan ?? u?.next_question_plan ?? null;
-  const lastSent = u?.last_sent_question;
+  const live = session.adaptive_ask_plan;
+  if (live?.plan_id && live.plan_id === planId) return live;
+  const next = u?.next_question_plan;
+  if (next?.plan_id && next.plan_id === planId) return next;
+  return null;
+}
 
-  // 1) Live authorized plan for this turn.
-  let focusSource = focusLabelFromPlanLike(session, plan);
+function projectCurrentFocusLabel(session: POJUSessionState): string | null {
+  const formal = projectFormalQuestionSent(session);
+  if (!formal) return null;
+  const isZh = localeIsZh(session);
+  const lastSent = session.decision_understanding?.last_sent_question;
+  if (!lastSent) return null;
 
-  // 2) Actually-sent question (when plan text is empty / historical stamp).
-  if (!focusSource && lastSent) {
-    const sentPlan =
-      plan && plan.plan_id && lastSent.plan_id && plan.plan_id === lastSent.plan_id
-        ? plan
-        : u?.next_question_plan &&
-            u.next_question_plan.plan_id === lastSent.plan_id
-          ? u.next_question_plan
-          : null;
-    focusSource =
-      focusLabelFromPlanLike(session, sentPlan) ??
-      focusLabelFromPlanLike(session, {
-        dir_ids: lastSent.dir_ids,
-        question_text: lastSent.question_text,
-        missing_info: null,
-        decision_value: null,
-      });
-  }
+  const sentPlan = matchingSentPlan(session, lastSent.plan_id);
+  const focusSource =
+    focusLabelFromSentAssociation(session, sentPlan) ??
+    focusLabelFromSentAssociation(session, {
+      dir_ids: lastSent.dir_ids,
+      need_ids: lastSent.need_ids ?? [],
+      missing_info: null,
+      expected_info: null,
+      decision_value: null,
+    });
 
-  // 3) Only then fall back to sorted open needs / layer defaults.
-  if (!focusSource) {
-    focusSource = firstDisplayableLabel(...stillNeed) || null;
-  }
   if (focusSource && isDisplayableNeedLabel(focusSource)) {
     return isZh
       ? `了解${focusSource.replace(/^了解/, "")}`
       : `Explore: ${focusSource}`;
-  }
-  const layer = u?.current_intake_layer;
-  if (layer === "desired_outcome") {
-    return isZh
-      ? "了解你希望通过这次选择改变什么"
-      : "Clarify what you most want this decision to change";
-  }
-  if (layer === "problem_understanding") {
-    return isZh
-      ? "弄清你真正面对的问题"
-      : "Clarify the real problem you are facing";
-  }
-  if (layer === "report_details") {
-    return isZh
-      ? "补齐影响判断的关键现实细节"
-      : "Fill in the reality details that change the judgment";
   }
   return null;
 }
@@ -435,7 +565,7 @@ export function projectAdaptiveQuestionForUi(
     ),
     projectUserAssertedFacts(session),
   );
-  const needDetailsRaw = (u?.need_to_understand.items ?? [])
+  const needDetailsRaw: NeedDetailUiProjection[] = (u?.need_to_understand.items ?? [])
     .map((i) => {
       const dirNeed =
         i.kind === "dir_based"
@@ -445,13 +575,17 @@ export function projectAdaptiveQuestionForUi(
         dirNeed,
         i.kind === "dir_based" ? i.missing_content : i.why,
       );
+      const need_id =
+        "need_id" in i && typeof i.need_id === "string" ? i.need_id : null;
+      const dir_id = i.kind === "dir_based" ? i.dir_id : null;
       return {
         label,
         priority: i.priority,
         direction_id: i.kind === "dir_based" ? i.direction_id : null,
         gap_type: i.gap_type,
-        dir_id: i.kind === "dir_based" ? i.dir_id : null,
-        need_id: "need_id" in i && typeof i.need_id === "string" ? i.need_id : null,
+        dir_id,
+        need_id,
+        collection_cluster: resolveUiCollectionCluster({ need_id, dir_id }),
       };
     })
     .filter((i) => Boolean(i.label));
@@ -468,9 +602,10 @@ export function projectAdaptiveQuestionForUi(
   });
   const priorityRank = (p: string) => (p === "P0" ? 0 : p === "P1" ? 1 : 2);
   needDetails.sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority));
+  const formal_question_sent = projectFormalQuestionSent(session);
   return {
-    current_question:
-      u?.last_sent_question?.question_text ?? plan?.question_text ?? null,
+    current_question: formal_question_sent,
+    formal_question_sent,
     understanding_summary: u?.current_understanding?.summary ?? null,
     understood_labels: understoodItems.map((item) => item.label),
     need_labels: needDetails.map((i) => i.label),
@@ -493,12 +628,7 @@ export function projectAdaptiveQuestionForUi(
     readiness_reasons: u?.readiness.reasons ?? [],
     readiness_can_ask: u?.readiness.can_ask ?? null,
     budget_remaining: u?.budget.remaining_hard_budget ?? null,
-    need_details: needDetails.map(({ label, priority, direction_id, gap_type }) => ({
-      label,
-      priority,
-      direction_id,
-      gap_type,
-    })),
+    need_details: needDetails,
     personal_pattern_insights: u?.personal_pattern_insight.insights ?? [],
     readiness_progress_percent: u?.readiness_progress?.percent ?? null,
     readiness_progress_complete: u?.readiness_progress?.complete ?? null,
@@ -521,7 +651,10 @@ export type DecisionUnderstandingBoxView = {
   personal_pattern_insights: string[];
   /** True only when status=available and at least one non-empty insight text exists. */
   show_personal_pattern: boolean;
+  /** Alias of formal_question_sent (compat). */
   current_question: string | null;
+  /** Exact authorized formal question for this turn, or null. */
+  formal_question_sent: string | null;
   current_intake_layer: string | null;
 };
 
@@ -584,25 +717,38 @@ export function projectDecisionUnderstandingBox(
     ),
     projectUserAssertedFacts(session),
   );
-  const stillNeed = Array.from(
-    new Set(ui.need_labels.map(sanitizeNeedLabel).filter(Boolean)),
-  );
-  // Drop need labels that duplicate already-understood wording.
+  // Drop need rows that duplicate already-understood wording; keep identity + cluster.
   const understoodSet = new Set(already.map((i) => i.label.toLowerCase()));
   const hasDesiredOutcome = already.some((i) => i.kind === "desired_outcome");
-  const stillNeedFiltered = stillNeed
-    .filter((label) => !understoodSet.has(label.toLowerCase()))
-    .filter((label) => {
-      if (!hasDesiredOutcome) return true;
-      // Do not keep generic "desired outcome" gaps once the user stated a goal.
-      return !/期望达成|目标优先级|希望改变|desired\s+outcome|goal\s+priorit/i.test(
-        label,
-      );
+  const seenLabels = new Set<string>();
+  const stillNeedDetailsFiltered = ui.need_details
+    .map((item) => {
+      const label = sanitizeNeedLabel(item.label);
+      if (!label) return null;
+      return { ...item, label };
+    })
+    .filter((item): item is NeedDetailUiProjection => {
+      if (!item) return false;
+      const key = item.label.toLowerCase();
+      if (seenLabels.has(key)) return false;
+      if (understoodSet.has(key)) return false;
+      if (
+        hasDesiredOutcome &&
+        /期望达成|目标优先级|希望改变|desired\s+outcome|goal\s+priorit/i.test(
+          item.label,
+        )
+      ) {
+        return false;
+      }
+      seenLabels.add(key);
+      return true;
     })
     // Cap inventory dump — prioritize earlier (already P0/P1 sorted) items.
     .slice(0, 8);
-  const stillNeedGroups = buildStillNeedGroups(stillNeedFiltered, isZh);
-  const currentFocusLabel = projectCurrentFocusLabel(session, stillNeedFiltered);
+  const stillNeedFiltered = stillNeedDetailsFiltered.map((i) => i.label);
+  const stillNeedGroups = buildStillNeedGroups(stillNeedDetailsFiltered, isZh);
+  const formalQuestionSent = ui.formal_question_sent;
+  const currentFocusLabel = projectCurrentFocusLabel(session);
   const conflicts = ui.open_conflicts
     .map((c) => userFacingText(c.statements.filter(Boolean).join(" \u2194 ")))
     .filter((text) => text && !stillNeedFiltered.includes(text));
@@ -619,7 +765,8 @@ export function projectDecisionUnderstandingBox(
     conflicts,
     personal_pattern_insights: [],
     show_personal_pattern: false,
-    current_question: userFacingText(ui.current_question) || null,
+    current_question: formalQuestionSent,
+    formal_question_sent: formalQuestionSent,
     current_intake_layer: ui.current_intake_layer,
   };
 }

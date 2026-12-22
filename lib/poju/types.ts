@@ -210,6 +210,12 @@ export interface POJUMessage {
     di2_understanding_model_reply?: boolean;
     /** DI21-G: code-authorized formal ask was shown. */
     di2_authorized_ask_displayed?: boolean;
+    /**
+     * DI21-H Phase D D1-FU1 — plan_id of the formal ask actually finalized for
+     * this Assistant display. Required to bind UI formal_question_sent to
+     * last_sent_question (idempotent re-present included). Display metadata only.
+     */
+    di2_authorized_ask_plan_id?: string;
     /** DI21-G-R1: Primary subtask audit (enums only; no chart/PFA bodies). */
     di2_primary_partial?: import("./decision-intake/types").PrimaryPartialSubstatus;
     /** Privacy-safe formal-ask gate audit (Need id + stage + reason; no Q text). */

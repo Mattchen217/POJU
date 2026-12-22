@@ -1735,6 +1735,8 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     // Provisional message — auth flags / provenance / attestation applied by
     // finalizeCollectingAssistantTurn after guard + final content settle.
     let authorizedAskDisplayed = false;
+    /** Plan id of the formal ask actually placed into finalContent (D1-FU2). */
+    let displayedAskPlanId: string | null = null;
     let naturalReplyDisplayed = Boolean(composed.natural_reply_displayed);
     let primaryPartialForMeta = m1CollectingTurn.primary_partial;
     let formalAskAuditForMeta: FormalAskAudit | null | undefined =
@@ -1861,8 +1863,10 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       let skipGuard = false;
       if (alreadySentPlan) {
         // Idempotent re-present — fall through to shared finalizer (no early return).
+        // Displayed text is this plan's question_text; bind that same plan_id.
         finalContent = plan.question_text.trim();
         authorizedAskDisplayed = true;
+        displayedAskPlanId = plan.plan_id;
         naturalReplyDisplayed = false;
         primaryPartialForMeta = {
           ...(primaryPartialForMeta ?? {
@@ -1923,6 +1927,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
               nowIso,
             );
             authorizedAskDisplayed = true;
+            displayedAskPlanId = plan.plan_id;
             naturalReplyDisplayed = false;
             primaryPartialForMeta = {
               ...(primaryPartialForMeta ?? {
@@ -1952,6 +1957,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
 
 如果以上理解正确，请回复确认；如需补充，请直接说明。`;
             authorizedAskDisplayed = false;
+            displayedAskPlanId = null;
             naturalReplyDisplayed = false;
             sessionOut = {
               ...released,
@@ -1984,6 +1990,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           if (alreadyAuthoritative) {
             finalContent = plan.question_text.trim();
             authorizedAskDisplayed = true;
+            displayedAskPlanId = plan.plan_id;
             naturalReplyDisplayed = false;
             primaryPartialForMeta = {
               ...(primaryPartialForMeta ?? {
@@ -2037,6 +2044,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             if (keepClarificationAsk) {
               finalContent = plan.question_text;
               authorizedAskDisplayed = true;
+              displayedAskPlanId = plan.plan_id;
               naturalReplyDisplayed = false;
               primaryPartialForMeta = {
                 ...(primaryPartialForMeta ?? {
@@ -2063,6 +2071,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
                 m1CollectingTurn.session.decision_understanding?.readiness
                   .can_ask === false;
               authorizedAskDisplayed = false;
+              displayedAskPlanId = null;
               primaryPartialForMeta = {
                 ...(primaryPartialForMeta ?? {
                   model: "model_success" as const,
@@ -2128,7 +2137,10 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             }
           }
         } else {
+          // Ordinary attach succeeded — finalContent still from composed ask of
+          // this same `plan` (m1EffectivePlan); bind that plan_id.
           authorizedAskDisplayed = true;
+          displayedAskPlanId = plan.plan_id;
           naturalReplyDisplayed = Boolean(composed.natural_reply_displayed);
           primaryPartialForMeta = {
             ...(primaryPartialForMeta ?? {
@@ -2168,10 +2180,24 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     }
 
     // Final content settled → shared production finalizer (auth flags + sign).
+    // Keep three facts independent:
+    // 1) authorizedAskDisplayed — formal ask was actually displayed this turn
+    // 2) finalizePlanId — UI binding evidence for that displayed plan (null if unproven)
+    // 3) mark_audit_sent — follows actual authorized display, not plan-id presence
+    // Never invent plan id from adaptive/next plan. Missing plan id fail-closes
+    // UI projection only; it must not rewrite the authorized-display fact.
+    const finalizePlanId =
+      authorizedAskDisplayed &&
+      typeof displayedAskPlanId === "string" &&
+      displayedAskPlanId.length > 0 &&
+      displayedAskPlanId.trim().length > 0
+        ? displayedAskPlanId
+        : null;
     sessionOut = await finalizeCollectingAssistantTurn({
       session: sessionOut,
       session_id: sessionForLlm.session_id,
       authorized_ask_displayed: authorizedAskDisplayed,
+      authorized_ask_plan_id: finalizePlanId,
       natural_reply_displayed: naturalReplyDisplayed,
       primary_partial: primaryPartialForMeta,
       formal_ask_audit: formalAskAuditForMeta,

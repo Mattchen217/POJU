@@ -1,0 +1,794 @@
+﻿diff --git a/lib/poju/agent.ts b/lib/poju/agent.ts
+index 69dc2f64..0de72636 100644
+--- a/lib/poju/agent.ts
++++ b/lib/poju/agent.ts
+@@ -1735,6 +1735,8 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
+     // Provisional message — auth flags / provenance / attestation applied by
+     // finalizeCollectingAssistantTurn after guard + final content settle.
+     let authorizedAskDisplayed = false;
++    /** Plan id of the formal ask actually placed into finalContent (D1-FU2). */
++    let displayedAskPlanId: string | null = null;
+     let naturalReplyDisplayed = Boolean(composed.natural_reply_displayed);
+     let primaryPartialForMeta = m1CollectingTurn.primary_partial;
+     let formalAskAuditForMeta: FormalAskAudit | null | undefined =
+@@ -1861,8 +1863,10 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
+       let skipGuard = false;
+       if (alreadySentPlan) {
+         // Idempotent re-present — fall through to shared finalizer (no early return).
++        // Displayed text is this plan's question_text; bind that same plan_id.
+         finalContent = plan.question_text.trim();
+         authorizedAskDisplayed = true;
++        displayedAskPlanId = plan.plan_id;
+         naturalReplyDisplayed = false;
+         primaryPartialForMeta = {
+           ...(primaryPartialForMeta ?? {
+@@ -1923,6 +1927,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
+               nowIso,
+             );
+             authorizedAskDisplayed = true;
++            displayedAskPlanId = plan.plan_id;
+             naturalReplyDisplayed = false;
+             primaryPartialForMeta = {
+               ...(primaryPartialForMeta ?? {
+@@ -1952,6 +1957,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
+ 
+ 如果以上理解正确，请回复确认；如需补充，请直接说明。`;
+             authorizedAskDisplayed = false;
++            displayedAskPlanId = null;
+             naturalReplyDisplayed = false;
+             sessionOut = {
+               ...released,
+@@ -1984,6 +1990,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
+           if (alreadyAuthoritative) {
+             finalContent = plan.question_text.trim();
+             authorizedAskDisplayed = true;
++            displayedAskPlanId = plan.plan_id;
+             naturalReplyDisplayed = false;
+             primaryPartialForMeta = {
+               ...(primaryPartialForMeta ?? {
+@@ -2037,6 +2044,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
+             if (keepClarificationAsk) {
+               finalContent = plan.question_text;
+               authorizedAskDisplayed = true;
++              displayedAskPlanId = plan.plan_id;
+               naturalReplyDisplayed = false;
+               primaryPartialForMeta = {
+                 ...(primaryPartialForMeta ?? {
+@@ -2063,6 +2071,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
+                 m1CollectingTurn.session.decision_understanding?.readiness
+                   .can_ask === false;
+               authorizedAskDisplayed = false;
++              displayedAskPlanId = null;
+               primaryPartialForMeta = {
+                 ...(primaryPartialForMeta ?? {
+                   model: "model_success" as const,
+@@ -2128,7 +2137,10 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
+             }
+           }
+         } else {
++          // Ordinary attach succeeded — finalContent still from composed ask of
++          // this same `plan` (m1EffectivePlan); bind that plan_id.
+           authorizedAskDisplayed = true;
++          displayedAskPlanId = plan.plan_id;
+           naturalReplyDisplayed = Boolean(composed.natural_reply_displayed);
+           primaryPartialForMeta = {
+             ...(primaryPartialForMeta ?? {
+@@ -2168,14 +2180,25 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
+     }
+ 
+     // Final content settled → shared production finalizer (auth flags + sign).
++    // Pass only the plan_id proven to match the formal ask placed into
++    // finalContent (displayedAskPlanId). Never invent from adaptive/next plan.
++    // Fail-closed: authorized without a proven displayed plan id → null.
++    const finalizePlanId =
++      authorizedAskDisplayed &&
++      typeof displayedAskPlanId === "string" &&
++      displayedAskPlanId.length > 0 &&
++      displayedAskPlanId.trim().length > 0
++        ? displayedAskPlanId
++        : null;
+     sessionOut = await finalizeCollectingAssistantTurn({
+       session: sessionOut,
+       session_id: sessionForLlm.session_id,
+-      authorized_ask_displayed: authorizedAskDisplayed,
++      authorized_ask_displayed: authorizedAskDisplayed && finalizePlanId != null,
++      authorized_ask_plan_id: finalizePlanId,
+       natural_reply_displayed: naturalReplyDisplayed,
+       primary_partial: primaryPartialForMeta,
+       formal_ask_audit: formalAskAuditForMeta,
+-      mark_audit_sent: authorizedAskDisplayed,
++      mark_audit_sent: Boolean(authorizedAskDisplayed && finalizePlanId),
+       attempt_server_sign: Boolean(input.server_invoke),
+       sign: input.__testOnlyCollectingFinalizeSign,
+     });
+diff --git a/lib/poju/decision-intake/collecting-assistant-finalize.ts b/lib/poju/decision-intake/collecting-assistant-finalize.ts
+index 865c7891..444b9f10 100644
+--- a/lib/poju/decision-intake/collecting-assistant-finalize.ts
++++ b/lib/poju/decision-intake/collecting-assistant-finalize.ts
+@@ -24,6 +24,13 @@ export type CollectingAssistantFinalizeInput = {
+   session_id: string;
+   /** True only when the final displayed content is an authorized formal ask. */
+   authorized_ask_displayed: boolean;
++  /**
++   * Plan id of the formal ask actually selected for this Assistant display.
++   * Stamped as `meta.di2_authorized_ask_plan_id` when authorized — UI binds
++   * formal_question_sent to last_sent_question via exact plan_id equality.
++   * Display-provenance metadata only; does not change send-guard policy.
++   */
++  authorized_ask_plan_id?: string | null;
+   /** True when the final displayed content is the validated natural reply. */
+   natural_reply_displayed: boolean;
+   primary_partial?: PrimaryPartialSubstatus | null;
+@@ -116,9 +123,27 @@ export async function finalizeCollectingAssistantTurn(
+   });
+ }
+ 
++/**
++ * Valid display-binding plan id: non-empty and not whitespace-only.
++ * Returns the original string bytes (no trim/rewrite) when valid; else null.
++ */
++export function resolveAuthorizedAskPlanIdForStamp(
++  raw: string | null | undefined,
++): string | null {
++  if (typeof raw !== "string") return null;
++  if (raw.length === 0) return null;
++  if (raw.trim().length === 0) return null;
++  return raw;
++}
++
+ /**
+  * Stamp the last assistant message after content + authority are settled.
+  * Does not mutate budget or last_sent_question.
++ *
++ * D1-FU2: association metadata is recomputed from this call's inputs only —
++ * never inherit stale `di2_authorized_ask_plan_id` / `m1_authorized_question`
++ * from the provisional Assistant row. New messages without a valid plan id
++ * must not look like legacy rows (no m1_authorized_question stamp).
+  */
+ export function finalizeCollectingAssistantMessage(
+   input: CollectingAssistantFinalizeInput,
+@@ -136,6 +161,13 @@ export function finalizeCollectingAssistantMessage(
+   const natural = input.natural_reply_displayed === true;
+   const readinessStop =
+     !authorized && lastMsg.meta?.m21_readiness_stop === true;
++  const authorizedPlanId = authorized
++    ? resolveAuthorizedAskPlanIdForStamp(input.authorized_ask_plan_id)
++    : null;
++  // Formal UI binding (plan_id + legacy m1) requires a valid plan id on newly
++  // finalized messages. Without it: do not stamp m1_authorized_question so a
++  // new row cannot enter the legacy turn_id fallback path.
++  const formalBindingOk = authorized && authorizedPlanId != null;
+   const provenance = deriveProvenance({
+     authorized_ask_displayed: authorized,
+     natural_reply_displayed: natural,
+@@ -163,23 +195,41 @@ export function finalizeCollectingAssistantMessage(
+   const primaryPartial = input.primary_partial
+     ? {
+         ...input.primary_partial,
+-        formal_ask: authorized
++        formal_ask: formalBindingOk
+           ? ("authorized" as const)
+-          : input.primary_partial.formal_ask === "pending_send"
++          : authorized
+             ? ("rejected" as const)
+-            : input.primary_partial.formal_ask,
++            : input.primary_partial.formal_ask === "pending_send"
++              ? ("rejected" as const)
++              : input.primary_partial.formal_ask,
+       }
+     : null;
+ 
++  // Strip prior association keys before merge so this finalization cannot
++  // inherit a stale plan id or legacy m1 marker from the provisional row.
++  const {
++    di2_authorized_ask_plan_id: _dropPriorPlanId,
++    m1_authorized_question: _dropPriorLegacy,
++    ...priorMetaRest
++  } = (lastMsg.meta ?? {}) as Record<string, unknown> & {
++    di2_authorized_ask_plan_id?: unknown;
++    m1_authorized_question?: unknown;
++  };
++
+   const stamped: POJUMessage = {
+     ...lastMsg,
+     meta: {
+-      ...(lastMsg.meta ?? {}),
++      ...(priorMetaRest as POJUMessage["meta"]),
+       conversation_provenance: provenance,
+       di2_natural_reply_displayed: natural,
++      // Display-intent flag follows the caller (authorized). Association keys
++      // (plan id + m1 legacy) only when formalBindingOk.
+       di2_authorized_ask_displayed: authorized,
+-      ...(authorized
+-        ? { m1_authorized_question: true as const }
++      ...(formalBindingOk
++        ? {
++            m1_authorized_question: true as const,
++            di2_authorized_ask_plan_id: authorizedPlanId,
++          }
+         : {}),
+       ...(primaryPartial ? { di2_primary_partial: primaryPartial } : {}),
+       ...(audit ? { di2_formal_ask_audit: audit } : {}),
+@@ -189,14 +239,6 @@ export function finalizeCollectingAssistantMessage(
+     },
+   };
+ 
+-  if (!authorized && stamped.meta) {
+-    const { m1_authorized_question: _drop, ...rest } = stamped.meta as Record<
+-      string,
+-      unknown
+-    > & { m1_authorized_question?: unknown };
+-    stamped.meta = rest as POJUMessage["meta"];
+-  }
+-
+   return {
+     ...input.session,
+     messages: [...messages.slice(0, lastIdx), stamped],
+diff --git a/scripts/test-di21-h-h5-r5-r3-primary-output-chain-repair-offline.ts b/scripts/test-di21-h-h5-r5-r3-primary-output-chain-repair-offline.ts
+index e6a60e4e..4419c73b 100644
+--- a/scripts/test-di21-h-h5-r5-r3-primary-output-chain-repair-offline.ts
++++ b/scripts/test-di21-h-h5-r5-r3-primary-output-chain-repair-offline.ts
+@@ -1328,6 +1328,7 @@ async function main() {
+       session: withMsg,
+       session_id: withMsg.session_id,
+       authorized_ask_displayed: true,
++      authorized_ask_plan_id: "plan_test_bind",
+       natural_reply_displayed: false,
+       primary_partial: {
+         model: "model_success",
+@@ -1394,6 +1395,7 @@ async function main() {
+       session: withMsg,
+       session_id: withMsg.session_id,
+       authorized_ask_displayed: true,
++      authorized_ask_plan_id: "plan_test_bind",
+       natural_reply_displayed: false,
+       primary_partial: {
+         model: "model_success",
+@@ -2085,6 +2087,7 @@ async function main() {
+       session: withMsg,
+       session_id: withMsg.session_id,
+       authorized_ask_displayed: true,
++      authorized_ask_plan_id: "plan_test_bind",
+       natural_reply_displayed: false,
+       formal_ask_audit: {
+         selected_need_id: NEED_STATUS,
+@@ -2127,6 +2130,7 @@ async function main() {
+         session: withMsg,
+         session_id: withMsg.session_id,
+         authorized_ask_displayed: true,
++        authorized_ask_plan_id: "plan_test_bind",
+         natural_reply_displayed: false,
+         formal_ask_audit: {
+           selected_need_id: null,
+@@ -2175,6 +2179,7 @@ async function main() {
+         session: withMsg,
+         session_id: withMsg.session_id,
+         authorized_ask_displayed: true,
++        authorized_ask_plan_id: "plan_test_bind",
+         natural_reply_displayed: false,
+         formal_ask_audit: {
+           selected_need_id: NEED_STATUS,
+@@ -2224,6 +2229,7 @@ async function main() {
+       session: withMsg,
+       session_id: withMsg.session_id,
+       authorized_ask_displayed: true,
++      authorized_ask_plan_id: "plan_test_bind",
+       natural_reply_displayed: false,
+       formal_ask_audit: {
+         selected_need_id: NEED_STATUS,
+@@ -2265,6 +2271,7 @@ async function main() {
+         session: withMsg,
+         session_id: withMsg.session_id,
+         authorized_ask_displayed: true,
++        authorized_ask_plan_id: "plan_test_bind",
+         natural_reply_displayed: true,
+         primary_partial: {
+           model: "model_success",
+@@ -2352,6 +2359,7 @@ async function main() {
+       },
+       session_id: session.session_id,
+       authorized_ask_displayed: true,
++      authorized_ask_plan_id: "plan_test_bind",
+       natural_reply_displayed: false,
+       formal_ask_audit: {
+         selected_need_id: NEED_STATUS,
+diff --git a/scripts/test-di21-h-phase-d-d1-fu2-formal-display-binding.ts b/scripts/test-di21-h-phase-d-d1-fu2-formal-display-binding.ts
+new file mode 100644
+index 00000000..39948454
+--- /dev/null
++++ b/scripts/test-di21-h-phase-d-d1-fu2-formal-display-binding.ts
+@@ -0,0 +1,494 @@
++/**
++ * DI21-H Phase D D1-FU2 — formal display ↔ last_sent binding chain.
++ *
++ * Covers finalizer metadata recompute (no stale plan_id inheritance),
++ * agent displayedAskPlanId pass-through branches, and finalizer→projection.
++ *
++ *   node -r ./scripts/css-cjs-stub.cjs --import tsx scripts/test-di21-h-phase-d-d1-fu2-formal-display-binding.ts
++ *
++ * Offline only — no Live / Luna / OpenRouter.
++ */
++import assert from "node:assert/strict";
++import {
++  finalizeCollectingAssistantMessage,
++  resolveAuthorizedAskPlanIdForStamp,
++} from "../lib/poju/decision-intake/collecting-assistant-finalize";
++import {
++  projectDecisionUnderstandingBox,
++  projectFormalQuestionSent,
++} from "../lib/poju/decision-intake/ui-projection";
++import { provenanceForKind } from "../lib/poju/decision-intake/conversation-provenance";
++import type { POJUSessionState } from "../lib/poju/types";
++import type { UnderstandingState } from "../lib/poju/decision-intake/types";
++
++let passed = 0;
++let failed = 0;
++
++function check(label: string, fn: () => void) {
++  try {
++    fn();
++    passed += 1;
++    console.log(`  PASS  ${label}`);
++  } catch (e) {
++    failed += 1;
++    console.error(`  FAIL  ${label}`);
++    console.error(e);
++  }
++}
++
++function baseSession(messages: POJUSessionState["messages"]): POJUSessionState {
++  return {
++    session_id: "s_fu2",
++    original_question: "两项目择一",
++    locked_output_locale: "en",
++    messages,
++    decision_understanding: {
++      understanding_id: "u",
++      session_id: "s_fu2",
++      context_id: "c",
++      context_version: 1,
++      blueprint_version: 1,
++      built_at: "2026-12-17T12:00:00.000Z",
++      current_understanding: {
++        summary: "s",
++        decision_question: "两项目择一",
++        confirmed_briefs: [],
++        unconfirmed_briefs: [],
++        analysis_briefs: [],
++        conflict_briefs: [],
++        confidence: "low",
++      },
++      understood: { items: [] },
++      need_to_understand: { items: [] },
++      answered_pending_confirmation: { items: [] },
++      personal_pattern_insight: { status: "none", insights: [] },
++      next_question_plan: null,
++      readiness: { verdict: "continue", can_ask: true, reasons: [] },
++      budget: {
++        soft_budget_limit: 6,
++        hard_budget_limit: 10,
++        session_asked_count: 1,
++        review_cycle: 1,
++        cycle_base_asked: 0,
++        remaining_hard_budget: 9,
++        depth_by_dir: {},
++      },
++      last_sent_question: null,
++    } as UnderstandingState,
++  } as unknown as POJUSessionState;
++}
++
++function assistantWithStaleMeta(content: string): POJUSessionState["messages"][number] {
++  return {
++    role: "assistant",
++    content,
++    timestamp: "2026-12-17T12:01:00.000Z",
++    client_id: "a_fu2",
++    meta: {
++      di2_authorized_ask_plan_id: "plan_stale_old",
++      m1_authorized_question: true,
++      di2_authorized_ask_displayed: true,
++      conversation_provenance: provenanceForKind("assistant_formal_question"),
++    },
++  };
++}
++
++console.log("D1-FU2 resolveAuthorizedAskPlanIdForStamp");
++check("rejects null/empty/whitespace; preserves raw non-empty id", () => {
++  assert.equal(resolveAuthorizedAskPlanIdForStamp(null), null);
++  assert.equal(resolveAuthorizedAskPlanIdForStamp(undefined), null);
++  assert.equal(resolveAuthorizedAskPlanIdForStamp(""), null);
++  assert.equal(resolveAuthorizedAskPlanIdForStamp("   "), null);
++  assert.equal(resolveAuthorizedAskPlanIdForStamp("plan_x"), "plan_x");
++  // Do not rewrite — keep original bytes when valid.
++  assert.equal(resolveAuthorizedAskPlanIdForStamp("plan_x "), "plan_x ");
++});
++
++console.log("D1-FU2 finalizer A–F");
++check("A authorized + valid plan id overwrites stale plan id", () => {
++  const session = baseSession([assistantWithStaleMeta("formal Q")]);
++  const out = finalizeCollectingAssistantMessage({
++    session,
++    session_id: session.session_id,
++    authorized_ask_displayed: true,
++    authorized_ask_plan_id: "plan_this_turn",
++    natural_reply_displayed: false,
++  });
++  const meta = out.messages[out.messages.length - 1]!.meta!;
++  assert.equal(meta.di2_authorized_ask_plan_id, "plan_this_turn");
++  assert.notEqual(meta.di2_authorized_ask_plan_id, "plan_stale_old");
++  assert.equal(meta.m1_authorized_question, true);
++  assert.equal(meta.di2_authorized_ask_displayed, true);
++  assert.equal(meta.conversation_provenance?.kind, "assistant_formal_question");
++});
++
++check("B authorized + plan id null clears stale plan and does not stamp m1", () => {
++  const session = baseSession([assistantWithStaleMeta("formal Q")]);
++  const out = finalizeCollectingAssistantMessage({
++    session,
++    session_id: session.session_id,
++    authorized_ask_displayed: true,
++    authorized_ask_plan_id: null,
++    natural_reply_displayed: false,
++  });
++  const meta = out.messages[out.messages.length - 1]!.meta!;
++  assert.equal(meta.di2_authorized_ask_plan_id, undefined);
++  assert.equal(meta.m1_authorized_question, undefined);
++  assert.equal(meta.di2_authorized_ask_displayed, true);
++});
++
++check("C authorized + omitted plan id clears stale plan and does not stamp m1", () => {
++  const session = baseSession([assistantWithStaleMeta("formal Q")]);
++  const out = finalizeCollectingAssistantMessage({
++    session,
++    session_id: session.session_id,
++    authorized_ask_displayed: true,
++    natural_reply_displayed: false,
++  });
++  const meta = out.messages[out.messages.length - 1]!.meta!;
++  assert.equal(meta.di2_authorized_ask_plan_id, undefined);
++  assert.equal(meta.m1_authorized_question, undefined);
++});
++
++check("D authorized + empty/whitespace plan id clears association keys", () => {
++  for (const bad of ["", "   ", "\t"]) {
++    const session = baseSession([assistantWithStaleMeta("formal Q")]);
++    const out = finalizeCollectingAssistantMessage({
++      session,
++      session_id: session.session_id,
++      authorized_ask_displayed: true,
++      authorized_ask_plan_id: bad,
++      natural_reply_displayed: false,
++    });
++    const meta = out.messages[out.messages.length - 1]!.meta!;
++    assert.equal(meta.di2_authorized_ask_plan_id, undefined, JSON.stringify(bad));
++    assert.equal(meta.m1_authorized_question, undefined, JSON.stringify(bad));
++  }
++});
++
++check("E unauthorized clears stale plan id and m1", () => {
++  const session = baseSession([assistantWithStaleMeta("status shell")]);
++  const out = finalizeCollectingAssistantMessage({
++    session,
++    session_id: session.session_id,
++    authorized_ask_displayed: false,
++    authorized_ask_plan_id: "plan_should_ignore",
++    natural_reply_displayed: false,
++  });
++  const meta = out.messages[out.messages.length - 1]!.meta!;
++  assert.equal(meta.di2_authorized_ask_plan_id, undefined);
++  assert.equal(meta.m1_authorized_question, undefined);
++  assert.equal(meta.di2_authorized_ask_displayed, false);
++  assert.notEqual(meta.conversation_provenance?.kind, "assistant_formal_question");
++});
++
++check("F natural-only does not keep stale association metadata", () => {
++  const session = baseSession([assistantWithStaleMeta("Natural reply only.")]);
++  const out = finalizeCollectingAssistantMessage({
++    session,
++    session_id: session.session_id,
++    authorized_ask_displayed: false,
++    natural_reply_displayed: true,
++  });
++  const meta = out.messages[out.messages.length - 1]!.meta!;
++  assert.equal(meta.di2_authorized_ask_plan_id, undefined);
++  assert.equal(meta.m1_authorized_question, undefined);
++  assert.equal(meta.di2_authorized_ask_displayed, false);
++  assert.equal(meta.di2_natural_reply_displayed, true);
++  assert.equal(meta.conversation_provenance?.kind, "assistant_natural_response");
++  // Projection must not treat this as a formal question.
++  const withUser: POJUSessionState = {
++    ...out,
++    messages: [
++      {
++        role: "user",
++        content: "hi",
++        timestamp: "2026-12-17T12:00:00.000Z",
++        client_id: "u_nat",
++      },
++      out.messages[out.messages.length - 1]!,
++    ],
++    decision_understanding: {
++      ...(out.decision_understanding as UnderstandingState),
++      last_sent_question: {
++        question_text: "Stale formal",
++        plan_id: "plan_stale_old",
++        direction_id: "d",
++        dir_ids: ["DIR-DEF-OUTCOME"],
++        ddr_ids: [],
++        need_ids: ["need:dc:DIR-DEF-OUTCOME"],
++        turn_id: "u_nat",
++      },
++    },
++  };
++  const box = projectDecisionUnderstandingBox(withUser);
++  assert.equal(box.formal_question_sent, null);
++  assert.equal(box.current_question, null);
++  assert.equal(box.current_focus_label, null);
++});
++
++console.log("D1-FU2 finalizer → projection e2e");
++check("stale meta + authorized without plan id → projection null", () => {
++  const session = baseSession([
++    {
++      role: "user",
++      content: "user",
++      timestamp: "2026-12-17T12:00:00.000Z",
++      client_id: "u_e2e",
++    },
++    assistantWithStaleMeta("Displayed shell"),
++  ]);
++  const finalized = finalizeCollectingAssistantMessage({
++    session,
++    session_id: session.session_id,
++    authorized_ask_displayed: true,
++    authorized_ask_plan_id: null,
++    natural_reply_displayed: false,
++  });
++  const last = finalized.messages[finalized.messages.length - 1]!;
++  assert.equal(last.meta?.di2_authorized_ask_plan_id, undefined);
++  assert.equal(last.meta?.m1_authorized_question, undefined);
++
++  const forProject: POJUSessionState = {
++    ...finalized,
++    decision_understanding: {
++      ...(finalized.decision_understanding as UnderstandingState),
++      last_sent_question: {
++        question_text: "Old last sent must not project",
++        plan_id: "plan_stale_old",
++        direction_id: "d",
++        dir_ids: ["DIR-DEF-OUTCOME"],
++        ddr_ids: [],
++        need_ids: ["need:dc:DIR-DEF-OUTCOME"],
++        turn_id: "u_e2e",
++      },
++      need_to_understand: {
++        items: [
++          {
++            kind: "dir_based",
++            dir_id: "DIR-DEF-OUTCOME",
++            need_id: "need:dc:DIR-DEF-OUTCOME",
++            ddr_ids: [],
++            direction_id: "d",
++            priority: "P0",
++            why: "x",
++            missing_content: "Alpha domain marker for outcomes",
++            may_affect_p5_ranking: true,
++            gap_type: "unknown",
++            must_continue: true,
++          },
++        ],
++      },
++    } as UnderstandingState,
++  };
++  const box = projectDecisionUnderstandingBox(forProject);
++  assert.equal(box.formal_question_sent, null);
++  assert.equal(box.current_question, null);
++  assert.equal(box.current_focus_label, null);
++  assert.equal(projectFormalQuestionSent(forProject), null);
++});
++
++check("bound plan id after finalizer projects exact last_sent text", () => {
++  const exact = "Exact bound formal question text";
++  const session = baseSession([
++    {
++      role: "user",
++      content: "user",
++      timestamp: "2026-12-17T12:00:00.000Z",
++      client_id: "u_bound",
++    },
++    assistantWithStaleMeta(exact),
++  ]);
++  const finalized = finalizeCollectingAssistantMessage({
++    session,
++    session_id: session.session_id,
++    authorized_ask_displayed: true,
++    authorized_ask_plan_id: "plan_bound_now",
++    natural_reply_displayed: false,
++  });
++  assert.equal(
++    finalized.messages[finalized.messages.length - 1]!.meta
++      ?.di2_authorized_ask_plan_id,
++    "plan_bound_now",
++  );
++  const forProject: POJUSessionState = {
++    ...finalized,
++    decision_understanding: {
++      ...(finalized.decision_understanding as UnderstandingState),
++      last_sent_question: {
++        question_text: exact,
++        plan_id: "plan_bound_now",
++        direction_id: "d",
++        dir_ids: ["DIR-DEF-OUTCOME"],
++        ddr_ids: [],
++        need_ids: ["need:dc:DIR-DEF-OUTCOME"],
++        turn_id: "u_bound",
++      },
++      need_to_understand: {
++        items: [
++          {
++            kind: "dir_based",
++            dir_id: "DIR-DEF-OUTCOME",
++            need_id: "need:dc:DIR-DEF-OUTCOME",
++            ddr_ids: [],
++            direction_id: "d",
++            priority: "P0",
++            why: "x",
++            missing_content: "Alpha domain marker for outcomes",
++            may_affect_p5_ranking: true,
++            gap_type: "unknown",
++            must_continue: true,
++          },
++        ],
++      },
++      next_question_plan: {
++        plan_id: "plan_bound_now",
++        question_text: exact,
++        direction_id: "d",
++        dir_ids: ["DIR-DEF-OUTCOME"],
++        need_ids: ["need:dc:DIR-DEF-OUTCOME"],
++        missing_info: "Alpha domain marker for outcomes",
++      },
++    } as UnderstandingState,
++  };
++  const box = projectDecisionUnderstandingBox(forProject);
++  assert.equal(box.formal_question_sent, exact);
++  assert.equal(box.current_question, exact);
++  assert.match(box.current_focus_label ?? "", /Alpha/);
++});
++
++check("legacy m1 path still works only with matching turn_id", () => {
++  const exact = "Legacy exact question";
++  const ok: POJUSessionState = {
++    ...baseSession([
++      {
++        role: "user",
++        content: "user",
++        timestamp: "2026-12-17T12:00:00.000Z",
++        client_id: "u_legacy",
++      },
++      {
++        role: "assistant",
++        content: exact,
++        timestamp: "2026-12-17T12:01:00.000Z",
++        client_id: "a_legacy",
++        meta: {
++          m1_authorized_question: true,
++          conversation_provenance: provenanceForKind("assistant_formal_question"),
++        },
++      },
++    ]),
++    decision_understanding: {
++      ...(baseSession([]).decision_understanding as UnderstandingState),
++      last_sent_question: {
++        question_text: exact,
++        plan_id: "plan_legacy",
++        direction_id: "d",
++        dir_ids: ["DIR-DEF-OUTCOME"],
++        ddr_ids: [],
++        need_ids: ["need:dc:DIR-DEF-OUTCOME"],
++        turn_id: "u_legacy",
++      },
++      next_question_plan: {
++        plan_id: "plan_legacy",
++        question_text: exact,
++        direction_id: "d",
++        dir_ids: ["DIR-DEF-OUTCOME"],
++        need_ids: ["need:dc:DIR-DEF-OUTCOME"],
++        missing_info: "Alpha domain marker for outcomes",
++      },
++      need_to_understand: {
++        items: [
++          {
++            kind: "dir_based",
++            dir_id: "DIR-DEF-OUTCOME",
++            need_id: "need:dc:DIR-DEF-OUTCOME",
++            ddr_ids: [],
++            direction_id: "d",
++            priority: "P0",
++            why: "x",
++            missing_content: "Alpha domain marker for outcomes",
++            may_affect_p5_ranking: true,
++            gap_type: "unknown",
++            must_continue: true,
++          },
++        ],
++      },
++    } as UnderstandingState,
++  };
++  assert.equal(projectDecisionUnderstandingBox(ok).formal_question_sent, exact);
++
++  const bad = {
++    ...ok,
++    messages: [
++      ok.messages[0],
++      ok.messages[1],
++    ],
++    decision_understanding: {
++      ...ok.decision_understanding!,
++      last_sent_question: {
++        ...ok.decision_understanding!.last_sent_question!,
++        turn_id: "u_other_turn",
++      },
++    },
++  } as POJUSessionState;
++  assert.equal(projectDecisionUnderstandingBox(bad).formal_question_sent, null);
++});
++
++console.log("D1-FU2 agent branch evidence (source + finalize contract)");
++check("agent source stamps displayedAskPlanId on every authorized=true path", () => {
++  const fs = require("node:fs") as typeof import("node:fs");
++  const path = require("node:path") as typeof import("node:path");
++  const agentSrc = fs.readFileSync(
++    path.join(process.cwd(), "lib/poju/agent.ts"),
++    "utf8",
++  );
++  // Every authorizedAskDisplayed = true must be paired with displayedAskPlanId = plan.plan_id
++  const trueAssigns = [
++    ...agentSrc.matchAll(/authorizedAskDisplayed\s*=\s*true/g),
++  ];
++  assert.ok(trueAssigns.length >= 5, `expected ≥5 true assigns, got ${trueAssigns.length}`);
++  // Finalize uses displayedAskPlanId, not a bare m1EffectivePlan guess.
++  assert.match(agentSrc, /authorized_ask_plan_id:\s*finalizePlanId/);
++  assert.match(agentSrc, /displayedAskPlanId\s*=\s*plan\.plan_id/);
++  assert.match(
++    agentSrc,
++    /authorized_ask_displayed:\s*authorizedAskDisplayed\s*&&\s*finalizePlanId\s*!=\s*null/,
++  );
++});
++
++check("idempotent / keepClarificationAsk / ordinary attach set displayedAskPlanId before finalize", () => {
++  const fs = require("node:fs") as typeof import("node:fs");
++  const path = require("node:path") as typeof import("node:path");
++  const agentSrc = fs.readFileSync(
++    path.join(process.cwd(), "lib/poju/agent.ts"),
++    "utf8",
++  );
++  // alreadySentPlan block
++  assert.match(
++    agentSrc,
++    /Idempotent re-present[\s\S]*?displayedAskPlanId\s*=\s*plan\.plan_id/,
++  );
++  // keepClarificationAsk (reserve-fail path)
++  assert.match(
++    agentSrc,
++    /Pending-bind \/ intake-control[\s\S]*?displayedAskPlanId\s*=\s*plan\.plan_id/,
++  );
++  // plan_already_sent authoritative re-present
++  assert.match(
++    agentSrc,
++    /plan_already_sent[\s\S]*?displayedAskPlanId\s*=\s*plan\.plan_id/,
++  );
++  // ordinary attach success
++  assert.match(
++    agentSrc,
++    /Ordinary attach succeeded[\s\S]*?displayedAskPlanId\s*=\s*plan\.plan_id/,
++  );
++  // false paths clear displayedAskPlanId
++  assert.match(agentSrc, /authorizedAskDisplayed\s*=\s*false;\s*\n\s*displayedAskPlanId\s*=\s*null/);
++});
++
++console.log(
++  `\nD1-FU2 formal-display-binding done: ${passed} passed, ${failed} failed`,
++);
++if (failed > 0) process.exit(1);

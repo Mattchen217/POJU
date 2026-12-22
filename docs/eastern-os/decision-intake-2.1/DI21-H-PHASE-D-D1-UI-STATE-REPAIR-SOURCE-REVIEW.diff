@@ -1,0 +1,1146 @@
+﻿diff --git a/components/poju/DecisionUnderstandingPanel.tsx b/components/poju/DecisionUnderstandingPanel.tsx
+index 46e8794c..2d3d9689 100644
+--- a/components/poju/DecisionUnderstandingPanel.tsx
++++ b/components/poju/DecisionUnderstandingPanel.tsx
+@@ -50,7 +50,12 @@ export function DecisionUnderstandingPanel({
+   const understoodTitle = isZh
+     ? "\u5df2\u7ecf\u660e\u786e\u7684\u51b3\u7b56\u4fe1\u606f"
+     : "Decision information already clear";
+-  const needTitle = isZh ? "\u8fd8\u9700\u8981\u4e86\u89e3" : "Still need to understand";
++  const needTitle = isZh
++    ? "\u5f85\u4e86\u89e3\u7684\u4fe1\u606f\u9886\u57df"
++    : "Information areas to understand";
++  const formalQuestionTitle = isZh
++    ? "\u672c\u8f6e\u5df2\u53d1\u9001\u7684\u6b63\u5f0f\u95ee\u9898"
++    : "Formal question sent";
+   const focusTitle = isZh ? "\u5f53\u524d\u7126\u70b9" : "Current focus";
+   const conflictTitle = isZh ? "\u5c1a\u5f85\u6f84\u6e05\u7684\u77db\u76fe" : "Open conflicts";
+   const naMarker = isZh ? "\u5df2\u786e\u8ba4\u4e0d\u9002\u7528" : "Not applicable";
+@@ -59,24 +64,14 @@ export function DecisionUnderstandingPanel({
+     : "Share of currently applicable required information items that have a response or explicit disposition. 100% means collection coverage only — not report delivery readiness.";
+   const expandLabel = isZh ? "\u5c55\u5f00\u8be6\u60c5" : "Show details";
+   const collapseLabel = isZh ? "\u6536\u8d77\u8be6\u60c5" : "Hide details";
+-  const layerHint = (() => {
+-    const focus = box.current_focus_label?.trim();
+-    if (focus) return `${focusTitle}\uff1a${focus}`;
+-    const layer = box.current_intake_layer;
+-    if (!layer) return null;
+-    if (isZh) {
+-      if (layer === "problem_understanding") return "\u5f53\u524d\u7126\u70b9\uff1a\u5148\u628a\u95ee\u9898\u5f04\u6e05\u695a";
+-      if (layer === "desired_outcome") return "\u5f53\u524d\u7126\u70b9\uff1a\u5f04\u6e05\u4f60\u671f\u671b\u7684\u7ed3\u679c";
+-      if (layer === "report_details") return "\u5f53\u524d\u7126\u70b9\uff1a\u6309\u62a5\u544a\u9700\u8981\u8865\u9f50\u5173\u952e\u7ec6\u8282";
+-      if (layer === "final_understanding_review") return "\u5f53\u524d\u7126\u70b9\uff1a\u786e\u8ba4\u7406\u89e3\u540e\u53ef\u8fdb\u5165\u4ea4\u4ed8";
+-      return null;
+-    }
+-    if (layer === "problem_understanding") return "Focus: clarify the real problem";
+-    if (layer === "desired_outcome") return "Focus: clarify desired outcomes";
+-    if (layer === "report_details") return "Focus: gather report-critical details";
+-    if (layer === "final_understanding_review") return "Focus: confirm understanding before delivery";
+-    return null;
+-  })();
++  const formalQuestionSent = box.formal_question_sent?.length
++    ? box.formal_question_sent
++    : null;
++  const focusLabel =
++    formalQuestionSent && box.current_focus_label?.trim()
++      ? box.current_focus_label.trim()
++      : null;
++  const focusHint = focusLabel ? `${focusTitle}\uff1a${focusLabel}` : null;
+   const confirmHint =
+     session?.agent_v2?.current_phase === "awaiting_confirmation" &&
+     session.decision_understanding?.readiness.can_ask === false
+@@ -147,7 +142,7 @@ export function DecisionUnderstandingPanel({
+             <div className="pchat__understanding-box__hint">{progressHint}</div>
+           </div>
+         ) : null}
+-        {layerHint ? <div className="pchat__understanding-box__hint">{layerHint}</div> : null}
++        {focusHint ? <div className="pchat__understanding-box__hint">{focusHint}</div> : null}
+         <button
+           type="button"
+           className="pchat__understanding-box__details-toggle"
+@@ -180,14 +175,20 @@ export function DecisionUnderstandingPanel({
+               <div className="pchat__understanding-box__text">{"\u2014"}</div>
+             )}
+           </div>
+-          {needGroups.length > 0 || box.conflicts.length > 0 ? (
++          {formalQuestionSent ? (
++            <div>
++              <div className="pchat__understanding-box__label">{formalQuestionTitle}</div>
++              <div className="pchat__understanding-box__text">{formalQuestionSent}</div>
++            </div>
++          ) : null}
++          {needGroups.length > 0 || box.conflicts.length > 0 || focusLabel ? (
+             <div>
+               <div className="pchat__understanding-box__label">{needTitle}</div>
+-              {box.current_focus_label ? (
++              {focusLabel ? (
+                 <div className="pchat__understanding-box__text">
+                   <strong>{focusTitle}</strong>
+                   {"\uff1a"}
+-                  {box.current_focus_label}
++                  {focusLabel}
+                 </div>
+               ) : null}
+               {needGroups.map((group) => (
+@@ -212,7 +213,7 @@ export function DecisionUnderstandingPanel({
+             </div>
+           ) : null}
+           {/* DI21-E: live personal-pattern / PPI removed — MessageBubble corner owns DI2.1 analysis. */}
+-          {/* Current question lives in the chat bubble (model response), not duplicated here. */}
++          {/* Formal question also remains in the assistant chat bubble; labelled field is status only. */}
+           {confirmHint ? <div className="pchat__understanding-box__hint">{confirmHint}</div> : null}
+         </div>
+       ) : null}
+diff --git a/lib/poju/decision-intake/ui-projection.ts b/lib/poju/decision-intake/ui-projection.ts
+index fb92a84c..0d70103f 100644
+--- a/lib/poju/decision-intake/ui-projection.ts
++++ b/lib/poju/decision-intake/ui-projection.ts
+@@ -3,7 +3,12 @@
+  * No re-inference of facts; no progress-from-question-count.
+  */
+ 
+-import type { POJUSessionState } from "@/lib/poju/types";
++import type { POJUMessage, POJUSessionState } from "@/lib/poju/types";
++import { resolveMessageProvenance } from "./conversation-provenance";
++import {
++  resolveUiCollectionCluster,
++  type ReportCollectionCluster,
++} from "./report-need-ui-collection-cluster";
+ 
+ export type AlreadyUnderstoodKind =
+   | "decision_theme"
+@@ -28,8 +33,25 @@ export type StillNeedGroupView = {
+   items: string[];
+ };
+ 
++/** Need inventory row preserved through UI projection (identity + SSOT cluster). */
++export type NeedDetailUiProjection = {
++  label: string;
++  priority: string;
++  direction_id: string | null;
++  gap_type: string;
++  need_id: string | null;
++  dir_id: string | null;
++  collection_cluster: ReportCollectionCluster | null;
++};
++
+ export type AdaptiveQuestionUiProjection = {
++  /**
++   * Alias of formal_question_sent — only a current-turn authorized formal ask.
++   * Never falls back to unsent plan text.
++   */
+   current_question: string | null;
++  /** Exact last_sent_question.question_text when current-turn formal ask is proven. */
++  formal_question_sent: string | null;
+   understanding_summary: string | null;
+   understood_labels: string[];
+   need_labels: string[];
+@@ -45,7 +67,7 @@ export type AdaptiveQuestionUiProjection = {
+   readiness_reasons: string[];
+   readiness_can_ask: boolean | null;
+   budget_remaining: number | null;
+-  need_details: Array<{ label: string; priority: string; direction_id: string | null; gap_type: string }>;
++  need_details: NeedDetailUiProjection[];
+   personal_pattern_insights: Array<{ text: string; source: string; related_dir_ids: string[] }>;
+   readiness_progress_percent: number | null;
+   readiness_progress_complete: boolean | null;
+@@ -255,23 +277,15 @@ function mergeUnderstood(
+   return [...byLabel.values()];
+ }
+ 
+-/** Presentation grouping only — backend need inventory stays unchanged. */
+-function classifyStillNeedGroup(label: string): StillNeedGroupId {
+-  const t = label.toLowerCase();
+-  if (
+-    /期望|目标|想要|希望改变|长期|未来|outcome|goal|want|hope|aspir|expect|resultado|objectif|souhait/i.test(
+-      t,
+-    )
+-  ) {
+-    return "want";
+-  }
+-  if (
+-    /约束|承受|损失|最差|不可接受|风险|时间窗口|房贷|预算|deadline|constraint|risk|worst|unaccept|stake|plazo|presupuesto|contrainte|risque/i.test(
+-      t,
+-    )
+-  ) {
++/** Map SSOT collection_cluster → UI group. Never infer from label wording. */
++function stillNeedGroupFromCluster(
++  cluster: ReportCollectionCluster | null | undefined,
++): StillNeedGroupId {
++  if (cluster === "desired_outcome") return "want";
++  if (cluster === "constraints_and_resources" || cluster === "risk_and_exit") {
+     return "bear";
+   }
++  // problem / options / experience / validation / topic_specific / none / unmatched
+   return "face";
+ }
+ 
+@@ -281,8 +295,9 @@ function stillNeedGroupTitle(id: StillNeedGroupId, isZh: boolean): string {
+   return isZh ? "你目前面临什么" : "What you are facing";
+ }
+ 
++/** Presentation grouping only — backend need inventory stays unchanged. */
+ function buildStillNeedGroups(
+-  labels: string[],
++  items: Array<{ label: string; collection_cluster: ReportCollectionCluster | null }>,
+   isZh: boolean,
+ ): StillNeedGroupView[] {
+   const buckets: Record<StillNeedGroupId, string[]> = {
+@@ -290,8 +305,8 @@ function buildStillNeedGroups(
+     face: [],
+     bear: [],
+   };
+-  for (const label of labels) {
+-    buckets[classifyStillNeedGroup(label)].push(label);
++  for (const item of items) {
++    buckets[stillNeedGroupFromCluster(item.collection_cluster)].push(item.label);
+   }
+   const order: StillNeedGroupId[] = ["want", "face", "bear"];
+   return order
+@@ -304,16 +319,73 @@ function buildStillNeedGroups(
+ }
+ 
+ /**
+- * Current focus must match the authorized / actually-sent ask plan — not merely
+- * the highest-priority open need (which may differ from this turn's question).
++ * Latest non-rejected user turn index. Formal-ask proof is scoped after this.
++ */
++function findLatestNonRejectedUserIndex(
++  messages: POJUSessionState["messages"] | undefined,
++): number {
++  if (!messages?.length) return -1;
++  for (let i = messages.length - 1; i >= 0; i -= 1) {
++    const m = messages[i];
++    if (m && m.role === "user" && !m.is_rejected) return i;
++  }
++  return -1;
++}
++
++function hasAuthorizedAskDisplayMarker(
++  meta: POJUMessage["meta"] | undefined,
++): boolean {
++  return meta?.di2_authorized_ask_displayed === true || meta?.m1_authorized_question === true;
++}
++
++/**
++ * True only when a current-turn Assistant message both carries an explicit
++ * authorized-ask display marker and resolves to assistant_formal_question
++ * provenance (finalizeCollectingAssistantTurn markers — do not invent another).
++ */
++export function hasCurrentTurnAuthorizedFormalQuestion(
++  session: POJUSessionState,
++): boolean {
++  const messages = session.messages;
++  const userIdx = findLatestNonRejectedUserIndex(messages);
++  if (userIdx < 0 || !messages) return false;
++  for (let i = userIdx + 1; i < messages.length; i += 1) {
++    const m = messages[i];
++    if (!m || m.role !== "assistant" || m.is_rejected) continue;
++    if (!hasAuthorizedAskDisplayMarker(m.meta)) continue;
++    if (resolveMessageProvenance(m).kind !== "assistant_formal_question") continue;
++    return true;
++  }
++  return false;
++}
++
++/**
++ * Exact last_sent_question.question_text when current-turn formal ask is proven.
++ * No plan / layer / open-Need fallback. Preserve string bytes (no trim/rewrite).
++ */
++export function projectFormalQuestionSent(
++  session: POJUSessionState,
++): string | null {
++  if (!hasCurrentTurnAuthorizedFormalQuestion(session)) return null;
++  const last = session.decision_understanding?.last_sent_question;
++  if (!last) return null;
++  if (typeof last.plan_id !== "string" || last.plan_id.length === 0) return null;
++  if (typeof last.question_text !== "string" || last.question_text.length === 0) {
++    return null;
++  }
++  return last.question_text;
++}
++
++/**
++ * Focus domain for the actually-sent formal question — Need/DIR association only.
++ * Never strip punctuation from the question text; never use unsent plans or layer defaults.
+  */
+-function focusLabelFromPlanLike(
++function focusLabelFromSentAssociation(
+   session: POJUSessionState,
+   plan: {
+     missing_info?: string | null;
+     expected_info?: string | null;
+     decision_value?: string | null;
+-    question_text?: string | null;
+     dir_ids?: string[] | null;
+     need_ids?: string[] | null;
+   } | null,
+@@ -348,74 +420,61 @@ function focusLabelFromPlanLike(
+       dirIds.includes(item.dir_id)
+     ) {
+       const dirNeed = (dc?.dirs ?? []).find((d) => d.dir_id === item.dir_id)?.need;
+-      // Check each candidate — a placeholder "unknown" must not block missing_content.
+       const label = firstDisplayableLabel(dirNeed, item.missing_content, item.why);
+       if (label) return label;
+     }
+   }
+-  const q = userFacingText(plan.question_text);
+-  if (isDisplayableNeedLabel(q) && q.length >= 8 && q.length <= 120) {
+-    return q.replace(/[?？]\s*$/, "").trim();
++  // Also resolve labels from DC DIR need text when inventory row is absent.
++  for (const dirId of dirIds) {
++    const dirNeed = (dc?.dirs ?? []).find((d) => d.dir_id === dirId)?.need;
++    const label = firstDisplayableLabel(dirNeed);
++    if (label) return label;
+   }
+   return null;
+ }
+ 
+-function projectCurrentFocusLabel(
++function matchingSentPlan(
+   session: POJUSessionState,
+-  stillNeed: string[],
+-): string | null {
+-  const isZh = localeIsZh(session);
++  planId: string,
++): {
++  missing_info?: string | null;
++  expected_info?: string | null;
++  decision_value?: string | null;
++  dir_ids?: string[] | null;
++  need_ids?: string[] | null;
++  plan_id?: string;
++} | null {
+   const u = session.decision_understanding;
+-  const plan = session.adaptive_ask_plan ?? u?.next_question_plan ?? null;
+-  const lastSent = u?.last_sent_question;
+-
+-  // 1) Live authorized plan for this turn.
+-  let focusSource = focusLabelFromPlanLike(session, plan);
+-
+-  // 2) Actually-sent question (when plan text is empty / historical stamp).
+-  if (!focusSource && lastSent) {
+-    const sentPlan =
+-      plan && plan.plan_id && lastSent.plan_id && plan.plan_id === lastSent.plan_id
+-        ? plan
+-        : u?.next_question_plan &&
+-            u.next_question_plan.plan_id === lastSent.plan_id
+-          ? u.next_question_plan
+-          : null;
+-    focusSource =
+-      focusLabelFromPlanLike(session, sentPlan) ??
+-      focusLabelFromPlanLike(session, {
+-        dir_ids: lastSent.dir_ids,
+-        question_text: lastSent.question_text,
+-        missing_info: null,
+-        decision_value: null,
+-      });
+-  }
++  const live = session.adaptive_ask_plan;
++  if (live?.plan_id && live.plan_id === planId) return live;
++  const next = u?.next_question_plan;
++  if (next?.plan_id && next.plan_id === planId) return next;
++  return null;
++}
++
++function projectCurrentFocusLabel(session: POJUSessionState): string | null {
++  const formal = projectFormalQuestionSent(session);
++  if (!formal) return null;
++  const isZh = localeIsZh(session);
++  const lastSent = session.decision_understanding?.last_sent_question;
++  if (!lastSent) return null;
++
++  const sentPlan = matchingSentPlan(session, lastSent.plan_id);
++  const focusSource =
++    focusLabelFromSentAssociation(session, sentPlan) ??
++    focusLabelFromSentAssociation(session, {
++      dir_ids: lastSent.dir_ids,
++      need_ids: lastSent.need_ids ?? [],
++      missing_info: null,
++      expected_info: null,
++      decision_value: null,
++    });
+ 
+-  // 3) Only then fall back to sorted open needs / layer defaults.
+-  if (!focusSource) {
+-    focusSource = firstDisplayableLabel(...stillNeed) || null;
+-  }
+   if (focusSource && isDisplayableNeedLabel(focusSource)) {
+     return isZh
+       ? `了解${focusSource.replace(/^了解/, "")}`
+       : `Explore: ${focusSource}`;
+   }
+-  const layer = u?.current_intake_layer;
+-  if (layer === "desired_outcome") {
+-    return isZh
+-      ? "了解你希望通过这次选择改变什么"
+-      : "Clarify what you most want this decision to change";
+-  }
+-  if (layer === "problem_understanding") {
+-    return isZh
+-      ? "弄清你真正面对的问题"
+-      : "Clarify the real problem you are facing";
+-  }
+-  if (layer === "report_details") {
+-    return isZh
+-      ? "补齐影响判断的关键现实细节"
+-      : "Fill in the reality details that change the judgment";
+-  }
+   return null;
+ }
+ 
+@@ -435,7 +494,7 @@ export function projectAdaptiveQuestionForUi(
+     ),
+     projectUserAssertedFacts(session),
+   );
+-  const needDetailsRaw = (u?.need_to_understand.items ?? [])
++  const needDetailsRaw: NeedDetailUiProjection[] = (u?.need_to_understand.items ?? [])
+     .map((i) => {
+       const dirNeed =
+         i.kind === "dir_based"
+@@ -445,13 +504,17 @@ export function projectAdaptiveQuestionForUi(
+         dirNeed,
+         i.kind === "dir_based" ? i.missing_content : i.why,
+       );
++      const need_id =
++        "need_id" in i && typeof i.need_id === "string" ? i.need_id : null;
++      const dir_id = i.kind === "dir_based" ? i.dir_id : null;
+       return {
+         label,
+         priority: i.priority,
+         direction_id: i.kind === "dir_based" ? i.direction_id : null,
+         gap_type: i.gap_type,
+-        dir_id: i.kind === "dir_based" ? i.dir_id : null,
+-        need_id: "need_id" in i && typeof i.need_id === "string" ? i.need_id : null,
++        dir_id,
++        need_id,
++        collection_cluster: resolveUiCollectionCluster({ need_id, dir_id }),
+       };
+     })
+     .filter((i) => Boolean(i.label));
+@@ -468,9 +531,10 @@ export function projectAdaptiveQuestionForUi(
+   });
+   const priorityRank = (p: string) => (p === "P0" ? 0 : p === "P1" ? 1 : 2);
+   needDetails.sort((a, b) => priorityRank(a.priority) - priorityRank(b.priority));
++  const formal_question_sent = projectFormalQuestionSent(session);
+   return {
+-    current_question:
+-      u?.last_sent_question?.question_text ?? plan?.question_text ?? null,
++    current_question: formal_question_sent,
++    formal_question_sent,
+     understanding_summary: u?.current_understanding?.summary ?? null,
+     understood_labels: understoodItems.map((item) => item.label),
+     need_labels: needDetails.map((i) => i.label),
+@@ -493,12 +557,7 @@ export function projectAdaptiveQuestionForUi(
+     readiness_reasons: u?.readiness.reasons ?? [],
+     readiness_can_ask: u?.readiness.can_ask ?? null,
+     budget_remaining: u?.budget.remaining_hard_budget ?? null,
+-    need_details: needDetails.map(({ label, priority, direction_id, gap_type }) => ({
+-      label,
+-      priority,
+-      direction_id,
+-      gap_type,
+-    })),
++    need_details: needDetails,
+     personal_pattern_insights: u?.personal_pattern_insight.insights ?? [],
+     readiness_progress_percent: u?.readiness_progress?.percent ?? null,
+     readiness_progress_complete: u?.readiness_progress?.complete ?? null,
+@@ -521,7 +580,10 @@ export type DecisionUnderstandingBoxView = {
+   personal_pattern_insights: string[];
+   /** True only when status=available and at least one non-empty insight text exists. */
+   show_personal_pattern: boolean;
++  /** Alias of formal_question_sent (compat). */
+   current_question: string | null;
++  /** Exact authorized formal question for this turn, or null. */
++  formal_question_sent: string | null;
+   current_intake_layer: string | null;
+ };
+ 
+@@ -584,25 +646,38 @@ export function projectDecisionUnderstandingBox(
+     ),
+     projectUserAssertedFacts(session),
+   );
+-  const stillNeed = Array.from(
+-    new Set(ui.need_labels.map(sanitizeNeedLabel).filter(Boolean)),
+-  );
+-  // Drop need labels that duplicate already-understood wording.
++  // Drop need rows that duplicate already-understood wording; keep identity + cluster.
+   const understoodSet = new Set(already.map((i) => i.label.toLowerCase()));
+   const hasDesiredOutcome = already.some((i) => i.kind === "desired_outcome");
+-  const stillNeedFiltered = stillNeed
+-    .filter((label) => !understoodSet.has(label.toLowerCase()))
+-    .filter((label) => {
+-      if (!hasDesiredOutcome) return true;
+-      // Do not keep generic "desired outcome" gaps once the user stated a goal.
+-      return !/期望达成|目标优先级|希望改变|desired\s+outcome|goal\s+priorit/i.test(
+-        label,
+-      );
++  const seenLabels = new Set<string>();
++  const stillNeedDetailsFiltered = ui.need_details
++    .map((item) => {
++      const label = sanitizeNeedLabel(item.label);
++      if (!label) return null;
++      return { ...item, label };
++    })
++    .filter((item): item is NeedDetailUiProjection => {
++      if (!item) return false;
++      const key = item.label.toLowerCase();
++      if (seenLabels.has(key)) return false;
++      if (understoodSet.has(key)) return false;
++      if (
++        hasDesiredOutcome &&
++        /期望达成|目标优先级|希望改变|desired\s+outcome|goal\s+priorit/i.test(
++          item.label,
++        )
++      ) {
++        return false;
++      }
++      seenLabels.add(key);
++      return true;
+     })
+     // Cap inventory dump — prioritize earlier (already P0/P1 sorted) items.
+     .slice(0, 8);
+-  const stillNeedGroups = buildStillNeedGroups(stillNeedFiltered, isZh);
+-  const currentFocusLabel = projectCurrentFocusLabel(session, stillNeedFiltered);
++  const stillNeedFiltered = stillNeedDetailsFiltered.map((i) => i.label);
++  const stillNeedGroups = buildStillNeedGroups(stillNeedDetailsFiltered, isZh);
++  const formalQuestionSent = ui.formal_question_sent;
++  const currentFocusLabel = projectCurrentFocusLabel(session);
+   const conflicts = ui.open_conflicts
+     .map((c) => userFacingText(c.statements.filter(Boolean).join(" \u2194 ")))
+     .filter((text) => text && !stillNeedFiltered.includes(text));
+@@ -619,7 +694,8 @@ export function projectDecisionUnderstandingBox(
+     conflicts,
+     personal_pattern_insights: [],
+     show_personal_pattern: false,
+-    current_question: userFacingText(ui.current_question) || null,
++    current_question: formalQuestionSent,
++    formal_question_sent: formalQuestionSent,
+     current_intake_layer: ui.current_intake_layer,
+   };
+ }
+diff --git a/scripts/test-di2-continuous-understanding-upgrade.ts b/scripts/test-di2-continuous-understanding-upgrade.ts
+index aaa06319..109c6a14 100644
+--- a/scripts/test-di2-continuous-understanding-upgrade.ts
++++ b/scripts/test-di2-continuous-understanding-upgrade.ts
+@@ -7,7 +7,12 @@ import assert from "node:assert/strict";
+ import { buildUnderstandingUserPayload } from "../lib/poju/decision-intake/understanding-context-payload";
+ import { computeReadinessProgress } from "../lib/poju/decision-intake/understanding-state";
+ import { applyUnderstandingModelToState } from "../lib/poju/decision-intake/understanding-response-model";
+-import { projectDecisionUnderstandingBox } from "../lib/poju/decision-intake/ui-projection";
++import {
++  projectAdaptiveQuestionForUi,
++  projectDecisionUnderstandingBox,
++  projectFormalQuestionSent,
++} from "../lib/poju/decision-intake/ui-projection";
++import { provenanceForKind } from "../lib/poju/decision-intake/conversation-provenance";
+ import type { PersonalProfileContext } from "../lib/poju/decision-intake/personal-profile-context";
+ import type { POJUSessionState } from "../lib/poju/types";
+ import type { DecisionBlueprint, UnderstandingState } from "../lib/poju/decision-intake/types";
+@@ -462,4 +467,556 @@ console.log("U2 UI projects asserted statuses from unified understanding");
+   assert.ok(box.still_need.includes("期望达成的结果"));
+ }
+ 
++function duBudget() {
++  return {
++    soft_budget_limit: 6,
++    hard_budget_limit: 10,
++    session_asked_count: 1,
++    review_cycle: 1,
++    cycle_base_asked: 0,
++    remaining_hard_budget: 9,
++    depth_by_dir: {},
++  };
++}
++
++function phaseDBaseUnderstanding(
++  overrides: Partial<UnderstandingState> = {},
++): UnderstandingState {
++  return {
++    ...baseUnderstanding(),
++    current_understanding: {
++      summary: "phase-d understanding",
++      decision_question: "两项目择一",
++      confirmed_briefs: [],
++      unconfirmed_briefs: [],
++      analysis_briefs: [],
++      conflict_briefs: [],
++      confidence: "low",
++    },
++    need_to_understand: {
++      items: [
++        {
++          kind: "dir_based",
++          dir_id: "DIR-DEF-OUTCOME",
++          need_id: "need:dc:DIR-DEF-OUTCOME",
++          ddr_ids: [],
++          direction_id: "DIRN_OUTCOME",
++          priority: "P0",
++          why: "outcome domain",
++          missing_content: "Alpha domain marker for outcomes",
++          may_affect_p5_ranking: true,
++          gap_type: "unknown",
++          must_continue: true,
++        },
++        {
++          kind: "dir_based",
++          dir_id: "DIR-OPT-CONSTRAINTS",
++          need_id: "need:dc:DIR-OPT-CONSTRAINTS",
++          ddr_ids: [],
++          direction_id: "DIRN_CONSTRAINTS",
++          priority: "P1",
++          why: "constraint domain",
++          missing_content: "Bravo domain marker for limits",
++          may_affect_p5_ranking: true,
++          gap_type: "unknown",
++          must_continue: true,
++        },
++      ],
++    },
++    readiness: { verdict: "continue", can_ask: true, reasons: [] },
++    budget: duBudget(),
++    ...overrides,
++  } as UnderstandingState;
++}
++
++function phaseDSession(input: {
++  messages: POJUSessionState["messages"];
++  understanding?: UnderstandingState;
++  adaptive_ask_plan?: POJUSessionState["adaptive_ask_plan"];
++  locked_output_locale?: string;
++}): POJUSessionState {
++  return {
++    session_id: "phase-d",
++    original_question: "两项目择一",
++    locked_output_locale: input.locked_output_locale ?? "en",
++    messages: input.messages,
++    adaptive_ask_plan: input.adaptive_ask_plan ?? null,
++    decision_context: {
++      context_id: "c",
++      version: 1,
++      status: "draft",
++      content_hash: "h",
++      created_at: "t0",
++      updated_at: "t0",
++      definition: {
++        concrete_event: null,
++        stakes: null,
++        desired_outcome: null,
++        decision_question: "两项目择一",
++        goal_priorities: [],
++        unacceptable_outcomes: [],
++      },
++      reality_facts: [],
++      dirs: [
++        {
++          dir_id: "DIR-DEF-OUTCOME",
++          need: "Alpha domain marker for outcomes",
++          current_state: "unknown",
++          id_lifecycle: "active",
++          may_affect_p5_ranking: true,
++        },
++        {
++          dir_id: "DIR-OPT-CONSTRAINTS",
++          need: "Bravo domain marker for limits",
++          current_state: "unknown",
++          id_lifecycle: "active",
++          may_affect_p5_ranking: true,
++        },
++        {
++          dir_id: "DIR-OPT-ON-TABLE",
++          need: "Charlie domain marker for alternatives",
++          current_state: "unknown",
++          id_lifecycle: "active",
++          may_affect_p5_ranking: true,
++        },
++      ],
++      conflicts: [],
++      constraints: [],
++    },
++    decision_understanding: input.understanding ?? phaseDBaseUnderstanding(),
++  } as unknown as POJUSessionState;
++}
++
++const UNSENT_PLAN_QUESTION =
++  "Unsent plan text that must never become Current focus or formal question?";
++const SENT_FORMAL_QUESTION =
++  "Exact formal question already authorized and displayed to the user?";
++
++console.log("D1-A no formal question sent — unsent plan / layer / open needs");
++{
++  const layers = [
++    "problem_understanding",
++    "desired_outcome",
++    "report_details",
++  ] as const;
++  for (const layer of layers) {
++    const session = phaseDSession({
++      messages: [
++        {
++          role: "user",
++          content: "latest user turn",
++          timestamp: "2026-12-17T10:00:00.000Z",
++          client_id: "u_latest",
++        },
++      ],
++      adaptive_ask_plan: {
++        plan_id: "plan_unsent",
++        question_text: UNSENT_PLAN_QUESTION,
++        direction_id: "DIRN_OUTCOME",
++        dir_ids: ["DIR-DEF-OUTCOME"],
++        need_ids: ["need:dc:DIR-DEF-OUTCOME"],
++        missing_info: "Alpha domain marker for outcomes",
++        expected_info: null,
++        decision_value: null,
++      } as never,
++      understanding: phaseDBaseUnderstanding({
++        current_intake_layer: layer,
++        next_question_plan: {
++          plan_id: "plan_next_unsent",
++          question_text: "Next plan also unsent — ignore me",
++          direction_id: "DIRN_OUTCOME",
++          dir_ids: ["DIR-DEF-OUTCOME"],
++          need_ids: ["need:dc:DIR-DEF-OUTCOME"],
++          missing_info: "Alpha domain marker for outcomes",
++        } as never,
++        last_sent_question: null,
++      }),
++    });
++    const box = projectDecisionUnderstandingBox(session);
++    const ui = projectAdaptiveQuestionForUi(session);
++    assert.equal(box.formal_question_sent, null);
++    assert.equal(box.current_question, null);
++    assert.equal(box.current_focus_label, null);
++    assert.equal(ui.formal_question_sent, null);
++    assert.equal(ui.current_question, null);
++    assert.equal(projectFormalQuestionSent(session), null);
++    assert.ok(box.still_need.length > 0);
++  }
++}
++
++console.log("D1-A/B stale last_sent_question and pre-turn formal ask do not qualify");
++{
++  const staleQ = "Stale last-sent question from an older turn?";
++  const sessionNatural = phaseDSession({
++    messages: [
++      {
++        role: "user",
++        content: "older user",
++        timestamp: "2026-12-17T09:00:00.000Z",
++        client_id: "u_old",
++      },
++      {
++        role: "assistant",
++        content: staleQ,
++        timestamp: "2026-12-17T09:01:00.000Z",
++        client_id: "a_old_formal",
++        meta: {
++          di2_authorized_ask_displayed: true,
++          conversation_provenance: provenanceForKind("assistant_formal_question"),
++        },
++      },
++      {
++        role: "user",
++        content: "newer user turn",
++        timestamp: "2026-12-17T10:00:00.000Z",
++        client_id: "u_new",
++      },
++      {
++        role: "assistant",
++        content: "Natural acknowledgment only.",
++        timestamp: "2026-12-17T10:01:00.000Z",
++        client_id: "a_natural",
++        meta: {
++          di2_natural_reply_displayed: true,
++          conversation_provenance: provenanceForKind("assistant_natural_response"),
++        },
++      },
++    ],
++    understanding: phaseDBaseUnderstanding({
++      last_sent_question: {
++        question_text: staleQ,
++        plan_id: "plan_stale",
++        direction_id: "DIRN_OUTCOME",
++        dir_ids: ["DIR-DEF-OUTCOME"],
++        ddr_ids: [],
++        need_ids: ["need:dc:DIR-DEF-OUTCOME"],
++        turn_id: "old_turn",
++      },
++      next_question_plan: {
++        plan_id: "plan_stale",
++        question_text: staleQ,
++        direction_id: "DIRN_OUTCOME",
++        dir_ids: ["DIR-DEF-OUTCOME"],
++        need_ids: ["need:dc:DIR-DEF-OUTCOME"],
++        missing_info: "Alpha domain marker for outcomes",
++      } as never,
++    }),
++  });
++  const box = projectDecisionUnderstandingBox(sessionNatural);
++  assert.equal(box.formal_question_sent, null);
++  assert.equal(box.current_question, null);
++  assert.equal(box.current_focus_label, null);
++}
++
++console.log("D1-C natural-only / system-status / conflicting markers never project formal ask");
++{
++  const cases: Array<{
++    name: string;
++    meta: Record<string, unknown>;
++  }> = [
++    {
++      name: "natural_only",
++      meta: {
++        di2_natural_reply_displayed: true,
++        conversation_provenance: provenanceForKind("assistant_natural_response"),
++      },
++    },
++    {
++      name: "system_status",
++      meta: {
++        m1_fail_closed: true,
++        conversation_provenance: provenanceForKind("system_status"),
++      },
++    },
++    {
++      name: "marker_without_formal_provenance",
++      meta: {
++        di2_authorized_ask_displayed: true,
++        conversation_provenance: provenanceForKind("assistant_natural_response"),
++      },
++    },
++    {
++      name: "formal_provenance_without_marker",
++      meta: {
++        conversation_provenance: provenanceForKind("assistant_formal_question"),
++      },
++    },
++  ];
++  for (const c of cases) {
++    const session = phaseDSession({
++      messages: [
++        {
++          role: "user",
++          content: "user",
++          timestamp: "2026-12-17T10:00:00.000Z",
++          client_id: `u_${c.name}`,
++        },
++        {
++          role: "assistant",
++          content: "assistant body",
++          timestamp: "2026-12-17T10:01:00.000Z",
++          client_id: `a_${c.name}`,
++          meta: c.meta,
++        },
++      ],
++      understanding: phaseDBaseUnderstanding({
++        last_sent_question: {
++          question_text: SENT_FORMAL_QUESTION,
++          plan_id: "plan_sent",
++          direction_id: "DIRN_OUTCOME",
++          dir_ids: ["DIR-DEF-OUTCOME"],
++          ddr_ids: [],
++          need_ids: ["need:dc:DIR-DEF-OUTCOME"],
++          turn_id: "t1",
++        },
++      }),
++    });
++    const box = projectDecisionUnderstandingBox(session);
++    assert.equal(box.formal_question_sent, null, c.name);
++    assert.equal(box.current_focus_label, null, c.name);
++  }
++}
++
++console.log("D1-D authorized formal question projects exact text + Need/DIR focus");
++{
++  const session = phaseDSession({
++    messages: [
++      {
++        role: "user",
++        content: "user",
++        timestamp: "2026-12-17T10:00:00.000Z",
++        client_id: "u_formal",
++      },
++      {
++        role: "assistant",
++        content: `${SENT_FORMAL_QUESTION}\n\nNatural note stays separate.`,
++        timestamp: "2026-12-17T10:01:00.000Z",
++        client_id: "a_formal",
++        meta: {
++          di2_authorized_ask_displayed: true,
++          di2_natural_reply_displayed: true,
++          conversation_provenance: provenanceForKind("assistant_formal_question"),
++        },
++      },
++    ],
++    adaptive_ask_plan: {
++      plan_id: "plan_other_unrelated",
++      question_text: UNSENT_PLAN_QUESTION,
++      direction_id: "DIRN_CONSTRAINTS",
++      dir_ids: ["DIR-OPT-CONSTRAINTS"],
++      need_ids: ["need:dc:DIR-OPT-CONSTRAINTS"],
++      missing_info: "Bravo domain marker for limits",
++    } as never,
++    understanding: phaseDBaseUnderstanding({
++      last_sent_question: {
++        question_text: SENT_FORMAL_QUESTION,
++        plan_id: "plan_sent_match",
++        direction_id: "DIRN_OUTCOME",
++        dir_ids: ["DIR-DEF-OUTCOME"],
++        ddr_ids: [],
++        need_ids: ["need:dc:DIR-DEF-OUTCOME"],
++        turn_id: "t_sent",
++      },
++      next_question_plan: {
++        plan_id: "plan_sent_match",
++        question_text: SENT_FORMAL_QUESTION,
++        direction_id: "DIRN_OUTCOME",
++        dir_ids: ["DIR-DEF-OUTCOME"],
++        need_ids: ["need:dc:DIR-DEF-OUTCOME"],
++        missing_info: "Alpha domain marker for outcomes",
++      } as never,
++    }),
++  });
++  const box = projectDecisionUnderstandingBox(session);
++  assert.equal(box.formal_question_sent, SENT_FORMAL_QUESTION);
++  assert.equal(box.current_question, SENT_FORMAL_QUESTION);
++  assert.ok(box.current_focus_label);
++  assert.match(box.current_focus_label ?? "", /Alpha domain marker for outcomes/i);
++  assert.doesNotMatch(box.current_focus_label ?? "", /Bravo|Unsent plan/i);
++  // Natural + authorized both true on the assistant meta — formal projection still works.
++  assert.equal(
++    session.messages[1]?.meta?.di2_natural_reply_displayed,
++    true,
++  );
++}
++
++console.log("D1-E SSOT collection_cluster grouping independent of label language");
++{
++  // Empty DC dirs so projected labels come from missing_content (no cue-word leakage).
++  const session = {
++    ...phaseDSession({
++      locked_output_locale: "en",
++      messages: [],
++      understanding: phaseDBaseUnderstanding({
++        need_to_understand: {
++          items: [
++            {
++              kind: "dir_based",
++              dir_id: "DIR-DEF-OUTCOME",
++              need_id: "need:dc:DIR-DEF-OUTCOME",
++              ddr_ids: [],
++              direction_id: "D1",
++              priority: "P0",
++              why: "x",
++              missing_content: "Alpha domain marker without cue words",
++              may_affect_p5_ranking: true,
++              gap_type: "unknown",
++              must_continue: true,
++            },
++            {
++              kind: "dir_based",
++              dir_id: "DIR-OPT-CONSTRAINTS",
++              need_id: "need:dc:DIR-OPT-CONSTRAINTS",
++              ddr_ids: [],
++              direction_id: "D2",
++              priority: "P0",
++              why: "x",
++              missing_content: "Bravo domain marker without cue words",
++              may_affect_p5_ranking: true,
++              gap_type: "unknown",
++              must_continue: true,
++            },
++            {
++              kind: "dir_based",
++              dir_id: "DIR-DEF-UNACCEPTABLE",
++              need_id: "need:dc:DIR-DEF-UNACCEPTABLE",
++              ddr_ids: [],
++              direction_id: "D3",
++              priority: "P1",
++              why: "x",
++              missing_content: "Delta domain marker without cue words",
++              may_affect_p5_ranking: true,
++              gap_type: "unknown",
++              must_continue: true,
++            },
++            {
++              kind: "dir_based",
++              dir_id: "DIR-STATUS-QUO",
++              need_id: "need:dc:DIR-STATUS-QUO",
++              ddr_ids: [],
++              direction_id: "D4",
++              priority: "P1",
++              why: "x",
++              missing_content: "Echo domain marker without cue words",
++              may_affect_p5_ranking: true,
++              gap_type: "unknown",
++              must_continue: true,
++            },
++            {
++              kind: "dir_based",
++              dir_id: "DIR-OPT-ON-TABLE",
++              need_id: "need:dc:DIR-OPT-ON-TABLE",
++              ddr_ids: [],
++              direction_id: "D5",
++              priority: "P1",
++              why: "x",
++              missing_content: "Foxtrot domain marker without cue words",
++              may_affect_p5_ranking: true,
++              gap_type: "unknown",
++              must_continue: true,
++            },
++            {
++              kind: "dir_based",
++              dir_id: "DIR-STAKEHOLDERS",
++              need_id: "need:dc:DIR-STAKEHOLDERS",
++              ddr_ids: [],
++              direction_id: "D6",
++              priority: "P2",
++              why: "x",
++              missing_content: "Golf domain marker without cue words",
++              may_affect_p5_ranking: false,
++              gap_type: "unknown",
++              must_continue: false,
++            },
++            // DIR-only lookup (no need_id) — resolve via SSOT dir ownership.
++            {
++              kind: "dir_based",
++              dir_id: "DIR-JOB-OFFER",
++              ddr_ids: [],
++              direction_id: "D7",
++              priority: "P2",
++              why: "x",
++              missing_content: "India domain marker via exact association id",
++              may_affect_p5_ranking: false,
++              gap_type: "unknown",
++              must_continue: false,
++            },
++            {
++              kind: "dir_based",
++              dir_id: "DIR-NOT-IN-SSOT-XYZ",
++              ddr_ids: [],
++              direction_id: "D8",
++              priority: "P2",
++              why: "x",
++              missing_content: "Hotel unknown inventory row",
++              may_affect_p5_ranking: false,
++              gap_type: "unknown",
++              must_continue: false,
++            },
++          ],
++        },
++      }),
++    }),
++    decision_context: {
++      ...phaseDSession({ messages: [] }).decision_context,
++      dirs: [],
++    },
++  } as POJUSessionState;
++  const ui = projectAdaptiveQuestionForUi(session);
++  const byLabel = new Map(ui.need_details.map((d) => [d.label, d]));
++  assert.equal(
++    byLabel.get("Alpha domain marker without cue words")?.collection_cluster,
++    "desired_outcome",
++  );
++  assert.equal(
++    byLabel.get("Bravo domain marker without cue words")?.collection_cluster,
++    "constraints_and_resources",
++  );
++  assert.equal(
++    byLabel.get("Delta domain marker without cue words")?.collection_cluster,
++    "risk_and_exit",
++  );
++  assert.equal(
++    byLabel.get("Echo domain marker without cue words")?.collection_cluster,
++    "problem_and_current_state",
++  );
++  assert.equal(
++    byLabel.get("Foxtrot domain marker without cue words")?.collection_cluster,
++    "options_and_tradeoffs",
++  );
++  assert.equal(
++    byLabel.get("Golf domain marker without cue words")?.collection_cluster,
++    "topic_specific",
++  );
++  assert.equal(
++    byLabel.get("India domain marker via exact association id")?.need_id,
++    null,
++  );
++  assert.equal(
++    byLabel.get("India domain marker via exact association id")?.collection_cluster,
++    "topic_specific",
++  );
++  assert.equal(
++    byLabel.get("Hotel unknown inventory row")?.collection_cluster,
++    null,
++  );
++
++  const box = projectDecisionUnderstandingBox(session);
++  const want = box.still_need_groups.find((g) => g.id === "want");
++  const bear = box.still_need_groups.find((g) => g.id === "bear");
++  const face = box.still_need_groups.find((g) => g.id === "face");
++  assert.ok(want?.items.some((i) => /Alpha/.test(i)));
++  assert.ok(bear?.items.some((i) => /Bravo/.test(i)));
++  assert.ok(bear?.items.some((i) => /Delta/.test(i)));
++  assert.ok(face?.items.some((i) => /Echo/.test(i)));
++  assert.ok(face?.items.some((i) => /Foxtrot/.test(i)));
++  assert.ok(face?.items.some((i) => /Golf/.test(i)));
++  assert.ok(face?.items.some((i) => /India/.test(i)));
++  assert.ok(face?.items.some((i) => /Hotel/.test(i)));
++  // Labels deliberately avoid goal/outcome/risk/constraint/want/bear cue words.
++  for (const item of box.still_need) {
++    assert.doesNotMatch(item, /\b(goal|outcome|risk|constraint|want|bear)\b/i);
++  }
++}
++
+ console.log("ALL continuous understanding upgrade checks passed");
+diff --git a/lib/poju/decision-intake/report-need-ui-collection-cluster.ts b/lib/poju/decision-intake/report-need-ui-collection-cluster.ts
+new file mode 100644
+index 00000000..28146a96
+--- /dev/null
++++ b/lib/poju/decision-intake/report-need-ui-collection-cluster.ts
+@@ -0,0 +1,44 @@
++/**
++ * Client-safe Need → collection_cluster lookup for Decision Understanding UI.
++ * Derived from Report Information Needs SSOT — no label/keyword classification.
++ */
++
++import {
++  REPORT_INFORMATION_NEEDS,
++  reportInformationNeedById,
++  type ReportCollectionCluster,
++} from "./report-information-needs.v1";
++
++/** First SSOT Need that owns each DIR (stable catalog order). */
++const DIR_ID_TO_COLLECTION_CLUSTER: ReadonlyMap<string, ReportCollectionCluster> =
++  (() => {
++    const map = new Map<string, ReportCollectionCluster>();
++    for (const need of REPORT_INFORMATION_NEEDS) {
++      for (const dirId of need.dir_ids) {
++        if (!map.has(dirId)) map.set(dirId, need.collection_cluster);
++      }
++    }
++    return map;
++  })();
++
++/**
++ * Resolve collection_cluster by exact need_id, else by exact dir_id ownership.
++ * Returns null when no SSOT match (caller uses neutral face fallback).
++ */
++export function resolveUiCollectionCluster(input: {
++  need_id?: string | null;
++  dir_id?: string | null;
++}): ReportCollectionCluster | null {
++  const needId = input.need_id?.trim();
++  if (needId) {
++    const need = reportInformationNeedById(needId);
++    if (need) return need.collection_cluster;
++  }
++  const dirId = input.dir_id?.trim();
++  if (dirId) {
++    return DIR_ID_TO_COLLECTION_CLUSTER.get(dirId) ?? null;
++  }
++  return null;
++}
++
++export type { ReportCollectionCluster };

@@ -7,7 +7,12 @@ import assert from "node:assert/strict";
 import { buildUnderstandingUserPayload } from "../lib/poju/decision-intake/understanding-context-payload";
 import { computeReadinessProgress } from "../lib/poju/decision-intake/understanding-state";
 import { applyUnderstandingModelToState } from "../lib/poju/decision-intake/understanding-response-model";
-import { projectDecisionUnderstandingBox } from "../lib/poju/decision-intake/ui-projection";
+import {
+  projectAdaptiveQuestionForUi,
+  projectDecisionUnderstandingBox,
+  projectFormalQuestionSent,
+} from "../lib/poju/decision-intake/ui-projection";
+import { provenanceForKind } from "../lib/poju/decision-intake/conversation-provenance";
 import type { PersonalProfileContext } from "../lib/poju/decision-intake/personal-profile-context";
 import type { POJUSessionState } from "../lib/poju/types";
 import type { DecisionBlueprint, UnderstandingState } from "../lib/poju/decision-intake/types";
@@ -460,6 +465,1047 @@ console.log("U2 UI projects asserted statuses from unified understanding");
   assert.equal(box.progress_percent, 25);
   assert.ok(box.already_understood.some((i) => i.status === "asserted"));
   assert.ok(box.still_need.includes("期望达成的结果"));
+}
+
+function duBudget() {
+  return {
+    soft_budget_limit: 6,
+    hard_budget_limit: 10,
+    session_asked_count: 1,
+    review_cycle: 1,
+    cycle_base_asked: 0,
+    remaining_hard_budget: 9,
+    depth_by_dir: {},
+  };
+}
+
+function phaseDBaseUnderstanding(
+  overrides: Partial<UnderstandingState> = {},
+): UnderstandingState {
+  return {
+    ...baseUnderstanding(),
+    current_understanding: {
+      summary: "phase-d understanding",
+      decision_question: "两项目择一",
+      confirmed_briefs: [],
+      unconfirmed_briefs: [],
+      analysis_briefs: [],
+      conflict_briefs: [],
+      confidence: "low",
+    },
+    need_to_understand: {
+      items: [
+        {
+          kind: "dir_based",
+          dir_id: "DIR-DEF-OUTCOME",
+          need_id: "need:dc:DIR-DEF-OUTCOME",
+          ddr_ids: [],
+          direction_id: "DIRN_OUTCOME",
+          priority: "P0",
+          why: "outcome domain",
+          missing_content: "Alpha domain marker for outcomes",
+          may_affect_p5_ranking: true,
+          gap_type: "unknown",
+          must_continue: true,
+        },
+        {
+          kind: "dir_based",
+          dir_id: "DIR-OPT-CONSTRAINTS",
+          need_id: "need:dc:DIR-OPT-CONSTRAINTS",
+          ddr_ids: [],
+          direction_id: "DIRN_CONSTRAINTS",
+          priority: "P1",
+          why: "constraint domain",
+          missing_content: "Bravo domain marker for limits",
+          may_affect_p5_ranking: true,
+          gap_type: "unknown",
+          must_continue: true,
+        },
+      ],
+    },
+    readiness: { verdict: "continue", can_ask: true, reasons: [] },
+    budget: duBudget(),
+    ...overrides,
+  } as UnderstandingState;
+}
+
+function phaseDSession(input: {
+  messages: POJUSessionState["messages"];
+  understanding?: UnderstandingState;
+  adaptive_ask_plan?: POJUSessionState["adaptive_ask_plan"];
+  locked_output_locale?: string;
+}): POJUSessionState {
+  return {
+    session_id: "phase-d",
+    original_question: "两项目择一",
+    locked_output_locale: input.locked_output_locale ?? "en",
+    messages: input.messages,
+    adaptive_ask_plan: input.adaptive_ask_plan ?? null,
+    decision_context: {
+      context_id: "c",
+      version: 1,
+      status: "draft",
+      content_hash: "h",
+      created_at: "t0",
+      updated_at: "t0",
+      definition: {
+        concrete_event: null,
+        stakes: null,
+        desired_outcome: null,
+        decision_question: "两项目择一",
+        goal_priorities: [],
+        unacceptable_outcomes: [],
+      },
+      reality_facts: [],
+      dirs: [
+        {
+          dir_id: "DIR-DEF-OUTCOME",
+          need: "Alpha domain marker for outcomes",
+          current_state: "unknown",
+          id_lifecycle: "active",
+          may_affect_p5_ranking: true,
+        },
+        {
+          dir_id: "DIR-OPT-CONSTRAINTS",
+          need: "Bravo domain marker for limits",
+          current_state: "unknown",
+          id_lifecycle: "active",
+          may_affect_p5_ranking: true,
+        },
+        {
+          dir_id: "DIR-OPT-ON-TABLE",
+          need: "Charlie domain marker for alternatives",
+          current_state: "unknown",
+          id_lifecycle: "active",
+          may_affect_p5_ranking: true,
+        },
+      ],
+      conflicts: [],
+      constraints: [],
+    },
+    decision_understanding: input.understanding ?? phaseDBaseUnderstanding(),
+  } as unknown as POJUSessionState;
+}
+
+const UNSENT_PLAN_QUESTION =
+  "Unsent plan text that must never become Current focus or formal question?";
+const SENT_FORMAL_QUESTION =
+  "Exact formal question already authorized and displayed to the user?";
+
+console.log("D1-A no formal question sent — unsent plan / layer / open needs");
+{
+  const layers = [
+    "problem_understanding",
+    "desired_outcome",
+    "report_details",
+  ] as const;
+  for (const layer of layers) {
+    const session = phaseDSession({
+      messages: [
+        {
+          role: "user",
+          content: "latest user turn",
+          timestamp: "2026-12-17T10:00:00.000Z",
+          client_id: "u_latest",
+        },
+      ],
+      adaptive_ask_plan: {
+        plan_id: "plan_unsent",
+        question_text: UNSENT_PLAN_QUESTION,
+        direction_id: "DIRN_OUTCOME",
+        dir_ids: ["DIR-DEF-OUTCOME"],
+        need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+        missing_info: "Alpha domain marker for outcomes",
+        expected_info: null,
+        decision_value: null,
+      } as never,
+      understanding: phaseDBaseUnderstanding({
+        current_intake_layer: layer,
+        next_question_plan: {
+          plan_id: "plan_next_unsent",
+          question_text: "Next plan also unsent — ignore me",
+          direction_id: "DIRN_OUTCOME",
+          dir_ids: ["DIR-DEF-OUTCOME"],
+          need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+          missing_info: "Alpha domain marker for outcomes",
+        } as never,
+        last_sent_question: null,
+      }),
+    });
+    const box = projectDecisionUnderstandingBox(session);
+    const ui = projectAdaptiveQuestionForUi(session);
+    assert.equal(box.formal_question_sent, null);
+    assert.equal(box.current_question, null);
+    assert.equal(box.current_focus_label, null);
+    assert.equal(ui.formal_question_sent, null);
+    assert.equal(ui.current_question, null);
+    assert.equal(projectFormalQuestionSent(session), null);
+    assert.ok(box.still_need.length > 0);
+  }
+}
+
+console.log("D1-A/B stale last_sent_question and pre-turn formal ask do not qualify");
+{
+  const staleQ = "Stale last-sent question from an older turn?";
+  const sessionNatural = phaseDSession({
+    messages: [
+      {
+        role: "user",
+        content: "older user",
+        timestamp: "2026-12-17T09:00:00.000Z",
+        client_id: "u_old",
+      },
+      {
+        role: "assistant",
+        content: staleQ,
+        timestamp: "2026-12-17T09:01:00.000Z",
+        client_id: "a_old_formal",
+        meta: {
+          di2_authorized_ask_displayed: true,
+          conversation_provenance: provenanceForKind("assistant_formal_question"),
+        },
+      },
+      {
+        role: "user",
+        content: "newer user turn",
+        timestamp: "2026-12-17T10:00:00.000Z",
+        client_id: "u_new",
+      },
+      {
+        role: "assistant",
+        content: "Natural acknowledgment only.",
+        timestamp: "2026-12-17T10:01:00.000Z",
+        client_id: "a_natural",
+        meta: {
+          di2_natural_reply_displayed: true,
+          conversation_provenance: provenanceForKind("assistant_natural_response"),
+        },
+      },
+    ],
+    understanding: phaseDBaseUnderstanding({
+      last_sent_question: {
+        question_text: staleQ,
+        plan_id: "plan_stale",
+        direction_id: "DIRN_OUTCOME",
+        dir_ids: ["DIR-DEF-OUTCOME"],
+        ddr_ids: [],
+        need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+        turn_id: "old_turn",
+      },
+      next_question_plan: {
+        plan_id: "plan_stale",
+        question_text: staleQ,
+        direction_id: "DIRN_OUTCOME",
+        dir_ids: ["DIR-DEF-OUTCOME"],
+        need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+        missing_info: "Alpha domain marker for outcomes",
+      } as never,
+    }),
+  });
+  const box = projectDecisionUnderstandingBox(sessionNatural);
+  assert.equal(box.formal_question_sent, null);
+  assert.equal(box.current_question, null);
+  assert.equal(box.current_focus_label, null);
+}
+
+console.log("D1-C natural-only / system-status / conflicting markers never project formal ask");
+{
+  const cases: Array<{
+    name: string;
+    meta: Record<string, unknown>;
+  }> = [
+    {
+      name: "natural_only",
+      meta: {
+        di2_natural_reply_displayed: true,
+        conversation_provenance: provenanceForKind("assistant_natural_response"),
+      },
+    },
+    {
+      name: "system_status",
+      meta: {
+        m1_fail_closed: true,
+        conversation_provenance: provenanceForKind("system_status"),
+      },
+    },
+    {
+      name: "marker_without_formal_provenance",
+      meta: {
+        di2_authorized_ask_displayed: true,
+        conversation_provenance: provenanceForKind("assistant_natural_response"),
+      },
+    },
+    {
+      name: "formal_provenance_without_marker",
+      meta: {
+        conversation_provenance: provenanceForKind("assistant_formal_question"),
+      },
+    },
+  ];
+  for (const c of cases) {
+    const session = phaseDSession({
+      messages: [
+        {
+          role: "user",
+          content: "user",
+          timestamp: "2026-12-17T10:00:00.000Z",
+          client_id: `u_${c.name}`,
+        },
+        {
+          role: "assistant",
+          content: "assistant body",
+          timestamp: "2026-12-17T10:01:00.000Z",
+          client_id: `a_${c.name}`,
+          meta: c.meta,
+        },
+      ],
+      understanding: phaseDBaseUnderstanding({
+        last_sent_question: {
+          question_text: SENT_FORMAL_QUESTION,
+          plan_id: "plan_sent",
+          direction_id: "DIRN_OUTCOME",
+          dir_ids: ["DIR-DEF-OUTCOME"],
+          ddr_ids: [],
+          need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+          turn_id: "t1",
+        },
+      }),
+    });
+    const box = projectDecisionUnderstandingBox(session);
+    assert.equal(box.formal_question_sent, null, c.name);
+    assert.equal(box.current_focus_label, null, c.name);
+  }
+}
+
+console.log("D1-D authorized formal question projects exact text + Need/DIR focus");
+{
+  const session = phaseDSession({
+    messages: [
+      {
+        role: "user",
+        content: "user",
+        timestamp: "2026-12-17T10:00:00.000Z",
+        client_id: "u_formal",
+      },
+      {
+        role: "assistant",
+        content: `${SENT_FORMAL_QUESTION}\n\nNatural note stays separate.`,
+        timestamp: "2026-12-17T10:01:00.000Z",
+        client_id: "a_formal",
+        meta: {
+          di2_authorized_ask_displayed: true,
+          di2_authorized_ask_plan_id: "plan_sent_match",
+          di2_natural_reply_displayed: true,
+          conversation_provenance: provenanceForKind("assistant_formal_question"),
+        },
+      },
+    ],
+    adaptive_ask_plan: {
+      plan_id: "plan_other_unrelated",
+      question_text: UNSENT_PLAN_QUESTION,
+      direction_id: "DIRN_CONSTRAINTS",
+      dir_ids: ["DIR-OPT-CONSTRAINTS"],
+      need_ids: ["need:dc:DIR-OPT-CONSTRAINTS"],
+      missing_info: "Bravo domain marker for limits",
+    } as never,
+    understanding: phaseDBaseUnderstanding({
+      last_sent_question: {
+        question_text: SENT_FORMAL_QUESTION,
+        plan_id: "plan_sent_match",
+        direction_id: "DIRN_OUTCOME",
+        dir_ids: ["DIR-DEF-OUTCOME"],
+        ddr_ids: [],
+        need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+        turn_id: "t_sent",
+      },
+      next_question_plan: {
+        plan_id: "plan_sent_match",
+        question_text: SENT_FORMAL_QUESTION,
+        direction_id: "DIRN_OUTCOME",
+        dir_ids: ["DIR-DEF-OUTCOME"],
+        need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+        missing_info: "Alpha domain marker for outcomes",
+      } as never,
+    }),
+  });
+  const box = projectDecisionUnderstandingBox(session);
+  assert.equal(box.formal_question_sent, SENT_FORMAL_QUESTION);
+  assert.equal(box.current_question, SENT_FORMAL_QUESTION);
+  assert.ok(box.current_focus_label);
+  assert.match(box.current_focus_label ?? "", /Alpha domain marker for outcomes/i);
+  assert.doesNotMatch(box.current_focus_label ?? "", /Bravo|Unsent plan/i);
+  // Natural + authorized both true on the assistant meta — formal projection still works.
+  assert.equal(
+    session.messages[1]?.meta?.di2_natural_reply_displayed,
+    true,
+  );
+}
+
+console.log("D1-FU1 formal display must bind to last_sent_question record");
+{
+  const assertAllNull = (box: ReturnType<typeof projectDecisionUnderstandingBox>, label: string) => {
+    assert.equal(box.formal_question_sent, null, label);
+    assert.equal(box.current_question, null, label);
+    assert.equal(box.current_focus_label, null, label);
+  };
+
+  // A. Formal marker + formal provenance + stale last_sent (different plan_id) → null
+  {
+    const session = phaseDSession({
+      messages: [
+        {
+          role: "user",
+          content: "user",
+          timestamp: "2026-12-17T10:00:00.000Z",
+          client_id: "u_fu1_a",
+        },
+        {
+          role: "assistant",
+          content: "Fresh formal display shell",
+          timestamp: "2026-12-17T10:01:00.000Z",
+          client_id: "a_fu1_a",
+          meta: {
+            di2_authorized_ask_displayed: true,
+            di2_authorized_ask_plan_id: "plan_displayed_now",
+            conversation_provenance: provenanceForKind("assistant_formal_question"),
+          },
+        },
+      ],
+      understanding: phaseDBaseUnderstanding({
+        last_sent_question: {
+          question_text: "Stale question that must not project",
+          plan_id: "plan_stale_other",
+          direction_id: "DIRN_OUTCOME",
+          dir_ids: ["DIR-DEF-OUTCOME"],
+          ddr_ids: [],
+          need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+          turn_id: "old_turn",
+        },
+      }),
+    });
+    assertAllNull(projectDecisionUnderstandingBox(session), "A stale plan_id");
+  }
+
+  // B. Matching message plan_id + sent record plan_id → exact stored question
+  {
+    const exact = "Bound exact formal question text — preserve bytes!";
+    const session = phaseDSession({
+      messages: [
+        {
+          role: "user",
+          content: "user",
+          timestamp: "2026-12-17T10:00:00.000Z",
+          client_id: "u_fu1_b",
+        },
+        {
+          role: "assistant",
+          content: exact,
+          timestamp: "2026-12-17T10:01:00.000Z",
+          client_id: "a_fu1_b",
+          meta: {
+            di2_authorized_ask_displayed: true,
+            di2_authorized_ask_plan_id: "plan_bound",
+            conversation_provenance: provenanceForKind("assistant_formal_question"),
+          },
+        },
+      ],
+      understanding: phaseDBaseUnderstanding({
+        last_sent_question: {
+          question_text: exact,
+          plan_id: "plan_bound",
+          direction_id: "DIRN_OUTCOME",
+          dir_ids: ["DIR-DEF-OUTCOME"],
+          ddr_ids: [],
+          need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+          turn_id: "u_fu1_b",
+        },
+        next_question_plan: {
+          plan_id: "plan_bound",
+          question_text: exact,
+          direction_id: "DIRN_OUTCOME",
+          dir_ids: ["DIR-DEF-OUTCOME"],
+          need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+          missing_info: "Alpha domain marker for outcomes",
+        } as never,
+      }),
+    });
+    const box = projectDecisionUnderstandingBox(session);
+    assert.equal(box.formal_question_sent, exact);
+    assert.equal(box.current_question, exact);
+    assert.match(box.current_focus_label ?? "", /Alpha domain marker for outcomes/i);
+  }
+
+  // C. Formal marker + missing last_sent → null
+  {
+    const session = phaseDSession({
+      messages: [
+        {
+          role: "user",
+          content: "user",
+          timestamp: "2026-12-17T10:00:00.000Z",
+          client_id: "u_fu1_c",
+        },
+        {
+          role: "assistant",
+          content: "displayed",
+          timestamp: "2026-12-17T10:01:00.000Z",
+          client_id: "a_fu1_c",
+          meta: {
+            di2_authorized_ask_displayed: true,
+            di2_authorized_ask_plan_id: "plan_orphan",
+            conversation_provenance: provenanceForKind("assistant_formal_question"),
+          },
+        },
+      ],
+      understanding: phaseDBaseUnderstanding({ last_sent_question: null }),
+    });
+    assertAllNull(projectDecisionUnderstandingBox(session), "C missing last_sent");
+  }
+
+  // D. Formal marker + empty/invalid sent record → null
+  {
+    const session = phaseDSession({
+      messages: [
+        {
+          role: "user",
+          content: "user",
+          timestamp: "2026-12-17T10:00:00.000Z",
+          client_id: "u_fu1_d",
+        },
+        {
+          role: "assistant",
+          content: "displayed",
+          timestamp: "2026-12-17T10:01:00.000Z",
+          client_id: "a_fu1_d",
+          meta: {
+            di2_authorized_ask_displayed: true,
+            di2_authorized_ask_plan_id: "plan_x",
+            conversation_provenance: provenanceForKind("assistant_formal_question"),
+          },
+        },
+      ],
+      understanding: phaseDBaseUnderstanding({
+        last_sent_question: {
+          question_text: "",
+          plan_id: "plan_x",
+          direction_id: "DIRN_OUTCOME",
+          dir_ids: ["DIR-DEF-OUTCOME"],
+          ddr_ids: [],
+          need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+          turn_id: "u_fu1_d",
+        },
+      }),
+    });
+    assertAllNull(projectDecisionUnderstandingBox(session), "D empty question_text");
+
+    const sessionEmptyPlan = phaseDSession({
+      messages: [
+        {
+          role: "user",
+          content: "user",
+          timestamp: "2026-12-17T10:00:00.000Z",
+          client_id: "u_fu1_d2",
+        },
+        {
+          role: "assistant",
+          content: "displayed",
+          timestamp: "2026-12-17T10:01:00.000Z",
+          client_id: "a_fu1_d2",
+          meta: {
+            di2_authorized_ask_displayed: true,
+            di2_authorized_ask_plan_id: "plan_y",
+            conversation_provenance: provenanceForKind("assistant_formal_question"),
+          },
+        },
+      ],
+      understanding: phaseDBaseUnderstanding({
+        last_sent_question: {
+          question_text: "has text",
+          plan_id: "",
+          direction_id: "DIRN_OUTCOME",
+          dir_ids: ["DIR-DEF-OUTCOME"],
+          ddr_ids: [],
+          need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+          turn_id: "u_fu1_d2",
+        },
+      }),
+    });
+    assertAllNull(
+      projectDecisionUnderstandingBox(sessionEmptyPlan),
+      "D empty plan_id",
+    );
+  }
+
+  // E. Natural-only / system-status / conflicts remain null (even with matching last_sent)
+  {
+    const lastSent = {
+      question_text: SENT_FORMAL_QUESTION,
+      plan_id: "plan_e",
+      direction_id: "DIRN_OUTCOME",
+      dir_ids: ["DIR-DEF-OUTCOME"],
+      ddr_ids: [],
+      need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+      turn_id: "u_fu1_e",
+    };
+    const cases: Array<{ name: string; meta: Record<string, unknown> }> = [
+      {
+        name: "natural_only",
+        meta: {
+          di2_natural_reply_displayed: true,
+          conversation_provenance: provenanceForKind("assistant_natural_response"),
+        },
+      },
+      {
+        name: "system_status",
+        meta: {
+          m1_fail_closed: true,
+          conversation_provenance: provenanceForKind("system_status"),
+        },
+      },
+      {
+        name: "marker_natural_provenance",
+        meta: {
+          di2_authorized_ask_displayed: true,
+          di2_authorized_ask_plan_id: "plan_e",
+          conversation_provenance: provenanceForKind("assistant_natural_response"),
+        },
+      },
+      {
+        name: "formal_provenance_no_marker",
+        meta: {
+          di2_authorized_ask_plan_id: "plan_e",
+          conversation_provenance: provenanceForKind("assistant_formal_question"),
+        },
+      },
+    ];
+    for (const c of cases) {
+      const session = phaseDSession({
+        messages: [
+          {
+            role: "user",
+            content: "user",
+            timestamp: "2026-12-17T10:00:00.000Z",
+            client_id: "u_fu1_e",
+          },
+          {
+            role: "assistant",
+            content: "body",
+            timestamp: "2026-12-17T10:01:00.000Z",
+            client_id: `a_fu1_e_${c.name}`,
+            meta: c.meta,
+          },
+        ],
+        understanding: phaseDBaseUnderstanding({ last_sent_question: lastSent }),
+      });
+      assertAllNull(projectDecisionUnderstandingBox(session), `E ${c.name}`);
+    }
+  }
+
+  // F. Same-plan idempotent re-present: project only when plan association proven
+  {
+    const exact = "Idempotent same-plan re-present exact text";
+    // Proven: display plan_id matches last_sent (turn_id may be from an older send)
+    const sessionOk = phaseDSession({
+      messages: [
+        {
+          role: "user",
+          content: "newer user",
+          timestamp: "2026-12-17T11:00:00.000Z",
+          client_id: "u_fu1_f_new",
+        },
+        {
+          role: "assistant",
+          content: exact,
+          timestamp: "2026-12-17T11:01:00.000Z",
+          client_id: "a_fu1_f",
+          meta: {
+            di2_authorized_ask_displayed: true,
+            di2_authorized_ask_plan_id: "plan_idem",
+            conversation_provenance: provenanceForKind("assistant_formal_question"),
+          },
+        },
+      ],
+      understanding: phaseDBaseUnderstanding({
+        last_sent_question: {
+          question_text: exact,
+          plan_id: "plan_idem",
+          direction_id: "DIRN_OUTCOME",
+          dir_ids: ["DIR-DEF-OUTCOME"],
+          ddr_ids: [],
+          need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+          turn_id: "u_fu1_f_old",
+        },
+        next_question_plan: {
+          plan_id: "plan_idem",
+          question_text: exact,
+          direction_id: "DIRN_OUTCOME",
+          dir_ids: ["DIR-DEF-OUTCOME"],
+          need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+          missing_info: "Alpha domain marker for outcomes",
+        } as never,
+      }),
+    });
+    const boxOk = projectDecisionUnderstandingBox(sessionOk);
+    assert.equal(boxOk.formal_question_sent, exact);
+    assert.match(boxOk.current_focus_label ?? "", /Alpha/);
+
+    // Unproven: formal marker without plan_id meta and turn_id ≠ user client_id
+    const sessionFail = phaseDSession({
+      messages: [
+        {
+          role: "user",
+          content: "newer user",
+          timestamp: "2026-12-17T11:00:00.000Z",
+          client_id: "u_fu1_f_new2",
+        },
+        {
+          role: "assistant",
+          content: exact,
+          timestamp: "2026-12-17T11:01:00.000Z",
+          client_id: "a_fu1_f2",
+          meta: {
+            di2_authorized_ask_displayed: true,
+            m1_authorized_question: true,
+            conversation_provenance: provenanceForKind("assistant_formal_question"),
+          },
+        },
+      ],
+      understanding: phaseDBaseUnderstanding({
+        last_sent_question: {
+          question_text: exact,
+          plan_id: "plan_idem",
+          direction_id: "DIRN_OUTCOME",
+          dir_ids: ["DIR-DEF-OUTCOME"],
+          ddr_ids: [],
+          need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+          turn_id: "u_fu1_f_old",
+        },
+      }),
+    });
+    assertAllNull(
+      projectDecisionUnderstandingBox(sessionFail),
+      "F unproven idempotent without plan meta",
+    );
+  }
+
+  // G. Legacy m1_authorized_question only when turn_id === latest user client_id
+  {
+    const exact = "Legacy m1 formal question exact";
+    const sessionOk = phaseDSession({
+      messages: [
+        {
+          role: "user",
+          content: "user",
+          timestamp: "2026-12-17T10:00:00.000Z",
+          client_id: "u_fu1_g",
+        },
+        {
+          role: "assistant",
+          content: exact,
+          timestamp: "2026-12-17T10:01:00.000Z",
+          client_id: "a_fu1_g",
+          meta: {
+            m1_authorized_question: true,
+            conversation_provenance: provenanceForKind("assistant_formal_question"),
+          },
+        },
+      ],
+      understanding: phaseDBaseUnderstanding({
+        last_sent_question: {
+          question_text: exact,
+          plan_id: "plan_legacy",
+          direction_id: "DIRN_OUTCOME",
+          dir_ids: ["DIR-DEF-OUTCOME"],
+          ddr_ids: [],
+          need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+          turn_id: "u_fu1_g",
+        },
+        next_question_plan: {
+          plan_id: "plan_legacy",
+          question_text: exact,
+          direction_id: "DIRN_OUTCOME",
+          dir_ids: ["DIR-DEF-OUTCOME"],
+          need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+          missing_info: "Alpha domain marker for outcomes",
+        } as never,
+      }),
+    });
+    const boxOk = projectDecisionUnderstandingBox(sessionOk);
+    assert.equal(boxOk.formal_question_sent, exact);
+    assert.match(boxOk.current_focus_label ?? "", /Alpha/);
+
+    const sessionFail = phaseDSession({
+      messages: [
+        {
+          role: "user",
+          content: "user",
+          timestamp: "2026-12-17T10:00:00.000Z",
+          client_id: "u_fu1_g_new",
+        },
+        {
+          role: "assistant",
+          content: exact,
+          timestamp: "2026-12-17T10:01:00.000Z",
+          client_id: "a_fu1_g2",
+          meta: {
+            m1_authorized_question: true,
+            conversation_provenance: provenanceForKind("assistant_formal_question"),
+          },
+        },
+      ],
+      understanding: phaseDBaseUnderstanding({
+        last_sent_question: {
+          question_text: exact,
+          plan_id: "plan_legacy",
+          direction_id: "DIRN_OUTCOME",
+          dir_ids: ["DIR-DEF-OUTCOME"],
+          ddr_ids: [],
+          need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+          turn_id: "u_fu1_g_old",
+        },
+      }),
+    });
+    assertAllNull(
+      projectDecisionUnderstandingBox(sessionFail),
+      "G legacy turn_id mismatch",
+    );
+  }
+
+  // H. Focus only from matching sent plan / Need-DIR — unrelated plan must not leak
+  {
+    const exact = "Focus binding formal question";
+    const session = phaseDSession({
+      messages: [
+        {
+          role: "user",
+          content: "user",
+          timestamp: "2026-12-17T10:00:00.000Z",
+          client_id: "u_fu1_h",
+        },
+        {
+          role: "assistant",
+          content: exact,
+          timestamp: "2026-12-17T10:01:00.000Z",
+          client_id: "a_fu1_h",
+          meta: {
+            di2_authorized_ask_displayed: true,
+            di2_authorized_ask_plan_id: "plan_focus",
+            conversation_provenance: provenanceForKind("assistant_formal_question"),
+          },
+        },
+      ],
+      adaptive_ask_plan: {
+        plan_id: "plan_unrelated_live",
+        question_text: UNSENT_PLAN_QUESTION,
+        direction_id: "DIRN_CONSTRAINTS",
+        dir_ids: ["DIR-OPT-CONSTRAINTS"],
+        need_ids: ["need:dc:DIR-OPT-CONSTRAINTS"],
+        missing_info: "Bravo domain marker for limits",
+      } as never,
+      understanding: phaseDBaseUnderstanding({
+        last_sent_question: {
+          question_text: exact,
+          plan_id: "plan_focus",
+          direction_id: "DIRN_OUTCOME",
+          dir_ids: ["DIR-DEF-OUTCOME"],
+          ddr_ids: [],
+          need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+          turn_id: "u_fu1_h",
+        },
+        next_question_plan: {
+          plan_id: "plan_focus",
+          question_text: exact,
+          direction_id: "DIRN_OUTCOME",
+          dir_ids: ["DIR-DEF-OUTCOME"],
+          need_ids: ["need:dc:DIR-DEF-OUTCOME"],
+          missing_info: "Alpha domain marker for outcomes",
+        } as never,
+      }),
+    });
+    const box = projectDecisionUnderstandingBox(session);
+    assert.equal(box.formal_question_sent, exact);
+    assert.match(box.current_focus_label ?? "", /Alpha domain marker for outcomes/i);
+    assert.doesNotMatch(box.current_focus_label ?? "", /Bravo|Unsent|约束/i);
+  }
+}
+
+console.log("D1-E SSOT collection_cluster grouping independent of label language");
+{
+  // Empty DC dirs so projected labels come from missing_content (no cue-word leakage).
+  const session = {
+    ...phaseDSession({
+      locked_output_locale: "en",
+      messages: [],
+      understanding: phaseDBaseUnderstanding({
+        need_to_understand: {
+          items: [
+            {
+              kind: "dir_based",
+              dir_id: "DIR-DEF-OUTCOME",
+              need_id: "need:dc:DIR-DEF-OUTCOME",
+              ddr_ids: [],
+              direction_id: "D1",
+              priority: "P0",
+              why: "x",
+              missing_content: "Alpha domain marker without cue words",
+              may_affect_p5_ranking: true,
+              gap_type: "unknown",
+              must_continue: true,
+            },
+            {
+              kind: "dir_based",
+              dir_id: "DIR-OPT-CONSTRAINTS",
+              need_id: "need:dc:DIR-OPT-CONSTRAINTS",
+              ddr_ids: [],
+              direction_id: "D2",
+              priority: "P0",
+              why: "x",
+              missing_content: "Bravo domain marker without cue words",
+              may_affect_p5_ranking: true,
+              gap_type: "unknown",
+              must_continue: true,
+            },
+            {
+              kind: "dir_based",
+              dir_id: "DIR-DEF-UNACCEPTABLE",
+              need_id: "need:dc:DIR-DEF-UNACCEPTABLE",
+              ddr_ids: [],
+              direction_id: "D3",
+              priority: "P1",
+              why: "x",
+              missing_content: "Delta domain marker without cue words",
+              may_affect_p5_ranking: true,
+              gap_type: "unknown",
+              must_continue: true,
+            },
+            {
+              kind: "dir_based",
+              dir_id: "DIR-STATUS-QUO",
+              need_id: "need:dc:DIR-STATUS-QUO",
+              ddr_ids: [],
+              direction_id: "D4",
+              priority: "P1",
+              why: "x",
+              missing_content: "Echo domain marker without cue words",
+              may_affect_p5_ranking: true,
+              gap_type: "unknown",
+              must_continue: true,
+            },
+            {
+              kind: "dir_based",
+              dir_id: "DIR-OPT-ON-TABLE",
+              need_id: "need:dc:DIR-OPT-ON-TABLE",
+              ddr_ids: [],
+              direction_id: "D5",
+              priority: "P1",
+              why: "x",
+              missing_content: "Foxtrot domain marker without cue words",
+              may_affect_p5_ranking: true,
+              gap_type: "unknown",
+              must_continue: true,
+            },
+            {
+              kind: "dir_based",
+              dir_id: "DIR-STAKEHOLDERS",
+              need_id: "need:dc:DIR-STAKEHOLDERS",
+              ddr_ids: [],
+              direction_id: "D6",
+              priority: "P2",
+              why: "x",
+              missing_content: "Golf domain marker without cue words",
+              may_affect_p5_ranking: false,
+              gap_type: "unknown",
+              must_continue: false,
+            },
+            // DIR-only lookup (no need_id) — resolve via SSOT dir ownership.
+            {
+              kind: "dir_based",
+              dir_id: "DIR-JOB-OFFER",
+              ddr_ids: [],
+              direction_id: "D7",
+              priority: "P2",
+              why: "x",
+              missing_content: "India domain marker via exact association id",
+              may_affect_p5_ranking: false,
+              gap_type: "unknown",
+              must_continue: false,
+            },
+            {
+              kind: "dir_based",
+              dir_id: "DIR-NOT-IN-SSOT-XYZ",
+              ddr_ids: [],
+              direction_id: "D8",
+              priority: "P2",
+              why: "x",
+              missing_content: "Hotel unknown inventory row",
+              may_affect_p5_ranking: false,
+              gap_type: "unknown",
+              must_continue: false,
+            },
+          ],
+        },
+      }),
+    }),
+    decision_context: {
+      ...phaseDSession({ messages: [] }).decision_context,
+      dirs: [],
+    },
+  } as POJUSessionState;
+  const ui = projectAdaptiveQuestionForUi(session);
+  const byLabel = new Map(ui.need_details.map((d) => [d.label, d]));
+  assert.equal(
+    byLabel.get("Alpha domain marker without cue words")?.collection_cluster,
+    "desired_outcome",
+  );
+  assert.equal(
+    byLabel.get("Bravo domain marker without cue words")?.collection_cluster,
+    "constraints_and_resources",
+  );
+  assert.equal(
+    byLabel.get("Delta domain marker without cue words")?.collection_cluster,
+    "risk_and_exit",
+  );
+  assert.equal(
+    byLabel.get("Echo domain marker without cue words")?.collection_cluster,
+    "problem_and_current_state",
+  );
+  assert.equal(
+    byLabel.get("Foxtrot domain marker without cue words")?.collection_cluster,
+    "options_and_tradeoffs",
+  );
+  assert.equal(
+    byLabel.get("Golf domain marker without cue words")?.collection_cluster,
+    "topic_specific",
+  );
+  assert.equal(
+    byLabel.get("India domain marker via exact association id")?.need_id,
+    null,
+  );
+  assert.equal(
+    byLabel.get("India domain marker via exact association id")?.collection_cluster,
+    "topic_specific",
+  );
+  assert.equal(
+    byLabel.get("Hotel unknown inventory row")?.collection_cluster,
+    null,
+  );
+
+  const box = projectDecisionUnderstandingBox(session);
+  const want = box.still_need_groups.find((g) => g.id === "want");
+  const bear = box.still_need_groups.find((g) => g.id === "bear");
+  const face = box.still_need_groups.find((g) => g.id === "face");
+  assert.ok(want?.items.some((i) => /Alpha/.test(i)));
+  assert.ok(bear?.items.some((i) => /Bravo/.test(i)));
+  assert.ok(bear?.items.some((i) => /Delta/.test(i)));
+  assert.ok(face?.items.some((i) => /Echo/.test(i)));
+  assert.ok(face?.items.some((i) => /Foxtrot/.test(i)));
+  assert.ok(face?.items.some((i) => /Golf/.test(i)));
+  assert.ok(face?.items.some((i) => /India/.test(i)));
+  assert.ok(face?.items.some((i) => /Hotel/.test(i)));
+  // Labels deliberately avoid goal/outcome/risk/constraint/want/bear cue words.
+  for (const item of box.still_need) {
+    assert.doesNotMatch(item, /\b(goal|outcome|risk|constraint|want|bear)\b/i);
+  }
 }
 
 console.log("ALL continuous understanding upgrade checks passed");

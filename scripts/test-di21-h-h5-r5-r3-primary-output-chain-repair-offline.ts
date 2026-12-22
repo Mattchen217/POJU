@@ -1328,6 +1328,7 @@ async function main() {
       session: withMsg,
       session_id: withMsg.session_id,
       authorized_ask_displayed: true,
+      authorized_ask_plan_id: "plan_test_bind",
       natural_reply_displayed: false,
       primary_partial: {
         model: "model_success",
@@ -1394,6 +1395,7 @@ async function main() {
       session: withMsg,
       session_id: withMsg.session_id,
       authorized_ask_displayed: true,
+      authorized_ask_plan_id: "plan_test_bind",
       natural_reply_displayed: false,
       primary_partial: {
         model: "model_success",
@@ -2085,6 +2087,7 @@ async function main() {
       session: withMsg,
       session_id: withMsg.session_id,
       authorized_ask_displayed: true,
+      authorized_ask_plan_id: "plan_test_bind",
       natural_reply_displayed: false,
       formal_ask_audit: {
         selected_need_id: NEED_STATUS,
@@ -2127,6 +2130,7 @@ async function main() {
         session: withMsg,
         session_id: withMsg.session_id,
         authorized_ask_displayed: true,
+        authorized_ask_plan_id: "plan_test_bind",
         natural_reply_displayed: false,
         formal_ask_audit: {
           selected_need_id: null,
@@ -2175,6 +2179,7 @@ async function main() {
         session: withMsg,
         session_id: withMsg.session_id,
         authorized_ask_displayed: true,
+        authorized_ask_plan_id: "plan_test_bind",
         natural_reply_displayed: false,
         formal_ask_audit: {
           selected_need_id: NEED_STATUS,
@@ -2224,6 +2229,7 @@ async function main() {
       session: withMsg,
       session_id: withMsg.session_id,
       authorized_ask_displayed: true,
+      authorized_ask_plan_id: "plan_test_bind",
       natural_reply_displayed: false,
       formal_ask_audit: {
         selected_need_id: NEED_STATUS,
@@ -2265,6 +2271,7 @@ async function main() {
         session: withMsg,
         session_id: withMsg.session_id,
         authorized_ask_displayed: true,
+        authorized_ask_plan_id: "plan_test_bind",
         natural_reply_displayed: true,
         primary_partial: {
           model: "model_success",
@@ -2352,6 +2359,7 @@ async function main() {
       },
       session_id: session.session_id,
       authorized_ask_displayed: true,
+      authorized_ask_plan_id: "plan_test_bind",
       natural_reply_displayed: false,
       formal_ask_audit: {
         selected_need_id: NEED_STATUS,
