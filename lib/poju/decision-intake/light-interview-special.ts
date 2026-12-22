@@ -606,14 +606,14 @@ export function buildLightSpecialInterviewInstructions(
       "A contradiction keeps both statements. Do not choose which fact is true. Do not resolve a conflict on this turn.",
       "A goal change returns classification goal_change. Put the exact current-message span of the proposed new decision target in goal_change_target_quote, or null when no reliable target can be isolated. A proposal does not change the formal goal.",
       "When a formal question is needed, choose one real need_id from inquiry.catalog where formal_selection_eligible is true. Do not ask when inquiry.can_ask is false. When inquiry.must_ask is true, a formal question is required unless protection makes the reply invalid.",
-      "Unsupported topic revision must return only {\"unsupported\":{\"reason\":\"topic_change\"}}. Do not invent a topic_hypothesis.",
+      "A new topic revision proposal is unsupported on this light path. Return only {\"unsupported\":{\"reason\":\"topic_change\"}}. Do not invent a topic_hypothesis. Confirming an already queued topic proposal happens only on a dedicated pending-control turn.",
     );
     return base.join("\n");
   }
   base.push(
     "A dedicated clarification flow is active. Solve only the current special context. Do not reopen a full need audit. Do not emit invented need judgments or an extra formal question.",
     "While the dedicated plan is still active, next must be null and need_opinions must be []. Do not hide a second formal question in the reply text.",
-    "Invalid replies must not resolve the pending item, write facts, or advance the target. invalid_off_topic and invalid_unusable must not carry pending_answer_resolution, pending_control_resolution, or conflict_clarification_resolution.",
+    "Invalid replies must not resolve the pending item, write facts, or advance the target. invalid_off_topic and invalid_unusable must not carry pending_answer_resolution, pending_control_resolution, conflict_clarification_resolution, or goal_change_target_quote.",
     "valid_skip must not bind a pending answer, confirm or revise a pending target, or select a conflict fact. unknown, declined, and vague_answer must not pair with explicit accept, explicit fact selection, or a judgment that promotes the original answer to an explicit fact. Legal estimate, refuse, cannot-determine, and uncertain results still use the dedicated resolution fields.",
     "correction, contradiction, and goal_change are unsupported on this dedicated turn. Return only {\"unsupported\":{\"reason\":\"correction\"}}, {\"unsupported\":{\"reason\":\"contradiction\"}}, or {\"unsupported\":{\"reason\":\"goal_change\"}}. Do not write replacement facts.",
   );
@@ -625,8 +625,8 @@ export function buildLightSpecialInterviewInstructions(
     );
   } else if (flow === "pending_control") {
     base.push(
-      "If special.context.control_kind is topic_reassessment, return only {\"unsupported\":{\"reason\":\"topic_change\"}}. Do not invent a topic_hypothesis.",
-      `If special.context.phase is awaiting_confirmation and control_kind is goal_change, return pending_control_resolution: {control_id, control_kind, resolution, intent_certainty, evidence_summary} bound to special.context.item_id. control_kind must be goal_change or topic_reassessment. resolution must be one of: ${pendingControlResolutions}. intent_certainty must be one of: ${pendingControlCertainties}. accept is valid only with intent_certainty explicit. For goal_change revise, also isolate goal_change_target_quote from the current message; leave it null when no reliable new target can be copied.`,
+      `If special.context.phase is awaiting_confirmation, return pending_control_resolution: {control_id, control_kind, resolution, intent_certainty, evidence_summary} bound to special.context.item_id. control_kind must match special.context.control_kind and must be goal_change or topic_reassessment. resolution must be one of: ${pendingControlResolutions}. intent_certainty must be one of: ${pendingControlCertainties}. accept is valid only with intent_certainty explicit. For goal_change revise, also isolate goal_change_target_quote from the current message; leave it null when no reliable new target can be copied.`,
+      "If special.context.control_kind is topic_reassessment, accept, decline, uncertain, and unrelated use pending_control_resolution against the already queued proposal. A topic revise is unsupported: return only {\"unsupported\":{\"reason\":\"topic_change\"}}. Do not invent a topic_hypothesis.",
       "If special.context.phase is awaiting_target, isolate goal_change_target_quote from the current message or leave it null. Do not confirm a target that is still missing.",
       "If special.context.phase is clarification, use ordinary answer interpretation against the sent clarification and do not invent facts that cannot be quoted. next stays null and need_opinions stay [].",
       "Do not return pending_answer_resolution, conflict_clarification_resolution, correction, or opening.",
@@ -699,6 +699,25 @@ export function buildLightSpecialInterviewRequest(input: {
     }),
     flow,
   };
+}
+
+function rawInvalidCarriesDedicatedDecision(
+  value: Record<string, unknown>,
+): boolean {
+  if (value.pending_answer_resolution != null) return true;
+  if (value.pending_control_resolution != null) return true;
+  if (value.conflict_clarification_resolution != null) return true;
+  if ("goal_change_target_quote" in value && value.goal_change_target_quote != null) {
+    return true;
+  }
+  if (
+    isLightInterviewPlainObject(value.answer) &&
+    "goal_change_target_quote" in value.answer &&
+    value.answer.goal_change_target_quote != null
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function extraKeysPresent(
@@ -931,6 +950,13 @@ export function parseLightSpecialInterviewOutput(
   const classification = ordinary.output.answer?.classification ?? null;
   const invalidTurn =
     classification === "off_topic" || classification === "invalid_input";
+  if (
+    dedicatedModeOf(flow) &&
+    invalidTurn &&
+    rawInvalidCarriesDedicatedDecision(value)
+  ) {
+    return fail("invalid", "invalid_carries_dedicated_resolution");
+  }
   const allowed = expectedSpecialKeys(flow, request.special?.context, classification);
   const smuggled = extraKeysPresent(value, allowed);
   if (smuggled) {
@@ -984,9 +1010,6 @@ export function parseLightSpecialInterviewOutput(
     if (!context || !isPendingControlContext(context)) {
       return fail("rejected", "pending_control_context_mismatch");
     }
-    if (!invalidTurn && context.control_kind === "topic_reassessment") {
-      return fail("unsupported", "topic_change");
-    }
     const phase = context.phase;
     if (!invalidTurn && phase !== "clarification") {
       if (ordinary.output.next != null) {
@@ -1012,6 +1035,12 @@ export function parseLightSpecialInterviewOutput(
         return fail("rejected", "pending_control_binding_mismatch");
       }
       const outcome = authorizePendingControlResolution(parsed.value, expected);
+      if (
+        parsed.value.control_kind === "topic_reassessment" &&
+        (parsed.value.resolution === "revise" || outcome === "revise")
+      ) {
+        return fail("unsupported", "topic_change");
+      }
       if (
         parsed.value.resolution === "accept" &&
         outcome !== "confirm"
@@ -1233,7 +1262,8 @@ export function adaptLightSpecialInterviewOutput(input: {
     isPendingControlContext(input.request.special.context) &&
     input.request.special.context.control_kind === "topic_reassessment" &&
     classification !== "off_topic" &&
-    classification !== "invalid_input"
+    classification !== "invalid_input" &&
+    input.parsed.pending_control_resolution?.resolution === "revise"
   ) {
     return fail("unsupported", "topic_change");
   }
@@ -1377,27 +1407,46 @@ export function inspectLightSpecialOpeningEligibility(input: {
   return null;
 }
 
+const OPENING_COMMIT_PROOF_KEYS = [
+  "bootstrap_ok",
+  "primary_parse_ok",
+  "persist_ok",
+  "business_ok",
+  "formal_question_required",
+  "authorized_plan_ok",
+] as const;
+
 export function decideLightSpecialOpeningCommit(input: {
   session: POJUSessionState;
   source_turn_id: string;
   now: string;
   model_output: unknown;
   bootstrap_ok: boolean;
-  primary_parse_ok?: boolean;
-  persist_ok?: boolean;
-  business_ok?: boolean;
-  formal_question_required?: boolean;
-  authorized_plan_ok?: boolean;
+  primary_parse_ok: boolean;
+  persist_ok: boolean;
+  business_ok: boolean;
+  formal_question_required: boolean;
+  authorized_plan_ok: boolean;
 }): LightSpecialOpeningCommitDecision {
   const pre = inspectLightSpecialOpeningEligibility(input);
   if (pre) return pre;
-  if (!input.bootstrap_ok) {
+  const proofs = input as unknown as Record<string, unknown>;
+  for (const key of OPENING_COMMIT_PROOF_KEYS) {
+    if (typeof proofs[key] !== "boolean") {
+      return {
+        action: "reject",
+        reason: `opening_proof_missing:${key}`,
+        punish: false,
+      };
+    }
+  }
+  if (input.bootstrap_ok !== true) {
     return { action: "reject", reason: "bootstrap_or_parse_failed", punish: false };
   }
-  if (input.primary_parse_ok === false) {
+  if (input.primary_parse_ok !== true) {
     return { action: "reject", reason: "primary_parse_failed", punish: false };
   }
-  if (input.persist_ok === false) {
+  if (input.persist_ok !== true) {
     return { action: "reject", reason: "persist_failed", punish: false };
   }
   const parsed = parseLightSpecialOpeningJudgment(input.model_output);
@@ -1405,10 +1454,10 @@ export function decideLightSpecialOpeningCommit(input: {
     return { action: "reject", reason: parsed.reason, punish: false };
   }
   if (parsed.opening.disposition === "usable") {
-    if (input.business_ok === false) {
+    if (input.business_ok !== true) {
       return { action: "reject", reason: "business_result_illegal", punish: false };
     }
-    if (input.formal_question_required && input.authorized_plan_ok === false) {
+    if (input.formal_question_required === true && input.authorized_plan_ok !== true) {
       return { action: "reject", reason: "formal_question_missing", punish: false };
     }
     return { action: "accept", reason: "usable" };
@@ -1490,6 +1539,75 @@ export function applyLightSpecialOpeningAcceptProtection(input: {
   return withIntakeProtection(input.session, applied.state);
 }
 
+export function openingResumeRequiresRejectedRecord(
+  session: POJUSessionState,
+): boolean {
+  const dcStatus = session.decision_context?.status ?? null;
+  if (dcStatus === "draft" || dcStatus === "final") return false;
+  const lastProcessed = readIntakeProtection(session).last_processed_turn_id?.trim() ?? "";
+  if (lastProcessed) return true;
+  return (session.messages ?? []).some(
+    (message) =>
+      message.role === "user" &&
+      message.is_rejected === true &&
+      Boolean(message.client_id?.trim()),
+  );
+}
+
+export function inspectLightSpecialOpeningResumeRecord(input: {
+  session: POJUSessionState;
+  stash: unknown;
+  stash_provided: boolean;
+}):
+  | { ok: true; stash: LightSpecialOpeningStash }
+  | { ok: false; reason: string } {
+  const required = openingResumeRequiresRejectedRecord(input.session);
+  if (!required && !input.stash_provided) {
+    return {
+      ok: true,
+      stash: emptyLightSpecialOpeningStash(input.session.session_id),
+    };
+  }
+  if (!input.stash_provided || input.stash == null) {
+    return { ok: false, reason: "opening_rejected_record_missing" };
+  }
+  const restored = restoreLightSpecialOpeningStash(input.stash);
+  if (!restored) {
+    return { ok: false, reason: "opening_rejected_record_damaged" };
+  }
+  if (restored.session_id !== input.session.session_id) {
+    return { ok: false, reason: "opening_rejected_record_cross_session" };
+  }
+  const known = new Set(
+    collectRejectedOpeningTurnIds(input.session),
+  );
+  const lastProcessed = readIntakeProtection(input.session).last_processed_turn_id?.trim() ?? "";
+  const dcStatus = input.session.decision_context?.status ?? null;
+  if (
+    lastProcessed &&
+    dcStatus !== "draft" &&
+    dcStatus !== "final"
+  ) {
+    known.add(lastProcessed);
+  }
+  const recorded = new Set(restored.rejected_turn_ids);
+  for (const id of known) {
+    if (!recorded.has(id)) {
+      return { ok: false, reason: "opening_rejected_record_omits_known_id" };
+    }
+  }
+  return { ok: true, stash: restored };
+}
+
+export function lightSpecialOpeningRejectedTurnCannotSeed(input: {
+  source_turn_id: string;
+  rejected_turn_ids: readonly string[];
+}): boolean {
+  const current = input.source_turn_id.trim();
+  if (!current) return false;
+  return input.rejected_turn_ids.some((id) => id.trim() === current);
+}
+
 export function collectRejectedOpeningTurnIds(
   session: POJUSessionState,
   extra: readonly string[] = [],
@@ -1518,7 +1636,12 @@ export function buildLightSpecialOpeningSeedCopy(input: {
   const rejected = new Set(
     input.rejected_turn_ids.map((id) => id.trim()).filter(Boolean),
   );
-  rejected.delete(input.source_turn_id.trim());
+  if (lightSpecialOpeningRejectedTurnCannotSeed({
+    source_turn_id: input.source_turn_id,
+    rejected_turn_ids: [...rejected],
+  })) {
+    throw new Error("opening_rejected_turn_cannot_seed");
+  }
   const messages = (input.inbound.messages ?? []).map((message) => {
     const turnId = message.client_id?.trim() ?? "";
     if (message.role === "user" && turnId && rejected.has(turnId)) {

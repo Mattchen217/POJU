@@ -2169,6 +2169,380 @@ async function main() {
     assert.equal(persistFail.session?.decision_context ?? null, null);
   });
 
+  await check("opening_usable_requires_real_proofs_and_rejected_ids_stay_isolated", async () => {
+    const proofSession = fixture.firstTurnSession({
+      sessionId: "sess_r3b2_fu2_proof",
+      statement: fixture.MARCUS_PUBLIC_FIRST,
+      locale: "en",
+      sourceTurnId: "turn_fu2_proof",
+    });
+    const usableOutput = {
+      opening: {
+        disposition: "usable" as const,
+        evidence_summary: "opening is a usable decision question",
+      },
+    };
+    const completeProofs = {
+      session: proofSession,
+      source_turn_id: "turn_fu2_proof",
+      now: fixture.DI21_SYNTH_NOW,
+      model_output: usableOutput,
+      bootstrap_ok: true,
+      primary_parse_ok: true,
+      persist_ok: true,
+      business_ok: true,
+      formal_question_required: true,
+      authorized_plan_ok: true,
+    };
+    const accepted = special.decideLightSpecialOpeningCommit(completeProofs);
+    assert.equal(accepted.action, "accept");
+    for (const key of [
+      "bootstrap_ok",
+      "primary_parse_ok",
+      "persist_ok",
+      "business_ok",
+      "formal_question_required",
+      "authorized_plan_ok",
+    ] as const) {
+      const incomplete = { ...completeProofs } as Record<string, unknown>;
+      delete incomplete[key];
+      const missing = special.decideLightSpecialOpeningCommit(
+        incomplete as typeof completeProofs,
+      );
+      assert.equal(missing.action, "reject");
+      if (missing.action === "reject") {
+        assert.equal(missing.reason, `opening_proof_missing:${key}`);
+      }
+    }
+    const missingPlan = special.decideLightSpecialOpeningCommit({
+      ...completeProofs,
+      authorized_plan_ok: false,
+    });
+    assert.equal(missingPlan.action, "reject");
+    if (missingPlan.action === "reject") {
+      assert.equal(missingPlan.reason, "formal_question_missing");
+    }
+
+    const gibberish = "@@@@####!!!!";
+    const rejectedA = await fixture.captureLightSpecialOpening({
+      label: "fu2_open_reject_a",
+      statement: gibberish,
+      locale: "en",
+      sessionId: "sess_r3b2_fu2_resume",
+      sourceTurnId: "turn_fu2_reject_a",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: gibberish,
+          locale: "en",
+          opening: {
+            disposition: "unusable",
+            evidence_summary: "opening cannot form a decision question",
+          },
+        }),
+    });
+    assert.equal(rejectedA.opening_decision, "discard:unusable");
+    const discardedA = requireSession(rejectedA, "fu2_open_reject_a");
+    const nextB = fixture.appendUserAuthoredMessage(discardedA, {
+      statement: fixture.MARCUS_PUBLIC_FIRST,
+      sourceTurnId: "turn_fu2_valid_b",
+    });
+    nextB.original_question = fixture.MARCUS_PUBLIC_FIRST;
+
+    const missingRecord = await fixture.captureLightSpecialOpening({
+      label: "fu2_open_missing_record",
+      statement: fixture.MARCUS_PUBLIC_FIRST,
+      locale: "en",
+      sessionId: "sess_r3b2_fu2_resume",
+      sourceTurnId: "turn_fu2_valid_b",
+      session: nextB,
+    });
+    assert.equal(missingRecord.call_count, 0);
+    assert.equal(missingRecord.opening_decision, "reject:opening_rejected_record_missing");
+    assert.equal(missingRecord.session?.decision_context ?? null, null);
+
+    const damagedRecord = await fixture.captureLightSpecialOpening({
+      label: "fu2_open_damaged_record",
+      statement: fixture.MARCUS_PUBLIC_FIRST,
+      locale: "en",
+      sessionId: "sess_r3b2_fu2_resume",
+      sourceTurnId: "turn_fu2_valid_b",
+      session: nextB,
+      openingStash: "{not-json",
+    });
+    assert.equal(damagedRecord.call_count, 0);
+    assert.equal(damagedRecord.opening_decision, "reject:opening_rejected_record_damaged");
+
+    const crossRecord = await fixture.captureLightSpecialOpening({
+      label: "fu2_open_cross_record",
+      statement: fixture.MARCUS_PUBLIC_FIRST,
+      locale: "en",
+      sessionId: "sess_r3b2_fu2_resume",
+      sourceTurnId: "turn_fu2_valid_b",
+      session: nextB,
+      openingStash: {
+        session_id: "sess_other",
+        rejected_turn_ids: ["turn_fu2_reject_a"],
+      },
+    });
+    assert.equal(crossRecord.call_count, 0);
+    assert.equal(crossRecord.opening_decision, "reject:opening_rejected_record_cross_session");
+
+    const omittedRecord = await fixture.captureLightSpecialOpening({
+      label: "fu2_open_omitted_id",
+      statement: fixture.MARCUS_PUBLIC_FIRST,
+      locale: "en",
+      sessionId: "sess_r3b2_fu2_resume",
+      sourceTurnId: "turn_fu2_valid_b",
+      session: nextB,
+      openingStash: {
+        session_id: "sess_r3b2_fu2_resume",
+        rejected_turn_ids: [],
+      },
+    });
+    assert.equal(omittedRecord.call_count, 0);
+    assert.equal(omittedRecord.opening_decision, "reject:opening_rejected_record_omits_known_id");
+
+    const restoredA = fixture.restoreLightSpecialOpeningStash(
+      fixture.serializeLightSpecialOpeningStash(
+        rejectedA.opening_stash ?? fixture.emptyLightSpecialOpeningStash("sess_r3b2_fu2_resume"),
+      ),
+    );
+    assert.ok(restoredA);
+    const validB = await fixture.captureLightSpecialOpening({
+      label: "fu2_open_valid_b",
+      statement: fixture.MARCUS_PUBLIC_FIRST,
+      locale: "en",
+      sessionId: "sess_r3b2_fu2_resume",
+      sourceTurnId: "turn_fu2_valid_b",
+      session: nextB,
+      openingStash: restoredA,
+    });
+    const validBSession = requireSession(validB, "fu2_open_valid_b");
+    assert.equal(validB.opening_decision, "accept:usable");
+    assert.equal(
+      (validBSession.messages ?? []).some((row) => row.client_id === "turn_fu2_reject_a"),
+      true,
+    );
+    assert.equal(
+      (validBSession.decision_context?.reality_facts ?? []).some(
+        (row) => row.source_turn_id === "turn_fu2_reject_a" || row.statement === gibberish,
+      ),
+      false,
+    );
+    assert.equal(
+      JSON.stringify(validBSession.decision_blueprint ?? {}).includes("turn_fu2_reject_a"),
+      false,
+    );
+    assert.equal(
+      JSON.stringify(validBSession.decision_context?.definition ?? {}).includes("turn_fu2_reject_a"),
+      false,
+    );
+    assert.equal(
+      (validBSession.decision_context?.reality_facts ?? []).some(
+        (row) => row.source_turn_id === "turn_fu2_valid_b",
+      ),
+      true,
+    );
+
+    const rejectedA2 = await fixture.captureLightSpecialOpening({
+      label: "fu2_open_reject_a2",
+      statement: gibberish,
+      locale: "en",
+      sessionId: "sess_r3b2_fu2_ab",
+      sourceTurnId: "turn_fu2_a2",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: gibberish,
+          locale: "en",
+          opening: {
+            disposition: "unusable",
+            evidence_summary: "opening cannot form a decision question",
+          },
+        }),
+    });
+    const discardedA2 = requireSession(rejectedA2, "fu2_open_reject_a2");
+    const afterA2 = fixture.appendUserAuthoredMessage(discardedA2, {
+      statement: "What is the weather in Lisbon today?",
+      sourceTurnId: "turn_fu2_b2",
+    });
+    const rejectedB2 = await fixture.captureLightSpecialOpening({
+      label: "fu2_open_reject_b2",
+      statement: "What is the weather in Lisbon today?",
+      locale: "en",
+      sessionId: "sess_r3b2_fu2_ab",
+      sourceTurnId: "turn_fu2_b2",
+      session: afterA2,
+      openingStash: rejectedA2.opening_stash,
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "What is the weather in Lisbon today?",
+          locale: "en",
+          opening: {
+            disposition: "off_topic",
+            evidence_summary: "opening is unrelated to a decision",
+          },
+        }),
+    });
+    assert.equal(rejectedB2.opening_decision, "discard:off_topic");
+    assert.deepEqual(
+      rejectedB2.opening_stash?.rejected_turn_ids,
+      ["turn_fu2_a2", "turn_fu2_b2"],
+    );
+    const discardedB2 = requireSession(rejectedB2, "fu2_open_reject_b2");
+    assert.equal(discardedB2.intake_protection?.status, "locked");
+    const lockedReuse = await fixture.captureLightSpecialOpening({
+      label: "fu2_open_reuse_rejected_id_locked",
+      statement: gibberish,
+      locale: "en",
+      sessionId: "sess_r3b2_fu2_ab",
+      sourceTurnId: "turn_fu2_a2",
+      session: discardedB2,
+      openingStash: rejectedB2.opening_stash,
+    });
+    assert.equal(lockedReuse.call_count, 0);
+    assert.equal(lockedReuse.opening_decision, "preblock:locked");
+
+    const snapshotSession = cloneJson(discardedB2);
+    const snapshotStash = cloneJson(rejectedB2.opening_stash);
+    const lockoutUntil = snapshotSession.intake_protection?.lockout_until;
+    const sessionExpiresAt = snapshotSession.intake_protection?.session_expires_at;
+    const lockoutCountAfterRejects = snapshotSession.intake_protection?.lockout_count ?? 0;
+    if (!lockoutUntil || !sessionExpiresAt) {
+      throw new Error("fu2_lockout_window_missing");
+    }
+    const afterExpiryMs = Date.parse(lockoutUntil) + 1;
+    if (!Number.isFinite(afterExpiryMs) || afterExpiryMs >= Date.parse(sessionExpiresAt)) {
+      throw new Error("fu2_lockout_expiry_not_before_session_expiry");
+    }
+    const afterExpiry = new Date(afterExpiryMs).toISOString();
+    try {
+      await fixture.setDi21DateClock(afterExpiry);
+
+      const reusedRejected = await fixture.captureLightSpecialOpening({
+        label: "fu2_open_reuse_rejected_id",
+        statement: gibberish,
+        locale: "en",
+        sessionId: "sess_r3b2_fu2_ab",
+        sourceTurnId: "turn_fu2_a2",
+        session: cloneJson(snapshotSession),
+        openingStash: cloneJson(snapshotStash),
+        now: afterExpiry,
+      });
+      assert.equal(reusedRejected.call_count, 0);
+      assert.equal(
+        reusedRejected.opening_decision,
+        "reject:opening_rejected_turn_cannot_seed",
+      );
+      assert.deepEqual(reusedRejected.session, snapshotSession);
+      assert.deepEqual(reusedRejected.opening_stash, snapshotStash);
+
+      const afterB2 = fixture.appendUserAuthoredMessage(cloneJson(snapshotSession), {
+        statement: fixture.MARCUS_PUBLIC_FIRST,
+        sourceTurnId: "turn_fu2_c2",
+        timestamp: afterExpiry,
+      });
+      afterB2.original_question = fixture.MARCUS_PUBLIC_FIRST;
+      const validC = await fixture.captureLightSpecialOpening({
+        label: "fu2_open_valid_c",
+        statement: fixture.MARCUS_PUBLIC_FIRST,
+        locale: "en",
+        sessionId: "sess_r3b2_fu2_ab",
+        sourceTurnId: "turn_fu2_c2",
+        session: afterB2,
+        openingStash: cloneJson(snapshotStash),
+        now: afterExpiry,
+      });
+      const validCSession = requireSession(validC, "fu2_open_valid_c");
+      assert.equal(validC.opening_decision, "accept:usable");
+      assert.equal(validC.call_count, 1);
+      assert.equal(
+        (validCSession.messages ?? []).some((row) => row.client_id === "turn_fu2_a2"),
+        true,
+      );
+      assert.equal(
+        (validCSession.messages ?? []).some((row) => row.client_id === "turn_fu2_b2"),
+        true,
+      );
+      for (const turnId of ["turn_fu2_a2", "turn_fu2_b2"]) {
+        assert.equal(
+          (validCSession.decision_context?.reality_facts ?? []).some(
+            (row) => row.source_turn_id === turnId,
+          ),
+          false,
+        );
+        assert.equal(JSON.stringify(validCSession.decision_blueprint ?? {}).includes(turnId), false);
+        assert.equal(
+          JSON.stringify(validCSession.decision_context?.definition ?? {}).includes(turnId),
+          false,
+        );
+      }
+      assert.equal(
+        (validCSession.decision_context?.reality_facts ?? []).some(
+          (row) => row.source_turn_id === "turn_fu2_c2",
+        ),
+        true,
+      );
+      assert.equal(validCSession.intake_protection?.status ?? "active", "active");
+      assert.equal(validCSession.intake_protection?.invalid_streak ?? 0, 0);
+      assert.equal(
+        validCSession.intake_protection?.lockout_count ?? 0,
+        lockoutCountAfterRejects,
+      );
+    } finally {
+      await fixture.setDi21DateClock(fixture.DI21_SYNTH_NOW);
+    }
+
+    const sameTextA = await fixture.captureLightSpecialOpening({
+      label: "fu2_open_same_text_a",
+      statement: gibberish,
+      locale: "en",
+      sessionId: "sess_r3b2_fu2_same",
+      sourceTurnId: "turn_fu2_same_a",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: gibberish,
+          locale: "en",
+          opening: {
+            disposition: "unusable",
+            evidence_summary: "opening cannot form a decision question",
+          },
+        }),
+    });
+    const sameDiscarded = requireSession(sameTextA, "fu2_open_same_text_a");
+    const sameNext = fixture.appendUserAuthoredMessage(sameDiscarded, {
+      statement: gibberish,
+      sourceTurnId: "turn_fu2_same_b",
+    });
+    sameNext.original_question = gibberish;
+    const sameReplay = await fixture.captureLightSpecialOpening({
+      label: "fu2_open_same_text_b",
+      statement: gibberish,
+      locale: "en",
+      sessionId: "sess_r3b2_fu2_same",
+      sourceTurnId: "turn_fu2_same_b",
+      session: sameNext,
+      openingStash: sameTextA.opening_stash,
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: gibberish,
+          locale: "en",
+          opening: {
+            disposition: "usable",
+            evidence_summary: "same text with a new legal turn id",
+          },
+        }),
+    });
+    assert.notEqual(
+      sameReplay.opening_decision,
+      "reject:opening_rejected_turn_cannot_seed",
+    );
+  });
+
   await check("stale_binding_and_persist_failure_do_not_report_success", async () => {
     const start = await fixture.buildAnswerSession({
       sessionId: "sess_r3b2_stale",
@@ -2457,6 +2831,274 @@ async function main() {
     const afterBudget = budgetOf(after);
     assert.equal(afterBudget.asked, before.asked);
     assert.ok(afterBudget.effective <= before.effective + 0);
+    assert.ok((after.intake_protection?.invalid_streak ?? 0) > (pending.intake_protection?.invalid_streak ?? 0));
+  });
+
+  await check("invalid_dedicated_reply_cannot_carry_resolution", async () => {
+    const start = await fixture.buildAnswerSession({
+      sessionId: "sess_r3b2_fu2_invalid_carry",
+      locale: "en",
+      originalQuestion: "Should I stay or take the offer?",
+      lastQuestion: "Which hard constraints cannot move right now?",
+    });
+    const pending = await fixture.buildPendingAnswerSession(start);
+    const pendingItem = pending.pending_answer_resolution!.unresolved_items[0]!;
+    const pendingBefore = protectionSnapshot(pending);
+    const pendingCarry = await fixture.captureLightSpecialOrdinary({
+      label: "fu2_pending_invalid_carry",
+      session: pending,
+      statement: "What is the weather today?",
+      sourceTurnId: "turn_fu2_pending_carry",
+      locale: "en",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "What is the weather today?",
+          locale: "en",
+          classification: "off_topic",
+          protectionKind: "invalid_off_topic",
+          pending_answer_resolution: {
+            item_id: pendingItem.item_id,
+            source_turn_id: pendingItem.source_turn_id,
+            resolution: "explicit",
+            role_code: null,
+            evidence_summary: "invalid reply must not bind the pending fact",
+          },
+        }),
+    });
+    assert.match(
+      String(pendingCarry.constructor_error),
+      /invalid:invalid_carries_dedicated_resolution/,
+    );
+    const pendingAfter = pendingCarry.session ?? pending;
+    assertUnchangedAuthority(pending, pendingAfter, "fu2_pending_carry");
+    assert.equal(isActivePendingAnswerResolution(pendingAfter.pending_answer_resolution), true);
+    assert.equal(addedFacts(pending, pendingAfter).length, 0);
+    assert.equal(budgetOf(pendingAfter).asked, budgetOf(pending).asked);
+    assert.deepEqual(protectionSnapshot(pendingAfter), pendingBefore);
+
+    const proposed = await fixture.captureLightSpecialOrdinary({
+      label: "fu2_goal_propose_for_carry",
+      session: start,
+      statement: "I want to decide whether to move to Austin now.",
+      sourceTurnId: "turn_fu2_goal_propose",
+      locale: "en",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "I want to decide whether to move to Austin now.",
+          locale: "en",
+          classification: "goal_change",
+          protectionKind: "valid_answer",
+          goal_change_target_quote: "whether to move to Austin now",
+        }),
+    });
+    const proposedSession = requireSession(proposed, "fu2_goal_propose_for_carry");
+    const controlBefore = protectionSnapshot(proposedSession);
+    const controlCarry = await fixture.captureLightSpecialOrdinary({
+      label: "fu2_control_invalid_carry",
+      session: proposedSession,
+      statement: "What is the weather today?",
+      sourceTurnId: "turn_fu2_control_carry",
+      locale: "en",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "What is the weather today?",
+          locale: "en",
+          classification: "off_topic",
+          protectionKind: "invalid_off_topic",
+          pending_control_resolution: {
+            control_id: proposedSession.pending_intake_control!.items[0]!.item_id,
+            control_kind: "goal_change",
+            resolution: "accept",
+            intent_certainty: "explicit",
+            evidence_summary: "invalid reply must not accept the goal change",
+          },
+        }),
+    });
+    assert.match(
+      String(controlCarry.constructor_error),
+      /invalid:invalid_carries_dedicated_resolution/,
+    );
+    const controlAfter = controlCarry.session ?? proposedSession;
+    assertUnchangedAuthority(proposedSession, controlAfter, "fu2_control_carry");
+    assert.equal(
+      controlAfter.pending_intake_control?.items[0]?.proposed_decision_target,
+      proposedSession.pending_intake_control?.items[0]?.proposed_decision_target,
+    );
+    assert.equal(
+      controlAfter.decision_blueprint?.blueprint_version,
+      proposedSession.decision_blueprint?.blueprint_version,
+    );
+    assert.equal(budgetOf(controlAfter).asked, budgetOf(proposedSession).asked);
+    assert.deepEqual(protectionSnapshot(controlAfter), controlBefore);
+
+    const awaiting = fixture.withAwaitingTargetControl(start);
+    const awaitingInbound = fixture.appendUserAuthoredMessage(awaiting, {
+      statement: "What is the weather today?",
+      sourceTurnId: "turn_fu2_awaiting_carry",
+    });
+    const awaitingUnderstanding = await fixture.buildUnderstandingFromSession(awaitingInbound);
+    const awaitingBuilt = special.buildLightSpecialInterviewRequest({
+      session: awaitingInbound,
+      understanding: awaitingUnderstanding,
+      locale: "en",
+      init_only: false,
+      current_message: {
+        id: "turn_fu2_awaiting_carry",
+        text: "What is the weather today?",
+      },
+    });
+    assert.equal(awaitingBuilt.ok, true);
+    if (!awaitingBuilt.ok) throw new Error("awaiting_carry_build");
+    const awaitingCarryParse = special.parseLightSpecialInterviewOutput(
+      {
+        ...fixture.syntheticLightSpecialOutput({
+          request: awaitingBuilt.request,
+          statement: "What is the weather today?",
+          locale: "en",
+          classification: "off_topic",
+          protectionKind: "invalid_off_topic",
+        }),
+        answer: {
+          ...(fixture.syntheticLightSpecialOutput({
+            request: awaitingBuilt.request,
+            statement: "What is the weather today?",
+            locale: "en",
+            classification: "off_topic",
+            protectionKind: "invalid_off_topic",
+          }).answer as Record<string, unknown>),
+          goal_change_target_quote: "whether to move to Austin now",
+        },
+      },
+      awaitingBuilt.request,
+      awaitingInbound,
+      awaitingBuilt.binding,
+      awaitingUnderstanding,
+    );
+    assert.equal(awaitingCarryParse.ok, false);
+    if (!awaitingCarryParse.ok) {
+      assert.equal(awaitingCarryParse.status, "invalid");
+      assert.equal(awaitingCarryParse.reason, "invalid_carries_dedicated_resolution");
+    }
+    const awaitingCarry = await fixture.captureLightSpecialOrdinary({
+      label: "fu2_awaiting_invalid_carry",
+      session: awaiting,
+      statement: "What is the weather today?",
+      sourceTurnId: "turn_fu2_awaiting_carry_run",
+      locale: "en",
+      injectOutput: ({ request }) => ({
+        ...fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "What is the weather today?",
+          locale: "en",
+          classification: "off_topic",
+          protectionKind: "invalid_off_topic",
+        }),
+        goal_change_target_quote: "whether to move to Austin now",
+      }),
+    });
+    assert.match(
+      String(awaitingCarry.constructor_error),
+      /invalid:invalid_carries_dedicated_resolution/,
+    );
+    const awaitingAfter = awaitingCarry.session ?? awaiting;
+    assert.equal(
+      awaitingAfter.pending_intake_control?.items[0]?.proposed_decision_target ?? null,
+      awaiting.pending_intake_control?.items[0]?.proposed_decision_target ?? null,
+    );
+    assert.equal(addedFacts(awaiting, awaitingAfter).length, 0);
+    assert.equal(
+      awaitingAfter.intake_protection?.invalid_streak ?? 0,
+      awaiting.intake_protection?.invalid_streak ?? 0,
+    );
+
+    const conflictSeed = fixture.withConflictClarification(
+      fixture.cloneSession(start),
+      "conflict_fu2_carry",
+      ["fact_fu2_a", "fact_fu2_b"],
+    );
+    conflictSeed.decision_context = {
+      ...conflictSeed.decision_context!,
+      reality_facts: [
+        ...(conflictSeed.decision_context?.reality_facts ?? []),
+        {
+          fact_id: "fact_fu2_a",
+          statement: "I can stay at the current company.",
+          status: "unverified",
+          verification_level: "user_asserted",
+          source_stage: "collecting",
+          source_turn_id: "turn_fu2_a",
+          user_confirmed: false,
+        },
+        {
+          fact_id: "fact_fu2_b",
+          statement: "I cannot stay; the only real option is the Austin offer.",
+          status: "unverified",
+          verification_level: "user_asserted",
+          source_stage: "collecting",
+          source_turn_id: "turn_fu2_b",
+          user_confirmed: false,
+        },
+      ],
+      conflicts: [
+        ...(conflictSeed.decision_context?.conflicts ?? []),
+        {
+          conflict_id: "conflict_fu2_carry",
+          fact_ids: ["fact_fu2_a", "fact_fu2_b"],
+          conflict_field: "statement",
+          statements_snapshot: [
+            "I can stay at the current company.",
+            "I cannot stay; the only real option is the Austin offer.",
+          ],
+          source_refs: [
+            { fact_id: "fact_fu2_a", source_stage: "collecting", source_turn_id: "turn_fu2_a" },
+            { fact_id: "fact_fu2_b", source_stage: "collecting", source_turn_id: "turn_fu2_b" },
+          ],
+          state: "open",
+          resolution: null,
+          user_confirmation: false,
+          affects_preferred_path: true,
+        },
+      ],
+    };
+    const conflictBefore = protectionSnapshot(conflictSeed);
+    const conflictCarry = await fixture.captureLightSpecialOrdinary({
+      label: "fu2_conflict_invalid_carry",
+      session: conflictSeed,
+      statement: "What is the weather today?",
+      sourceTurnId: "turn_fu2_conflict_carry",
+      locale: "en",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "What is the weather today?",
+          locale: "en",
+          classification: "off_topic",
+          protectionKind: "invalid_off_topic",
+          conflict_clarification_resolution: {
+            conflict_id: "conflict_fu2_carry",
+            resolution: "select_fact",
+            selected_fact_id: "fact_fu2_a",
+            intent_certainty: "explicit",
+            evidence_summary: "invalid reply must not select a conflict fact",
+          },
+        }),
+    });
+    assert.match(
+      String(conflictCarry.constructor_error),
+      /invalid:invalid_carries_dedicated_resolution/,
+    );
+    const conflictAfter = conflictCarry.session ?? conflictSeed;
+    const conflictRow = (conflictAfter.decision_context?.conflicts ?? []).find(
+      (row) => row.conflict_id === "conflict_fu2_carry",
+    );
+    assert.equal(conflictRow?.state, "open");
+    assert.equal(conflictRow?.user_confirmation, false);
+    assert.equal(addedFacts(conflictSeed, conflictAfter).length, 0);
+    assert.equal(budgetOf(conflictAfter).asked, budgetOf(conflictSeed).asked);
+    assert.deepEqual(protectionSnapshot(conflictAfter), conflictBefore);
   });
 
   await check("volume_legacy_reduction_and_dedicated_payload_limits", async () => {
@@ -2837,31 +3479,217 @@ async function main() {
     assert.equal(afterSkip.intake_protection?.invalid_streak ?? 0, proposedSession.intake_protection?.invalid_streak ?? 0);
 
     const topicSession = await fixture.buildPendingControlSession(start);
-    const topicRound = await fixture.captureLightSpecialOrdinary({
-      label: "fu11_topic_unsupported",
+    const topicItem = topicSession.pending_intake_control!.items[0]!;
+    assert.equal(topicItem.kind, "topic_reassessment");
+    assert.ok((topicItem.topic_reassessment_binding?.validated_topic_codes ?? []).includes("relocation"));
+    assert.equal(
+      authorizePendingControlResolution(
+        {
+          control_id: topicItem.item_id,
+          control_kind: "topic_reassessment",
+          resolution: "accept",
+          intent_certainty: "explicit",
+          evidence_summary: "explicit topic acceptance",
+        },
+        { item_id: topicItem.item_id, kind: "topic_reassessment" },
+      ),
+      "confirm",
+    );
+    const topicBeforeBp = topicSession.decision_blueprint?.blueprint_version ?? 0;
+    const topicBeforeDirs = [...(topicSession.decision_blueprint?.dir_ids ?? [])];
+    const topicAccept = await fixture.captureLightSpecialOrdinary({
+      label: "fu11_topic_accept",
       session: topicSession,
-      statement: "先保持原主题。",
-      sourceTurnId: "turn_fu11_topic",
-      locale: "zh",
+      statement: "I accept shifting the investigation focus to the relocation.",
+      sourceTurnId: "turn_fu11_topic_accept",
+      locale: "en",
       injectOutput: ({ request }) =>
         fixture.syntheticLightSpecialOutput({
           request,
-          statement: "先保持原主题。",
-          locale: "zh",
+          statement: "I accept shifting the investigation focus to the relocation.",
+          locale: "en",
           pending_control_resolution: {
-            control_id: topicSession.pending_intake_control!.items[0]!.item_id,
+            control_id: topicItem.item_id,
             control_kind: "topic_reassessment",
             resolution: "accept",
             intent_certainty: "explicit",
-            evidence_summary: "topic revision is not supported in this light path",
+            evidence_summary: "user explicitly accepted the queued topic proposal",
           },
         }),
     });
-    assert.match(String(topicRound.constructor_error), /unsupported:topic_change/);
+    assert.equal(topicAccept.constructor_error, null, String(topicAccept.constructor_error));
+    const topicAcceptSession = requireSession(topicAccept, "fu11_topic_accept");
+    assert.ok(
+      (topicAcceptSession.decision_blueprint?.blueprint_version ?? 0) > topicBeforeBp,
+    );
+    assert.notDeepEqual(
+      topicAcceptSession.decision_blueprint?.dir_ids ?? [],
+      topicSession.decision_blueprint?.dir_ids ?? [],
+    );
+    assert.ok(
+      (topicAcceptSession.blueprint_change_log ?? []).some(
+        (row) => row.kind === "topic_reassessment" && row.control_item_id === topicItem.item_id,
+      ),
+    );
+    assert.equal(isActivePendingIntakeControl(topicAcceptSession.pending_intake_control), false);
+
+    const topicDecline = await fixture.captureLightSpecialOrdinary({
+      label: "fu11_topic_decline",
+      session: topicSession,
+      statement: "Keep the original investigation topic.",
+      sourceTurnId: "turn_fu11_topic_decline",
+      locale: "en",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "Keep the original investigation topic.",
+          locale: "en",
+          pending_control_resolution: {
+            control_id: topicItem.item_id,
+            control_kind: "topic_reassessment",
+            resolution: "decline",
+            intent_certainty: "explicit",
+            evidence_summary: "user explicitly declined the queued topic proposal",
+          },
+        }),
+    });
+    assert.equal(topicDecline.constructor_error, null, String(topicDecline.constructor_error));
+    const topicDeclineSession = requireSession(topicDecline, "fu11_topic_decline");
     assert.equal(
-      (topicRound.session ?? topicSession).decision_blueprint?.blueprint_version,
+      topicDeclineSession.decision_blueprint?.blueprint_version,
       topicSession.decision_blueprint?.blueprint_version,
     );
+    assert.deepEqual(
+      topicDeclineSession.decision_blueprint?.dir_ids ?? [],
+      topicBeforeDirs,
+    );
+    assert.equal(isActivePendingIntakeControl(topicDeclineSession.pending_intake_control), false);
+
+    const topicUncertain = await fixture.captureLightSpecialOrdinary({
+      label: "fu11_topic_uncertain",
+      session: topicSession,
+      statement: "I am not sure about changing the topic yet.",
+      sourceTurnId: "turn_fu11_topic_uncertain",
+      locale: "en",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "I am not sure about changing the topic yet.",
+          locale: "en",
+          pending_control_resolution: {
+            control_id: topicItem.item_id,
+            control_kind: "topic_reassessment",
+            resolution: "uncertain",
+            intent_certainty: "ambiguous",
+            evidence_summary: "user has not decided on the topic proposal",
+          },
+        }),
+    });
+    assert.equal(topicUncertain.constructor_error, null, String(topicUncertain.constructor_error));
+    const topicUncertainSession = requireSession(topicUncertain, "fu11_topic_uncertain");
+    assert.equal(
+      topicUncertainSession.decision_blueprint?.blueprint_version,
+      topicSession.decision_blueprint?.blueprint_version,
+    );
+    assert.equal(isActivePendingIntakeControl(topicUncertainSession.pending_intake_control), true);
+
+    const topicUnrelated = await fixture.captureLightSpecialOrdinary({
+      label: "fu11_topic_unrelated",
+      session: topicSession,
+      statement: "The weather is cold today.",
+      sourceTurnId: "turn_fu11_topic_unrelated",
+      locale: "en",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "The weather is cold today.",
+          locale: "en",
+          pending_control_resolution: {
+            control_id: topicItem.item_id,
+            control_kind: "topic_reassessment",
+            resolution: "unrelated",
+            intent_certainty: "explicit",
+            evidence_summary: "reply does not address the topic proposal",
+          },
+        }),
+    });
+    assert.equal(topicUnrelated.constructor_error, null, String(topicUnrelated.constructor_error));
+    const topicUnrelatedSession = requireSession(topicUnrelated, "fu11_topic_unrelated");
+    assert.equal(
+      topicUnrelatedSession.decision_blueprint?.blueprint_version,
+      topicSession.decision_blueprint?.blueprint_version,
+    );
+    assert.equal(isActivePendingIntakeControl(topicUnrelatedSession.pending_intake_control), true);
+
+    const topicRevise = await fixture.captureLightSpecialOrdinary({
+      label: "fu11_topic_revise",
+      session: topicSession,
+      statement: "Change the proposal to a different topic instead.",
+      sourceTurnId: "turn_fu11_topic_revise",
+      locale: "en",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "Change the proposal to a different topic instead.",
+          locale: "en",
+          pending_control_resolution: {
+            control_id: topicItem.item_id,
+            control_kind: "topic_reassessment",
+            resolution: "revise",
+            intent_certainty: "explicit",
+            evidence_summary: "user wants a different topic proposal",
+          },
+        }),
+    });
+    assert.match(String(topicRevise.constructor_error), /unsupported:topic_change/);
+    assert.equal(
+      (topicRevise.session ?? topicSession).decision_blueprint?.blueprint_version,
+      topicSession.decision_blueprint?.blueprint_version,
+    );
+
+    const topicInbound = fixture.appendUserAuthoredMessage(topicSession, {
+      statement: "I accept shifting the investigation focus to the relocation.",
+      sourceTurnId: "turn_fu11_topic_stale",
+    });
+    const topicUnderstanding = await fixture.buildUnderstandingFromSession(topicInbound);
+    const topicBuilt = special.buildLightSpecialInterviewRequest({
+      session: topicInbound,
+      understanding: topicUnderstanding,
+      locale: "en",
+      init_only: false,
+      current_message: {
+        id: "turn_fu11_topic_stale",
+        text: "I accept shifting the investigation focus to the relocation.",
+      },
+    });
+    assert.equal(topicBuilt.ok, true);
+    if (!topicBuilt.ok) throw new Error("topic_stale_build");
+    const topicStaleSession = cloneJson(topicInbound);
+    topicStaleSession.pending_intake_control!.items[0]!.proposal_revision =
+      (topicItem.proposal_revision ?? 1) + 1;
+    const topicStaleParse = special.parseLightSpecialInterviewOutput(
+      fixture.syntheticLightSpecialOutput({
+        request: topicBuilt.request,
+        statement: "I accept shifting the investigation focus to the relocation.",
+        locale: "en",
+        pending_control_resolution: {
+          control_id: topicItem.item_id,
+          control_kind: "topic_reassessment",
+          resolution: "accept",
+          intent_certainty: "explicit",
+          evidence_summary: "stale revision must not apply",
+        },
+      }),
+      topicBuilt.request,
+      topicStaleSession,
+      topicBuilt.binding,
+      topicUnderstanding,
+    );
+    assert.equal(topicStaleParse.ok, false);
+    if (!topicStaleParse.ok) {
+      assert.equal(topicStaleParse.status, "rejected");
+      assert.equal(topicStaleParse.reason, "stale_proposal_revision");
+    }
   });
 
   await check("length_unicode_mixed_short_and_legacy_homology", async () => {
@@ -3483,18 +4311,27 @@ async function main() {
     const lightPendingSession = requireSession(lightPending, "hom_pending_light");
     const legacyPendingSession = requireSession(legacyPending, "hom_pending_legacy");
     assert.equal(lightPending.constructor_error, null, String(lightPending.constructor_error));
-    assert.equal(
-      isActivePendingAnswerResolution(lightPendingSession.pending_answer_resolution),
-      isActivePendingAnswerResolution(legacyPendingSession.pending_answer_resolution),
-    );
+    assert.equal(legacyPending.constructor_error, null, String(legacyPending.constructor_error));
+    assert.equal(isActivePendingAnswerResolution(lightPendingSession.pending_answer_resolution), false);
+    assert.equal(isActivePendingAnswerResolution(legacyPendingSession.pending_answer_resolution), false);
     const lightPendingFacts = (lightPendingSession.decision_context?.reality_facts ?? []).filter(
       (row) => row.source_turn_id === pendingItem.source_turn_id,
     );
     const legacyPendingFacts = (legacyPendingSession.decision_context?.reality_facts ?? []).filter(
       (row) => row.source_turn_id === pendingItem.source_turn_id,
     );
-    assert.equal(lightPendingFacts.length, legacyPendingFacts.length);
+    assert.ok(lightPendingFacts.length >= 1);
+    assert.ok(legacyPendingFacts.length >= 1);
+    assert.equal(lightPendingFacts[0]?.source_turn_id, pendingItem.source_turn_id);
+    assert.equal(legacyPendingFacts[0]?.source_turn_id, pendingItem.source_turn_id);
     assert.equal(lightPendingFacts[0]?.statement, legacyPendingFacts[0]?.statement);
+    assert.ok((lightPendingFacts[0]?.statement ?? "").includes(pendingItem.source_quote ?? "仍在职"));
+    assert.deepEqual(
+      [...(lightPendingFacts[0]?.fact_roles ?? [])].sort(),
+      [...(legacyPendingFacts[0]?.fact_roles ?? [])].sort(),
+    );
+    assert.ok((lightPendingFacts[0]?.fact_roles ?? []).length >= 1);
+    assert.equal(lightPendingFacts[0]?.user_confirmed, legacyPendingFacts[0]?.user_confirmed);
     assert.equal(
       lightPendingSession.intake_protection?.invalid_streak ?? 0,
       legacyPendingSession.intake_protection?.invalid_streak ?? 0,
@@ -3611,18 +4448,21 @@ async function main() {
     const lightControlSession = requireSession(lightControl, "hom_control_light");
     const legacyControlSession = requireSession(legacyControl, "hom_control_legacy");
     assert.equal(lightControl.constructor_error, null, String(lightControl.constructor_error));
-    assert.equal(
-      addedFacts(aspectSession, lightControlSession).length,
-      addedFacts(aspectSession, legacyControlSession).length,
-    );
-    assert.equal(
-      addedFacts(aspectSession, lightControlSession)[0]?.source_turn_id,
-      addedFacts(aspectSession, legacyControlSession)[0]?.source_turn_id,
-    );
-    assert.equal(
-      isActivePendingIntakeControl(lightControlSession.pending_intake_control),
-      isActivePendingIntakeControl(legacyControlSession.pending_intake_control),
-    );
+    assert.equal(legacyControl.constructor_error, null, String(legacyControl.constructor_error));
+    const lightControlFacts = addedFacts(aspectSession, lightControlSession);
+    const legacyControlFacts = addedFacts(aspectSession, legacyControlSession);
+    assert.ok(lightControlFacts.length >= 1);
+    assert.ok(legacyControlFacts.length >= 1);
+    assert.equal(lightControlFacts[0]?.source_turn_id, "turn_hom_control");
+    assert.equal(legacyControlFacts[0]?.source_turn_id, "turn_hom_control");
+    assert.equal(lightControlFacts[0]?.statement, controlStatement);
+    assert.equal(legacyControlFacts[0]?.statement, controlStatement);
+    const expectedControlRole = lastRole(aspectSession).split("/role/")[1] ?? "";
+    assert.ok(expectedControlRole);
+    assert.ok((lightControlFacts[0]?.fact_roles ?? []).includes(expectedControlRole));
+    assert.ok((legacyControlFacts[0]?.fact_roles ?? []).includes(expectedControlRole));
+    assert.equal(isActivePendingIntakeControl(lightControlSession.pending_intake_control), false);
+    assert.equal(isActivePendingIntakeControl(legacyControlSession.pending_intake_control), false);
     assert.equal(
       lightControlSession.decision_understanding?.budget.session_asked_count,
       legacyControlSession.decision_understanding?.budget.session_asked_count,
@@ -3757,25 +4597,26 @@ async function main() {
         },
       }),
     });
-    const lightConflictSession = lightConflict.session ?? conflictClones.left;
-    const legacyConflictSession = legacyConflict.session ?? conflictClones.right;
-    if (lightConflict.constructor_error || legacyConflict.constructor_error) {
-      throw new Error(
-        `conflict_homology_path_not_executed:${JSON.stringify({
-          light: lightConflict.constructor_error,
-          legacy: legacyConflict.constructor_error,
-          light_turn: lightConflict.turn_result,
-          legacy_turn: legacyConflict.turn_result,
-        })}`,
-      );
-    }
+    assert.equal(lightConflict.constructor_error, null, String(lightConflict.constructor_error));
+    assert.equal(legacyConflict.constructor_error, null, String(legacyConflict.constructor_error));
+    const lightConflictSession = requireSession(lightConflict, "hom_conflict_light");
+    const legacyConflictSession = requireSession(legacyConflict, "hom_conflict_legacy");
     const lightResolved = (lightConflictSession.decision_context?.conflicts ?? []).find(
       (row) => row.conflict_id === "conflict_hom",
     );
     const legacyResolved = (legacyConflictSession.decision_context?.conflicts ?? []).find(
       (row) => row.conflict_id === "conflict_hom",
     );
-    assert.equal(lightResolved?.state, legacyResolved?.state);
+    assert.equal(lightResolved?.conflict_id, "conflict_hom");
+    assert.equal(legacyResolved?.conflict_id, "conflict_hom");
+    assert.equal(lightResolved?.state, "clarified");
+    assert.equal(legacyResolved?.state, "clarified");
+    assert.equal(lightResolved?.user_confirmation, true);
+    assert.equal(legacyResolved?.user_confirmation, true);
+    assert.deepEqual(lightResolved?.fact_ids, ["fact_hom_a", "fact_hom_b"]);
+    assert.deepEqual(legacyResolved?.fact_ids, ["fact_hom_a", "fact_hom_b"]);
+    assert.match(String(lightResolved?.resolution ?? ""), /fact_hom_a/);
+    assert.match(String(legacyResolved?.resolution ?? ""), /fact_hom_a/);
     assert.equal(
       lightConflictSession.intake_protection?.invalid_streak ?? 0,
       legacyConflictSession.intake_protection?.invalid_streak ?? 0,

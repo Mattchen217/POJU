@@ -28,7 +28,9 @@ import {
   decideLightSpecialOpeningCommit,
   emptyLightSpecialOpeningStash,
   inspectLightSpecialOpeningEligibility,
+  inspectLightSpecialOpeningResumeRecord,
   isPendingControlContext,
+  lightSpecialOpeningRejectedTurnCannotSeed,
   parseLightSpecialInterviewOutput,
   recordLightSpecialOpeningReject,
   restoreLightSpecialOpeningAuthoritativeMessages,
@@ -2047,6 +2049,7 @@ export type LightSpecialCapturedRound = LightCapturedRound & {
 
 export {
   emptyLightSpecialOpeningStash,
+  inspectLightSpecialOpeningResumeRecord,
   restoreLightSpecialOpeningStash,
   serializeLightSpecialOpeningStash,
 };
@@ -2530,7 +2533,7 @@ export async function captureLightSpecialOpening(input: {
   session?: POJUSessionState;
   injectOutput?: LightSpecialModelInject;
   outputPatch?: Record<string, unknown>;
-  openingStash?: LightSpecialOpeningStash | null;
+  openingStash?: unknown;
   seedPersistFail?: boolean;
 }): Promise<LightSpecialCapturedRound> {
   const { bootstrapFreshSessionMainLoop, __setM1rPersistForTests } = await import(
@@ -2552,10 +2555,12 @@ export async function captureLightSpecialOpening(input: {
     });
   const inbound = cloneJson(start);
   const now = input.now ?? DI21_SYNTH_NOW;
-  const stash =
-    input.openingStash && input.openingStash.session_id === inbound.session_id
-      ? input.openingStash
-      : emptyLightSpecialOpeningStash(inbound.session_id);
+  const stashProvided = Object.prototype.hasOwnProperty.call(input, "openingStash");
+  const resume = inspectLightSpecialOpeningResumeRecord({
+    session: inbound,
+    stash: input.openingStash,
+    stash_provided: stashProvided,
+  });
   const preblock = inspectLightSpecialOpeningEligibility({
     session: inbound,
     source_turn_id: input.sourceTurnId,
@@ -2573,6 +2578,7 @@ export async function captureLightSpecialOpening(input: {
     call_count: 0,
     build_error: null as string | null,
   };
+  const emptyStash = emptyLightSpecialOpeningStash(inbound.session_id);
   if (preblock) {
     return {
       label: input.label,
@@ -2588,7 +2594,7 @@ export async function captureLightSpecialOpening(input: {
       flow: "opening",
       opening_decision: `${preblock.action}:${preblock.reason}`,
       persist_keys: [],
-      opening_stash: stash,
+      opening_stash: resume.ok ? resume.stash : emptyStash,
       light_output: null,
       adapted: null,
       messages: [],
@@ -2613,6 +2619,93 @@ export async function captureLightSpecialOpening(input: {
     };
   }
 
+  if (!resume.ok) {
+    return {
+      label: input.label,
+      chain: "light",
+      init_only: true,
+      locale: input.locale,
+      statement: input.statement,
+      instructions: "",
+      user: {},
+      request: null,
+      special_request: null,
+      binding: null,
+      flow: "opening",
+      opening_decision: `reject:${resume.reason}`,
+      persist_keys: [],
+      opening_stash: emptyStash,
+      light_output: null,
+      adapted: null,
+      messages: [],
+      synthetic_content: "",
+      request_body: null,
+      call_count: 0,
+      parse_ok: false,
+      authorization_result: null,
+      turn_result: resume.reason,
+      persist_error: resume.reason,
+      answer_event: null,
+      constructor_error: resume.reason,
+      session: inbound,
+      plan: null,
+      answer_source: null,
+      authorized_question: null,
+      selected_need_id: null,
+      eligible_need_count: 0,
+      response_text: null,
+      suggested_replies: null,
+      business: businessFromSession(inbound, null),
+    };
+  }
+
+  const stash = resume.stash;
+  const rejectedTurnIds = collectRejectedOpeningTurnIds(inbound, stash.rejected_turn_ids);
+  if (
+    lightSpecialOpeningRejectedTurnCannotSeed({
+      source_turn_id: input.sourceTurnId,
+      rejected_turn_ids: rejectedTurnIds,
+    })
+  ) {
+    return {
+      label: input.label,
+      chain: "light",
+      init_only: true,
+      locale: input.locale,
+      statement: input.statement,
+      instructions: "",
+      user: {},
+      request: null,
+      special_request: null,
+      binding: null,
+      flow: "opening",
+      opening_decision: "reject:opening_rejected_turn_cannot_seed",
+      persist_keys: [],
+      opening_stash: stash,
+      light_output: null,
+      adapted: null,
+      messages: [],
+      synthetic_content: "",
+      request_body: null,
+      call_count: 0,
+      parse_ok: false,
+      authorization_result: null,
+      turn_result: "opening_rejected_turn_cannot_seed",
+      persist_error: "opening_rejected_turn_cannot_seed",
+      answer_event: null,
+      constructor_error: "opening_rejected_turn_cannot_seed",
+      session: inbound,
+      plan: null,
+      answer_source: null,
+      authorized_question: null,
+      selected_need_id: null,
+      eligible_need_count: 0,
+      response_text: null,
+      suggested_replies: null,
+      business: businessFromSession(inbound, null),
+    };
+  }
+
   let constructorError: string | null = null;
   let candidate: POJUSessionState | null = null;
   let plan: CapturedPrimaryRound["plan"] = null;
@@ -2624,7 +2717,6 @@ export async function captureLightSpecialOpening(input: {
   let bootstrapped = false;
   __setM1rPersistForTests(isolated.persist);
   try {
-    const rejectedTurnIds = collectRejectedOpeningTurnIds(inbound, stash.rejected_turn_ids);
     const seed = buildLightSpecialOpeningSeedCopy({
       inbound,
       statement: input.statement,
@@ -2654,7 +2746,7 @@ export async function captureLightSpecialOpening(input: {
     authorizedQuestion = turn.authorized_question;
     responseText = turn.model_response_text ?? null;
     suggestedReplies = turn.suggested_replies ?? null;
-    bootstrapped = turn.bootstrapped === true || Boolean(turn.session.decision_context);
+    bootstrapped = turn.bootstrapped === true;
     if (capture.build_error) constructorError = capture.build_error;
     if (turn.bootstrap_error) constructorError = constructorError ?? turn.bootstrap_error;
   } catch (err) {
@@ -2669,7 +2761,7 @@ export async function captureLightSpecialOpening(input: {
       session: candidate,
       legalCandidateIds: new Set<string>(),
       readinessCanAsk: true,
-      mustAsk: Boolean(capture.request?.inquiry.must_ask),
+      mustAsk: capture.request?.inquiry.must_ask === true,
       ssotNeedIds: new Set(REPORT_INFORMATION_NEEDS.map((row) => row.need_id)),
       candidateNeedIds: new Map(),
       codeLayer: null,
@@ -2677,27 +2769,32 @@ export async function captureLightSpecialOpening(input: {
     });
     primaryParseOk = parsedPrimary.ok === true;
   }
-  const persistOk = !persistError && !input.seedPersistFail;
+  const persistOk =
+    constructorError == null &&
+    persistError == null &&
+    bootstrapped === true &&
+    isolated.keys.length > 0;
   const businessOk =
     Boolean(candidate?.decision_context) &&
+    Boolean(candidate?.decision_blueprint) &&
+    Boolean(candidate?.decision_understanding) &&
     (turnResult === "planned" || turnResult === "ready_no_question");
-  const formalRequired = Boolean(capture.request?.inquiry.must_ask);
-  const authorizedPlanOk = Boolean(plan && authorizedQuestion);
+  const formalRequired = capture.request?.inquiry.must_ask === true;
+  const authorizedPlanOk =
+    Boolean(plan) &&
+    Boolean(authorizedQuestion) &&
+    authorizedQuestion === plan?.question_text;
   const decision = decideLightSpecialOpeningCommit({
     session: inbound,
     source_turn_id: input.sourceTurnId,
     now,
     model_output: capture.light_output,
-    bootstrap_ok:
-      Boolean(candidate) &&
-      !constructorError &&
-      Boolean(capture.adapted) &&
-      bootstrapped,
-    primary_parse_ok: primaryParseOk,
-    persist_ok: persistOk && persistError == null,
-    business_ok: businessOk,
-    formal_question_required: formalRequired,
-    authorized_plan_ok: authorizedPlanOk,
+    bootstrap_ok: bootstrapped === true,
+    primary_parse_ok: primaryParseOk === true,
+    persist_ok: persistOk === true,
+    business_ok: businessOk === true,
+    formal_question_required: formalRequired === true,
+    authorized_plan_ok: authorizedPlanOk === true,
   });
 
   let nextStash = stash;
