@@ -2429,6 +2429,266 @@ async function main() {
     assert.equal(authorized.authorize, true, authorized.authorize ? "" : authorized.reason);
   });
 
+  await check("corrected_facts_cannot_prove_already_sufficient", async () => {
+    const start = await fixture.buildNeedAuthorizationSession({
+      sessionId: "sess_r3a_corrected_anchor",
+      locale: "en",
+    });
+    const correctedSession = fixture.cloneSession(start);
+    const oldFactId = "fact_r3a_opt_old";
+    const newFactId = "fact_r3a_opt_new";
+    correctedSession.decision_context = {
+      ...correctedSession.decision_context!,
+      reality_facts: [
+        ...(correctedSession.decision_context?.reality_facts ?? []),
+        {
+          fact_id: oldFactId,
+          statement: "Stay at the current company.",
+          status: "unverified",
+          verification_level: "user_asserted",
+          source_stage: "collecting",
+          source_turn_id: "turn_r3a_opt_old",
+          user_confirmed: false,
+          fact_roles: ["option"],
+          related_dir_ids: ["DIR-OPT-ON-TABLE"],
+        },
+        {
+          fact_id: newFactId,
+          statement: "Take the Austin offer.",
+          status: "unverified",
+          verification_level: "user_asserted",
+          source_stage: "collecting",
+          source_turn_id: "turn_r3a_opt_new",
+          user_confirmed: false,
+          fact_roles: ["option"],
+          related_dir_ids: ["DIR-OPT-ON-TABLE"],
+          corrects_fact_ids: [oldFactId],
+        },
+      ],
+    };
+    const understanding = await fixture.buildUnderstandingFromSession(correctedSession);
+    const statement = "Staying and the Austin offer are both still under consideration.";
+    const built = light.buildLightInterviewRequest({
+      session: correctedSession,
+      understanding,
+      locale: "en",
+      init_only: false,
+      current_message: {
+        id: "turn_corrected_anchor",
+        text: statement,
+      },
+    });
+    assert.equal(built.ok, true);
+    if (!built.ok) throw new Error("corrected_anchor_build_failed");
+    assert.equal(built.request.inquiry.can_ask, true);
+    assert.equal(built.request.inquiry.must_ask, false);
+    const keptOld = (correctedSession.decision_context?.reality_facts ?? []).find(
+      (row) => row.fact_id === oldFactId,
+    );
+    const keptNew = (correctedSession.decision_context?.reality_facts ?? []).find(
+      (row) => row.fact_id === newFactId,
+    );
+    assert.ok(keptOld);
+    assert.ok(keptNew);
+    assert.deepEqual(keptNew?.corrects_fact_ids ?? [], [oldFactId]);
+    assert.equal(
+      built.request.evidence.some((row) => row.id === oldFactId),
+      true,
+    );
+    assert.equal(
+      built.request.evidence.some((row) => row.id === newFactId),
+      true,
+    );
+    const selectedNeed = fixture.DI21_NEED_ON_TABLE;
+    const noAskOutput = fixture.syntheticLightOutput({
+      request: built.request,
+      statement,
+      locale: "en",
+      askMode: "no_ask",
+    });
+    assert.equal(noAskOutput.next, null);
+    const oldAnchor = light.parseLightInterviewOutput(
+      {
+        ...noAskOutput,
+        need_opinions: [
+          {
+            need_id: selectedNeed,
+            status: "already_sufficient",
+            rationale: "corrected historical option cannot prove sufficiency",
+            evidence_anchors: [oldFactId],
+          },
+        ],
+      },
+      built.request,
+      correctedSession,
+    );
+    assert.equal(oldAnchor.ok, false);
+    if (!oldAnchor.ok) {
+      assert.equal(oldAnchor.status, "rejected");
+      assert.match(oldAnchor.reason, /already_sufficient_corrected_fact:fact_r3a_opt_old/);
+    }
+    const newAnchor = light.parseLightInterviewOutput(
+      {
+        ...noAskOutput,
+        need_opinions: [
+          {
+            need_id: selectedNeed,
+            status: "already_sufficient",
+            rationale: "current correcting option still supports this need",
+            evidence_anchors: [newFactId],
+          },
+        ],
+      },
+      built.request,
+      correctedSession,
+    );
+    assert.equal(newAnchor.ok, true, newAnchor.ok ? "" : newAnchor.reason);
+    if (!newAnchor.ok) throw new Error("new_anchor_parse_failed");
+    assert.deepEqual(
+      newAnchor.output.need_opinions.find((row) => row.need_id === selectedNeed)
+        ?.evidence_anchors ?? [],
+      [newFactId],
+    );
+    const mixedAnchors = light.parseLightInterviewOutput(
+      {
+        ...noAskOutput,
+        need_opinions: [
+          {
+            need_id: selectedNeed,
+            status: "already_sufficient",
+            rationale: "mixed historical and current anchors must fail closed",
+            evidence_anchors: [oldFactId, newFactId],
+          },
+        ],
+      },
+      built.request,
+      correctedSession,
+    );
+    assert.equal(mixedAnchors.ok, false);
+    if (!mixedAnchors.ok) {
+      assert.equal(mixedAnchors.status, "rejected");
+      assert.match(mixedAnchors.reason, /already_sufficient_corrected_fact:fact_r3a_opt_old/);
+    }
+  });
+
+  await check("unsupported_output_contract_legal_illegal_and_mixed", async () => {
+    const start = await fixture.buildAnswerSession({
+      sessionId: "sess_r3a_unsupported_contract",
+      locale: "en",
+      originalQuestion: "Should I stay or take the offer?",
+      lastQuestion: "Which hard constraints cannot move right now?",
+    });
+    const understanding = await fixture.buildUnderstandingFromSession(start);
+    const statement = "I need to correct what I said earlier.";
+    const built = light.buildLightInterviewRequest({
+      session: start,
+      understanding,
+      locale: "en",
+      init_only: false,
+      current_message: { id: "turn_unsupported_contract", text: statement },
+    });
+    assert.equal(built.ok, true);
+    if (!built.ok) throw new Error("unsupported_contract_build_failed");
+    assert.equal(built.instructions.includes("unsupported"), true);
+    assert.equal(
+      built.instructions.includes('{"unsupported":{"reason":"..."}}'),
+      true,
+    );
+    for (const reason of light.LIGHT_INTERVIEW_UNSUPPORTED_REASONS) {
+      assert.equal(built.instructions.includes(reason), true, reason);
+    }
+    const legal = light.parseLightInterviewOutput(
+      { unsupported: { reason: "correction" } },
+      built.request,
+      start,
+    );
+    assert.equal(legal.ok, false);
+    if (!legal.ok) {
+      assert.equal(legal.status, "unsupported");
+      assert.equal(legal.reason, "correction");
+    }
+    const legalString = light.parseLightInterviewOutput(
+      JSON.stringify({ unsupported: { reason: "withdrawal" } }),
+      built.request,
+      start,
+    );
+    assert.equal(legalString.ok, false);
+    if (!legalString.ok) {
+      assert.equal(legalString.status, "unsupported");
+      assert.equal(legalString.reason, "withdrawal");
+    }
+    const illegalReason = light.parseLightInterviewOutput(
+      { unsupported: { reason: "ordinary_answer" } },
+      built.request,
+      start,
+    );
+    assert.equal(illegalReason.ok, false);
+    if (!illegalReason.ok) {
+      assert.equal(illegalReason.status, "invalid");
+      assert.equal(illegalReason.reason, "unsupported_reason_invalid");
+    }
+    const mixedAnswer = light.parseLightInterviewOutput(
+      {
+        unsupported: { reason: "correction" },
+        answer: { classification: "clear_answer", changes: [] },
+      },
+      built.request,
+      start,
+    );
+    assert.equal(mixedAnswer.ok, false);
+    if (!mixedAnswer.ok) {
+      assert.equal(mixedAnswer.status, "invalid");
+      assert.equal(mixedAnswer.reason, "unsupported_mixed_structure");
+    }
+    const mixedChanges = light.parseLightInterviewOutput(
+      {
+        unsupported: { reason: "correction" },
+        changes: [
+          {
+            kind: "reality_fact",
+            source_quote: statement,
+            role_code_hint: null,
+            certainty: "explicit",
+          },
+        ],
+      },
+      built.request,
+      start,
+    );
+    assert.equal(mixedChanges.ok, false);
+    if (!mixedChanges.ok) {
+      assert.equal(mixedChanges.status, "invalid");
+      assert.equal(mixedChanges.reason, "unsupported_mixed_structure");
+    }
+    const pendingControl = await fixture.buildPendingControlSession(start);
+    const ordinaryOutput = fixture.syntheticLightOutput({
+      request: built.request,
+      statement,
+      locale: "en",
+      askMode: "no_ask",
+    });
+    const isolatedOrdinary = light.parseLightInterviewOutput(
+      ordinaryOutput,
+      built.request,
+      pendingControl,
+    );
+    assert.equal(isolatedOrdinary.ok, false);
+    if (!isolatedOrdinary.ok) {
+      assert.equal(isolatedOrdinary.status, "unsupported");
+      assert.equal(isolatedOrdinary.reason, "pending_control");
+    }
+    const isolatedUnsupported = light.parseLightInterviewOutput(
+      { unsupported: { reason: "correction" } },
+      built.request,
+      pendingControl,
+    );
+    assert.equal(isolatedUnsupported.ok, false);
+    if (!isolatedUnsupported.ok) {
+      assert.equal(isolatedUnsupported.status, "unsupported");
+      assert.equal(isolatedUnsupported.reason, "pending_control");
+    }
+  });
+
   await fixture.restoreDi21DateClock();
 
   console.log("\nVOLUME_TABLE");

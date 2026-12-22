@@ -210,6 +210,30 @@ const UNSUPPORTED_CLASSIFICATIONS = new Set<string>([
   "contradiction",
   "goal_change",
 ]);
+export const LIGHT_INTERVIEW_UNSUPPORTED_REASONS = [
+  "pending_control",
+  "pending_answer",
+  "conflict_clarification",
+  "goal_change",
+  "topic_change",
+  "correction",
+  "withdrawal",
+  "contradiction",
+  "long_write",
+] as const;
+export type LightInterviewUnsupportedReason =
+  (typeof LIGHT_INTERVIEW_UNSUPPORTED_REASONS)[number];
+const UNSUPPORTED_REASON_SET = new Set<string>(LIGHT_INTERVIEW_UNSUPPORTED_REASONS);
+const ORDINARY_OUTPUT_KEYS = [
+  "answer",
+  "understanding",
+  "next",
+  "reply",
+  "suggestions",
+  "intake_protection",
+  "need_opinions",
+  "changes",
+] as const;
 
 const PLACEHOLDER_UNDERSTANDING = new Set([
   "n/a",
@@ -318,6 +342,7 @@ export function buildLightInterviewInstructions(language: string): string {
   const rigidities = MODEL_CONSTRAINT_RIGIDITIES.join(",");
   const protections = INTAKE_PROTECTION_RESOLUTION_KINDS.join(",");
   const opinionStatuses = REPORT_NEED_ASSESSMENT_STATUSES.join(",");
+  const unsupportedReasons = LIGHT_INTERVIEW_UNSUPPORTED_REASONS.join(",");
   return [
     "You help the user clarify the decision they face, the result they want, and the information still needed for a reliable judgment.",
     "Read the complete effective conversation and understand what is new this turn. Do not repeat questions about information that is already clear. Distinguish user statements, estimates, unconfirmed items, and unknowns.",
@@ -329,8 +354,8 @@ export function buildLightInterviewInstructions(language: string): string {
     `answer is null on the first turn. Later answer is {classification, changes}. classification must be one of: ${classifications}. changes is an array; each item is {kind, source_quote, role_code_hint, certainty} and may also include text, constraint_category, rigidity, source_start, source_end. kind must be one of: ${kinds}. certainty must be one of: ${certainties}. constraint_category must be one of: ${categories}. rigidity must be one of: ${rigidities}.`,
     "understanding must be a real summary of the current conversation, not a fixed placeholder. next is either null or one object { need_id, question, reason }. suggestions must be exactly three { label, value } items consistent with the current question.",
     `intake_protection is null on the first turn. Later it is {kind, evidence_summary} and kind must be one of: ${protections}. Do not default it to valid_answer.`,
-    `need_opinions is an array of {need_id, status, rationale}. status must be one of: ${opinionStatuses}. Include condition when status is conditional. Include evidence_anchors (current fact ids) when status is already_sufficient. need_id must be from inquiry.catalog. Duplicate need_id values are invalid. Do not mark every need sufficient or irrelevant.`,
-    "If the turn is a pending control, pending answer, conflict clarification, goal or topic change that needs formal confirmation, or a correction / withdrawal / long write that cannot be bound, return a clear unsupported refusal instead of treating it as an ordinary answer.",
+    `need_opinions is an array of {need_id, status, rationale}. status must be one of: ${opinionStatuses}. Include condition when status is conditional. Include evidence_anchors (current uncorrected fact ids) when status is already_sufficient. need_id must be from inquiry.catalog. Duplicate need_id values are invalid. Do not mark every need sufficient or irrelevant.`,
+    `If the turn is a pending control, pending answer, conflict clarification, goal or topic change that needs formal confirmation, or a correction / withdrawal / long write that cannot be bound, return only {"unsupported":{"reason":"..."}} where reason is one of: ${unsupportedReasons}. Do not mix unsupported with ordinary answer, understanding, next, reply, suggestions, intake_protection, need_opinions, or changes fields.`,
     `Reply language follows the user. Session language hint: ${language}.`,
   ].join("\n");
 }
@@ -740,6 +765,31 @@ function catalogById(
   return map;
 }
 
+function parseUnsupportedOutput(
+  value: Record<string, unknown>,
+): LightInterviewFailure | null {
+  if (!("unsupported" in value)) return null;
+  const rootKeys = Object.keys(value);
+  if (rootKeys.length !== 1 || rootKeys[0] !== "unsupported") {
+    return fail("invalid", "unsupported_mixed_structure");
+  }
+  if (ORDINARY_OUTPUT_KEYS.some((key) => key in value)) {
+    return fail("invalid", "unsupported_mixed_structure");
+  }
+  if (!isPlainObject(value.unsupported)) {
+    return fail("invalid", "unsupported_not_object");
+  }
+  const innerKeys = Object.keys(value.unsupported);
+  if (innerKeys.length !== 1 || innerKeys[0] !== "reason") {
+    return fail("invalid", "unsupported_shape_invalid");
+  }
+  const reason = value.unsupported.reason;
+  if (typeof reason !== "string" || !UNSUPPORTED_REASON_SET.has(reason)) {
+    return fail("invalid", "unsupported_reason_invalid");
+  }
+  return fail("unsupported", reason as LightInterviewUnsupportedReason);
+}
+
 export function parseLightInterviewOutput(
   raw: unknown,
   request: LightInterviewRequest,
@@ -757,6 +807,9 @@ export function parseLightInterviewOutput(
     }
   }
   if (!isPlainObject(value)) return fail("invalid", "root_not_object");
+
+  const unsupportedOutput = parseUnsupportedOutput(value);
+  if (unsupportedOutput) return unsupportedOutput;
 
   if (request.init_only) {
     if (value.answer != null) return fail("invalid", "init_only_answer_must_be_null");
@@ -915,6 +968,12 @@ export function parseLightInterviewOutput(
             return fail(
               "rejected",
               `already_sufficient_unverified_marker:${anchorId}`,
+            );
+          }
+          if (factHasBeenCorrected(session.decision_context, anchorId)) {
+            return fail(
+              "rejected",
+              `already_sufficient_corrected_fact:${anchorId}`,
             );
           }
         }
