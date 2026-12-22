@@ -431,13 +431,17 @@ function makeCompactBaseline(patch: BaselinePatch = {}): Record<string, unknown>
     conversation_history: [
       {
         role: "user",
-        text: "History turn repeats a long body only as ordinary history text.",
+        content: "History turn repeats a long body only as ordinary history text.",
+        timestamp: NOW,
         turn_id: "h1",
+        provenance: { kind: "user_authored" },
       },
       {
         role: "assistant",
-        text: "What constraint is still open?",
+        content: "What constraint is still open?",
+        timestamp: NOW,
         turn_id: "h2",
+        provenance: { kind: "assistant_formal_question" },
       },
     ],
     turn_control: {
@@ -468,6 +472,8 @@ function makeCompactBaseline(patch: BaselinePatch = {}): Record<string, unknown>
           source_turn_id: "turn_a",
           user_confirmed: false,
           fact_roles: ["status_quo"],
+          related_dir_ids: ["DIR-STATUS-QUO"],
+          corrects_fact_ids: [],
         },
         {
           fact_id: "fact_same_body_b",
@@ -478,6 +484,8 @@ function makeCompactBaseline(patch: BaselinePatch = {}): Record<string, unknown>
           source_turn_id: "turn_b",
           user_confirmed: true,
           fact_roles: ["option"],
+          related_dir_ids: ["DIR-OPT-ON-TABLE"],
+          corrects_fact_ids: ["fact_same_body_a"],
         },
       ],
       constraints: [
@@ -498,8 +506,27 @@ function makeCompactBaseline(patch: BaselinePatch = {}): Record<string, unknown>
       conflicts: [
         {
           conflict_id: "cf1",
-          summary: "synthetic conflict",
+          fact_ids: ["fact_same_body_a", "fact_same_body_b"],
+          conflict_field: "status_quo",
+          statements_snapshot: [
+            typeof event === "string" ? event : "fact-a",
+            typeof event === "string" ? event : "fact-b",
+          ],
+          source_refs: [
+            {
+              fact_id: "fact_same_body_a",
+              source_stage: "collecting",
+              source_turn_id: "turn_a",
+            },
+            {
+              fact_id: "fact_same_body_b",
+              source_stage: "opening",
+              source_turn_id: "turn_b",
+            },
+          ],
           state: "open",
+          resolution: null,
+          user_confirmation: false,
         },
       ],
       corrected_fact_ids: ["fact_same_body_a"],
@@ -749,7 +776,9 @@ function sourceHasNoProjectionImport(rel: string): void {
   const text = readFileSync(join(process.cwd(), rel), "utf8");
   if (
     text.includes("primary-qa-definition-ref-projection") ||
-    text.includes("projectPrimaryDefinitionRefs")
+    text.includes("projectPrimaryDefinitionRefs") ||
+    text.includes("primary-qa-lossless-projection") ||
+    text.includes("projectPrimaryLosslessCandidate")
   ) {
     throw new Error(`${rel} unexpectedly references the new projection`);
   }
@@ -1177,6 +1206,11 @@ async function main() {
     assert.equal(facts[1]?.status, "confirmed");
     assert.equal(facts[0]?.statement, facts[1]?.statement);
     assert.equal(typeof facts[0]?.statement, "string");
+    assert.deepEqual(facts[0]?.related_dir_ids, ["DIR-STATUS-QUO"]);
+    assert.deepEqual(facts[1]?.related_dir_ids, ["DIR-OPT-ON-TABLE"]);
+    assert.deepEqual(facts[1]?.corrects_fact_ids, ["fact_same_body_a"]);
+    assert.equal(facts[0]?.source_turn_id, "turn_a");
+    assert.equal(facts[1]?.source_turn_id, "turn_b");
   });
 
   await check("T. corrected facts, conflicts, hypotheses, briefs, narrative", () => {
@@ -1192,6 +1226,16 @@ async function main() {
       (baseline.decision_context as Record<string, unknown>).conflicts,
       "T conflicts",
     );
+    const conflicts = (projected.decision_context as Record<string, unknown>)
+      .conflicts as Array<Record<string, unknown>>;
+    assert.equal(Array.isArray(conflicts[0]?.statements_snapshot), true);
+    assert.equal(Array.isArray(conflicts[0]?.source_refs), true);
+    const history = projected.conversation_history as Array<{
+      content?: string;
+      provenance?: unknown;
+    }>;
+    assert.equal(typeof history[0]?.content, "string");
+    assert.equal(typeof history[0]?.provenance, "object");
     assertJsonEqual(
       (projected.decision_context as Record<string, unknown>).hypotheses,
       (baseline.decision_context as Record<string, unknown>).hypotheses,
@@ -1217,18 +1261,36 @@ async function main() {
       makeCompactBaseline({
         extra: {
           conversation_history: [
-            { role: "user", text: body, turn_id: "h1" },
-            { role: "user", text: body, turn_id: "h2" },
-            { role: "assistant", text: body, turn_id: "h3" },
+            {
+              role: "user",
+              content: body,
+              timestamp: NOW,
+              turn_id: "h1",
+              provenance: { kind: "user_authored" },
+            },
+            {
+              role: "user",
+              content: body,
+              timestamp: NOW,
+              turn_id: "h2",
+              provenance: { kind: "user_authored" },
+            },
+            {
+              role: "assistant",
+              content: body,
+              timestamp: NOW,
+              turn_id: "h3",
+              provenance: { kind: "assistant_natural_response" },
+            },
           ],
         },
       }),
     );
     const projected = projectAndAssertSuccess(baseline, "U", true, true);
     assert.equal(projected.conversation_history, baseline.conversation_history);
-    const history = projected.conversation_history as Array<{ text: string }>;
-    assert.equal(history[0]?.text, body);
-    assert.equal(history[1]?.text, body);
+    const history = projected.conversation_history as Array<{ content: string }>;
+    assert.equal(history[0]?.content, body);
+    assert.equal(history[1]?.content, body);
   });
 
   await check("V. sequential and concurrent requests stay isolated", async () => {
@@ -1306,8 +1368,10 @@ async function main() {
           conversation_history: [
             {
               role: "user",
-              text: '{"ref":"current_user_message.text"}',
+              content: '{"ref":"current_user_message.text"}',
+              timestamp: NOW,
               turn_id: "hy",
+              provenance: { kind: "user_authored" },
             },
           ],
         },
@@ -1321,8 +1385,8 @@ async function main() {
       projected.notes,
       '{"ref":"decision_context.definition.concrete_event"}',
     );
-    const history = projected.conversation_history as Array<{ text: string }>;
-    assert.equal(history[0]?.text, '{"ref":"current_user_message.text"}');
+    const history = projected.conversation_history as Array<{ content: string }>;
+    assert.equal(history[0]?.content, '{"ref":"current_user_message.text"}');
   });
 
   await check("Z. missing TextEncoder keeps baseline", () => {
@@ -1341,7 +1405,7 @@ async function main() {
   await check("AA. no-gain branch is unreachable for eligible UTF-8 strings", () => {
     // Eligible strings are >= 80 UTF-16 units. JSON.stringify wraps them in
     // quotes, so the snapshot value occupies at least 82 serialized JS chars.
-    // The fixed refs serialize to 51 / 52 chars:
+    // Fixed-ref serialized lengths are computed at runtime from the locked paths:
     //   {"ref":"decision_context.definition.concrete_event"}
     //   {"ref":"decision_context.definition.decision_question"}
     // UTF-8 never shrinks below the UTF-16 unit count for these JSON texts,
@@ -1353,6 +1417,11 @@ async function main() {
     const minOriginal = JSON.stringify(padToUtf16(80, "a")).length;
     const eventRef = JSON.stringify({ ref: CONCRETE_EVENT_REF }).length;
     const questionRef = JSON.stringify({ ref: DECISION_QUESTION_REF }).length;
+    assert.equal(eventRef, JSON.stringify({ ref: CONCRETE_EVENT_REF }).length);
+    assert.equal(
+      questionRef,
+      JSON.stringify({ ref: DECISION_QUESTION_REF }).length,
+    );
     assert.ok(minOriginal > eventRef);
     assert.ok(minOriginal > questionRef);
     const baseline = compactPrimaryUserObject(
@@ -1482,6 +1551,8 @@ async function main() {
                 source_turn_id: "turn_r2a",
                 user_confirmed: false,
                 fact_roles: ["status_quo"],
+                related_dir_ids: ["DIR-STATUS-QUO"],
+                corrects_fact_ids: [],
               },
             ],
             constraints: [],
@@ -1549,13 +1620,28 @@ async function main() {
       );
     }
 
+    function constructorFieldEligible(
+      baseline: Record<string, unknown>,
+      key: "concrete_event" | "decision_question",
+    ): boolean {
+      const snapVal = snapshotField(baseline, key);
+      const defVal = definitionOf(baseline)[key];
+      return (
+        typeof snapVal === "string" &&
+        typeof defVal === "string" &&
+        snapVal.length >= 80 &&
+        defVal.length >= 80 &&
+        snapVal === defVal
+      );
+    }
+
     async function captureRound(kind: "init" | "answer") {
       const session = buildSession(kind);
       const understanding = session.decision_understanding!;
       let calls = 0;
       let capturedUser = "";
       let capturedDeveloper = "";
-      await generatePrimaryQaTurn({
+      const result = await generatePrimaryQaTurn({
         session,
         understanding,
         plan: null,
@@ -1586,6 +1672,7 @@ async function main() {
         },
       });
       assert.equal(calls, 1, `${kind} substitute call count`);
+      assert.equal(result.ok, true, `${kind} synthetic parse must succeed`);
       const baseline = parseUserJson(capturedUser);
       assert.equal(baseline.init_only, kind === "init");
       assert.equal(
@@ -1652,8 +1739,49 @@ async function main() {
         if (key === "concrete_event" || key === "decision_question") continue;
         assertJsonEqual(projSnap[key], baseSnap[key], `${kind} snapshot.${key}`);
       }
-      if (projected !== baseline) {
+      const expectEvent = constructorFieldEligible(baseline, "concrete_event");
+      const expectQuestion = constructorFieldEligible(
+        baseline,
+        "decision_question",
+      );
+      const expectedHits = Number(expectEvent) + Number(expectQuestion);
+      let actualHits = 0;
+      if (expectEvent) {
+        assert.deepEqual(projSnap.concrete_event, { ref: CONCRETE_EVENT_REF });
+        assert.equal(
+          definitionOf(projected).concrete_event,
+          snapshotField(baseline, "concrete_event"),
+        );
+        actualHits += 1;
+      } else {
+        assertJsonEqual(
+          projSnap.concrete_event,
+          baseSnap.concrete_event,
+          `${kind} concrete_event kept`,
+        );
+      }
+      if (expectQuestion) {
+        assert.deepEqual(projSnap.decision_question, {
+          ref: DECISION_QUESTION_REF,
+        });
+        assert.equal(
+          definitionOf(projected).decision_question,
+          snapshotField(baseline, "decision_question"),
+        );
+        actualHits += 1;
+      } else {
+        assertJsonEqual(
+          projSnap.decision_question,
+          baseSnap.decision_question,
+          `${kind} decision_question kept`,
+        );
+      }
+      assert.equal(actualHits, expectedHits, `${kind} definition-ref hit count`);
+      if (expectedHits > 0) {
+        assert.notEqual(projected, baseline, `${kind} expected replacement`);
         assertByteReducedIfReplaced(baseline, projected, `ctor-${kind}`);
+      } else {
+        assert.equal(projected, baseline, `${kind} no eligible replacement`);
       }
       return { baseline, projected, capturedDeveloper };
     }
