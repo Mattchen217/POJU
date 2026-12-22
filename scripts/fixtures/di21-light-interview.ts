@@ -156,6 +156,43 @@ export type LightModelInjectFn = (input: {
 
 export type LightModelInject = unknown | LightModelInjectFn;
 
+export type LegacyModelInjectFn = (input: {
+  user: Record<string, unknown>;
+  statement: string;
+  locale: string;
+  previousAssessment: Array<{
+    need_id: string;
+    status: string;
+    rationale: string;
+  }>;
+}) => Record<string, unknown>;
+
+export type LegacyModelInject = unknown | LegacyModelInjectFn;
+
+export type IndependentLocatedChange = {
+  kind: "reality_fact" | "constraint";
+  source_quote: string;
+  source_start?: number;
+  source_end?: number;
+  role_code_hint: string | null;
+  certainty: "explicit" | "estimated" | "unclear";
+  text: string;
+  constraint_category?: string;
+  rigidity?: string;
+};
+
+export type IndependentInterviewSemantics = {
+  classification: string;
+  protectionKind: string;
+  selectQuestion: boolean;
+  preferredNeedId?: string | null;
+  selectedNeedId?: string | null;
+  formalQuestion?: string | null;
+  changes: IndependentLocatedChange[];
+  unresolved_aspects: string[];
+  evidence_summary: string;
+};
+
 export type SharedInterviewIntent = {
   initOnly: boolean;
   locale: string;
@@ -461,6 +498,224 @@ function protectionFromClassification(classification: string): string {
   if (classification === "estimate") return "valid_uncertain";
   if (classification === "vague_answer") return "valid_uncertain";
   return "valid_answer";
+}
+
+export function quoteOffsetsAgainstTrimmed(
+  statement: string,
+  quote: string,
+): { source_start: number; source_end: number } {
+  const trimmed = statement.trim();
+  const start = trimmed.indexOf(quote);
+  if (start < 0) throw new Error("quote_not_in_trimmed_statement");
+  return { source_start: start, source_end: start + quote.length };
+}
+
+function locatedChangeForLight(
+  change: IndependentLocatedChange,
+): Record<string, unknown> {
+  const row: Record<string, unknown> = {
+    kind: change.kind,
+    source_quote: change.source_quote,
+    role_code_hint: change.role_code_hint,
+    certainty: change.certainty,
+    text: change.text,
+  };
+  if (change.constraint_category) row.constraint_category = change.constraint_category;
+  if (change.rigidity) row.rigidity = change.rigidity;
+  if (typeof change.source_start === "number") row.source_start = change.source_start;
+  if (typeof change.source_end === "number") row.source_end = change.source_end;
+  return row;
+}
+
+function locatedChangeForLegacy(
+  change: IndependentLocatedChange,
+): Record<string, unknown> {
+  const row: Record<string, unknown> = {
+    text: change.text,
+    semantic_kind: change.kind,
+    role_code_hint: change.role_code_hint,
+    role_hint: null,
+    certainty: change.certainty,
+    source_quote: change.source_quote,
+  };
+  if (change.constraint_category) row.constraint_category = change.constraint_category;
+  if (change.rigidity) row.rigidity = change.rigidity;
+  if (typeof change.source_start === "number") row.source_start = change.source_start;
+  if (typeof change.source_end === "number") row.source_end = change.source_end;
+  return row;
+}
+
+function resolveIndependentNeedId(input: {
+  selectQuestion: boolean;
+  selectedNeedId?: string | null;
+  preferredNeedId?: string | null;
+  lightRequest?: LightInterviewRequest;
+  legacyUser?: Record<string, unknown>;
+}): string | null {
+  if (!input.selectQuestion) return null;
+  if (input.selectedNeedId) return input.selectedNeedId;
+  if (input.lightRequest) {
+    return pickEligibleNeedId(input.lightRequest, input.preferredNeedId);
+  }
+  if (input.legacyUser) {
+    return pickLegacyEligibleNeedId(input.legacyUser, input.preferredNeedId);
+  }
+  return null;
+}
+
+export function encodeLightInterviewSemantics(input: {
+  request: LightInterviewRequest;
+  locale: string;
+  semantics: IndependentInterviewSemantics;
+}): Record<string, unknown> {
+  const copy = localeCopy(input.locale);
+  const invalidTurn =
+    input.semantics.classification === "off_topic" ||
+    input.semantics.classification === "invalid_input";
+  const selected = invalidTurn
+    ? null
+    : resolveIndependentNeedId({
+        selectQuestion:
+          input.semantics.selectQuestion && input.request.inquiry.can_ask,
+        selectedNeedId: input.semantics.selectedNeedId,
+        preferredNeedId: input.semantics.preferredNeedId,
+        lightRequest: input.request,
+      });
+  const changes = invalidTurn
+    ? []
+    : input.semantics.changes.map((row) => locatedChangeForLight(row));
+  const unresolved = invalidTurn ? [] : [...input.semantics.unresolved_aspects];
+  return {
+    answer: input.request.init_only
+      ? null
+      : {
+          classification: input.semantics.classification,
+          changes,
+          unresolved_aspects: unresolved,
+        },
+    understanding: copy.understanding,
+    next: selected
+      ? {
+          need_id: selected,
+          question: input.semantics.formalQuestion ?? copy.formal,
+          reason: "synthetic selected need remains material",
+        }
+      : null,
+    reply: copy.reply,
+    suggestions: copy.replies,
+    intake_protection: input.request.init_only
+      ? null
+      : {
+          kind: input.semantics.protectionKind,
+          evidence_summary: input.semantics.evidence_summary,
+        },
+    need_opinions:
+      selected && !invalidTurn
+        ? [
+            {
+              need_id: selected,
+              status: "relevant_now",
+              rationale: "synthetic selected need remains material",
+            },
+          ]
+        : [],
+  };
+}
+
+export function encodeLegacyInterviewSemantics(input: {
+  initOnly: boolean;
+  user: Record<string, unknown>;
+  locale: string;
+  semantics: IndependentInterviewSemantics;
+  previousAssessment?: Array<{
+    need_id: string;
+    status: string;
+    rationale: string;
+  }> | null;
+}): Record<string, unknown> {
+  const copy = localeCopy(input.locale);
+  const invalidTurn =
+    input.semantics.classification === "off_topic" ||
+    input.semantics.classification === "invalid_input";
+  const turnControl =
+    input.user.turn_control &&
+    typeof input.user.turn_control === "object" &&
+    !Array.isArray(input.user.turn_control)
+      ? (input.user.turn_control as { can_ask?: unknown })
+      : { can_ask: true };
+  const selected = invalidTurn
+    ? null
+    : resolveIndependentNeedId({
+        selectQuestion:
+          input.semantics.selectQuestion && turnControl.can_ask !== false,
+        selectedNeedId: input.semantics.selectedNeedId,
+        preferredNeedId: input.semantics.preferredNeedId,
+        legacyUser: input.user,
+      });
+  const extracted = invalidTurn
+    ? []
+    : input.semantics.changes.map((row) => locatedChangeForLegacy(row));
+  const unresolved = invalidTurn ? [] : [...input.semantics.unresolved_aspects];
+  return {
+    answer_interpretation: input.initOnly
+      ? null
+      : {
+          classification: input.semantics.classification,
+          extracted_items: extracted,
+          unresolved_aspects: unresolved,
+          explanation: copy.understanding,
+          goal_change_target_quote: null,
+        },
+    understanding: {
+      current_understanding_narrative: copy.understanding,
+      understood_labels: [],
+      need_to_understand: [],
+    },
+    report_need_assessment: (() => {
+      const rows = [...(input.previousAssessment ?? [])].filter(
+        (row) => row.need_id !== selected,
+      );
+      if (selected) {
+        rows.push({
+          need_id: selected,
+          status: "relevant_now",
+          rationale: "synthetic selected need remains material",
+        });
+      }
+      return rows;
+    })(),
+    investigation_path: {
+      current_focus: selected ?? "",
+      selected_need_id: selected,
+      formal_question: selected
+        ? input.semantics.formalQuestion ?? copy.formal
+        : null,
+      selection_reason: selected
+        ? "synthetic selected need remains material"
+        : "synthetic_no_selection",
+      deferred_need_ids: [],
+      not_relevant_need_ids: [],
+      already_sufficient_need_ids: [],
+      insufficient_evidence_need_ids: [],
+      topic_reassessment_required: false,
+      next_focus_hints: [],
+      topic_hypothesis: null,
+    },
+    question_preferences: [],
+    response: {
+      response_text: copy.reply,
+      suggested_replies: copy.replies,
+    },
+    pending_control_resolution: null,
+    pending_answer_resolution: null,
+    intake_protection_resolution: input.initOnly
+      ? null
+      : {
+          kind: input.semantics.protectionKind,
+          evidence_summary: input.semantics.evidence_summary,
+        },
+    conflict_clarification_resolution: null,
+  };
 }
 
 export function createLightPrimaryHook(input: {
@@ -1283,7 +1538,7 @@ export async function captureLegacyOrdinary(input: {
   formalQuestion?: string | null;
   selectedNeedId?: string | null;
   unresolvedAspects?: string[];
-  injectLegacyOutput?: unknown;
+  injectLegacyOutput?: LegacyModelInject;
   appendMessage?: boolean;
   now?: string;
 }): Promise<LightCapturedRound> {
@@ -1338,34 +1593,41 @@ export async function captureLegacyOrdinary(input: {
             typed.find((row) => row.role === "system")?.content ?? "";
           capturedUser = typed.find((row) => row.role === "user")?.content ?? "";
           const user = capturedUser ? parseCapturedUser(capturedUser) : {};
+          const previousAssessment = (
+            inbound.decision_understanding?.report_need_assessment?.items ?? []
+          ).map((row) => ({
+            need_id: row.need_id,
+            status: row.status,
+            rationale: row.rationale,
+          }));
           const stub =
-            input.injectLegacyOutput &&
-            typeof input.injectLegacyOutput === "object" &&
-            !Array.isArray(input.injectLegacyOutput)
-              ? (input.injectLegacyOutput as Record<string, unknown>)
-              : syntheticLegacyPrimaryOutput({
-                  initOnly: false,
+            typeof input.injectLegacyOutput === "function"
+              ? (input.injectLegacyOutput as LegacyModelInjectFn)({
                   user,
                   statement: input.statement,
                   locale: input.locale,
-                  askMode: input.askMode ?? "auto",
-                  preferredNeedId: input.preferredNeedId,
-                  extractConstraint: input.extractConstraint,
-                  extractOption: input.extractOption,
-                  classification: input.classification,
-                  protectionKind: input.protectionKind,
-                  formalQuestion: input.formalQuestion,
-                  selectedNeedId: input.selectedNeedId,
-                  unresolvedAspects: input.unresolvedAspects,
-                  previousAssessment: (
-                    inbound.decision_understanding?.report_need_assessment?.items ??
-                    []
-                  ).map((row) => ({
-                    need_id: row.need_id,
-                    status: row.status,
-                    rationale: row.rationale,
-                  })),
-                });
+                  previousAssessment,
+                })
+              : input.injectLegacyOutput &&
+                  typeof input.injectLegacyOutput === "object" &&
+                  !Array.isArray(input.injectLegacyOutput)
+                ? (input.injectLegacyOutput as Record<string, unknown>)
+                : syntheticLegacyPrimaryOutput({
+                    initOnly: false,
+                    user,
+                    statement: input.statement,
+                    locale: input.locale,
+                    askMode: input.askMode ?? "auto",
+                    preferredNeedId: input.preferredNeedId,
+                    extractConstraint: input.extractConstraint,
+                    extractOption: input.extractOption,
+                    classification: input.classification,
+                    protectionKind: input.protectionKind,
+                    formalQuestion: input.formalQuestion,
+                    selectedNeedId: input.selectedNeedId,
+                    unresolvedAspects: input.unresolvedAspects,
+                    previousAssessment,
+                  });
           selectedNeedId =
             stub.investigation_path &&
             typeof stub.investigation_path === "object" &&

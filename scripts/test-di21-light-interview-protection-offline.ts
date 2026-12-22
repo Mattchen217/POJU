@@ -267,10 +267,15 @@ async function main() {
     assert.equal(first.constructor_error, null, String(first.constructor_error));
     assert.equal(first.call_count, 1);
     assert.equal(first.turn_result, "intake_warned");
-    assert.equal(
-      (first.light_output as { next?: unknown } | null)?.next ?? null,
-      null,
-    );
+    const firstOutput = first.light_output as {
+      next?: unknown;
+      answer?: { changes?: unknown; unresolved_aspects?: unknown };
+      need_opinions?: unknown;
+    } | null;
+    assert.equal(firstOutput?.next ?? null, null);
+    assert.deepEqual(firstOutput?.answer?.changes ?? null, []);
+    assert.deepEqual(firstOutput?.answer?.unresolved_aspects ?? null, []);
+    assert.deepEqual(firstOutput?.need_opinions ?? null, []);
     const adaptedInvalid = first.adapted as {
       investigation_path?: { selected_need_id?: unknown; formal_question?: unknown };
     } | null;
@@ -912,10 +917,222 @@ async function main() {
       0,
     );
     const lightAnswer = (
-      round.light_output as { answer?: { classification?: string } } | null
+      round.light_output as {
+        answer?: { classification?: string; changes?: unknown[]; unresolved_aspects?: unknown[] };
+        next?: { need_id?: string } | null;
+      } | null
     )?.answer;
+    assert.equal(lightAnswer?.classification, "clear_answer");
+    assert.deepEqual(lightAnswer?.changes ?? [], []);
+    assert.deepEqual(lightAnswer?.unresolved_aspects ?? [], []);
+    assert.ok(
+      (round.light_output as { next?: { need_id?: string } | null } | null)?.next
+        ?.need_id,
+    );
     assert.notEqual(lightAnswer?.classification, "unknown");
     assert.notEqual(lightAnswer?.classification, "declined");
+  });
+
+  async function assertContradictionRejected(input: {
+    label: string;
+    statement: string;
+    sourceTurnId: string;
+    mutate: (legal: Record<string, unknown>) => Record<string, unknown>;
+  }) {
+    const start = await ordinaryStart(`sess_r3b1_${input.label}`, "en");
+    const before = budgetOf(start);
+    const understanding = await fixture.buildUnderstandingFromSession(start);
+    const built = light.buildLightInterviewRequest({
+      session: start,
+      understanding,
+      locale: "en",
+      init_only: false,
+      current_message: { id: input.sourceTurnId, text: input.statement },
+    });
+    assert.equal(built.ok, true);
+    if (!built.ok) throw new Error(`${input.label}_build_failed`);
+    const legal = fixture.syntheticLightOutput({
+      request: built.request,
+      statement: input.statement,
+      locale: "en",
+      askMode: "ask",
+      classification: "clear_answer",
+      protectionKind: "valid_skip",
+    });
+    const injected = input.mutate(cloneJson(legal));
+    const parsed = light.parseLightInterviewOutput(injected, built.request, start);
+    assert.equal(parsed.ok, false, `${input.label}_expected_parse_reject`);
+    const round = await fixture.captureLightOrdinary({
+      label: input.label,
+      session: start,
+      statement: input.statement,
+      sourceTurnId: input.sourceTurnId,
+      locale: "en",
+      injectOutput: injected,
+    });
+    const session = requireSession(round, input.label);
+    assert.ok(round.constructor_error, `${input.label}_expected_structure_failure`);
+    assert.equal(session.intake_protection?.invalid_streak ?? 0, 0, input.label);
+    assert.equal(session.intake_protection?.status ?? "active", "active", input.label);
+    assert.notEqual(round.turn_result, "intake_warned", input.label);
+    assert.equal(addedFacts(start, session).length, 0, input.label);
+    assert.equal(addedConstraints(start, session).length, 0, input.label);
+    assert.equal(isActivePendingIntakeControl(session.pending_intake_control), false);
+    assert.equal(isActivePendingAnswerResolution(session.pending_answer_resolution), false);
+    assert.equal(budgetOf(session).asked, before.asked, input.label);
+    assert.equal(lastSentPlanId(session), before.last_plan, input.label);
+    assert.notEqual(
+      session.decision_understanding?.readiness.verdict,
+      "ready_for_final_confirm",
+      input.label,
+    );
+  }
+
+  await check("skip_contradictions_fail_before_protection_commit", async () => {
+    await assertContradictionRejected({
+      label: "skip_vague",
+      statement: "Please skip this question for now.",
+      sourceTurnId: "turn_skip_vague",
+      mutate: (legal) => ({
+        ...legal,
+        answer: {
+          classification: "vague_answer",
+          changes: [],
+          unresolved_aspects: ["the skip still leaves the constraint unnamed"],
+        },
+        intake_protection: {
+          kind: "valid_skip",
+          evidence_summary: "skip combined with vague unresolved aspect",
+        },
+      }),
+    });
+    await assertContradictionRejected({
+      label: "skip_unresolved",
+      statement: "Please skip this question for now.",
+      sourceTurnId: "turn_skip_unresolved",
+      mutate: (legal) => ({
+        ...legal,
+        answer: {
+          classification: "clear_answer",
+          changes: [],
+          unresolved_aspects: ["skip still carries an unresolved aspect"],
+        },
+      }),
+    });
+    await assertContradictionRejected({
+      label: "skip_insight",
+      statement: "Please skip this question for now.",
+      sourceTurnId: "turn_skip_insight",
+      mutate: (legal) => ({
+        ...legal,
+        answer: {
+          classification: "insight_mismatch",
+          changes: [],
+          unresolved_aspects: [],
+        },
+      }),
+    });
+    await assertContradictionRejected({
+      label: "skip_changes",
+      statement: "Please skip this question for now.",
+      sourceTurnId: "turn_skip_changes",
+      mutate: (legal) => ({
+        ...legal,
+        answer: {
+          classification: "clear_answer",
+          changes: [
+            {
+              kind: "constraint",
+              source_quote: "Please skip this question for now.",
+              role_code_hint: fixture.DI21_CONSTRAINT_ROLE,
+              certainty: "explicit",
+              text: "Please skip this question for now.",
+              constraint_category: "time",
+              rigidity: "hard",
+            },
+          ],
+          unresolved_aspects: [],
+        },
+      }),
+    });
+  });
+
+  await check("vague_harvestable_mix_fails_before_protection_commit", async () => {
+    await assertContradictionRejected({
+      label: "vague_explicit",
+      statement: "The hard limit is the current review window.",
+      sourceTurnId: "turn_vague_explicit",
+      mutate: (legal) => ({
+        ...legal,
+        answer: {
+          classification: "vague_answer",
+          changes: [
+            {
+              kind: "constraint",
+              source_quote: "The hard limit is the current review window.",
+              role_code_hint: fixture.DI21_CONSTRAINT_ROLE,
+              certainty: "explicit",
+              text: "The hard limit is the current review window.",
+              constraint_category: "time",
+              rigidity: "hard",
+              ...quoteOffsets(
+                "The hard limit is the current review window.",
+                "The hard limit is the current review window.",
+              ),
+            },
+          ],
+          unresolved_aspects: ["the reply is still incomplete"],
+        },
+        intake_protection: {
+          kind: "valid_uncertain",
+          evidence_summary: "vague answer still carrying an explicit constraint",
+        },
+      }),
+    });
+    await assertContradictionRejected({
+      label: "vague_mixed_certainty",
+      statement: "The hard limit is the current review window, maybe.",
+      sourceTurnId: "turn_vague_mixed_certainty",
+      mutate: (legal) => ({
+        ...legal,
+        answer: {
+          classification: "vague_answer",
+          changes: [
+            {
+              kind: "constraint",
+              source_quote: "The hard limit is the current review window",
+              role_code_hint: fixture.DI21_CONSTRAINT_ROLE,
+              certainty: "explicit",
+              text: "The hard limit is the current review window",
+              constraint_category: "time",
+              rigidity: "hard",
+              ...quoteOffsets(
+                "The hard limit is the current review window, maybe.",
+                "The hard limit is the current review window",
+              ),
+            },
+            {
+              kind: "constraint",
+              source_quote: "maybe",
+              role_code_hint: fixture.DI21_CONSTRAINT_ROLE,
+              certainty: "unclear",
+              text: "maybe",
+              constraint_category: "time",
+              rigidity: "hard",
+              ...quoteOffsets(
+                "The hard limit is the current review window, maybe.",
+                "maybe",
+              ),
+            },
+          ],
+          unresolved_aspects: ["the binding limit is still unclear"],
+        },
+        intake_protection: {
+          kind: "valid_uncertain",
+          evidence_summary: "vague answer mixed with harvestable explicit content",
+        },
+      }),
+    });
   });
 
   await check("vague_without_quote_creates_real_unresolved_aspect_control", async () => {
@@ -1092,6 +1309,7 @@ async function main() {
     assert.ok(written.length >= 1);
     for (const constraint of written) {
       assert.equal(constraint.statement, statement);
+      assert.equal(constraint.category, "time");
       assert.equal(constraint.source_turn_id, "turn_mixed");
     }
     const source = round.answer_source;
@@ -1110,6 +1328,267 @@ async function main() {
         ? session.adaptive_ask_plan.plan_id
         : round.plan?.plan_id,
       round.plan?.plan_id,
+    );
+  });
+
+  await check("mixed_locator_chinese_and_emoji_utf16_and_reject_malformed", async () => {
+    const start = await ordinaryStart("sess_r3b1_locator", "zh");
+    const understanding = await fixture.buildUnderstandingFromSession(start);
+    const chinese = "硬限制是当前审查窗口，搬家时间我还说不清。";
+    const chineseQuote = "硬限制是当前审查窗口";
+    const chineseOffsets = fixture.quoteOffsetsAgainstTrimmed(chinese, chineseQuote);
+    const chineseBuilt = light.buildLightInterviewRequest({
+      session: start,
+      understanding,
+      locale: "zh",
+      init_only: false,
+      current_message: { id: "turn_locator_zh", text: `  ${chinese}  ` },
+    });
+    assert.equal(chineseBuilt.ok, true);
+    if (!chineseBuilt.ok) throw new Error("locator_zh_build_failed");
+    assert.equal(chineseBuilt.request.current_message.text, `  ${chinese}  `);
+    const chineseLegal = fixture.encodeLightInterviewSemantics({
+      request: chineseBuilt.request,
+      locale: "zh",
+      semantics: {
+        classification: "partial_answer",
+        protectionKind: "valid_answer",
+        selectQuestion: true,
+        preferredNeedId: fixture.DI21_NEED_CONSTRAINTS,
+        changes: [
+          {
+            kind: "constraint",
+            source_quote: chineseQuote,
+            role_code_hint: fixture.DI21_CONSTRAINT_ROLE,
+            certainty: "explicit",
+            text: chineseQuote,
+            constraint_category: "time",
+            rigidity: "hard",
+            ...chineseOffsets,
+          },
+        ],
+        unresolved_aspects: ["搬家时间仍未确定"],
+        evidence_summary: "chinese mixed locator",
+      },
+    });
+    const chineseParsed = light.parseLightInterviewOutput(
+      chineseLegal,
+      chineseBuilt.request,
+      start,
+    );
+    assert.equal(chineseParsed.ok, true);
+    if (!chineseParsed.ok) throw new Error("locator_zh_parse_failed");
+    assert.equal(chineseParsed.output.answer?.changes[0]?.source_start, chineseOffsets.source_start);
+    assert.equal(chineseParsed.output.answer?.changes[0]?.source_end, chineseOffsets.source_end);
+    const chineseRound = await fixture.captureLightOrdinary({
+      label: "locator_zh",
+      session: start,
+      statement: chinese,
+      sourceTurnId: "turn_locator_zh",
+      locale: "zh",
+      injectOutput: (hook) =>
+        fixture.encodeLightInterviewSemantics({
+          request: hook.request,
+          locale: hook.locale,
+          semantics: {
+            classification: "partial_answer",
+            protectionKind: "valid_answer",
+            selectQuestion: true,
+            preferredNeedId: fixture.DI21_NEED_CONSTRAINTS,
+            changes: [
+              {
+                kind: "constraint",
+                source_quote: chineseQuote,
+                role_code_hint: fixture.DI21_CONSTRAINT_ROLE,
+                certainty: "explicit",
+                text: chineseQuote,
+                constraint_category: "time",
+                rigidity: "hard",
+                ...chineseOffsets,
+              },
+            ],
+            unresolved_aspects: ["搬家时间仍未确定"],
+            evidence_summary: "chinese mixed locator",
+          },
+        }),
+    });
+    const chineseSession = requireSession(chineseRound, "locator_zh");
+    assert.equal(chineseRound.constructor_error, null, String(chineseRound.constructor_error));
+    const chineseWritten = addedConstraints(start, chineseSession);
+    assert.ok(chineseWritten.length >= 1);
+    assert.equal(chineseWritten[0]?.category, "time");
+    const chineseLocator = chineseRound.answer_source?.interpretation?.writes[0]?.locators[0];
+    assert.equal(chineseLocator?.source_quote, chineseQuote);
+    assert.equal(chineseLocator?.located_start, chineseOffsets.source_start);
+    assert.equal(chineseLocator?.located_end, chineseOffsets.source_end);
+
+    const emojiStart = await ordinaryStart("sess_r3b1_locator_emoji", "zh");
+    const emojiStatement = "硬限制是当前审查窗口😀，搬家时间我还说不清。";
+    const emojiQuote = "硬限制是当前审查窗口😀";
+    const emojiOffsets = fixture.quoteOffsetsAgainstTrimmed(emojiStatement, emojiQuote);
+    assert.equal(emojiOffsets.source_end - emojiOffsets.source_start, emojiQuote.length);
+    const emojiRound = await fixture.captureLightOrdinary({
+      label: "locator_emoji",
+      session: emojiStart,
+      statement: emojiStatement,
+      sourceTurnId: "turn_locator_emoji",
+      locale: "zh",
+      injectOutput: (hook) =>
+        fixture.encodeLightInterviewSemantics({
+          request: hook.request,
+          locale: hook.locale,
+          semantics: {
+            classification: "partial_answer",
+            protectionKind: "valid_answer",
+            selectQuestion: true,
+            preferredNeedId: fixture.DI21_NEED_CONSTRAINTS,
+            changes: [
+              {
+                kind: "constraint",
+                source_quote: emojiQuote,
+                role_code_hint: fixture.DI21_CONSTRAINT_ROLE,
+                certainty: "explicit",
+                text: emojiQuote,
+                constraint_category: "time",
+                rigidity: "hard",
+                ...emojiOffsets,
+              },
+            ],
+            unresolved_aspects: ["搬家时间仍未确定"],
+            evidence_summary: "emoji mixed locator",
+          },
+        }),
+    });
+    const emojiSession = requireSession(emojiRound, "locator_emoji");
+    assert.equal(emojiRound.constructor_error, null, String(emojiRound.constructor_error));
+    const emojiWritten = addedConstraints(emojiStart, emojiSession);
+    assert.ok(emojiWritten.length >= 1);
+    assert.equal(emojiWritten[0]?.category, "time");
+    const emojiLocator = emojiRound.answer_source?.interpretation?.writes[0]?.locators[0];
+    assert.equal(emojiLocator?.source_quote, emojiQuote);
+    assert.equal(emojiLocator?.located_start, emojiOffsets.source_start);
+    assert.equal(emojiLocator?.located_end, emojiOffsets.source_end);
+
+    const emojiBuilt = light.buildLightInterviewRequest({
+      session: emojiStart,
+      understanding: await fixture.buildUnderstandingFromSession(emojiStart),
+      locale: "zh",
+      init_only: false,
+      current_message: { id: "turn_locator_emoji_reject", text: emojiStatement },
+    });
+    assert.equal(emojiBuilt.ok, true);
+    if (!emojiBuilt.ok) throw new Error("locator_emoji_build_failed");
+    const emojiLegal = fixture.encodeLightInterviewSemantics({
+      request: emojiBuilt.request,
+      locale: "zh",
+      semantics: {
+        classification: "partial_answer",
+        protectionKind: "valid_answer",
+        selectQuestion: true,
+        preferredNeedId: fixture.DI21_NEED_CONSTRAINTS,
+        changes: [
+          {
+            kind: "constraint",
+            source_quote: emojiQuote,
+            role_code_hint: fixture.DI21_CONSTRAINT_ROLE,
+            certainty: "explicit",
+            text: emojiQuote,
+            constraint_category: "time",
+            rigidity: "hard",
+            ...emojiOffsets,
+          },
+        ],
+        unresolved_aspects: ["搬家时间仍未确定"],
+        evidence_summary: "emoji mixed locator reject base",
+      },
+    });
+    const rejectCases: Array<{ label: string; mutate: (row: Record<string, unknown>) => void }> = [
+      {
+        label: "missing_end",
+        mutate: (row) => {
+          const change = ((row.answer as { changes: Array<Record<string, unknown>> }).changes[0]);
+          delete change.source_end;
+        },
+      },
+      {
+        label: "wrong_type",
+        mutate: (row) => {
+          const change = ((row.answer as { changes: Array<Record<string, unknown>> }).changes[0]);
+          change.source_start = String(emojiOffsets.source_start);
+        },
+      },
+      {
+        label: "wrong_range",
+        mutate: (row) => {
+          const change = ((row.answer as { changes: Array<Record<string, unknown>> }).changes[0]);
+          change.source_start = 0;
+          change.source_end = emojiStatement.length + 8;
+        },
+      },
+      {
+        label: "unicode_cluster_cut",
+        mutate: (row) => {
+          const change = ((row.answer as { changes: Array<Record<string, unknown>> }).changes[0]);
+          const emojiIndex = emojiStatement.indexOf("😀");
+          change.source_start = emojiIndex;
+          change.source_end = emojiIndex + 1;
+          change.source_quote = emojiQuote;
+        },
+      },
+    ];
+    for (const row of rejectCases) {
+      const injected = cloneJson(emojiLegal);
+      row.mutate(injected);
+      const parsed = light.parseLightInterviewOutput(injected, emojiBuilt.request, emojiStart);
+      assert.equal(parsed.ok, false, `${row.label}_expected_reject`);
+      const rejected = await fixture.captureLightOrdinary({
+        label: `locator_${row.label}`,
+        session: fixture.cloneSession(emojiStart),
+        statement: emojiStatement,
+        sourceTurnId: `turn_locator_${row.label}`,
+        locale: "zh",
+        injectOutput: injected,
+      });
+      const rejectedSession = requireSession(rejected, `locator_${row.label}`);
+      assert.ok(rejected.constructor_error, `${row.label}_expected_structure_failure`);
+      assert.equal(addedConstraints(emojiStart, rejectedSession).length, 0, row.label);
+      assert.equal(addedFacts(emojiStart, rejectedSession).length, 0, row.label);
+      assert.equal(rejectedSession.intake_protection?.invalid_streak ?? 0, 0, row.label);
+    }
+
+    const missingStart = cloneJson(emojiLegal);
+    delete ((missingStart.answer as { changes: Array<Record<string, unknown>> }).changes[0])
+      .source_start;
+    assert.equal(
+      light.parseLightInterviewOutput(missingStart, emojiBuilt.request, emojiStart).ok,
+      false,
+    );
+  });
+
+  await check("prompt_requires_mixed_offsets_and_invalid_empty_fields", async () => {
+    const start = await ordinaryStart("sess_r3b1_prompt", "en");
+    const understanding = await fixture.buildUnderstandingFromSession(start);
+    const built = light.buildLightInterviewRequest({
+      session: start,
+      understanding,
+      locale: "en",
+      init_only: false,
+      current_message: { id: "turn_prompt", text: "The hard limit is the current review window." },
+    });
+    assert.equal(built.ok, true);
+    if (!built.ok) throw new Error("prompt_build_failed");
+    assert.equal(built.instructions.includes("UTF-16"), true);
+    assert.equal(built.instructions.includes("source_start"), true);
+    assert.equal(built.instructions.includes("source_end"), true);
+    assert.equal(built.instructions.includes("clear_answer"), true);
+    assert.equal(built.instructions.includes("valid_skip"), true);
+    assert.equal(built.instructions.includes("next=null"), true);
+    assert.equal(built.instructions.includes("changes=[]"), true);
+    assert.equal(built.instructions.includes("unresolved_aspects=[]"), true);
+    assert.equal(built.instructions.includes("need_opinions=[]"), true);
+    assert.equal(
+      built.instructions.includes("may also include text, constraint_category, rigidity, source_start, source_end"),
+      false,
     );
   });
 
@@ -1309,29 +1788,258 @@ async function main() {
     assert.equal(budgetOf(session).asked, understanding.budget.hard_budget_limit);
   });
 
+  function sortedCopy(values: string[] | undefined): string[] {
+    return [...(values ?? [])].sort();
+  }
+
+  function projectAddedFact(row: {
+    statement: string;
+    status: string;
+    verification_level: string;
+    user_confirmed: boolean;
+    source_turn_id: string | null;
+    fact_roles?: string[];
+    related_dir_ids?: string[];
+    fact_id: string;
+  }) {
+    return {
+      statement: row.statement,
+      status: row.status,
+      verification_level: row.verification_level,
+      user_confirmed: row.user_confirmed,
+      source_turn_id: row.source_turn_id,
+      roles: sortedCopy(row.fact_roles),
+      related_dir_ids: sortedCopy(row.related_dir_ids),
+    };
+  }
+
+  function projectAddedConstraint(row: {
+    statement: string;
+    category: string;
+    rigidity: string;
+    status: string;
+    verification_level: string;
+    user_confirmed: boolean;
+    source_turn_id: string | null;
+    related_dir_ids?: string[];
+    constraint_id: string;
+  }) {
+    return {
+      statement: row.statement,
+      category: row.category,
+      rigidity: row.rigidity,
+      status: row.status,
+      verification_level: row.verification_level,
+      user_confirmed: row.user_confirmed,
+      source_turn_id: row.source_turn_id,
+      related_dir_ids: sortedCopy(row.related_dir_ids),
+    };
+  }
+
+  function identityKey(row: Record<string, unknown>): string {
+    return JSON.stringify(row);
+  }
+
+  function mapDynamicIds<T extends { id: string }>(
+    rows: T[],
+    project: (row: T) => Record<string, unknown>,
+  ): Array<{ identity: string; id: string }> {
+    const mapped = rows.map((row) => ({
+      identity: identityKey(project(row)),
+      id: row.id,
+    }));
+    mapped.sort((left, right) => {
+      const byIdentity = left.identity.localeCompare(right.identity);
+      return byIdentity !== 0 ? byIdentity : left.id.localeCompare(right.id);
+    });
+    return mapped;
+  }
+
+  function projectPending(session: POJUSessionState) {
+    const control = session.pending_intake_control;
+    const answer = session.pending_answer_resolution;
+    return {
+      control: isActivePendingIntakeControl(control)
+        ? {
+            status: control?.status ?? null,
+            source_turn_id: control?.source_turn_id ?? null,
+            original_statement: control?.original_statement ?? null,
+            original_classification: control?.original_classification ?? null,
+            items: (control?.items ?? []).map((item) => ({
+              kind: item.kind,
+              source_turn_id: item.source_turn_id,
+              text: item.text,
+              status: item.status,
+            })),
+          }
+        : null,
+      answer: isActivePendingAnswerResolution(answer)
+        ? {
+            status: answer?.status ?? null,
+            source_turn_id: answer?.source_turn_id ?? null,
+            original_statement: answer?.original_statement ?? null,
+            original_classification: answer?.original_classification ?? null,
+            unresolved_items: (answer?.unresolved_items ?? []).map((item) => ({
+              source_turn_id: item.source_turn_id,
+              text: item.text,
+              semantic_kind: item.semantic_kind,
+              certainty: item.certainty,
+              reason: item.reason,
+              source_quote: item.source_quote ?? null,
+              located_start: item.located_start ?? null,
+              located_end: item.located_end ?? null,
+              constraint_category: item.constraint_category ?? null,
+              rigidity: item.rigidity ?? null,
+            })),
+          }
+        : null,
+    };
+  }
+
+  function projectAsr(source: {
+    source_turn_id?: string;
+    raw_user_statement?: string;
+    sent_question_id?: string;
+    sent_question_text?: string;
+    authorized_need_ids?: string[];
+    authorized_dir_ids?: string[];
+    authorized_role_codes?: string[];
+    interpretation?: {
+      classification?: string;
+      writes?: Array<{
+        kind: string;
+        status: string;
+        verification_level: string;
+        fact_role: string;
+        dir_id: string;
+        locators: Array<{
+          source_quote: string | null;
+          located_start: number | null;
+          located_end: number | null;
+          model_source_start: number | null;
+          model_source_end: number | null;
+        }>;
+      }>;
+    };
+  } | null) {
+    if (!source) return null;
+    return {
+      source_turn_id: source.source_turn_id ?? null,
+      raw_user_statement: source.raw_user_statement ?? null,
+      sent_question_id: source.sent_question_id ?? null,
+      sent_question_text: source.sent_question_text ?? null,
+      authorized_need_ids: [...(source.authorized_need_ids ?? [])],
+      authorized_dir_ids: [...(source.authorized_dir_ids ?? [])],
+      authorized_role_codes: [...(source.authorized_role_codes ?? [])],
+      classification: source.interpretation?.classification ?? null,
+      writes: (source.interpretation?.writes ?? []).map((row) => ({
+        kind: row.kind,
+        status: row.status,
+        verification_level: row.verification_level,
+        fact_role: row.fact_role,
+        dir_id: row.dir_id,
+        locators: row.locators.map((locator) => ({
+          source_quote: locator.source_quote,
+          located_start: locator.located_start,
+          located_end: locator.located_end,
+          model_source_start: locator.model_source_start,
+          model_source_end: locator.model_source_end,
+        })),
+      })),
+    };
+  }
+
+  function projectHomologousBusiness(input: {
+    before: POJUSessionState;
+    after: POJUSessionState;
+    round: {
+      turn_result: string | null;
+      answer_source: unknown;
+    };
+  }) {
+    const addedFactRows = addedFacts(input.before, input.after);
+    const addedConstraintRows = addedConstraints(input.before, input.after);
+    return {
+      turn_result: input.round.turn_result,
+      protection: {
+        status: input.after.intake_protection?.status ?? "active",
+        invalid_streak: input.after.intake_protection?.invalid_streak ?? 0,
+        lockout_count: input.after.intake_protection?.lockout_count ?? 0,
+        last_kind: input.after.intake_protection?.last_kind ?? null,
+      },
+      budget: {
+        asked: budgetOf(input.after).asked,
+        effective: budgetOf(input.after).effective,
+        clarification_rounds: budgetOf(input.after).clarification_rounds,
+        remaining_hard_budget:
+          input.after.decision_understanding?.budget.remaining_hard_budget ?? null,
+        last_sent_need_ids: [
+          ...(input.after.decision_understanding?.last_sent_question?.need_ids ?? []),
+        ],
+        last_sent_dir_ids: [
+          ...(input.after.decision_understanding?.last_sent_question?.dir_ids ?? []),
+        ],
+        last_sent_role_codes: [
+          ...(input.after.decision_understanding?.last_sent_question?.fact_role_codes ??
+            []),
+        ],
+        last_sent_question_text:
+          input.after.decision_understanding?.last_sent_question?.question_text ?? null,
+      },
+      added_facts: addedFactRows
+        .map((row) => projectAddedFact(row))
+        .sort((left, right) => identityKey(left).localeCompare(identityKey(right))),
+      added_constraints: addedConstraintRows
+        .map((row) => projectAddedConstraint(row))
+        .sort((left, right) => identityKey(left).localeCompare(identityKey(right))),
+      fact_identity_map: mapDynamicIds(
+        addedFactRows.map((row) => ({ ...row, id: row.fact_id })),
+        (row) => projectAddedFact(row),
+      ).map((row) => row.identity),
+      constraint_identity_map: mapDynamicIds(
+        addedConstraintRows.map((row) => ({ ...row, id: row.constraint_id })),
+        (row) => projectAddedConstraint(row),
+      ).map((row) => row.identity),
+      pending: projectPending(input.after),
+      asr: projectAsr(
+        input.round.answer_source as Parameters<typeof projectAsr>[0],
+      ),
+    };
+  }
+
   async function compareHomologous(input: {
     label: string;
     statement: string;
-    classification?: string;
-    protectionKind?: string;
-    extractConstraint?: boolean;
-    unresolvedAspects?: string[];
-    changes?: Array<Record<string, unknown>>;
+    semantics: fixture.IndependentInterviewSemantics;
   }) {
     const seed = await ordinaryStart(`sess_r3b1_cmp_${input.label}`, "en");
     const clones = fixture.cloneAndAssertSameSeed(seed);
+    const sharedNeedId = input.semantics.selectQuestion
+      ? await fixture.pickSharedFormalNeedId({
+          session: clones.left,
+          statement: input.statement,
+          sourceTurnId: `turn_cmp_${input.label}`,
+          locale: "en",
+        })
+      : null;
+    if (input.semantics.selectQuestion) assert.ok(sharedNeedId);
+    const semantics: fixture.IndependentInterviewSemantics = {
+      ...input.semantics,
+      selectedNeedId: sharedNeedId,
+      preferredNeedId: fixture.DI21_NEED_CONSTRAINTS,
+    };
     const lightRound = await fixture.captureLightOrdinary({
       label: `${input.label}_light`,
       session: clones.left,
       statement: input.statement,
       sourceTurnId: `turn_cmp_${input.label}`,
       locale: "en",
-      askMode: "ask",
-      classification: input.classification,
-      protectionKind: input.protectionKind,
-      extractConstraint: input.extractConstraint,
-      unresolvedAspects: input.unresolvedAspects,
-      changes: input.changes,
+      injectOutput: (hook) =>
+        fixture.encodeLightInterviewSemantics({
+          request: hook.request,
+          locale: hook.locale,
+          semantics,
+        }),
     });
     const legacyRound = await fixture.captureLegacyOrdinary({
       label: `${input.label}_legacy`,
@@ -1339,91 +2047,165 @@ async function main() {
       statement: input.statement,
       sourceTurnId: `turn_cmp_${input.label}`,
       locale: "en",
-      askMode: "ask",
-      classification: input.classification,
-      protectionKind: input.protectionKind,
-      extractConstraint: input.extractConstraint,
-      unresolvedAspects: input.unresolvedAspects,
+      injectLegacyOutput: (hook) =>
+        fixture.encodeLegacyInterviewSemantics({
+          initOnly: false,
+          user: hook.user,
+          locale: hook.locale,
+          semantics,
+          previousAssessment: hook.previousAssessment,
+        }),
     });
     const lightSession = requireSession(lightRound, `${input.label}_light`);
     const legacySession = requireSession(legacyRound, `${input.label}_legacy`);
     assert.equal(lightRound.constructor_error, null, String(lightRound.constructor_error));
     assert.equal(legacyRound.constructor_error, null, String(legacyRound.constructor_error));
-    assert.equal(lightRound.turn_result, legacyRound.turn_result);
-    assert.equal(
-      lightSession.intake_protection?.invalid_streak ?? 0,
-      legacySession.intake_protection?.invalid_streak ?? 0,
-    );
-    assert.equal(
-      addedFacts(clones.left, lightSession).map((row) => ({
-        status: row.status,
-        verification_level: row.verification_level,
-        user_confirmed: row.user_confirmed,
-        source_turn_id: row.source_turn_id,
-      })).length,
-      addedFacts(clones.right, legacySession).length,
-    );
-    assert.equal(
-      addedConstraints(clones.left, lightSession).length,
-      addedConstraints(clones.right, legacySession).length,
-    );
-    assert.equal(budgetOf(lightSession).asked, budgetOf(legacySession).asked);
-    assert.equal(
-      isActivePendingIntakeControl(lightSession.pending_intake_control),
-      isActivePendingIntakeControl(legacySession.pending_intake_control),
-    );
-    assert.equal(
-      isActivePendingAnswerResolution(lightSession.pending_answer_resolution),
-      isActivePendingAnswerResolution(legacySession.pending_answer_resolution),
-    );
+    const lightProjection = projectHomologousBusiness({
+      before: clones.left,
+      after: lightSession,
+      round: lightRound,
+    });
+    const legacyProjection = projectHomologousBusiness({
+      before: clones.right,
+      after: legacySession,
+      round: legacyRound,
+    });
+    assert.deepEqual(lightProjection, legacyProjection);
+    return {
+      lightProjection,
+      legacyProjection,
+      lightSession,
+      legacySession,
+      statement: input.statement,
+    };
   }
 
   await check("legacy_and_light_homologous_invalid_unknown_declined_legal_mixed", async () => {
     await compareHomologous({
       label: "invalid",
       statement: "tell me a joke about cats",
-      classification: "off_topic",
-      protectionKind: "invalid_off_topic",
+      semantics: {
+        classification: "off_topic",
+        protectionKind: "invalid_off_topic",
+        selectQuestion: false,
+        changes: [],
+        unresolved_aspects: [],
+        evidence_summary: "synthetic protection judgment from this turn",
+      },
     });
     await compareHomologous({
       label: "unknown",
       statement: fixture.UNKNOWN_WHOLE_QUESTION_ANSWER,
-      classification: "unknown",
-      protectionKind: "valid_unknown",
+      semantics: {
+        classification: "unknown",
+        protectionKind: "valid_unknown",
+        selectQuestion: true,
+        changes: [],
+        unresolved_aspects: [],
+        evidence_summary: "synthetic protection judgment from this turn",
+      },
     });
     await compareHomologous({
       label: "declined",
       statement: fixture.DECLINED_WHOLE_QUESTION_ANSWER,
-      classification: "declined",
-      protectionKind: "valid_declined",
+      semantics: {
+        classification: "declined",
+        protectionKind: "valid_declined",
+        selectQuestion: true,
+        changes: [],
+        unresolved_aspects: [],
+        evidence_summary: "synthetic protection judgment from this turn",
+      },
     });
+    const legalStatement = "The hard limit is the current review window.";
     await compareHomologous({
       label: "legal",
-      statement: "The hard limit is the current review window.",
-      extractConstraint: true,
+      statement: legalStatement,
+      semantics: {
+        classification: "clear_answer",
+        protectionKind: "valid_answer",
+        selectQuestion: true,
+        changes: [
+          {
+            kind: "constraint",
+            source_quote: legalStatement,
+            role_code_hint: fixture.DI21_CONSTRAINT_ROLE,
+            certainty: "explicit",
+            text: legalStatement,
+            constraint_category: "financial",
+            rigidity: "hard",
+          },
+        ],
+        unresolved_aspects: [],
+        evidence_summary: "synthetic protection judgment from this turn",
+      },
     });
-    await compareHomologous({
+    const mixedStatement =
+      "The hard limit is the review window, and the move date is still unclear.";
+    const mixedQuote = "The hard limit is the review window";
+    const mixedOffsets = fixture.quoteOffsetsAgainstTrimmed(mixedStatement, mixedQuote);
+    const mixed = await compareHomologous({
       label: "mixed",
-      statement: "The hard limit is the review window, and the move date is still unclear.",
-      classification: "partial_answer",
-      protectionKind: "valid_answer",
-      extractConstraint: true,
-      unresolvedAspects: ["move date is still unclear"],
-      changes: [
-        {
-          kind: "constraint",
-          source_quote: "The hard limit is the review window",
-          role_code_hint: fixture.DI21_CONSTRAINT_ROLE,
-          certainty: "explicit",
-          text: "The hard limit is the review window",
-          constraint_category: "time",
-          rigidity: "hard",
-          ...quoteOffsets(
-            "The hard limit is the review window, and the move date is still unclear.",
-            "The hard limit is the review window",
-          ),
-        },
-      ],
+      statement: mixedStatement,
+      semantics: {
+        classification: "partial_answer",
+        protectionKind: "valid_answer",
+        selectQuestion: true,
+        changes: [
+          {
+            kind: "constraint",
+            source_quote: mixedQuote,
+            role_code_hint: fixture.DI21_CONSTRAINT_ROLE,
+            certainty: "explicit",
+            text: mixedQuote,
+            constraint_category: "time",
+            rigidity: "hard",
+            ...mixedOffsets,
+          },
+        ],
+        unresolved_aspects: ["move date is still unclear"],
+        evidence_summary: "synthetic protection judgment from this turn",
+      },
+    });
+    const lightMixedConstraints = (mixed.lightSession.decision_context?.constraints ?? []).filter(
+      (row) => row.source_turn_id === "turn_cmp_mixed",
+    );
+    const legacyMixedConstraints = (
+      mixed.legacySession.decision_context?.constraints ?? []
+    ).filter((row) => row.source_turn_id === "turn_cmp_mixed");
+    assert.ok(lightMixedConstraints.length >= 1);
+    assert.ok(legacyMixedConstraints.length >= 1);
+    for (const row of [...lightMixedConstraints, ...legacyMixedConstraints]) {
+      assert.equal(row.category, "time");
+      assert.equal(row.rigidity, "hard");
+    }
+    const lightMixedLocator =
+      (mixed.lightSession.intake_answer_sources ?? []).find(
+        (row) => row.source_turn_id === "turn_cmp_mixed",
+      )?.interpretation?.writes[0]?.locators[0];
+    const legacyMixedLocator =
+      (mixed.legacySession.intake_answer_sources ?? []).find(
+        (row) => row.source_turn_id === "turn_cmp_mixed",
+      )?.interpretation?.writes[0]?.locators[0];
+    assert.equal(lightMixedLocator?.source_quote, mixedQuote);
+    assert.equal(legacyMixedLocator?.source_quote, mixedQuote);
+    assert.equal(lightMixedLocator?.located_start, mixedOffsets.source_start);
+    assert.equal(legacyMixedLocator?.located_start, mixedOffsets.source_start);
+    assert.equal(lightMixedLocator?.located_end, mixedOffsets.source_end);
+    assert.equal(legacyMixedLocator?.located_end, mixedOffsets.source_end);
+
+    const tamperedCategory = cloneJson(mixed.lightProjection);
+    assert.ok(tamperedCategory.added_constraints[0]);
+    tamperedCategory.added_constraints[0]!.category = "financial";
+    assert.throws(() => {
+      assert.deepEqual(tamperedCategory, mixed.legacyProjection);
+    });
+    const tamperedLocator = cloneJson(mixed.lightProjection);
+    assert.ok(tamperedLocator.asr?.writes[0]?.locators[0]);
+    tamperedLocator.asr!.writes[0]!.locators[0]!.source_quote = mixedStatement;
+    tamperedLocator.asr!.writes[0]!.locators[0]!.located_end = mixedStatement.length;
+    assert.throws(() => {
+      assert.deepEqual(tamperedLocator, mixed.legacyProjection);
     });
   });
 
@@ -1574,8 +2356,11 @@ async function main() {
     lightRound: Awaited<ReturnType<typeof fixture.captureLightFirstTurn>>;
   }) {
     const legacyParts = fixture.legacyHistoryAndCurrent(input.legacy.user);
-    const lightHistory = input.lightRound.request?.history ?? [];
-    const lightCurrent = input.lightRound.request?.current_message ?? null;
+    assert.ok(input.lightRound.request, `${input.scene}_missing_light_request`);
+    assert.ok(input.legacy.request_body, `${input.scene}_missing_legacy_body`);
+    assert.ok(input.lightRound.request_body, `${input.scene}_missing_light_body`);
+    const lightHistory = input.lightRound.request.history;
+    const lightCurrent = input.lightRound.request.current_message;
     const legacyMeasure = fixture.measureLogicalFixed({
       instructions: input.legacy.instructions,
       user: input.legacy.user,
@@ -1584,7 +2369,7 @@ async function main() {
     });
     const lightMeasure = fixture.measureLogicalFixed({
       instructions: input.lightRound.instructions,
-      user: input.lightRound.user,
+      user: input.lightRound.request,
       history: lightHistory,
       current_message: lightCurrent,
     });
@@ -1601,46 +2386,119 @@ async function main() {
       light_instructions_utf8: lightMeasure.instructions_utf8,
       light_user_utf8: lightMeasure.user_utf8,
       fixed_reduction_percent: Number(reduction.toFixed(2)),
+      legacy_request_body_utf8: fixture.utf8Bytes(
+        JSON.stringify(input.legacy.request_body),
+      ),
       light_request_body_utf8: fixture.utf8Bytes(
-        JSON.stringify(input.lightRound.request_body ?? {}),
+        JSON.stringify(input.lightRound.request_body),
       ),
     };
     volumeRows.push(row);
     return row;
   }
 
+  function assertVolumeSceneReady(input: {
+    scene: string;
+    statement: string;
+    sessionId: string;
+    turnId: string;
+    legacy: Awaited<ReturnType<typeof fixture.captureLegacyFirstTurn>>;
+    lightRound: Awaited<ReturnType<typeof fixture.captureLightFirstTurn>>;
+  }) {
+    assert.equal(
+      input.legacy.constructor_error,
+      null,
+      `${input.scene}_legacy:${input.legacy.constructor_error}`,
+    );
+    assert.equal(
+      input.lightRound.constructor_error,
+      null,
+      `${input.scene}_light:${input.lightRound.constructor_error}`,
+    );
+    assert.equal(input.legacy.call_count, 1, `${input.scene}_legacy_calls`);
+    assert.equal(input.lightRound.call_count, 1, `${input.scene}_light_calls`);
+    assert.ok(input.legacy.instructions.length > 0, `${input.scene}_legacy_instructions`);
+    assert.ok(input.lightRound.instructions.length > 0, `${input.scene}_light_instructions`);
+    assert.ok(input.legacy.messages.length >= 2, `${input.scene}_legacy_messages`);
+    assert.ok(input.lightRound.messages.length >= 2, `${input.scene}_light_messages`);
+    assert.ok(Object.keys(input.legacy.user).length > 0, `${input.scene}_legacy_user`);
+    assert.ok(input.lightRound.request, `${input.scene}_light_request`);
+    assert.ok(input.legacy.request_body, `${input.scene}_legacy_body`);
+    assert.ok(input.lightRound.request_body, `${input.scene}_light_body`);
+    assert.ok(
+      fixture.utf8Bytes(JSON.stringify(input.legacy.request_body)) > 2,
+      `${input.scene}_legacy_body_bytes`,
+    );
+    assert.ok(
+      fixture.utf8Bytes(JSON.stringify(input.lightRound.request_body)) > 2,
+      `${input.scene}_light_body_bytes`,
+    );
+    assert.equal(input.legacy.statement, input.statement);
+    assert.equal(input.lightRound.statement, input.statement);
+    assert.equal(input.legacy.session?.session_id, input.sessionId);
+    assert.equal(input.lightRound.session?.session_id, input.sessionId);
+    assert.equal(input.legacy.request_body?.session_id, input.sessionId);
+    assert.equal(input.lightRound.request_body?.session_id, input.sessionId);
+    const legacyCurrent = fixture.legacyHistoryAndCurrent(input.legacy.user)
+      .current_message as { text?: string; id?: string } | null;
+    assert.equal(legacyCurrent?.text, input.statement);
+    assert.equal(input.lightRound.request?.current_message.text, input.statement);
+    assert.equal(input.lightRound.request?.current_message.id, input.turnId);
+    assert.notEqual(JSON.stringify(input.legacy.user), "{}");
+    assert.notEqual(JSON.stringify(input.lightRound.user), "{}");
+  }
+
   await check("volume_four_scenes_keep_sixty_percent_and_report_bytes", () => {
-    const scenes = [
-      recordVolume({
+    const ready = [
+      {
         scene: "marcus_en_first",
+        statement: fixture.MARCUS_PUBLIC_FIRST,
+        sessionId: "sess_r3b1_marcus",
+        turnId: "turn_marcus_r1",
         legacy: marcusLegacy,
         lightRound: marcusLight,
-      }),
-      recordVolume({
+      },
+      {
         scene: "zh_short_first",
+        statement: fixture.ZH_SHORT_FIRST,
+        sessionId: "sess_r3b1_zh_short",
+        turnId: "turn_zh_short",
         legacy: zhLegacy,
         lightRound: zhLight,
-      }),
-      recordVolume({
+      },
+      {
         scene: "zh_s2_first",
+        statement: fixture.DI21_S2_COMPLEX_FIRST_STATEMENT,
+        sessionId: "sess_r3b1_s2",
+        turnId: "turn_s2",
         legacy: s2Legacy,
         lightRound: s2Light,
-      }),
-      recordVolume({
+      },
+      {
         scene: "zh_ordinary_collecting",
+        statement: ordinaryStatement,
+        sessionId: "sess_r3b1_ordinary_vol",
+        turnId: "turn_ordinary",
         legacy: ordinaryLegacy,
         lightRound: ordinaryLight,
-      }),
+      },
     ];
+    const scenes = ready.map((item) => {
+      assertVolumeSceneReady(item);
+      return recordVolume({
+        scene: item.scene,
+        legacy: item.legacy,
+        lightRound: item.lightRound,
+      });
+    });
     for (const row of scenes) {
       assert.ok(
         Number(row.fixed_reduction_percent) >= 60,
         `${row.scene}_fixed_reduction:${row.fixed_reduction_percent}`,
       );
+      assert.ok(Number(row.legacy_request_body_utf8) > 2, `${row.scene}_legacy_body_utf8`);
+      assert.ok(Number(row.light_request_body_utf8) > 2, `${row.scene}_light_body_utf8`);
     }
-    assert.equal(marcusLight.call_count, 1);
-    assert.equal(ordinaryLight.call_count, 1);
-    assert.equal(ordinaryLight.constructor_error, null, String(ordinaryLight.constructor_error));
   });
 
   await fixture.restoreDi21DateClock();
