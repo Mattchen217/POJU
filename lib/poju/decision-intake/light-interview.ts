@@ -1,0 +1,986 @@
+/**
+ * DI21 R3-A — lightweight Primary interview core.
+ *
+ * Pure functions only. Builds a compact interview request from the live
+ * session / understanding, validates the compact model output, and adapts
+ * that output onto the existing Primary parser contract.
+ *
+ * Does not call models, fetch, storage, or production routes.
+ * Does not copy the legacy Primary USER / developer protocol.
+ * Production barrels and routes must not import this module.
+ */
+
+import type {
+  Constraint,
+  DecisionContext,
+  RealityFact,
+} from "@/lib/poju/decision-context/types";
+import type { POJUSessionState } from "@/lib/poju/types";
+import {
+  MODEL_ANSWER_CLASSIFICATIONS,
+  MODEL_CERTAINTIES,
+  MODEL_CONSTRAINT_CATEGORIES,
+  MODEL_CONSTRAINT_RIGIDITIES,
+  MODEL_SEMANTIC_KINDS,
+  MAX_SOURCE_QUOTE_LENGTH,
+  type ModelAnswerClassification,
+  type ModelCertainty,
+  type ModelSemanticKind,
+} from "./answer-interpretation-model";
+import { resolveAwaitingConflictClarificationTarget } from "./conflict-clarification-primary";
+import {
+  resolveMessageProvenance,
+  shouldOmitHistoryContentForPrimary,
+} from "./conversation-provenance";
+import {
+  INTAKE_PROTECTION_RESOLUTION_KINDS,
+  sessionRequiresIntakeProtectionResolution,
+  type IntakeProtectionResolutionKind,
+} from "./intake-protection-primary";
+import { resolveAwaitingPendingAnswerItem } from "./pending-answer-resolution-primary";
+import { resolveAwaitingConfirmationControl } from "./pending-control-resolution";
+import {
+  REPORT_INFORMATION_NEEDS,
+  reportInformationNeedById,
+} from "./report-information-needs.v1";
+import {
+  carryForwardDerivedJudgments,
+  computeMustAsk,
+  evaluatePrimaryNeedStructuralEligibility,
+  type ReportNeedAssessmentItem,
+} from "./report-need-primary-contract";
+import type { UnderstandingState } from "./types";
+import { projectConversationHistory } from "./understanding-user-context-projector";
+
+export const LIGHT_INTERVIEW_CORE_VERSION = "di21_r3a_light_interview_v1" as const;
+
+export type LightTextRef =
+  | string
+  | { ref: "current_message.text" }
+  | { ref: `history.${number}.text` };
+
+export type LightInterviewHistoryTurn = {
+  id: string | null;
+  role: "user" | "assistant";
+  text: string;
+  source: string;
+};
+
+export type LightInterviewEvidenceItem = {
+  id: string;
+  source_turn_id: string | null;
+  status: string;
+  roles: string[];
+  text_or_ref: LightTextRef;
+  kind: "reality_fact" | "constraint";
+  verification_level: string;
+  user_confirmed: boolean;
+  corrects_ids: string[];
+  conflict_ids: string[];
+  related_dir_ids: string[];
+  constraint_category?: string;
+  rigidity?: string;
+};
+
+export type LightNeedCatalogItem = {
+  need_id: string;
+  meaning: string;
+  open: boolean;
+  formal_selection_eligible: boolean;
+};
+
+export type LightInterviewRequest = {
+  language: string;
+  init_only: boolean;
+  current_message: {
+    id: string | null;
+    text: string;
+  };
+  history: LightInterviewHistoryTurn[];
+  decision: {
+    question: string | null;
+    desired_outcome: string | null;
+    options: Array<{ id: string; text_or_ref: LightTextRef; source_turn_id: string | null }>;
+    constraints: Array<{
+      id: string;
+      text_or_ref: LightTextRef;
+      source_turn_id: string | null;
+      status: string;
+      category: string;
+      rigidity: string;
+    }>;
+  };
+  evidence: LightInterviewEvidenceItem[];
+  last_question: {
+    plan_id: string;
+    text: string;
+    need_ids: string[];
+    dir_ids: string[];
+    role_codes: string[];
+  } | null;
+  inquiry: {
+    can_ask: boolean;
+    must_ask: boolean;
+    active_directions: string[];
+    material_gaps: string[];
+    catalog: LightNeedCatalogItem[];
+  };
+};
+
+export type LightInterviewChange = {
+  kind: ModelSemanticKind;
+  source_quote: string;
+  role_code_hint: string | null;
+  certainty: ModelCertainty;
+  text?: string;
+  constraint_category?: string;
+  rigidity?: string;
+  source_start?: number | null;
+  source_end?: number | null;
+};
+
+export type LightInterviewOutput = {
+  answer: {
+    classification: ModelAnswerClassification;
+    changes: LightInterviewChange[];
+  } | null;
+  understanding: string;
+  next: {
+    need_id: string;
+    question: string;
+    reason: string;
+  } | null;
+  reply: string;
+  suggestions: Array<{ label: string; value: string }>;
+  intake_protection: {
+    kind: IntakeProtectionResolutionKind;
+    evidence_summary: string;
+  } | null;
+  need_opinions: Array<{
+    need_id: string;
+    status: ReportNeedAssessmentItem["status"];
+    rationale: string;
+    evidence_anchors?: string[];
+  }>;
+};
+
+export type LightInterviewFailure = {
+  ok: false;
+  status: "unsupported" | "rejected" | "invalid";
+  reason: string;
+};
+
+export type LightInterviewBuildResult =
+  | { ok: true; request: LightInterviewRequest; instructions: string }
+  | LightInterviewFailure;
+
+export type LightInterviewParseResult =
+  | { ok: true; output: LightInterviewOutput }
+  | LightInterviewFailure;
+
+export type LightInterviewAdaptResult =
+  | { ok: true; primary: Record<string, unknown> }
+  | LightInterviewFailure;
+
+const CLASS_SET = new Set<string>(MODEL_ANSWER_CLASSIFICATIONS);
+const KIND_SET = new Set<string>(MODEL_SEMANTIC_KINDS);
+const CERT_SET = new Set<string>(MODEL_CERTAINTIES);
+const CAT_SET = new Set<string>(MODEL_CONSTRAINT_CATEGORIES);
+const RIG_SET = new Set<string>(MODEL_CONSTRAINT_RIGIDITIES);
+const PROTECTION_SET = new Set<string>(INTAKE_PROTECTION_RESOLUTION_KINDS);
+const OPINION_STATUS_SET = new Set<string>([
+  "relevant_now",
+  "relevant_later",
+  "conditional",
+  "not_relevant",
+  "already_sufficient",
+  "insufficient_evidence",
+]);
+const UNSUPPORTED_CLASSIFICATIONS = new Set<string>([
+  "correction",
+  "contradiction",
+  "goal_change",
+]);
+
+const PLACEHOLDER_UNDERSTANDING = new Set([
+  "n/a",
+  "na",
+  "none",
+  "placeholder",
+  "todo",
+  "tbd",
+  "understanding",
+  "synthetic",
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function fail(
+  status: LightInterviewFailure["status"],
+  reason: string,
+): LightInterviewFailure {
+  return { ok: false, status, reason };
+}
+
+function asTrimmed(value: unknown, max: number): string {
+  if (typeof value !== "string") return "";
+  return value.trim().slice(0, max);
+}
+
+function hasUserCollectionDuty(need: (typeof REPORT_INFORMATION_NEEDS)[number]): boolean {
+  return need.source_kind === "decision_context" && need.ask_policy === "ask_if_material";
+}
+
+function needIsOpen(
+  need: (typeof REPORT_INFORMATION_NEEDS)[number],
+  dc: DecisionContext | null | undefined,
+): boolean {
+  if (!dc) return true;
+  if (need.dir_ids.length === 0) return true;
+  return need.dir_ids.some((dirId) => {
+    const dir = dc.dirs.find((row) => row.dir_id === dirId);
+    if (!dir) return true;
+    if (dir.id_lifecycle === "deprecated") return false;
+    return dir.current_state !== "known" && dir.current_state !== "n_a";
+  });
+}
+
+function provenDefinitionField(
+  dc: DecisionContext | null | undefined,
+  field: "decision_question" | "desired_outcome",
+): string | null {
+  const value = dc?.definition?.[field];
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function exactHistoryRef(
+  text: string,
+  currentText: string,
+  history: readonly LightInterviewHistoryTurn[],
+): LightTextRef {
+  if (text === currentText && currentText.length > 0) {
+    return { ref: "current_message.text" };
+  }
+  for (let i = 0; i < history.length; i += 1) {
+    if (history[i]?.text === text && text.length > 0) {
+      return { ref: `history.${i}.text` };
+    }
+  }
+  return text;
+}
+
+function conflictIdsForFact(
+  dc: DecisionContext | null | undefined,
+  factId: string,
+): string[] {
+  const ids: string[] = [];
+  for (const conflict of dc?.conflicts ?? []) {
+    if ((conflict.fact_ids ?? []).includes(factId) && conflict.conflict_id) {
+      ids.push(conflict.conflict_id);
+    }
+  }
+  return ids;
+}
+
+function locateQuote(quote: string, statement: string): boolean {
+  if (!quote) return false;
+  return statement.includes(quote);
+}
+
+export function buildLightInterviewInstructions(language: string): string {
+  return [
+    "You help the user clarify the decision they face, the result they want, and the information still needed for a reliable judgment.",
+    "Read the complete effective conversation and understand what is new this turn. Do not repeat questions about information that is already clear. Distinguish user statements, estimates, unconfirmed items, and unknowns.",
+    "Independently decide the next most useful thing to learn. Investigate only when it may affect the decision judgment, practical feasibility, or an important report conclusion. When a question is needed, focus on one main information gap, ask naturally in the user's language, and give three short selectable answer directions.",
+    "Do not make the user's final decision. Do not generate a report. Do not analyze a birth chart. Do not treat prior assistant guesses as user facts. Do not display internal rules, fields, or investigation workflow.",
+    "Quotes used as evidence must be copied from the current user message. Keep facts and constraints as separate identities. Do not invent goals, options, or facts from keyword lists.",
+    "When a formal question is needed, choose one real need_id from inquiry.catalog where formal_selection_eligible is true. Never ask about catalog rows that are not eligible. Do not ask when inquiry.can_ask is false. When inquiry.must_ask is true, a formal question is required.",
+    "Return only one JSON object with keys: answer, understanding, next, reply, suggestions, intake_protection, need_opinions.",
+    "On the first turn, answer must be null. On later turns, answer.classification must be the actual judgment and answer.changes may contain only this turn's locatable increments.",
+    "understanding must be a real summary of the current conversation, not a fixed placeholder. next is either null or one object { need_id, question, reason }. suggestions must be exactly three { label, value } items consistent with the current question.",
+    "intake_protection is null on the first turn. On later turns it must be the actual protection judgment; do not default it to valid_answer.",
+    "need_opinions may include only evidenced incremental judgments. Do not mark every need sufficient or irrelevant.",
+    "If the turn is a pending control, pending answer, conflict clarification, goal or topic change that needs formal confirmation, or a correction / withdrawal / long write that cannot be bound, return a clear unsupported refusal instead of treating it as an ordinary answer.",
+    `Reply language follows the user. Session language hint: ${language}.`,
+  ].join("\n");
+}
+
+function detectUnsupportedSession(
+  session: POJUSessionState,
+): LightInterviewFailure | null {
+  if (resolveAwaitingConfirmationControl(session)) {
+    return fail("unsupported", "pending_control");
+  }
+  if (resolveAwaitingPendingAnswerItem(session)) {
+    return fail("unsupported", "pending_answer");
+  }
+  if (resolveAwaitingConflictClarificationTarget(session)) {
+    return fail("unsupported", "conflict_clarification");
+  }
+  const control = session.pending_intake_control;
+  if (
+    control &&
+    typeof control === "object" &&
+    (control as { status?: unknown }).status === "awaiting_confirmation"
+  ) {
+    return fail("unsupported", "pending_control_unresolved");
+  }
+  return null;
+}
+
+function projectHistory(
+  session: POJUSessionState,
+  currentMessageId: string | null,
+): LightInterviewHistoryTurn[] {
+  return projectConversationHistory(session, currentMessageId).map((row) => ({
+    id: row.turn_id,
+    role: row.role,
+    text: shouldOmitHistoryContentForPrimary(row.provenance) ? "" : row.content,
+    source: row.provenance.kind,
+  }));
+}
+
+function projectEvidence(
+  dc: DecisionContext | null | undefined,
+  currentText: string,
+  history: readonly LightInterviewHistoryTurn[],
+):
+  | { ok: true; evidence: LightInterviewEvidenceItem[] }
+  | LightInterviewFailure {
+  const evidence: LightInterviewEvidenceItem[] = [];
+  for (const fact of dc?.reality_facts ?? []) {
+    if (!fact?.fact_id || typeof fact.statement !== "string") {
+      return fail("unsupported", "fact_identity_unprojectable");
+    }
+    evidence.push(projectFact(fact, dc, currentText, history));
+  }
+  for (const constraint of dc?.constraints ?? []) {
+    if (!constraint?.constraint_id || typeof constraint.statement !== "string") {
+      return fail("unsupported", "constraint_identity_unprojectable");
+    }
+    evidence.push(projectConstraint(constraint, currentText, history));
+  }
+  return { ok: true, evidence };
+}
+
+function projectFact(
+  fact: RealityFact,
+  dc: DecisionContext | null | undefined,
+  currentText: string,
+  history: readonly LightInterviewHistoryTurn[],
+): LightInterviewEvidenceItem {
+  return {
+    id: fact.fact_id,
+    source_turn_id: fact.source_turn_id ?? null,
+    status: fact.status,
+    roles: [...(fact.fact_roles ?? [])],
+    text_or_ref: exactHistoryRef(fact.statement, currentText, history),
+    kind: "reality_fact",
+    verification_level: fact.verification_level,
+    user_confirmed: fact.user_confirmed === true,
+    corrects_ids: [...(fact.corrects_fact_ids ?? [])],
+    conflict_ids: conflictIdsForFact(dc, fact.fact_id),
+    related_dir_ids: [...(fact.related_dir_ids ?? [])],
+  };
+}
+
+function projectConstraint(
+  constraint: Constraint,
+  currentText: string,
+  history: readonly LightInterviewHistoryTurn[],
+): LightInterviewEvidenceItem {
+  return {
+    id: constraint.constraint_id,
+    source_turn_id: constraint.source_turn_id ?? null,
+    status: constraint.status,
+    roles: [...(constraint.related_dir_ids ?? [])],
+    text_or_ref: exactHistoryRef(constraint.statement, currentText, history),
+    kind: "constraint",
+    verification_level: constraint.verification_level,
+    user_confirmed: constraint.user_confirmed === true,
+    corrects_ids: [],
+    conflict_ids: [],
+    related_dir_ids: [...(constraint.related_dir_ids ?? [])],
+    constraint_category: constraint.category,
+    rigidity: constraint.rigidity,
+  };
+}
+
+function projectOptions(
+  dc: DecisionContext | null | undefined,
+  currentText: string,
+  history: readonly LightInterviewHistoryTurn[],
+): Array<{ id: string; text_or_ref: LightTextRef; source_turn_id: string | null }> {
+  const options: Array<{
+    id: string;
+    text_or_ref: LightTextRef;
+    source_turn_id: string | null;
+  }> = [];
+  for (const fact of dc?.reality_facts ?? []) {
+    const roles = fact.fact_roles ?? [];
+    const dirs = fact.related_dir_ids ?? [];
+    if (!roles.includes("option") && !dirs.includes("DIR-OPT-ON-TABLE")) {
+      continue;
+    }
+    options.push({
+      id: fact.fact_id,
+      text_or_ref: exactHistoryRef(fact.statement, currentText, history),
+      source_turn_id: fact.source_turn_id ?? null,
+    });
+  }
+  return options;
+}
+
+function buildNeedCatalog(
+  session: POJUSessionState,
+): {
+  catalog: LightNeedCatalogItem[];
+  active_directions: string[];
+  material_gaps: string[];
+} {
+  const dc = session.decision_context;
+  const catalog: LightNeedCatalogItem[] = [];
+  const directions = new Set<string>();
+  const gaps: string[] = [];
+  for (const need of REPORT_INFORMATION_NEEDS) {
+    if (!hasUserCollectionDuty(need)) continue;
+    const structural = evaluatePrimaryNeedStructuralEligibility({
+      need_id: need.need_id,
+      blueprint: session.decision_blueprint,
+      dc,
+    });
+    const open = needIsOpen(need, dc);
+    if (!open && !structural.eligible) continue;
+    catalog.push({
+      need_id: need.need_id,
+      meaning: need.description_zh,
+      open,
+      formal_selection_eligible: structural.eligible,
+    });
+    if (structural.eligible) {
+      for (const dirId of need.dir_ids) directions.add(dirId);
+      if (open) gaps.push(need.need_id);
+    }
+  }
+  return {
+    catalog,
+    active_directions: [...directions],
+    material_gaps: gaps,
+  };
+}
+
+export function restoreLightInterviewText(
+  request: LightInterviewRequest,
+  value: LightTextRef,
+): string | null {
+  if (typeof value === "string") return value;
+  if (!isPlainObject(value) || typeof value.ref !== "string") return null;
+  if (value.ref === "current_message.text") return request.current_message.text;
+  const match = /^history\.(\d+)\.text$/.exec(value.ref);
+  if (!match) return null;
+  const index = Number(match[1]);
+  return request.history[index]?.text ?? null;
+}
+
+export function buildLightInterviewRequest(input: {
+  session: POJUSessionState;
+  understanding: UnderstandingState;
+  locale: string;
+  init_only: boolean;
+  current_message: { id: string | null; text: string };
+}): LightInterviewBuildResult {
+  const unsupported = detectUnsupportedSession(input.session);
+  if (unsupported) return unsupported;
+
+  const language =
+    input.locale.trim() ||
+    input.session.locked_output_locale ||
+    "zh";
+  const currentText = input.current_message.text;
+  const history = projectHistory(input.session, input.current_message.id);
+  const projected = projectEvidence(
+    input.session.decision_context,
+    currentText,
+    history,
+  );
+  if (!projected.ok) return projected;
+
+  const last = input.understanding.last_sent_question;
+  const last_question = last
+    ? {
+        plan_id: last.plan_id,
+        text: last.question_text,
+        need_ids: [...(last.need_ids ?? [])],
+        dir_ids: [...(last.dir_ids ?? [])],
+        role_codes: [...(last.fact_role_codes ?? [])],
+      }
+    : null;
+
+  const can_ask = input.understanding.readiness.can_ask !== false;
+  const unresolved_conflict = Boolean(
+    input.session.decision_context?.conflicts?.some(
+      (c) => c.state === "open" || c.state === "unresolved_in_final",
+    ),
+  );
+  const must_ask = computeMustAsk({
+    can_ask,
+    understanding: input.understanding,
+    unresolved_conflict,
+    blueprint: input.session.decision_blueprint,
+    dc: input.session.decision_context,
+  });
+  const needs = buildNeedCatalog(input.session);
+  const dc = input.session.decision_context;
+
+  const request: LightInterviewRequest = {
+    language,
+    init_only: input.init_only,
+    current_message: {
+      id: input.current_message.id,
+      text: currentText,
+    },
+    history,
+    decision: {
+      question: provenDefinitionField(dc, "decision_question"),
+      desired_outcome: provenDefinitionField(dc, "desired_outcome"),
+      options: projectOptions(dc, currentText, history),
+      constraints: (dc?.constraints ?? []).map((constraint) => ({
+        id: constraint.constraint_id,
+        text_or_ref: exactHistoryRef(constraint.statement, currentText, history),
+        source_turn_id: constraint.source_turn_id ?? null,
+        status: constraint.status,
+        category: constraint.category,
+        rigidity: constraint.rigidity,
+      })),
+    },
+    evidence: projected.evidence,
+    last_question,
+    inquiry: {
+      can_ask,
+      must_ask,
+      active_directions: needs.active_directions,
+      material_gaps: needs.material_gaps,
+      catalog: needs.catalog,
+    },
+  };
+
+  return {
+    ok: true,
+    request,
+    instructions: buildLightInterviewInstructions(language),
+  };
+}
+
+function parseSuggestions(
+  raw: unknown,
+): Array<{ label: string; value: string }> | null {
+  if (!Array.isArray(raw) || raw.length !== 3) return null;
+  const out: Array<{ label: string; value: string }> = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!isPlainObject(item)) return null;
+    const label = asTrimmed(item.label, 80);
+    const value = asTrimmed(item.value, 500);
+    if (!label || !value) return null;
+    const key = value.toLowerCase();
+    if (seen.has(key)) return null;
+    seen.add(key);
+    out.push({ label, value });
+  }
+  return out;
+}
+
+function parseChanges(
+  raw: unknown,
+  currentText: string,
+): LightInterviewChange[] | LightInterviewFailure {
+  if (!Array.isArray(raw)) {
+    return fail("invalid", "changes_not_array");
+  }
+  const changes: LightInterviewChange[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) return fail("invalid", "change_not_object");
+    const kind = asTrimmed(item.kind, 40);
+    if (!KIND_SET.has(kind)) return fail("invalid", "invalid_change_kind");
+    const source_quote =
+      typeof item.source_quote === "string" ? item.source_quote : "";
+    if (!source_quote) return fail("invalid", "change_source_quote_missing");
+    if (source_quote.length > MAX_SOURCE_QUOTE_LENGTH) {
+      return fail("unsupported", "long_answer_write_unbindable");
+    }
+    if (!locateQuote(source_quote, currentText)) {
+      return fail("invalid", "change_source_quote_unlocated");
+    }
+    const certainty = asTrimmed(item.certainty, 20);
+    if (!CERT_SET.has(certainty)) return fail("invalid", "invalid_certainty");
+    const role =
+      item.role_code_hint == null
+        ? null
+        : typeof item.role_code_hint === "string"
+          ? item.role_code_hint.trim() || null
+          : null;
+    if (item.role_code_hint != null && typeof item.role_code_hint !== "string") {
+      return fail("invalid", "invalid_role_code_hint");
+    }
+    const change: LightInterviewChange = {
+      kind: kind as ModelSemanticKind,
+      source_quote,
+      role_code_hint: role,
+      certainty: certainty as ModelCertainty,
+    };
+    if (typeof item.text === "string" && item.text.trim()) {
+      change.text = item.text;
+    }
+    if (kind === "constraint") {
+      if (
+        typeof item.constraint_category === "string" &&
+        CAT_SET.has(item.constraint_category)
+      ) {
+        change.constraint_category = item.constraint_category;
+      }
+      if (typeof item.rigidity === "string" && RIG_SET.has(item.rigidity)) {
+        change.rigidity = item.rigidity;
+      }
+    }
+    if (typeof item.source_start === "number") change.source_start = item.source_start;
+    if (typeof item.source_end === "number") change.source_end = item.source_end;
+    changes.push(change);
+  }
+  return changes;
+}
+
+function catalogById(
+  request: LightInterviewRequest,
+): Map<string, LightNeedCatalogItem> {
+  const map = new Map<string, LightNeedCatalogItem>();
+  for (const row of request.inquiry.catalog) map.set(row.need_id, row);
+  return map;
+}
+
+export function parseLightInterviewOutput(
+  raw: unknown,
+  request: LightInterviewRequest,
+  session: POJUSessionState,
+): LightInterviewParseResult {
+  const unsupported = detectUnsupportedSession(session);
+  if (unsupported) return unsupported;
+
+  let value = raw;
+  if (typeof raw === "string") {
+    try {
+      value = JSON.parse(raw) as unknown;
+    } catch {
+      return fail("invalid", "invalid_json");
+    }
+  }
+  if (!isPlainObject(value)) return fail("invalid", "root_not_object");
+
+  if (request.init_only) {
+    if (value.answer != null) return fail("invalid", "init_only_answer_must_be_null");
+  } else if (!isPlainObject(value.answer)) {
+    return fail("invalid", "answer_required");
+  }
+
+  let answer: LightInterviewOutput["answer"] = null;
+  if (!request.init_only && isPlainObject(value.answer)) {
+    const classification = asTrimmed(value.answer.classification, 40);
+    if (!CLASS_SET.has(classification)) {
+      return fail("invalid", "invalid_classification");
+    }
+    if (UNSUPPORTED_CLASSIFICATIONS.has(classification)) {
+      return fail("unsupported", `classification_${classification}`);
+    }
+    const changes = parseChanges(
+      value.answer.changes,
+      request.current_message.text,
+    );
+    if (!Array.isArray(changes)) return changes;
+    answer = {
+      classification: classification as ModelAnswerClassification,
+      changes,
+    };
+  }
+
+  const understanding = asTrimmed(value.understanding, 2000);
+  if (understanding.length < 12) return fail("invalid", "empty_understanding");
+  if (PLACEHOLDER_UNDERSTANDING.has(understanding.toLowerCase())) {
+    return fail("invalid", "placeholder_understanding");
+  }
+  if (/^Decision:\s*/i.test(understanding) || /Open needs:\s*\d+/i.test(understanding)) {
+    return fail("invalid", "stats_summary_forbidden");
+  }
+
+  let next: LightInterviewOutput["next"] = null;
+  if (value.next != null) {
+    if (!isPlainObject(value.next)) return fail("invalid", "next_not_object");
+    const need_id = asTrimmed(value.next.need_id, 120);
+    const question =
+      typeof value.next.question === "string" ? value.next.question : "";
+    const reason = asTrimmed(value.next.reason, 400);
+    if (!need_id || !question || !reason) {
+      return fail("invalid", "next_incomplete");
+    }
+    if (!request.inquiry.can_ask) {
+      return fail("rejected", "formal_ask_when_can_ask_false");
+    }
+    const ssot = reportInformationNeedById(need_id);
+    if (!ssot) return fail("rejected", `illegal_need_id:${need_id}`);
+    if (ssot.ask_policy === "never") {
+      return fail("rejected", `need_ask_policy_blocks:${need_id}`);
+    }
+    const catalog = catalogById(request).get(need_id);
+    if (!catalog || catalog.formal_selection_eligible !== true) {
+      return fail("rejected", `need_not_formal_selection_eligible:${need_id}`);
+    }
+    next = { need_id, question, reason };
+  }
+
+  const reply = typeof value.reply === "string" ? value.reply.trim() : "";
+  if (reply.length < 8) return fail("invalid", "empty_reply");
+  const suggestions = parseSuggestions(value.suggestions);
+  if (!suggestions) return fail("invalid", "suggestions_invalid");
+
+  const protectionRequired = sessionRequiresIntakeProtectionResolution(
+    session,
+    request.init_only,
+  );
+  let intake_protection: LightInterviewOutput["intake_protection"] = null;
+  if (value.intake_protection == null) {
+    if (protectionRequired) {
+      return fail("invalid", "intake_protection_required");
+    }
+  } else {
+    if (!isPlainObject(value.intake_protection)) {
+      return fail("invalid", "intake_protection_not_object");
+    }
+    const kind = asTrimmed(value.intake_protection.kind, 40);
+    const evidence_summary = asTrimmed(
+      value.intake_protection.evidence_summary,
+      600,
+    );
+    if (!PROTECTION_SET.has(kind) || evidence_summary.length < 2) {
+      return fail("invalid", "intake_protection_invalid");
+    }
+    intake_protection = {
+      kind: kind as IntakeProtectionResolutionKind,
+      evidence_summary,
+    };
+  }
+
+  const need_opinions: LightInterviewOutput["need_opinions"] = [];
+  if (value.need_opinions != null) {
+    if (!Array.isArray(value.need_opinions)) {
+      return fail("invalid", "need_opinions_not_array");
+    }
+    for (const row of value.need_opinions) {
+      if (!isPlainObject(row)) return fail("invalid", "need_opinion_not_object");
+      const need_id = asTrimmed(row.need_id, 120);
+      const status = asTrimmed(row.status, 40);
+      const rationale = asTrimmed(row.rationale, 400);
+      if (!need_id || !OPINION_STATUS_SET.has(status) || !rationale) {
+        return fail("invalid", "need_opinion_incomplete");
+      }
+      if (!reportInformationNeedById(need_id)) {
+        return fail("rejected", `illegal_need_id:${need_id}`);
+      }
+      const opinion: LightInterviewOutput["need_opinions"][number] = {
+        need_id,
+        status: status as ReportNeedAssessmentItem["status"],
+        rationale,
+      };
+      if (Array.isArray(row.evidence_anchors)) {
+        opinion.evidence_anchors = row.evidence_anchors
+          .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+          .map((id) => id.trim())
+          .slice(0, 12);
+      }
+      need_opinions.push(opinion);
+    }
+  }
+
+  return {
+    ok: true,
+    output: {
+      answer,
+      understanding,
+      next,
+      reply,
+      suggestions,
+      intake_protection,
+      need_opinions,
+    },
+  };
+}
+
+function carryAssessmentItems(
+  session: POJUSessionState,
+  understanding: UnderstandingState,
+): ReportNeedAssessmentItem[] {
+  const dc = session.decision_context;
+  if (!dc) return [];
+  const carried = carryForwardDerivedJudgments({
+    previous: understanding,
+    context_id: dc.context_id,
+    context_version: dc.version,
+    blueprint_version: session.decision_blueprint?.blueprint_version ?? -1,
+  });
+  return [...(carried.report_need_assessment?.items ?? [])];
+}
+
+function upsertAssessment(
+  items: ReportNeedAssessmentItem[],
+  next: ReportNeedAssessmentItem,
+): ReportNeedAssessmentItem[] {
+  const out = items.filter((row) => row.need_id !== next.need_id);
+  out.push(next);
+  return out;
+}
+
+export function adaptLightInterviewOutput(input: {
+  parsed: LightInterviewOutput;
+  request: LightInterviewRequest;
+  session: POJUSessionState;
+  understanding: UnderstandingState;
+}): LightInterviewAdaptResult {
+  const unsupported = detectUnsupportedSession(input.session);
+  if (unsupported) return unsupported;
+
+  let assessment = carryAssessmentItems(input.session, input.understanding);
+  for (const opinion of input.parsed.need_opinions) {
+    const item: ReportNeedAssessmentItem = {
+      need_id: opinion.need_id,
+      status: opinion.status,
+      rationale: opinion.rationale,
+    };
+    if (opinion.evidence_anchors?.length) {
+      item.evidence_anchors = [...opinion.evidence_anchors];
+    }
+    assessment = upsertAssessment(assessment, item);
+  }
+  if (input.parsed.next) {
+    assessment = upsertAssessment(assessment, {
+      need_id: input.parsed.next.need_id,
+      status: "relevant_now",
+      rationale: input.parsed.next.reason,
+    });
+  }
+
+  const carried = input.session.decision_context
+    ? carryForwardDerivedJudgments({
+        previous: input.understanding,
+        context_id: input.session.decision_context.context_id,
+        context_version: input.session.decision_context.version,
+        blueprint_version: input.session.decision_blueprint?.blueprint_version ?? -1,
+      })
+    : {};
+  const previousPath = carried.investigation_path;
+  const selected = input.parsed.next?.need_id ?? null;
+  const withoutSelected = (ids: readonly string[] | undefined) =>
+    (ids ?? []).filter((id) => id !== selected);
+
+  const extracted_items = (input.parsed.answer?.changes ?? []).map((change) => ({
+    text: (change.text ?? change.source_quote).trim(),
+    semantic_kind: change.kind,
+    role_hint: null,
+    role_code_hint: change.role_code_hint,
+    certainty: change.certainty,
+    source_quote: change.source_quote,
+    source_start: change.source_start ?? null,
+    source_end: change.source_end ?? null,
+    constraint_category: change.constraint_category ?? null,
+    rigidity: change.rigidity ?? null,
+  }));
+
+  const primary: Record<string, unknown> = {
+    answer_interpretation: input.request.init_only
+      ? null
+      : input.parsed.answer
+        ? {
+            classification: input.parsed.answer.classification,
+            extracted_items,
+            unresolved_aspects: [],
+            explanation: input.parsed.understanding,
+            goal_change_target_quote: null,
+          }
+        : null,
+    understanding: {
+      current_understanding_narrative: input.parsed.understanding,
+      understood_labels: [],
+      need_to_understand: [],
+    },
+    report_need_assessment: assessment,
+    investigation_path: {
+      current_focus: previousPath?.current_focus ?? "",
+      selected_need_id: selected,
+      formal_question: input.parsed.next?.question ?? null,
+      selection_reason: input.parsed.next?.reason ?? "",
+      deferred_need_ids: withoutSelected(previousPath?.deferred_need_ids),
+      not_relevant_need_ids: withoutSelected(previousPath?.not_relevant_need_ids),
+      already_sufficient_need_ids: withoutSelected(
+        previousPath?.already_sufficient_need_ids,
+      ),
+      insufficient_evidence_need_ids: withoutSelected(
+        previousPath?.insufficient_evidence_need_ids,
+      ),
+      topic_reassessment_required: false,
+      next_focus_hints: [],
+      topic_hypothesis: null,
+    },
+    question_preferences: [],
+    response: {
+      response_text: input.parsed.reply,
+      suggested_replies: input.parsed.suggestions,
+    },
+    pending_control_resolution: null,
+    pending_answer_resolution: null,
+    intake_protection_resolution: input.request.init_only
+      ? null
+      : input.parsed.intake_protection,
+    conflict_clarification_resolution: null,
+  };
+
+  return { ok: true, primary };
+}
+
+export function resolveLightInterviewCurrentMessageId(
+  session: POJUSessionState,
+  statement: string,
+): string | null {
+  const messages = session.messages ?? [];
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (!message || message.role !== "user") continue;
+    if (String(message.content ?? "") !== statement) continue;
+    if (typeof message.client_id === "string" && message.client_id) {
+      return message.client_id;
+    }
+  }
+  return null;
+}
+
+export function lightInterviewHistoryContainsText(
+  request: LightInterviewRequest,
+  text: string,
+): boolean {
+  if (!text) return false;
+  if (request.current_message.text.includes(text)) return true;
+  return request.history.some((row) => row.text.includes(text));
+}
+
+export function lightInterviewRequestJson(request: LightInterviewRequest): string {
+  return JSON.stringify(request);
+}
+
+/** Provenance helper kept for tests that stamp synthetic history rows. */
+export function lightInterviewSourceForMessage(
+  session: POJUSessionState,
+  clientId: string,
+): string | null {
+  const message = (session.messages ?? []).find((row) => row.client_id === clientId);
+  if (!message) return null;
+  return resolveMessageProvenance(message).kind;
+}
