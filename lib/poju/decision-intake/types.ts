@@ -694,11 +694,21 @@ export type PendingRejectedItem = {
 };
 
 /**
- * Scheduling state only — never a second Decision Context or fact source.
- * Unresolved items here must not be written as RealityFacts or Constraints
- * until they pass complete role-code / certainty authorization and a legal
- * DC writer path.
+ * Independent C-source marker copied onto a final-review pending at creation.
+ * Survives later ASR loss so bind cannot fall back to ordinary full-statement writes.
  */
+export type FinalReviewCPendingBind = {
+  source_turn_id: string;
+  raw_user_statement: string;
+  review_id: string;
+  context_id: string;
+  context_version: number;
+  role_bindings: Array<{
+    role_code: string;
+    dir_id: string;
+  }>;
+};
+
 export type PendingAnswerResolution = {
   status: PendingAnswerResolutionStatus;
   source_turn_id: string;
@@ -716,6 +726,8 @@ export type PendingAnswerResolution = {
   resolving_item_id: string | null;
   /** Every source turn contributing items (queue across turns). */
   source_turn_ids?: string[];
+  /** Present only when this pending was created by a final-review C update. */
+  final_review_c_bind?: FinalReviewCPendingBind;
 };
 
 export type SessionBudgetSnapshot = {

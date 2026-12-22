@@ -11,6 +11,7 @@ import type {
   AnswerEvent,
   AnswerSourceRecord,
   ModelAnswerDraft,
+  FinalReviewCPendingBind,
   PendingAnswerResolution,
   PendingRejectedItem,
   ProposedWrite,
@@ -1095,13 +1096,15 @@ export function answerEventFromPendingBind(input: {
     extracted_index: cBind.extracted_index,
     allowed_role_codes: cBind.allowed_role_codes,
     allowed_dir_ids: cBind.allowed_dir_ids,
+    allowed_pairs: cBind.allowed_pairs,
   });
 }
 
 function sameStringSet(left: readonly string[], right: readonly string[]): boolean {
-  if (left.length !== right.length) return false;
-  const expected = new Set(left);
-  return right.every((value) => expected.has(value)) && expected.size === new Set(right).size;
+  const leftSet = new Set(left);
+  const rightSet = new Set(right);
+  if (leftSet.size !== rightSet.size) return false;
+  return [...leftSet].every((value) => rightSet.has(value));
 }
 
 function failClosedFinalReviewPendingBind(event: AnswerEvent, reason: string): AnswerEvent {
@@ -1124,11 +1127,54 @@ function legalFinalReviewUpdateBinding(
   const roleBindings = binding.role_bindings ?? [];
   if (roleBindings.length === 0) return false;
   const codes = roleBindings.map((row) => row.role_code);
-  if (!sameStringSet(record.authorized_role_codes, codes)) return false;
+  const dirs = roleBindings.map((row) => row.dir_id);
+  if (!sameStringSet(record.authorized_role_codes, [...new Set(codes)])) return false;
+  if (!sameStringSet(record.authorized_dir_ids, [...new Set(dirs)])) return false;
   if (!session.decision_context || !session.decision_blueprint) return false;
   return roleBindings.every((row) => {
     const match = ROLE_CODE_RE.exec(row.role_code);
     return Boolean(match && row.dir_id === match[1]);
+  });
+}
+
+function cPendingMarkerMatches(
+  marker: FinalReviewCPendingBind,
+  record: AnswerSourceRecord,
+): boolean {
+  if (marker.source_turn_id !== record.source_turn_id) return false;
+  if (marker.raw_user_statement !== record.raw_user_statement) return false;
+  const binding = record.final_review_update;
+  if (!binding) return false;
+  if (marker.review_id !== binding.review_id) return false;
+  if (marker.context_id !== binding.context_id) return false;
+  if (marker.context_version !== binding.context_version) return false;
+  const expected = marker.role_bindings.map((row) => `${row.dir_id}::${row.role_code}`).sort();
+  const actual = (binding.role_bindings ?? [])
+    .map((row) => `${row.dir_id}::${row.role_code}`)
+    .sort();
+  return sameJsonPairList(expected, actual);
+}
+
+function sameJsonPairList(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((value, index) => value === right[index]);
+}
+
+function pairedAuthorityHolds(input: {
+  roleCodes: readonly string[];
+  dirIds: readonly string[];
+  roleBindings: ReadonlyArray<{ role_code: string; dir_id: string }>;
+}): boolean {
+  if (input.roleCodes.length === 0 || input.dirIds.length === 0) return false;
+  if (input.roleBindings.length === 0) return false;
+  const bindingPairs = new Set(
+    input.roleBindings.map((row) => `${row.dir_id}::${row.role_code}`),
+  );
+  return input.roleCodes.every((code) => {
+    const match = ROLE_CODE_RE.exec(code);
+    if (!match) return false;
+    const dirId = match[1]!;
+    return input.dirIds.includes(dirId) && bindingPairs.has(`${dirId}::${code}`);
   });
 }
 
@@ -1149,20 +1195,28 @@ function inspectFinalReviewPendingBind(input: {
       extracted_index: number;
       allowed_role_codes: string[];
       allowed_dir_ids: string[];
+      allowed_pairs: Array<{ role_code: string; dir_id: string }>;
     } {
+  const marker = input.pending.final_review_c_bind ?? null;
   const records = (input.session.intake_answer_sources ?? []).filter(
     (row) => row.source_turn_id === input.item.source_turn_id,
   );
   const dedicated = records.filter(
     (row) => row.turn_kind === "final_review_update" || Boolean(row.final_review_update),
   );
-  if (dedicated.length === 0) return { identified: false };
+  if (!marker && dedicated.length === 0) return { identified: false };
+  if (dedicated.length === 0) {
+    return { identified: true, ok: false, reason: "c_source_missing" };
+  }
   if (records.length !== 1 || dedicated.length !== 1) {
     return { identified: true, ok: false, reason: "c_source_not_unique" };
   }
   const record = dedicated[0]!;
   if (!legalFinalReviewUpdateBinding(input.session, record)) {
     return { identified: true, ok: false, reason: "c_source_binding_illegal" };
+  }
+  if (marker && !cPendingMarkerMatches(marker, record)) {
+    return { identified: true, ok: false, reason: "c_source_marker_mismatch" };
   }
   const pendingItem = input.pending.unresolved_items.find(
     (row) => row.item_id === input.item.item_id,
@@ -1215,6 +1269,14 @@ function inspectFinalReviewPendingBind(input: {
   ) {
     return { identified: true, ok: false, reason: "c_authorization_inconsistent" };
   }
+  const roleBindings = record.final_review_update?.role_bindings ?? [];
+  if (
+    !pairedAuthorityHolds({ roleCodes: itemRoles, dirIds: itemDirs, roleBindings }) ||
+    !pairedAuthorityHolds({ roleCodes: asrRoles, dirIds: asrDirs, roleBindings }) ||
+    !pairedAuthorityHolds({ roleCodes: sentRoles, dirIds: sentDirs, roleBindings })
+  ) {
+    return { identified: true, ok: false, reason: "c_dir_role_pair_mismatch" };
+  }
   const extracted = /^(.+)#(\d+)$/.exec(input.item.item_id);
   if (!extracted || extracted[1] !== input.item.source_turn_id) {
     return { identified: true, ok: false, reason: "c_item_identity_conflict" };
@@ -1255,7 +1317,11 @@ function inspectFinalReviewPendingBind(input: {
   const allowedDirIds = itemDirs.filter(
     (dirId) => asrDirs.includes(dirId) && sentDirs.includes(dirId),
   );
-  if (allowedRoleCodes.length === 0 || allowedDirIds.length === 0) {
+  const allowedPairs = roleBindings.filter(
+    (row) =>
+      allowedRoleCodes.includes(row.role_code) && allowedDirIds.includes(row.dir_id),
+  );
+  if (allowedRoleCodes.length === 0 || allowedDirIds.length === 0 || allowedPairs.length === 0) {
     return { identified: true, ok: false, reason: "c_authorization_intersection_empty" };
   }
   return {
@@ -1267,6 +1333,10 @@ function inspectFinalReviewPendingBind(input: {
     extracted_index: extractedIndex,
     allowed_role_codes: allowedRoleCodes,
     allowed_dir_ids: allowedDirIds,
+    allowed_pairs: allowedPairs.map((row) => ({
+      role_code: row.role_code,
+      dir_id: row.dir_id,
+    })),
   };
 }
 
@@ -1280,6 +1350,7 @@ function projectFinalReviewPendingBindFragments(input: {
   extracted_index: number;
   allowed_role_codes: string[];
   allowed_dir_ids: string[];
+  allowed_pairs: Array<{ role_code: string; dir_id: string }>;
 }): AnswerEvent {
   if (input.event.raw_text !== input.sourceStatement.slice(0, 2000)) {
     return failClosedFinalReviewPendingBind(input.event, "c_raw_text_mismatch");
@@ -1325,11 +1396,23 @@ function projectFinalReviewPendingBindFragments(input: {
     }
     if (
       !write.fact_roles.every((role) =>
-        input.allowed_role_codes.some(
-          (code) => code === role || code.endsWith(`/role/${role}`),
+        write.related_dir_ids.some((dirId) =>
+          input.allowed_pairs.some(
+            (pair) =>
+              pair.dir_id === dirId &&
+              (pair.role_code === role || pair.role_code.endsWith(`/role/${role}`)),
+          ),
         ),
       ) ||
-      !write.related_dir_ids.every((dirId) => input.allowed_dir_ids.includes(dirId))
+      !write.related_dir_ids.every((dirId) =>
+        write.fact_roles.some((role) =>
+          input.allowed_pairs.some(
+            (pair) =>
+              pair.dir_id === dirId &&
+              (pair.role_code === role || pair.role_code.endsWith(`/role/${role}`)),
+          ),
+        ),
+      )
     ) {
       return failClosedFinalReviewPendingBind(input.event, "c_write_role_outside_intersection");
     }
