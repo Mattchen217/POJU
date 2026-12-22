@@ -1,6 +1,6 @@
-# DI21-H — Phase E Measurement Protocol R1-FU1
+# DI21-H — Phase E Measurement Protocol R1-FU1-FU2
 
-**Document status:** MEASUREMENT PROTOCOL DRAFT — R1-FU1  
+**Document status:** MEASUREMENT PROTOCOL DRAFT — R1-FU1-FU2  
 **Review status:** AWAITING INDEPENDENT REVIEW  
 **All new measurement standards in this document:** PROPOSED — AWAITING APPROVAL
 
@@ -18,15 +18,16 @@ This is a measurement protocol draft. It is not an authorization to measure.
 | D1 Code Review | PASS |
 | Live E2E | NOT RUN |
 | Phase E Preflight | COMPLETE |
-| Phase E Protocol R1 | Independent review **NOT PASS**; this file is R1-FU1 |
+| Phase E Protocol R1 | Independent review **NOT PASS** |
+| Phase E Protocol R1-FU1 | Independent review **NOT PASS**; this file is R1-FU1-FU2 |
 
 Baseline recorded for this revision:
 
 - Branch: `main`
-- HEAD: `db6a498477dc262b5fb95165997917746e292795`
-- origin/main: `db6a498477dc262b5fb95165997917746e292795`
+- HEAD: `8685411e377eb1d64022fac61ae0d8fa69c8ed3f`
+- origin/main: `8685411e377eb1d64022fac61ae0d8fa69c8ed3f`
 
-Nothing in this draft is an original Phase E requirement unless Section A cites it as such. R1 path and line citations remain a checklist for later instrumentation design; this FU1 round did not re-verify production source line by line.
+Nothing in this draft is an original Phase E requirement unless Section A cites it as such. R1 path and line citations remain a checklist for later instrumentation design; this FU2 round did not re-verify production source line by line.
 
 Even if this protocol later passes review, that would only allow an instrumentation-design step. It would not authorize instrumentation development, real model calls, or High/XHigh comparison.
 
@@ -303,7 +304,7 @@ Forbidden substitutions:
 | `pfa_invocation_started` | PFA provider generation invoke started, if the model was invoked | Partial | Yes |
 | `pfa_invocation_completed` | PFA generation invoke returned or failed | Partial | Yes |
 | `pfa_drain_started` | Server began PFA drain after complete enqueue | Drain exists; no timestamp | Yes |
-| `server_pfa_drain_completed` | PFA drain finished, or was skipped under a recorded PFA outcome class | Drain exists; no timestamp | Yes |
+| `server_pfa_drain_completed` | PFA drain finished, if drain actually ran | Drain exists; no timestamp | Yes |
 | `server_stream_closed` | Server called `controller.close()` on the response stream | Close exists; no timestamp | Yes |
 
 `server_complete_enqueued` is not network-transmission completion.  
@@ -399,18 +400,49 @@ One PFA generation invoke. Samples with no PFA model call are classified separat
 **PFA tail**  
 Defined only when `pfa_drain_started` and `server_pfa_drain_completed` both exist and PFA drain actually ran.  
 Interval: `server_complete_enqueued` to `server_pfa_drain_completed`.  
-A numeric `0` may be used only for a measured drain interval of zero. It must not also mean “PFA never started”, “PFA did not invoke the model”, “PFA finished before complete enqueue”, or “drain had no data”. Those cases use the Appendix M outcome classes.
+A numeric `0` may be used only for a measured drain interval of zero. It must not also mean “PFA never started”, “PFA did not invoke the model”, “PFA finished before complete enqueue”, or “drain had no data”. Those cases use Appendix M `pfa_invocation_status` and `pfa_drain_status`. Unoccurred invocation or drain must not be filled with a fake `0`.
 
-### D2. Completeness, failure, retry
+### D2. Completeness, persistence, failure, retry
 
-**Output completeness** remains a class, not a latency:
+**PROPOSED — AWAITING APPROVAL**
+
+Three independent result layers are recorded for every measured turn. They are not interchangeable.
+
+**1. Generation invocation outcome** — whether the model call itself completed:
+
+- `invocation_success` — the invoke returned; later parse failure does not change this
+- `provider_error`
+- `timeout`
+- `abort`
+- `incomplete_provider_stream`
+- `other_invocation_failure`
+
+**2. Parse / output outcome** — after a returned invoke, whether the output passed parse and structure validation:
+
+- `parse_ok`
+- `parse_failure`
+- `schema_validation_failure`
+- `not_applicable` — used only when the invocation did not return output to parse
+
+**Output completeness** describes only model output and the user-usable answer. It is not a persistence result. Salvage, fail-closed, and truncation are completeness classes, not parse results and not commit results:
 
 - `normal_complete`
 - `salvage_natural_only`
 - `fail_closed_status`
-- `incomplete_provider`
+- `incomplete_provider_stream`
 - `truncated_or_length`
+
+**3. Persistence / commit outcome** — whether the turn was durably committed:
+
+- `cas_committed`
 - `cas_failed_after_model`
+- `cas_not_attempted`
+- `idempotent_replay`
+- `commit_outcome_unknown`
+
+`cas_failed_after_model` is a persistence / commit outcome. A complete, valid model answer can still fail CAS. CAS failure must not be recorded as output incomplete.
+
+**Logical-turn outcome** is the final user-turn result after parse, authorization, salvage, agent finalization, and CAS. Logical-turn failure may include CAS failure. That does not reclassify the model output as incomplete.
 
 **Failure rates** are three separate metrics. See D4.
 
@@ -437,8 +469,8 @@ Provider-internal or OpenRouter edge retries: **NOT OBSERVABLE**.
 | Server turn | Usable as server-turn only | Not answer-enqueued |
 | Stream lifetime | Not measurable | Close untimestamped |
 | Network transmission completion | NOT OBSERVABLE | Do not invent the metric |
-| PFA latency / tail / overlap | Partial / missing | Need invocation timestamps and Appendix M classes |
-| Completeness / failure | Partial | Scattered logs |
+| PFA latency / tail / overlap | Partial / missing | Need invocation timestamps and Appendix M invocation/drain status |
+| Completeness / parse / commit / failure | Partial | Scattered logs; layers must stay separate |
 | Four retry classes | Not measurable as observations | Constants and missing attempt IDs |
 | Provider internal retry | NOT OBSERVABLE | Keep unobservable |
 
@@ -448,9 +480,9 @@ Provider-internal or OpenRouter edge retries: **NOT OBSERVABLE**.
 
 | Metric | Numerator | Denominator | Classification | Layering |
 |---|---|---|---|---|
-| Logical-turn failure rate | Logical turns whose final outcome is failure | Logical turns | timeout, provider, parse, CAS, abort, fail-closed, other | By pre-call cohort |
+| Logical-turn failure rate | Logical turns whose final logical-turn outcome is failure | Logical turns | invocation failure, parse failure, authorization failure, salvage-only if the turn is classified failed, finalization failure, CAS failure, abort, fail-closed, other | By pre-call cohort |
 | HTTP request failure rate | Failed HTTP attempts | HTTP attempts | HTTP error, queue, abort, stream ended without complete, other | By retry ordinal and reason |
-| Generation invocation failure rate | Failed generation invocations | Started generation invocations | timeout, provider, abort, incomplete, parse-after-invoke if classified at invoke layer, other | Separate Primary, PFA, other `call_type`, and comparison if ever authorized |
+| Generation invocation failure rate | Generation invocations whose invocation outcome is failure | Started generation invocations | provider_error, timeout, abort, incomplete_provider_stream, other_invocation_failure | Separate Primary, PFA, other `call_type`, and comparison if ever authorized |
 
 Rules:
 
@@ -458,7 +490,12 @@ Rules:
 - The same turn contributes `3` to the HTTP denominator and `2` to the generation denominator, if those attempts and invokes actually occurred.
 - A logical turn that finally succeeds after retries is a logical-turn success, while the failed intermediate HTTP attempts and failed invokes remain in their own failure rates.
 - Primary invocation failure and PFA invocation failure are never pooled into one unlabeled model-failure rate.
+- A model invoke that returns normally is `invocation_success`, even if JSON parse or schema validation later fails. That case is invocation success plus parse/output failure. It is not a generation invocation failure.
+- Parse failure, authorization failure, salvage, agent finalization failure, and CAS failure are recorded at the layer where they occurred.
+- CAS failure may count as logical-turn failure. It does not count as generation invocation failure and does not count as output incompleteness.
 - Failed samples stay in both the relevant failure numerator and the relevant denominator.
+
+Example: Primary returns invalid JSON. Record `invocation_success`, `parse_failure`, and logical-turn failure if the turn does not otherwise succeed. Do not increment generation invocation failure.
 
 ---
 
@@ -496,7 +533,7 @@ Pre-call cohort: turns whose input and current understanding state already conta
 ### E4. Formal-question path
 Pre-call cohort: turns whose pre-call path is eligible to display a formal question.  
 Include every such attempt, including parse failure, authorization failure, salvage, timeout, and successful display.  
-After the call, classify `formal_question_displayed` yes/no and the completeness class.  
+After the call, classify `formal_question_displayed` yes/no, the output completeness class, and the persistence / commit outcome.  
 Do not build the cohort from only the turns that successfully displayed a formal question.
 
 ### E5. Natural-reply outcome
@@ -510,13 +547,13 @@ After generation, output length, `completion_tokens`, and `content_chars` are an
 Do not keep only longer successful outputs. Failed and short outputs stay in the cohort report.
 
 ### E7. Parse failure / salvage
-Natural failures only. These are outcome classes inside the pre-call cohort. Do not change parser or production rules to manufacture samples.
+Natural failures only. These are parse / output or completeness outcome classes inside the pre-call cohort. A parse failure after a returned invoke stays invocation success. Do not change parser or production rules to manufacture samples.
 
 ### E8. Timeout / provider failure
 Natural failures only. Client silent retry may create extra HTTP attempts and possibly extra generation invokes; count them with Appendix L. The parent logical turn stays one logical-turn row.
 
 ### E9. PFA eligible parallel path
-Pre-call cohort: PFA eligible before the call. Record Appendix M fields from actual invocation timestamps. Do not add PFA latency into Primary latency. Do not attribute Primary latency change to PFA without resource-contention evidence.
+Pre-call cohort: PFA eligible before the call. Record Appendix M timestamps, order fields, `pfa_invocation_status`, and `pfa_drain_status`. Do not add PFA latency into Primary latency. Do not attribute Primary latency change to PFA without resource-contention evidence.
 
 ### E10. PFA not eligible
 Pre-call cohort: PFA not eligible. This is a different business path. Do not pool it with ordinary collecting as an uncontrolled comparison.
@@ -559,6 +596,8 @@ Every report includes:
 - logical-turn failure count and success count
 - HTTP attempt failure count and success count
 - generation invocation failure count and success count, by call_type
+- parse / output outcome counts, including parse failure after invocation success
+- persistence / commit outcome counts, including `cas_failed_after_model`
 - for each metric, the number of samples that reached that metric’s valid endpoint, split by observation class where relevant
 
 Success latency and the three failure rates are reported separately.  
@@ -598,7 +637,7 @@ Report separately, and do not collapse into one warm/cold label:
 - provider queue evidence = present / absent / unknown
 - page visibility
 - client observation class
-- PFA outcome class from Appendix M
+- `pfa_invocation_status` and `pfa_drain_status` from Appendix M
 
 `cached_tokens > 0` is not warm.  
 A new isolate is not model cold start.  
@@ -610,9 +649,11 @@ Missing evidence stays `unknown`.
 
 Three independent results:
 
-1. **Structure / process quality** — JSON parse, formal-ask authorization, Need/Path linkage, provenance, normal completion versus salvage, D1 formal-question display binding.
+1. **Structure / process quality** — JSON parse, formal-ask authorization, Need/Path linkage, provenance, normal completion versus salvage, D1 formal-question display binding, agent finalization. Persistence / commit outcome is recorded beside this layer and is not treated as output completeness.
 2. **Semantic quality** — human review under Appendix N.
 3. **Performance** — the latency, completeness, failure, and retry metrics in this protocol.
+
+Parse failure after a successful invoke remains a structure / process result and a parse / output outcome. It is not a generation invocation failure. CAS failure remains a persistence / commit outcome and may contribute to logical-turn failure.
 
 JSON parse success or D1 provenance PASS cannot replace semantic-quality evaluation.
 
@@ -673,10 +714,12 @@ This round does not implement that harness. Current XHigh comparison calls remai
 - client answer render latency, by observation class
 - Primary latency
 - output completeness
+- parse / output outcome
+- persistence / commit outcome
 - the three failure rates
 - semantic quality scores
 - context fidelity
-- PFA overlap, tail class, and separately reviewed business value
+- PFA overlap, `pfa_invocation_status`, `pfa_drain_status`, and separately reviewed business value
 
 No upgrade or downgrade threshold is set.
 
@@ -734,7 +777,7 @@ Allowed:
 - correlation / logical turn / invocation / session / cluster IDs
 - model / served provider / preference
 - effort, call_type, timing, token usage, finish reason
-- parse / salvage / failure / retry class
+- generation invocation outcome, parse / output outcome, output completeness, persistence / commit outcome, failure, and retry class
 - client observation class and display status
 - structure-quality labels
 - semantic-review scores and category labels
@@ -755,7 +798,7 @@ Semantic review access is governed by Appendix N. Measurement logs remain non-se
 
 ## J. Items still requiring user decision and approval
 
-1. Whether R1-FU1 is acceptable for a later instrumentation-design step.
+1. Whether R1-FU1-FU2 is acceptable for a later instrumentation-design step.
 2. Measurement environment: local, preview, or production.
 3. Exact baseline lock values in Appendix O.
 4. How `test_subject_cluster_id` is assigned without storing identity.
@@ -830,6 +873,8 @@ One row per actual model generation invoke:
 - `is_generation_retry` true/false
 - `invocation_started`
 - `invocation_completed` or `invocation_failed`
+- `generation_invocation_outcome` (`invocation_success` / `provider_error` / `timeout` / `abort` / `incomplete_provider_stream` / `other_invocation_failure`)
+- `parse_output_outcome` recorded after the invoke, never written back as invocation failure
 - `retry_reason` if this invoke is a repeat
 - `model`
 - `served_provider`
@@ -841,6 +886,8 @@ Rules:
 - PFA invokes are not Primary retries.
 - Retry rows remain inside the call_type invocation count.
 - Primary JSON repair retry is currently designed as zero; still record observed Primary invoke count.
+- If the invoke returns, `generation_invocation_outcome` is `invocation_success`, even when later parse or schema validation fails.
+- Parse failure, authorization failure, salvage, finalization failure, and CAS failure are not generation invocation outcomes.
 
 ### L3. CAS commit-only retry
 
@@ -850,8 +897,9 @@ One row per CAS commit attempt after model success:
 - `cas_attempt_ordinal` (current max 3, `chat.ts` L408–L415)
 - `cas_retry_reason`
 - `cas_result`
+- `persistence_commit_outcome`
 
-CAS retries are not generation retries.
+CAS retries are not generation retries. A CAS failure is a persistence / commit outcome. It is not an output-completeness class and not a generation invocation failure.
 
 ### L4. Idempotent replay
 
@@ -890,25 +938,50 @@ Each logical turn records these timestamps when the corresponding event occurs:
 - `pfa_drain_completed`
 - `server_stream_closed`
 
-From those timestamps, record order relations with explicit reference events:
+From those timestamps, record order with one explicit field per comparison. Each field takes exactly one value: `before` / `after` / `same_timestamp` / `unknown`.
 
-- `pfa_invocation_started_before_primary_invocation_started` true/false/unknown
-- `pfa_invocation_completed_before_primary_invocation_completed` true/false/unknown
-- `pfa_invocation_completed_before_server_complete_enqueued` true/false/unknown
-- `pfa_invocation_completed_after_server_complete_enqueued` true/false/unknown
+- `pfa_invocation_started_vs_primary_invocation_started`
+- `pfa_invocation_completed_vs_primary_invocation_completed`
+- `pfa_invocation_completed_vs_server_complete_enqueued`
 
-Do not use bare `before_primary` / `after_primary` fields.
+Order rules:
 
-PFA outcome class, mutually exclusive:
+- If both timestamps exist, have sufficient precision, and one is earlier, record `before` or `after`.
+- If both timestamps exist and are equal at the recorded precision, record `same_timestamp`.
+- If either timestamp is missing, precision is insufficient, or order cannot be confirmed, record `unknown`.
+- Do not represent an unresolved comparison as two `false` booleans.
+- Do not use bare `before_primary` / `after_primary` fields.
 
-- `pfa_not_eligible`
-- `pfa_eligible_not_started`
-- `pfa_started_model_not_invoked`
-- `pfa_invoked_completed_before_server_complete_enqueued`
-- `pfa_invoked_completed_after_server_complete_enqueued`
-- `pfa_invoked_failed_or_interrupted`
-- `pfa_drain_no_data`
-- `pfa_outcome_unknown`
+`pfa_invocation_status` and `pfa_drain_status` are independent dimensions. One turn records one value from each.
+
+`pfa_invocation_status`:
+
+- `not_eligible`
+- `eligible_not_started`
+- `started_model_not_invoked`
+- `invoked_completed`
+- `invoked_failed`
+- `invoked_interrupted`
+- `unknown`
+
+`pfa_drain_status` is recorded from whether drain actually ran. It is not inferred only from invocation status:
+
+- `not_started` — drain did not begin
+- `completed_with_data` — drain completed and had sendable data
+- `completed_no_data` — drain completed and had no sendable data
+- `interrupted` — drain started and then stopped before completion
+- `unknown` — drain result cannot be determined
+
+Required combinations remain independently recordable, including:
+
+- not eligible → `not_eligible` + the observed drain status
+- eligible but never started → `eligible_not_started` + the observed drain status, commonly `not_started`
+- PFA flow started, model not invoked → `started_model_not_invoked` + the observed drain status
+- invocation completed, drain has data → `invoked_completed` + `completed_with_data`
+- invocation completed, drain has no data → `invoked_completed` + `completed_no_data`
+- invocation failed or interrupted → `invoked_failed` or `invoked_interrupted` + the observed drain status
+- drain started and then interrupted → any invocation status + `interrupted`
+- result cannot be determined → `unknown` on the unresolved dimension
 
 Also record:
 
@@ -918,7 +991,7 @@ Also record:
 - `primary_served_provider`
 - `stream_closed_after_pfa_drain` true/false/unknown
 
-PFA tail is computed only for drain intervals that actually ran. The other outcome classes are reported as classes, not as tail `0`.
+PFA tail is computed only for drain intervals that actually ran. Do not fill a fake `0` for an invocation or drain that did not occur. Non-drain statuses are reported as status values, not as tail `0`.
 
 Also record whether Primary and PFA shared, as far as evidence allows:
 
@@ -1070,7 +1143,7 @@ Before any authorized run, lock and record:
 If client-render data were collected on uncommitted UI changes, that batch cannot be pooled with a committed deployment version.  
 Actual-paint samples and render-opportunity samples remain separate even inside one locked UI version.
 
-This R1-FU1 round does not freeze or clean the existing workspace, and does not modify non-protocol files. The dirty UI files listed in B5 remain untouched. They are a reason the UI baseline is not yet locked.
+This R1-FU1-FU2 round does not freeze or clean the existing workspace, and does not modify non-protocol files. The dirty UI files listed in B5 remain untouched. They are a reason the UI baseline is not yet locked.
 
 ---
 
@@ -1098,7 +1171,7 @@ No reliable model-server cold-start evidence means that dimension stays **NOT OB
 
 **PROPOSED — AWAITING APPROVAL**
 
-1. Independent review of this R1-FU1 protocol.
+1. Independent review of this R1-FU1-FU2 protocol.
 2. If accepted, a separate instrumentation-design instruction. Acceptance would not authorize instrumentation development.
 3. Baseline lock.
 4. High production-path real performance baseline, only after measurement authorization, budget cap, sample plan, and stop conditions.
@@ -1107,11 +1180,13 @@ No reliable model-server cold-start evidence means that dimension stays **NOT OB
 7. Only then, discussion of whether an isolated XHigh comparison is needed.
 8. Only after that, discussion of reasoning-tier adjustment.
 
-This R1-FU1 document stops before step 1’s outcome. It does not start instrumentation or measurement.
+This R1-FU1-FU2 document stops before step 1’s outcome. It does not start instrumentation or measurement.
 
 ---
 
-## Appendix R. R1-FU1 handling of the eight review items
+## Appendix R. Review handling retained from earlier revisions
+
+R1-FU1 items retained:
 
 1. Budget formula no longer adds generation retries on top of Primary/PFA invocation rows.
 2. Client render is split into state update, DOM commit, render opportunity, and actual paint; double rAF cannot prove actual paint; hidden summary is `not_displayed`.
@@ -1122,12 +1197,18 @@ This R1-FU1 document stops before step 1’s outcome. It does not start instrume
 7. `test_subject_cluster_id` is added; session count alone is not treated as full independence.
 8. Semantic 0–3 guidance, dual-review proposal, adjudication, and `unable_to_judge` are added; no total-score pass threshold is set.
 
+R1-FU1-FU2 items:
+
+1. Generation invocation outcome is separated from parse / output outcome and logical-turn outcome. A returned invoke with invalid JSON is invocation success plus parse failure.
+2. `cas_failed_after_model` is removed from output completeness and recorded as a persistence / commit outcome.
+3. Appendix M now records independent `pfa_invocation_status` and `pfa_drain_status`, and order comparisons use `before` / `after` / `same_timestamp` / `unknown`.
+
 ---
 
-## R1-FU1 protection statement
+## R1-FU1-FU2 protection statement
 
-This revision modifies only the R1 protocol document and its revision diff. It does not implement instrumentation, run models, change production code, change tests, build, deploy, commit, or push.
+This revision modifies only the protocol document and its revision summary. It does not implement instrumentation, run models, change production code, change tests, build, deploy, commit, or push.
 
 Final intended status:
 
-**PHASE E MEASUREMENT PROTOCOL R1-FU1 — AWAITING INDEPENDENT REVIEW**
+**PHASE E R1-FU1-FU2 — AWAITING INDEPENDENT REVIEW**
