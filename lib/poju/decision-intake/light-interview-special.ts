@@ -16,6 +16,8 @@ import {
   locateSourceQuote,
 } from "./answer-interpretation";
 import {
+  CONFLICT_CLARIFICATION_INTENT_CERTAINTIES,
+  CONFLICT_CLARIFICATION_RESOLUTIONS,
   buildConflictClarificationContextPayload,
   parseConflictClarificationResolution,
   authorizeConflictClarificationResolution,
@@ -39,6 +41,8 @@ import {
   lightInterviewFail,
   lightInterviewFactHasBeenCorrected,
   buildLightInterviewBaseRequest,
+  lightInterviewPublicClassificationGuidance,
+  lightInterviewPublicOutputStructureLines,
   parseLightInterviewOutput,
   adaptLightInterviewOutput,
   restoreLightInterviewText,
@@ -49,6 +53,7 @@ import {
   type LightTextRef,
 } from "./light-interview";
 import {
+  PENDING_ANSWER_RESOLUTIONS,
   authorizePendingAnswerResolution,
   buildPendingAnswerContextPayload,
   parsePendingAnswerResolution,
@@ -60,6 +65,8 @@ import {
   isActivePendingAnswerResolution,
 } from "./pending-answer-resolution";
 import {
+  PENDING_CONTROL_INTENT_CERTAINTIES,
+  PENDING_CONTROL_RESOLUTIONS,
   authorizePendingControlResolution,
   buildPendingControlContextPayload,
   parsePendingControlResolution,
@@ -108,6 +115,8 @@ export type LightSpecialInterviewRequest = LightInterviewRequest & {
 export type LightSpecialBindingSnapshot = {
   session_id: string;
   source_turn_id: string | null;
+  current_message_id: string | null;
+  current_message_text: string;
   sent_plan_id: string | null;
   context_id: string | null;
   context_version: number | null;
@@ -115,6 +124,15 @@ export type LightSpecialBindingSnapshot = {
   flow_mode: LightSpecialFlowMode;
   special_target: string | null;
   proposal_revision: number | null;
+  proposal_origin_item_id: string | null;
+  pending_control_phase: string | null;
+  pending_answer_source_turn_id: string | null;
+  conflict_authorized_fact_ids: string[] | null;
+};
+
+export type LightSpecialOpeningStash = {
+  session_id: string;
+  rejected_turn_ids: string[];
 };
 
 export type LightSpecialOpeningDisposition = "usable" | "off_topic" | "unusable";
@@ -173,7 +191,13 @@ export type LightSpecialOpeningCommitDecision =
     }
   | {
       action: "preblock";
-      reason: "locked" | "expired" | "terminated" | "already_processed";
+      reason:
+        | "locked"
+        | "expired"
+        | "terminated"
+        | "already_processed"
+        | "existing_dc"
+        | "dedicated_active";
     };
 
 const ROLE_CODE_RE = /^v1\/dir\/([^/]+)\/role\/([^/]+)$/;
@@ -185,6 +209,25 @@ const DEDICATED_FORBIDDEN_KEYS = [
   "correction",
   "opening",
 ] as const;
+const DEDICATED_UNSUPPORTED_CLASSIFICATIONS = new Set<string>([
+  "correction",
+  "contradiction",
+  "goal_change",
+]);
+const PENDING_ANSWER_EXPLICIT_BINDS = new Set<string>([
+  "select_role",
+  "explicit",
+  "confirm_constraint",
+  "definition_as_fact",
+]);
+const PENDING_ANSWER_ANY_BINDS = new Set<string>([
+  "select_role",
+  "explicit",
+  "estimated",
+  "confirm_constraint",
+  "keep_estimate",
+  "definition_as_fact",
+]);
 
 function fail(
   status: LightInterviewFailure["status"],
@@ -247,17 +290,34 @@ export function selectLightSpecialFlow(input: {
 function specialTargetOf(
   session: POJUSessionState,
   flow: LightSpecialFlowMode,
-): { target: string | null; revision: number | null } {
+): {
+  target: string | null;
+  revision: number | null;
+  origin: string | null;
+  phase: string | null;
+  pending_answer_source_turn_id: string | null;
+  conflict_authorized_fact_ids: string[] | null;
+} {
   if (flow === "conflict_clarification") {
+    const target = resolveAwaitingConflictClarificationTarget(session);
     return {
-      target: resolveAwaitingConflictClarificationTarget(session)?.conflict_id ?? null,
+      target: target?.conflict_id ?? null,
       revision: null,
+      origin: null,
+      phase: null,
+      pending_answer_source_turn_id: null,
+      conflict_authorized_fact_ids: target ? [...target.fact_ids] : null,
     };
   }
   if (flow === "pending_answer") {
+    const item = resolveAwaitingPendingAnswerItem(session);
     return {
-      target: resolveAwaitingPendingAnswerItem(session)?.item_id ?? null,
+      target: item?.item_id ?? null,
       revision: null,
+      origin: null,
+      phase: null,
+      pending_answer_source_turn_id: item?.source_turn_id ?? null,
+      conflict_authorized_fact_ids: null,
     };
   }
   if (flow === "pending_control") {
@@ -265,9 +325,68 @@ function specialTargetOf(
     return {
       target: context?.item_id ?? null,
       revision: context?.proposal_revision ?? null,
+      origin: context?.proposal_origin_item_id ?? null,
+      phase: context?.phase ?? null,
+      pending_answer_source_turn_id: null,
+      conflict_authorized_fact_ids: null,
     };
   }
-  return { target: null, revision: null };
+  return {
+    target: null,
+    revision: null,
+    origin: null,
+    phase: null,
+    pending_answer_source_turn_id: null,
+    conflict_authorized_fact_ids: null,
+  };
+}
+
+export function latestValidLightSpecialUserMessage(
+  session: POJUSessionState,
+): { id: string | null; text: string } | null {
+  const messages = session.messages ?? [];
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (!message || message.role !== "user" || message.is_rejected) continue;
+    return {
+      id: typeof message.client_id === "string" ? message.client_id : null,
+      text: String(message.content ?? ""),
+    };
+  }
+  return null;
+}
+
+function sameFactIdSet(
+  left: readonly string[] | null,
+  right: readonly string[] | null,
+): boolean {
+  if (left == null && right == null) return true;
+  if (left == null || right == null) return false;
+  if (left.length !== right.length) return false;
+  const expected = new Set(left);
+  return right.every((id) => expected.has(id)) && expected.size === new Set(right).size;
+}
+
+function verifyLightSpecialCurrentInput(input: {
+  session: POJUSessionState;
+  understanding: UnderstandingState;
+  current_message: { id: string | null; text: string };
+}): LightInterviewFailure | null {
+  const latest = latestValidLightSpecialUserMessage(input.session);
+  if (!latest) return fail("rejected", "stale_current_message");
+  if (latest.id !== input.current_message.id) {
+    return fail("rejected", "stale_current_message");
+  }
+  if (latest.text !== input.current_message.text) {
+    return fail("rejected", "stale_current_text");
+  }
+  const sessionPlan =
+    input.session.decision_understanding?.last_sent_question?.plan_id ?? null;
+  const understandingPlan = input.understanding.last_sent_question?.plan_id ?? null;
+  if (sessionPlan !== understandingPlan) {
+    return fail("rejected", "stale_understanding_plan");
+  }
+  return null;
 }
 
 export function captureLightSpecialBinding(input: {
@@ -275,12 +394,16 @@ export function captureLightSpecialBinding(input: {
   understanding: UnderstandingState;
   source_turn_id: string | null;
   flow: LightSpecialFlowMode;
+  current_message?: { id: string | null; text: string };
 }): LightSpecialBindingSnapshot {
   void input.understanding;
   const special = specialTargetOf(input.session, input.flow);
+  const latest = latestValidLightSpecialUserMessage(input.session);
   return {
     session_id: input.session.session_id,
     source_turn_id: input.source_turn_id,
+    current_message_id: latest?.id ?? input.current_message?.id ?? null,
+    current_message_text: latest?.text ?? input.current_message?.text ?? "",
     sent_plan_id:
       input.session.decision_understanding?.last_sent_question?.plan_id ?? null,
     context_id: input.session.decision_context?.context_id ?? null,
@@ -289,6 +412,10 @@ export function captureLightSpecialBinding(input: {
     flow_mode: input.flow,
     special_target: special.target,
     proposal_revision: special.revision,
+    proposal_origin_item_id: special.origin,
+    pending_control_phase: special.phase,
+    pending_answer_source_turn_id: special.pending_answer_source_turn_id,
+    conflict_authorized_fact_ids: special.conflict_authorized_fact_ids,
   };
 }
 
@@ -297,9 +424,21 @@ export function verifyLightSpecialBinding(input: {
   session: POJUSessionState;
   understanding: UnderstandingState;
   source_turn_id: string | null;
+  current_message: { id: string | null; text: string };
   init_only: boolean;
 }): LightInterviewFailure | null {
-  void input.understanding;
+  const currentInput = verifyLightSpecialCurrentInput({
+    session: input.session,
+    understanding: input.understanding,
+    current_message: input.current_message,
+  });
+  if (currentInput) return currentInput;
+  if (input.binding.current_message_id !== input.current_message.id) {
+    return fail("rejected", "stale_current_message");
+  }
+  if (input.binding.current_message_text !== input.current_message.text) {
+    return fail("rejected", "stale_current_text");
+  }
   const flow = selectLightSpecialFlow({
     session: input.session,
     init_only: input.init_only,
@@ -310,12 +449,19 @@ export function verifyLightSpecialBinding(input: {
     understanding: input.understanding,
     source_turn_id: input.source_turn_id,
     flow,
+    current_message: input.current_message,
   });
   if (current.session_id !== input.binding.session_id) {
     return fail("rejected", "stale_session");
   }
   if (current.source_turn_id !== input.binding.source_turn_id) {
     return fail("rejected", "stale_turn");
+  }
+  if (current.current_message_id !== input.binding.current_message_id) {
+    return fail("rejected", "stale_current_message");
+  }
+  if (current.current_message_text !== input.binding.current_message_text) {
+    return fail("rejected", "stale_current_text");
   }
   if (current.sent_plan_id !== input.binding.sent_plan_id) {
     return fail("rejected", "stale_plan");
@@ -337,6 +483,26 @@ export function verifyLightSpecialBinding(input: {
   }
   if (current.proposal_revision !== input.binding.proposal_revision) {
     return fail("rejected", "stale_proposal_revision");
+  }
+  if (current.proposal_origin_item_id !== input.binding.proposal_origin_item_id) {
+    return fail("rejected", "stale_proposal_origin");
+  }
+  if (current.pending_control_phase !== input.binding.pending_control_phase) {
+    return fail("rejected", "stale_pending_control_phase");
+  }
+  if (
+    current.pending_answer_source_turn_id !==
+    input.binding.pending_answer_source_turn_id
+  ) {
+    return fail("rejected", "stale_pending_source_turn");
+  }
+  if (
+    !sameFactIdSet(
+      current.conflict_authorized_fact_ids,
+      input.binding.conflict_authorized_fact_ids,
+    )
+  ) {
+    return fail("rejected", "stale_conflict_facts");
   }
   return null;
 }
@@ -408,6 +574,12 @@ export function buildLightSpecialInterviewInstructions(
   language: string,
   flow: LightSpecialFlowMode,
 ): string {
+  const pendingAnswerResolutions = PENDING_ANSWER_RESOLUTIONS.join(",");
+  const pendingControlResolutions = PENDING_CONTROL_RESOLUTIONS.join(",");
+  const pendingControlCertainties = PENDING_CONTROL_INTENT_CERTAINTIES.join(",");
+  const conflictResolutions = CONFLICT_CLARIFICATION_RESOLUTIONS.join(",");
+  const conflictCertainties = CONFLICT_CLARIFICATION_INTENT_CERTAINTIES.join(",");
+  const structure = lightInterviewPublicOutputStructureLines();
   const base = [
     "You help the user clarify the decision they face, the result they want, and the information still needed for a reliable judgment.",
     "Read the complete effective conversation and understand what is new this turn. Do not repeat questions about information that is already clear. Distinguish user statements, estimates, unconfirmed items, and unknowns.",
@@ -415,14 +587,14 @@ export function buildLightSpecialInterviewInstructions(
     "Do not make the user's final decision. Do not generate a report. Do not analyze a birth chart. Do not treat prior assistant guesses as user facts. Do not display internal rules, fields, or investigation workflow.",
     "Quotes used as evidence must be copied from the current user message. Keep facts and constraints as separate identities. Do not invent goals, options, or facts from keyword lists.",
     "Read the whole conversation and judge this turn by meaning. Short wording, spelling mistakes, hesitation, or mixed languages are not invalid by themselves. If the user still gives substantial decision information, understand the valid content first.",
-    "Do not decide semantic class from keyword lists, character frequency, or language-specific patterns.",
-    "Return only one JSON object. Include the ordinary interview keys: answer, understanding, next, reply, suggestions, intake_protection, need_opinions.",
-    "understanding must be a real summary of the current conversation, not a fixed placeholder. suggestions must be exactly three { label, value } items consistent with the current question.",
+    lightInterviewPublicClassificationGuidance(),
+    ...structure,
     `Reply language follows the user. Session language hint: ${language}.`,
   ];
   if (flow === "opening") {
     base.push(
       "This is the opening turn. answer and intake_protection stay null. next may select one eligible need when a formal question is required.",
+      "When a formal question is needed, choose one real need_id from inquiry.catalog where formal_selection_eligible is true. Do not ask when inquiry.can_ask is false. When inquiry.must_ask is true, a formal question is required.",
       'Also return opening: {disposition, evidence_summary}. disposition is usable, off_topic, or unusable. usable means the opening is a real decision question or usable decision context. off_topic means the message is unrelated to any decision. unusable means noise that cannot form an opening. Do not invent a second model pass.',
     );
     return base.join("\n");
@@ -434,27 +606,36 @@ export function buildLightSpecialInterviewInstructions(
       "A contradiction keeps both statements. Do not choose which fact is true. Do not resolve a conflict on this turn.",
       "A goal change returns classification goal_change. Put the exact current-message span of the proposed new decision target in goal_change_target_quote, or null when no reliable target can be isolated. A proposal does not change the formal goal.",
       "When a formal question is needed, choose one real need_id from inquiry.catalog where formal_selection_eligible is true. Do not ask when inquiry.can_ask is false. When inquiry.must_ask is true, a formal question is required unless protection makes the reply invalid.",
+      "Unsupported topic revision must return only {\"unsupported\":{\"reason\":\"topic_change\"}}. Do not invent a topic_hypothesis.",
     );
     return base.join("\n");
   }
   base.push(
-    "A dedicated clarification flow is active. Solve only the current special context. Do not reopen a full need audit. Do not emit ordinary fact writes, invented need judgments, or an extra formal question.",
+    "A dedicated clarification flow is active. Solve only the current special context. Do not reopen a full need audit. Do not emit invented need judgments or an extra formal question.",
     "While the dedicated plan is still active, next must be null and need_opinions must be []. Do not hide a second formal question in the reply text.",
-    "Invalid replies must not resolve the pending item, write facts, or advance the target.",
+    "Invalid replies must not resolve the pending item, write facts, or advance the target. invalid_off_topic and invalid_unusable must not carry pending_answer_resolution, pending_control_resolution, or conflict_clarification_resolution.",
+    "valid_skip must not bind a pending answer, confirm or revise a pending target, or select a conflict fact. unknown, declined, and vague_answer must not pair with explicit accept, explicit fact selection, or a judgment that promotes the original answer to an explicit fact. Legal estimate, refuse, cannot-determine, and uncertain results still use the dedicated resolution fields.",
+    "correction, contradiction, and goal_change are unsupported on this dedicated turn. Return only {\"unsupported\":{\"reason\":\"correction\"}}, {\"unsupported\":{\"reason\":\"contradiction\"}}, or {\"unsupported\":{\"reason\":\"goal_change\"}}. Do not write replacement facts.",
   );
   if (flow === "pending_answer") {
     base.push(
-      "Return pending_answer_resolution bound to special.context.item_id and special.context.source_turn_id. Do not return pending_control_resolution, conflict_clarification_resolution, correction, goal_change_target_quote, or opening.",
+      `Return pending_answer_resolution: {item_id, source_turn_id, resolution, role_code, evidence_summary} bound to special.context.item_id and special.context.source_turn_id. resolution must be one of: ${pendingAnswerResolutions}. role_code is required only for select_role and must otherwise be null.`,
+      "Do not return pending_control_resolution, conflict_clarification_resolution, correction, goal_change_target_quote, or opening.",
+      "Do not emit ordinary fact writes on this dedicated turn.",
     );
   } else if (flow === "pending_control") {
     base.push(
-      "If special.context.phase is awaiting_confirmation, return pending_control_resolution bound to special.context.item_id. accept is valid only with intent_certainty explicit. For goal_change revise, also isolate goal_change_target_quote from the current message; leave it null when no reliable new target can be copied. If special.context.phase is awaiting_target, isolate goal_change_target_quote from the current message or leave it null. If special.context.phase is clarification, use ordinary answer interpretation against the sent clarification and do not invent facts that cannot be quoted.",
+      "If special.context.control_kind is topic_reassessment, return only {\"unsupported\":{\"reason\":\"topic_change\"}}. Do not invent a topic_hypothesis.",
+      `If special.context.phase is awaiting_confirmation and control_kind is goal_change, return pending_control_resolution: {control_id, control_kind, resolution, intent_certainty, evidence_summary} bound to special.context.item_id. control_kind must be goal_change or topic_reassessment. resolution must be one of: ${pendingControlResolutions}. intent_certainty must be one of: ${pendingControlCertainties}. accept is valid only with intent_certainty explicit. For goal_change revise, also isolate goal_change_target_quote from the current message; leave it null when no reliable new target can be copied.`,
+      "If special.context.phase is awaiting_target, isolate goal_change_target_quote from the current message or leave it null. Do not confirm a target that is still missing.",
+      "If special.context.phase is clarification, use ordinary answer interpretation against the sent clarification and do not invent facts that cannot be quoted. next stays null and need_opinions stay [].",
       "Do not return pending_answer_resolution, conflict_clarification_resolution, correction, or opening.",
     );
   } else {
     base.push(
-      "Return conflict_clarification_resolution bound to special.context.conflict_id. Only an explicit select_fact of an authorized fact_id may resolve the conflict. uncertain, unrelated, neither_accurate, and ambiguous choices must stay non-resolving. Do not rewrite user confirmation.",
+      `Return conflict_clarification_resolution: {conflict_id, resolution, selected_fact_id, intent_certainty, evidence_summary} bound to special.context.conflict_id. resolution must be one of: ${conflictResolutions}. intent_certainty must be one of: ${conflictCertainties}. Only an explicit select_fact of an authorized fact_id may resolve the conflict. selected_fact_id is required only for select_fact. uncertain, unrelated, neither_accurate, and ambiguous choices must stay non-resolving. Do not rewrite user confirmation.`,
       "Do not return pending_answer_resolution, pending_control_resolution, correction, goal_change_target_quote, or opening.",
+      "Do not emit ordinary fact writes on this dedicated turn.",
     );
   }
   return base.join("\n");
@@ -467,6 +648,13 @@ export function buildLightSpecialInterviewRequest(input: {
   init_only: boolean;
   current_message: { id: string | null; text: string };
 }): LightSpecialBuildResult {
+  const currentInput = verifyLightSpecialCurrentInput({
+    session: input.session,
+    understanding: input.understanding,
+    current_message: input.current_message,
+  });
+  if (currentInput) return currentInput;
+
   const flow = selectLightSpecialFlow({
     session: input.session,
     init_only: input.init_only,
@@ -507,6 +695,7 @@ export function buildLightSpecialInterviewRequest(input: {
       understanding: input.understanding,
       source_turn_id: input.current_message.id,
       flow,
+      current_message: input.current_message,
     }),
     flow,
   };
@@ -583,16 +772,6 @@ function parseCorrectionBinding(
   return { target_fact_id, role_code };
 }
 
-function dedicatedAllowsOrdinaryWrites(
-  flow: LightSpecialFlowMode,
-  context: LightSpecialContextPayload | undefined,
-): boolean {
-  if (flow !== "pending_control" || !context || !isPendingControlContext(context)) {
-    return false;
-  }
-  return context.phase === "clarification";
-}
-
 function expectedSpecialKeys(
   flow: LightSpecialFlowMode,
   context: LightSpecialContextPayload | undefined,
@@ -615,6 +794,92 @@ function expectedSpecialKeys(
   return keys;
 }
 
+function dedicatedClassificationOf(value: Record<string, unknown>): string | null {
+  if (!isLightInterviewPlainObject(value.answer)) return null;
+  return typeof value.answer.classification === "string"
+    ? value.answer.classification.trim()
+    : null;
+}
+
+function validateDedicatedJudgmentConsistency(input: {
+  flow: LightSpecialFlowMode;
+  classification: string | null;
+  protectionKind: string | null;
+  pending_answer_resolution: PendingAnswerResolutionJudgment | null;
+  pending_control_resolution: PendingControlResolution | null;
+  conflict_clarification_resolution: ConflictClarificationResolution | null;
+  goal_change_target_quote: string | null;
+  invalidTurn: boolean;
+}): LightInterviewFailure | null {
+  if (!dedicatedModeOf(input.flow)) return null;
+  const protection = input.protectionKind;
+  const classification = input.classification;
+  if (input.invalidTurn) {
+    if (
+      input.pending_answer_resolution ||
+      input.pending_control_resolution ||
+      input.conflict_clarification_resolution ||
+      input.goal_change_target_quote
+    ) {
+      return fail("invalid", "invalid_carries_dedicated_resolution");
+    }
+    return null;
+  }
+  const skip = protection === "valid_skip";
+  const boundary =
+    classification === "unknown" ||
+    classification === "declined" ||
+    classification === "vague_answer" ||
+    protection === "valid_unknown" ||
+    protection === "valid_declined";
+  if (skip) {
+    if (
+      input.pending_answer_resolution &&
+      PENDING_ANSWER_ANY_BINDS.has(input.pending_answer_resolution.resolution)
+    ) {
+      return fail("invalid", "dedicated_judgment_inconsistent");
+    }
+    if (
+      input.pending_control_resolution &&
+      (input.pending_control_resolution.resolution === "accept" ||
+        input.pending_control_resolution.resolution === "revise")
+    ) {
+      return fail("invalid", "dedicated_judgment_inconsistent");
+    }
+    if (input.goal_change_target_quote) {
+      return fail("invalid", "dedicated_judgment_inconsistent");
+    }
+    if (
+      input.conflict_clarification_resolution &&
+      input.conflict_clarification_resolution.resolution === "select_fact"
+    ) {
+      return fail("invalid", "dedicated_judgment_inconsistent");
+    }
+  }
+  if (boundary) {
+    if (
+      input.pending_answer_resolution &&
+      PENDING_ANSWER_EXPLICIT_BINDS.has(input.pending_answer_resolution.resolution)
+    ) {
+      return fail("invalid", "dedicated_judgment_inconsistent");
+    }
+    if (
+      input.pending_control_resolution &&
+      input.pending_control_resolution.resolution === "accept"
+    ) {
+      return fail("invalid", "dedicated_judgment_inconsistent");
+    }
+    if (
+      input.conflict_clarification_resolution &&
+      input.conflict_clarification_resolution.resolution === "select_fact" &&
+      input.conflict_clarification_resolution.intent_certainty === "explicit"
+    ) {
+      return fail("invalid", "dedicated_judgment_inconsistent");
+    }
+  }
+  return null;
+}
+
 export function parseLightSpecialInterviewOutput(
   raw: unknown,
   request: LightSpecialInterviewRequest,
@@ -627,6 +892,7 @@ export function parseLightSpecialInterviewOutput(
     session,
     understanding,
     source_turn_id: request.current_message.id,
+    current_message: request.current_message,
     init_only: request.init_only,
   });
   if (stale) return stale;
@@ -642,15 +908,22 @@ export function parseLightSpecialInterviewOutput(
   if (!isLightInterviewPlainObject(value)) return fail("invalid", "root_not_object");
 
   const flow = binding.flow_mode;
+  const peekedClassification = dedicatedClassificationOf(value);
+  if (
+    dedicatedModeOf(flow) &&
+    peekedClassification &&
+    DEDICATED_UNSUPPORTED_CLASSIFICATIONS.has(peekedClassification)
+  ) {
+    return fail("unsupported", peekedClassification);
+  }
+
   const ordinary = parseLightInterviewOutput(
     stripSpecialKeys(value),
     request,
     session,
     {
       dedicated_session: "allow",
-      special_classifications: flow === "ordinary" || dedicatedAllowsOrdinaryWrites(flow, request.special?.context)
-        ? "allow"
-        : "reject",
+      special_classifications: flow === "ordinary" ? "allow" : "reject",
     },
   );
   if (!ordinary.ok) return ordinary;
@@ -660,7 +933,7 @@ export function parseLightSpecialInterviewOutput(
     classification === "off_topic" || classification === "invalid_input";
   const allowed = expectedSpecialKeys(flow, request.special?.context, classification);
   const smuggled = extraKeysPresent(value, allowed);
-  if (smuggled && !(invalidTurn && dedicatedModeOf(flow))) {
+  if (smuggled) {
     return fail("invalid", `inactive_special_field:${smuggled}`);
   }
 
@@ -710,6 +983,9 @@ export function parseLightSpecialInterviewOutput(
     const context = request.special?.context;
     if (!context || !isPendingControlContext(context)) {
       return fail("rejected", "pending_control_context_mismatch");
+    }
+    if (!invalidTurn && context.control_kind === "topic_reassessment") {
+      return fail("unsupported", "topic_change");
     }
     const phase = context.phase;
     if (!invalidTurn && phase !== "clarification") {
@@ -828,6 +1104,22 @@ export function parseLightSpecialInterviewOutput(
     }
   }
 
+  if (dedicatedModeOf(flow) && value.correction != null) {
+    return fail("unsupported", "correction");
+  }
+
+  const consistent = validateDedicatedJudgmentConsistency({
+    flow,
+    classification,
+    protectionKind: ordinary.output.intake_protection?.kind ?? null,
+    pending_answer_resolution,
+    pending_control_resolution,
+    conflict_clarification_resolution,
+    goal_change_target_quote,
+    invalidTurn,
+  });
+  if (consistent) return consistent;
+
   return {
     ok: true,
     output: {
@@ -922,11 +1214,34 @@ export function adaptLightSpecialInterviewOutput(input: {
     session: input.session,
     understanding: input.understanding,
     source_turn_id: input.request.current_message.id,
+    current_message: input.request.current_message,
     init_only: input.request.init_only,
   });
   if (stale) return stale;
 
+  const classification = input.parsed.answer?.classification ?? null;
+  if (
+    dedicatedModeOf(input.binding.flow_mode) &&
+    classification &&
+    DEDICATED_UNSUPPORTED_CLASSIFICATIONS.has(classification)
+  ) {
+    return fail("unsupported", classification);
+  }
+  if (
+    input.binding.flow_mode === "pending_control" &&
+    input.request.special?.context &&
+    isPendingControlContext(input.request.special.context) &&
+    input.request.special.context.control_kind === "topic_reassessment" &&
+    classification !== "off_topic" &&
+    classification !== "invalid_input"
+  ) {
+    return fail("unsupported", "topic_change");
+  }
+
   if (input.parsed.correction) {
+    if (input.binding.flow_mode !== "ordinary") {
+      return fail("unsupported", "correction");
+    }
     const checked = validateCorrectionBinding({
       session: input.session,
       request: input.request,
@@ -935,6 +1250,18 @@ export function adaptLightSpecialInterviewOutput(input: {
     });
     if (checked) return checked;
   }
+
+  const consistent = validateDedicatedJudgmentConsistency({
+    flow: input.binding.flow_mode,
+    classification,
+    protectionKind: input.parsed.intake_protection?.kind ?? null,
+    pending_answer_resolution: input.parsed.pending_answer_resolution,
+    pending_control_resolution: input.parsed.pending_control_resolution,
+    conflict_clarification_resolution: input.parsed.conflict_clarification_resolution,
+    goal_change_target_quote: input.parsed.goal_change_target_quote,
+    invalidTurn: classification === "off_topic" || classification === "invalid_input",
+  });
+  if (consistent) return consistent;
 
   if (input.parsed.goal_change_target_quote) {
     const grounded = extractGroundedProposedDecisionTarget(
@@ -1033,6 +1360,17 @@ export function inspectLightSpecialOpeningEligibility(input: {
   if (gate.action === "reject_locked") {
     return { action: "preblock", reason: "locked" };
   }
+  const dcStatus = input.session.decision_context?.status ?? null;
+  if (dcStatus === "draft" || dcStatus === "final") {
+    return { action: "preblock", reason: "existing_dc" };
+  }
+  if (
+    isActivePendingAnswerResolution(input.session.pending_answer_resolution) ||
+    isActivePendingIntakeControl(input.session.pending_intake_control) ||
+    resolveAwaitingConflictClarificationTarget(input.session)
+  ) {
+    return { action: "preblock", reason: "dedicated_active" };
+  }
   if (state.last_processed_turn_id && state.last_processed_turn_id === input.source_turn_id) {
     return { action: "preblock", reason: "already_processed" };
   }
@@ -1045,17 +1383,34 @@ export function decideLightSpecialOpeningCommit(input: {
   now: string;
   model_output: unknown;
   bootstrap_ok: boolean;
+  primary_parse_ok?: boolean;
+  persist_ok?: boolean;
+  business_ok?: boolean;
+  formal_question_required?: boolean;
+  authorized_plan_ok?: boolean;
 }): LightSpecialOpeningCommitDecision {
   const pre = inspectLightSpecialOpeningEligibility(input);
   if (pre) return pre;
   if (!input.bootstrap_ok) {
     return { action: "reject", reason: "bootstrap_or_parse_failed", punish: false };
   }
+  if (input.primary_parse_ok === false) {
+    return { action: "reject", reason: "primary_parse_failed", punish: false };
+  }
+  if (input.persist_ok === false) {
+    return { action: "reject", reason: "persist_failed", punish: false };
+  }
   const parsed = parseLightSpecialOpeningJudgment(input.model_output);
   if (!parsed.ok) {
     return { action: "reject", reason: parsed.reason, punish: false };
   }
   if (parsed.opening.disposition === "usable") {
+    if (input.business_ok === false) {
+      return { action: "reject", reason: "business_result_illegal", punish: false };
+    }
+    if (input.formal_question_required && input.authorized_plan_ok === false) {
+      return { action: "reject", reason: "formal_question_missing", punish: false };
+    }
     return { action: "accept", reason: "usable" };
   }
   return {
@@ -1066,6 +1421,73 @@ export function decideLightSpecialOpeningCommit(input: {
         ? "invalid_off_topic"
         : "invalid_unusable",
   };
+}
+
+export function emptyLightSpecialOpeningStash(
+  sessionId: string,
+): LightSpecialOpeningStash {
+  return { session_id: sessionId, rejected_turn_ids: [] };
+}
+
+export function recordLightSpecialOpeningReject(
+  stash: LightSpecialOpeningStash,
+  sessionId: string,
+  turnId: string,
+): LightSpecialOpeningStash {
+  const nextIds = [...stash.rejected_turn_ids];
+  const trimmed = turnId.trim();
+  if (stash.session_id === sessionId && trimmed && !nextIds.includes(trimmed)) {
+    nextIds.push(trimmed);
+  }
+  return {
+    session_id: sessionId,
+    rejected_turn_ids: stash.session_id === sessionId ? nextIds : trimmed ? [trimmed] : [],
+  };
+}
+
+export function serializeLightSpecialOpeningStash(
+  stash: LightSpecialOpeningStash,
+): string {
+  return JSON.stringify({
+    session_id: stash.session_id,
+    rejected_turn_ids: [...stash.rejected_turn_ids],
+  });
+}
+
+export function restoreLightSpecialOpeningStash(
+  raw: unknown,
+): LightSpecialOpeningStash | null {
+  let value = raw;
+  if (typeof raw === "string") {
+    try {
+      value = JSON.parse(raw) as unknown;
+    } catch {
+      return null;
+    }
+  }
+  if (!isLightInterviewPlainObject(value)) return null;
+  const session_id = typeof value.session_id === "string" ? value.session_id.trim() : "";
+  if (!session_id || !Array.isArray(value.rejected_turn_ids)) return null;
+  const rejected_turn_ids: string[] = [];
+  for (const item of value.rejected_turn_ids) {
+    if (typeof item !== "string" || !item.trim()) return null;
+    rejected_turn_ids.push(item.trim());
+  }
+  return { session_id, rejected_turn_ids };
+}
+
+export function applyLightSpecialOpeningAcceptProtection(input: {
+  session: POJUSessionState;
+  source_turn_id: string;
+  now: string;
+}): POJUSessionState {
+  const applied = applyIntakeProtection({
+    state: readIntakeProtection(input.session),
+    kind: "valid_answer",
+    nowIso: input.now,
+    turnId: input.source_turn_id,
+  });
+  return withIntakeProtection(input.session, applied.state);
 }
 
 export function collectRejectedOpeningTurnIds(

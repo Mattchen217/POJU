@@ -20,17 +20,23 @@ import {
 } from "../../lib/poju/decision-intake/light-interview";
 import {
   adaptLightSpecialInterviewOutput,
+  applyLightSpecialOpeningAcceptProtection,
   applyLightSpecialOpeningDiscard,
   buildLightSpecialInterviewRequest,
   buildLightSpecialOpeningSeedCopy,
   collectRejectedOpeningTurnIds,
   decideLightSpecialOpeningCommit,
+  emptyLightSpecialOpeningStash,
   inspectLightSpecialOpeningEligibility,
   isPendingControlContext,
   parseLightSpecialInterviewOutput,
+  recordLightSpecialOpeningReject,
   restoreLightSpecialOpeningAuthoritativeMessages,
+  restoreLightSpecialOpeningStash,
+  serializeLightSpecialOpeningStash,
   type LightSpecialBindingSnapshot,
   type LightSpecialInterviewRequest,
+  type LightSpecialOpeningStash,
 } from "../../lib/poju/decision-intake/light-interview-special";
 import {
   DI21_CONSTRAINT_ROLE,
@@ -2036,7 +2042,15 @@ export type LightSpecialCapturedRound = LightCapturedRound & {
   flow: string | null;
   opening_decision: string | null;
   persist_keys: string[];
+  opening_stash: LightSpecialOpeningStash | null;
 };
+
+export {
+  emptyLightSpecialOpeningStash,
+  restoreLightSpecialOpeningStash,
+  serializeLightSpecialOpeningStash,
+};
+export type { LightSpecialOpeningStash };
 
 export type LightSpecialModelInjectFn = (input: {
   request: LightSpecialInterviewRequest;
@@ -2275,8 +2289,6 @@ export function createLightSpecialPrimaryHook(input: {
   };
 }
 
-const rejectedOpeningTurnIdsBySession = new Map<string, string[]>();
-
 export async function attachLightSpecialAuthorizedSend(input: {
   round: {
     session: POJUSessionState | null;
@@ -2478,6 +2490,7 @@ export async function captureLightSpecialOrdinary(input: {
     flow: capture.flow,
     opening_decision: null,
     persist_keys: [],
+    opening_stash: null,
     light_output: capture.light_output,
     adapted: capture.adapted,
     messages: capture.request
@@ -2517,10 +2530,17 @@ export async function captureLightSpecialOpening(input: {
   session?: POJUSessionState;
   injectOutput?: LightSpecialModelInject;
   outputPatch?: Record<string, unknown>;
-  rejectedOpeningTurnIds?: string[];
+  openingStash?: LightSpecialOpeningStash | null;
+  seedPersistFail?: boolean;
 }): Promise<LightSpecialCapturedRound> {
   const { bootstrapFreshSessionMainLoop, __setM1rPersistForTests } = await import(
     "../../lib/poju/decision-intake/fresh-session-bootstrap"
+  );
+  const { parsePrimaryQaModelOutput } = await import(
+    "../../lib/poju/decision-intake/primary-qa-model"
+  );
+  const { REPORT_INFORMATION_NEEDS } = await import(
+    "../../lib/poju/decision-intake/report-information-needs.v1"
   );
   const start =
     input.session ??
@@ -2532,12 +2552,17 @@ export async function captureLightSpecialOpening(input: {
     });
   const inbound = cloneJson(start);
   const now = input.now ?? DI21_SYNTH_NOW;
+  const stash =
+    input.openingStash && input.openingStash.session_id === inbound.session_id
+      ? input.openingStash
+      : emptyLightSpecialOpeningStash(inbound.session_id);
   const preblock = inspectLightSpecialOpeningEligibility({
     session: inbound,
     source_turn_id: input.sourceTurnId,
     now,
   });
   const isolated = createIsolatedMemoryPersist();
+  if (input.seedPersistFail) isolated.failNext = true;
   const capture = {
     request: null as LightSpecialInterviewRequest | null,
     binding: null as LightSpecialBindingSnapshot | null,
@@ -2563,6 +2588,7 @@ export async function captureLightSpecialOpening(input: {
       flow: "opening",
       opening_decision: `${preblock.action}:${preblock.reason}`,
       persist_keys: [],
+      opening_stash: stash,
       light_output: null,
       adapted: null,
       messages: [],
@@ -2595,12 +2621,10 @@ export async function captureLightSpecialOpening(input: {
   let authorizedQuestion: string | null = null;
   let responseText: string | null = null;
   let suggestedReplies: unknown = null;
+  let bootstrapped = false;
   __setM1rPersistForTests(isolated.persist);
   try {
-    const rejectedTurnIds = collectRejectedOpeningTurnIds(inbound, [
-      ...(rejectedOpeningTurnIdsBySession.get(inbound.session_id) ?? []),
-      ...(input.rejectedOpeningTurnIds ?? []),
-    ]);
+    const rejectedTurnIds = collectRejectedOpeningTurnIds(inbound, stash.rejected_turn_ids);
     const seed = buildLightSpecialOpeningSeedCopy({
       inbound,
       statement: input.statement,
@@ -2626,39 +2650,73 @@ export async function captureLightSpecialOpening(input: {
     candidate = turn.session;
     plan = turn.plan ?? null;
     turnResult = turn.outcome;
-    persistError = turn.persist_error ?? null;
+    persistError = turn.persist_error ?? turn.bootstrap_error ?? null;
     authorizedQuestion = turn.authorized_question;
     responseText = turn.model_response_text ?? null;
     suggestedReplies = turn.suggested_replies ?? null;
+    bootstrapped = turn.bootstrapped === true || Boolean(turn.session.decision_context);
     if (capture.build_error) constructorError = capture.build_error;
+    if (turn.bootstrap_error) constructorError = constructorError ?? turn.bootstrap_error;
   } catch (err) {
     constructorError = err instanceof Error ? err.message : "light_special_opening_threw";
   } finally {
     __setM1rPersistForTests(null);
   }
 
+  let primaryParseOk = false;
+  if (capture.adapted && candidate) {
+    const parsedPrimary = parsePrimaryQaModelOutput(capture.adapted, {
+      session: candidate,
+      legalCandidateIds: new Set<string>(),
+      readinessCanAsk: true,
+      mustAsk: Boolean(capture.request?.inquiry.must_ask),
+      ssotNeedIds: new Set(REPORT_INFORMATION_NEEDS.map((row) => row.need_id)),
+      candidateNeedIds: new Map(),
+      codeLayer: null,
+      init_only: true,
+    });
+    primaryParseOk = parsedPrimary.ok === true;
+  }
+  const persistOk = !persistError && !input.seedPersistFail;
+  const businessOk =
+    Boolean(candidate?.decision_context) &&
+    (turnResult === "planned" || turnResult === "ready_no_question");
+  const formalRequired = Boolean(capture.request?.inquiry.must_ask);
+  const authorizedPlanOk = Boolean(plan && authorizedQuestion);
   const decision = decideLightSpecialOpeningCommit({
     session: inbound,
     source_turn_id: input.sourceTurnId,
     now,
     model_output: capture.light_output,
-    bootstrap_ok: Boolean(candidate) && !constructorError && Boolean(capture.adapted),
+    bootstrap_ok:
+      Boolean(candidate) &&
+      !constructorError &&
+      Boolean(capture.adapted) &&
+      bootstrapped,
+    primary_parse_ok: primaryParseOk,
+    persist_ok: persistOk && persistError == null,
+    business_ok: businessOk,
+    formal_question_required: formalRequired,
+    authorized_plan_ok: authorizedPlanOk,
   });
 
+  let nextStash = stash;
   let authoritative = inbound;
   if (decision.action === "accept" && candidate) {
-    authoritative = restoreLightSpecialOpeningAuthoritativeMessages({
-      candidate,
-      inbound,
+    authoritative = applyLightSpecialOpeningAcceptProtection({
+      session: restoreLightSpecialOpeningAuthoritativeMessages({
+        candidate,
+        inbound,
+      }),
+      source_turn_id: input.sourceTurnId,
+      now,
     });
   } else if (decision.action === "discard") {
-    const prior = rejectedOpeningTurnIdsBySession.get(inbound.session_id) ?? [];
-    if (!prior.includes(input.sourceTurnId)) {
-      rejectedOpeningTurnIdsBySession.set(inbound.session_id, [
-        ...prior,
-        input.sourceTurnId,
-      ]);
-    }
+    nextStash = recordLightSpecialOpeningReject(
+      stash,
+      inbound.session_id,
+      input.sourceTurnId,
+    );
     authoritative = applyLightSpecialOpeningDiscard({
       inbound,
       source_turn_id: input.sourceTurnId,
@@ -2689,6 +2747,7 @@ export async function captureLightSpecialOpening(input: {
     flow: capture.flow,
     opening_decision: `${decision.action}:${decision.reason}`,
     persist_keys: isolated.keys,
+    opening_stash: nextStash,
     light_output: capture.light_output,
     adapted: decision.action === "accept" ? capture.adapted : null,
     messages: capture.request

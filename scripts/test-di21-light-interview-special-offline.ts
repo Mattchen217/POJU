@@ -119,6 +119,56 @@ function quoteOffsets(statement: string, quote: string) {
   return { source_start: start, source_end: start + quote.length };
 }
 
+function protectionSnapshot(session: POJUSessionState) {
+  return {
+    invalid_streak: session.intake_protection?.invalid_streak ?? 0,
+    status: session.intake_protection?.status ?? "active",
+    last_processed_turn_id: session.intake_protection?.last_processed_turn_id ?? null,
+  };
+}
+
+function assertUnchangedAuthority(
+  before: POJUSessionState,
+  after: POJUSessionState,
+  label: string,
+) {
+  assert.deepEqual(
+    after.decision_context?.reality_facts ?? [],
+    before.decision_context?.reality_facts ?? [],
+    `${label}_facts`,
+  );
+  assert.deepEqual(
+    after.decision_context?.constraints ?? [],
+    before.decision_context?.constraints ?? [],
+    `${label}_constraints`,
+  );
+  assert.deepEqual(
+    after.decision_context?.conflicts ?? [],
+    before.decision_context?.conflicts ?? [],
+    `${label}_conflicts`,
+  );
+  assert.deepEqual(
+    after.pending_answer_resolution ?? null,
+    before.pending_answer_resolution ?? null,
+    `${label}_pending_answer`,
+  );
+  assert.deepEqual(
+    after.pending_intake_control ?? null,
+    before.pending_intake_control ?? null,
+    `${label}_pending_control`,
+  );
+  assert.equal(
+    after.decision_understanding?.budget.session_asked_count,
+    before.decision_understanding?.budget.session_asked_count,
+    `${label}_asked`,
+  );
+  assert.equal(
+    after.intake_protection?.invalid_streak ?? 0,
+    before.intake_protection?.invalid_streak ?? 0,
+    `${label}_protection`,
+  );
+}
+
 async function main() {
   const { installIntakeR6TestGlobals } = await import("./fixtures/test-browser-globals");
   installIntakeR6TestGlobals("dev_r3b2_special");
@@ -223,9 +273,13 @@ async function main() {
       }),
       "conflict_clarification",
     );
-    const coexistUnderstanding = await fixture.buildUnderstandingFromSession(coexist);
+    const coexistInbound = fixture.appendUserAuthoredMessage(coexist, {
+      statement: "这些都先停在专用流程。",
+      sourceTurnId: "turn_coexist",
+    });
+    const coexistUnderstanding = await fixture.buildUnderstandingFromSession(coexistInbound);
     const coexistBuilt = special.buildLightSpecialInterviewRequest({
-      session: coexist,
+      session: coexistInbound,
       understanding: coexistUnderstanding,
       locale: "zh",
       init_only: false,
@@ -236,9 +290,13 @@ async function main() {
       assert.equal(coexistBuilt.status, "rejected");
       assert.match(coexistBuilt.reason, /conflict_clarification_context_unavailable/);
     }
-    const answerUnderstanding = await fixture.buildUnderstandingFromSession(pendingAnswer);
+    const pendingAnswerInbound = fixture.appendUserAuthoredMessage(pendingAnswer, {
+      statement: "角色是现状。",
+      sourceTurnId: "turn_pending_answer",
+    });
+    const answerUnderstanding = await fixture.buildUnderstandingFromSession(pendingAnswerInbound);
     const answerBuilt = special.buildLightSpecialInterviewRequest({
-      session: pendingAnswer,
+      session: pendingAnswerInbound,
       understanding: answerUnderstanding,
       locale: "zh",
       init_only: false,
@@ -250,9 +308,13 @@ async function main() {
       assert.equal(answerBuilt.request.special?.mode, "pending_answer");
       assert.equal(answerBuilt.request.inquiry.catalog.length, 0);
     }
-    const controlUnderstanding = await fixture.buildUnderstandingFromSession(pendingControl);
+    const pendingControlInbound = fixture.appendUserAuthoredMessage(pendingControl, {
+      statement: "先保持原主题。",
+      sourceTurnId: "turn_pending_control",
+    });
+    const controlUnderstanding = await fixture.buildUnderstandingFromSession(pendingControlInbound);
     const controlBuilt = special.buildLightSpecialInterviewRequest({
-      session: pendingControl,
+      session: pendingControlInbound,
       understanding: controlUnderstanding,
       locale: "zh",
       init_only: false,
@@ -263,9 +325,13 @@ async function main() {
       assert.equal(controlBuilt.flow, "pending_control");
       assert.equal(controlBuilt.request.inquiry.catalog.length, 0);
     }
-    const conflictUnderstanding = await fixture.buildUnderstandingFromSession(conflictOnly);
+    const conflictInbound = fixture.appendUserAuthoredMessage(conflictOnly, {
+      statement: "以第一句为准。",
+      sourceTurnId: "turn_conflict_missing",
+    });
+    const conflictUnderstanding = await fixture.buildUnderstandingFromSession(conflictInbound);
     const conflictBuilt = special.buildLightSpecialInterviewRequest({
-      session: conflictOnly,
+      session: conflictInbound,
       understanding: conflictUnderstanding,
       locale: "zh",
       init_only: false,
@@ -365,11 +431,64 @@ async function main() {
     assert.equal(bound.constructor_error, null, String(bound.constructor_error));
     const boundSession = requireSession(bound, "pending_bind");
     assert.equal(isActivePendingAnswerResolution(boundSession.pending_answer_resolution), false);
+    const originalStatement = item.source_statement ?? item.text ?? vagueStatement;
+    const boundConstraint = (boundSession.decision_context?.constraints ?? []).find(
+      (row) =>
+        row.source_turn_id === item.source_turn_id &&
+        (row.statement === originalStatement || row.statement === vagueStatement || row.statement === quote),
+    );
+    const boundFact = (boundSession.decision_context?.reality_facts ?? []).find(
+      (row) =>
+        row.source_turn_id === item.source_turn_id &&
+        (row.statement === originalStatement || row.statement === vagueStatement || row.statement === quote),
+    );
+    assert.ok(boundConstraint, "pending_bind_missing_constraint");
+    assert.ok(boundFact, "pending_bind_missing_companion_fact");
+    assert.equal(boundConstraint?.statement, boundFact?.statement);
+    assert.equal(boundConstraint?.category, "time");
+    assert.equal(boundConstraint?.rigidity, "hard");
+    assert.equal(boundConstraint?.verification_level, "user_asserted");
+    assert.equal(boundConstraint?.user_confirmed, false);
+    assert.equal(boundConstraint?.status, "unverified");
+    assert.equal((boundConstraint?.related_dir_ids ?? []).includes("DIR-OPT-CONSTRAINTS"), true);
+    assert.equal(boundFact?.verification_level, "user_asserted");
+    assert.equal(boundFact?.user_confirmed, false);
+    assert.equal(boundFact?.status, "unverified");
+    assert.equal((boundFact?.fact_roles ?? []).includes("hard_constraint"), true);
+    assert.equal((boundFact?.related_dir_ids ?? []).includes("DIR-OPT-CONSTRAINTS"), true);
+    const originalAsr = (boundSession.intake_answer_sources ?? []).find(
+      (row) => row.source_turn_id === item.source_turn_id,
+    );
+    assert.ok(originalAsr);
+    assert.equal(originalAsr?.raw_user_statement, vagueStatement);
     assert.ok(
-      (boundSession.decision_context?.constraints ?? []).some(
-        (row) => row.source_turn_id === "turn_b2_pending_explicit" || row.source_turn_id === item.source_turn_id,
-      ) || (boundSession.decision_context?.reality_facts ?? []).length >=
-        (pendingSession.decision_context?.reality_facts ?? []).length,
+      (boundSession.messages ?? []).some(
+        (row) => row.role === "user" && row.client_id === "turn_b2_pending_explicit",
+      ),
+    );
+    const bindEvent = bound.answer_event as { client_turn_id?: string; notes?: string[] } | null;
+    assert.ok(bindEvent);
+    assert.equal(bindEvent?.client_turn_id, item.source_turn_id);
+    const replayBind = await fixture.captureLightSpecialOrdinary({
+      label: "pending_bind_replay",
+      session: boundSession,
+      statement: clarifyStatement,
+      sourceTurnId: "turn_b2_pending_explicit",
+      locale: "en",
+      appendMessage: false,
+    });
+    const replaySession = requireSession(replayBind, "pending_bind_replay");
+    assert.equal(
+      (replaySession.decision_context?.constraints ?? []).filter(
+        (row) => row.source_turn_id === item.source_turn_id && row.statement === boundConstraint?.statement,
+      ).length,
+      1,
+    );
+    assert.equal(
+      (replaySession.decision_context?.reality_facts ?? []).filter(
+        (row) => row.source_turn_id === item.source_turn_id && row.statement === boundFact?.statement,
+      ).length,
+      1,
     );
 
     const mismatch = await fixture.captureLightSpecialOrdinary({
@@ -525,7 +644,8 @@ async function main() {
           ],
         }),
     });
-    const emptySession = emptyClarify.session ?? aspectSession;
+    assert.equal(emptyClarify.constructor_error, null, String(emptyClarify.constructor_error));
+    const emptySession = requireSession(emptyClarify, "control_empty");
     assert.equal(
       addedFacts(aspectSession, emptySession).length,
       0,
@@ -585,7 +705,8 @@ async function main() {
             ],
           }),
       });
-      uncertainSession = round.session ?? uncertainSession;
+      assert.equal(round.constructor_error, null, String(round.constructor_error));
+      uncertainSession = requireSession(round, `control_uncertain_${i}`);
     }
     const remaining = uncertainSession.pending_intake_control?.items.filter(
       (row) => row.status === "pending" || row.status === "uncertain",
@@ -1419,6 +1540,7 @@ async function main() {
           locale: "en",
           classification: "vague_answer",
           protectionKind: "valid_uncertain",
+          unresolvedAspects: ["which recorded statement is accurate is still unclear"],
           conflict_clarification_resolution: {
             conflict_id: sent!.conflict_id,
             resolution: "uncertain",
@@ -1428,7 +1550,8 @@ async function main() {
           },
         }),
     });
-    const ambiguousSession = ambiguous.session ?? finalized;
+    assert.equal(ambiguous.constructor_error, null, String(ambiguous.constructor_error));
+    const ambiguousSession = requireSession(ambiguous, "conflict_ambiguous");
     const still = (ambiguousSession.decision_context?.conflicts ?? []).find(
       (row) => row.conflict_id === sent!.conflict_id,
     );
@@ -1858,6 +1981,13 @@ async function main() {
       sourceTurnId: "turn_open_valid_after",
     });
     nextStart.original_question = fixture.MARCUS_PUBLIC_FIRST;
+    const restoredStash = fixture.restoreLightSpecialOpeningStash(
+      fixture.serializeLightSpecialOpeningStash(
+        gibberishRound.opening_stash ?? fixture.emptyLightSpecialOpeningStash("sess_r3b2_open_bad"),
+      ),
+    );
+    assert.ok(restoredStash);
+    assert.deepEqual(restoredStash?.rejected_turn_ids, ["turn_open_bad"]);
     const validAfter = await fixture.captureLightSpecialOpening({
       label: "open_valid_after",
       statement: fixture.MARCUS_PUBLIC_FIRST,
@@ -1865,11 +1995,13 @@ async function main() {
       sessionId: "sess_r3b2_open_bad",
       sourceTurnId: "turn_open_valid_after",
       session: nextStart,
-      rejectedOpeningTurnIds: ["turn_open_bad"],
+      openingStash: restoredStash,
     });
     const validSession = requireSession(validAfter, "open_valid_after");
     assert.equal(validAfter.opening_decision, "accept:usable");
     assert.ok(validSession.decision_context);
+    assert.equal(validSession.intake_protection?.invalid_streak ?? 0, 0);
+    assert.equal(validSession.intake_protection?.status ?? "active", "active");
     const leaked = (session: POJUSessionState, turnId: string) => {
       const facts = (session.decision_context?.reality_facts ?? []).some(
         (row) => row.source_turn_id === turnId,
@@ -1953,7 +2085,7 @@ async function main() {
       sessionId: "sess_r3b2_open_same_text",
       sourceTurnId: "turn_same_valid",
       session: sameTextValid,
-      rejectedOpeningTurnIds: ["turn_same_a"],
+      openingStash: sameTextDiscard.opening_stash,
     });
     const sameTextSession = requireSession(sameTextAfter, "open_same_text_after");
     assert.equal(sameTextAfter.opening_decision, "accept:usable");
@@ -1969,6 +2101,72 @@ async function main() {
       ),
       true,
     );
+
+    const acceptedReplay = await fixture.captureLightSpecialOpening({
+      label: "open_accept_replay",
+      statement: fixture.MARCUS_PUBLIC_FIRST,
+      locale: "en",
+      sessionId: "sess_r3b2_open_bad",
+      sourceTurnId: "turn_open_valid_after",
+      session: validSession,
+      openingStash: validAfter.opening_stash,
+    });
+    assert.equal(acceptedReplay.call_count, 0);
+    assert.equal(acceptedReplay.opening_decision, "preblock:existing_dc");
+    assert.deepEqual(
+      acceptedReplay.session?.decision_context ?? null,
+      validSession.decision_context ?? null,
+    );
+
+    const existingDc = await fixture.buildAnswerSession({
+      sessionId: "sess_r3b2_open_existing_dc",
+      locale: "en",
+      originalQuestion: "Should I stay or take the offer?",
+      lastQuestion: "Which hard constraints cannot move right now?",
+    });
+    const existingDcOpening = await fixture.captureLightSpecialOpening({
+      label: "open_existing_dc",
+      statement: fixture.MARCUS_PUBLIC_FIRST,
+      locale: "en",
+      sessionId: "sess_r3b2_open_existing_dc",
+      sourceTurnId: "turn_open_existing_dc",
+      session: existingDc,
+    });
+    assert.equal(existingDcOpening.call_count, 0);
+    assert.equal(existingDcOpening.opening_decision, "preblock:existing_dc");
+    assert.equal(
+      existingDcOpening.session?.decision_context?.context_id,
+      existingDc.decision_context?.context_id,
+    );
+
+    const parserReject = await fixture.captureLightSpecialOpening({
+      label: "open_primary_parser_reject",
+      statement: fixture.MARCUS_PUBLIC_FIRST,
+      locale: "en",
+      sessionId: "sess_r3b2_open_parser",
+      sourceTurnId: "turn_open_parser",
+      injectOutput: ({ request }) => ({
+        ...fixture.syntheticLightSpecialOutput({
+          request,
+          statement: fixture.MARCUS_PUBLIC_FIRST,
+          locale: "en",
+        }),
+        reply: '{"ok":true,"note":"usable opening reply"}',
+      }),
+    });
+    assert.equal(parserReject.opening_decision?.startsWith("reject:"), true);
+    assert.equal(parserReject.session?.decision_context ?? null, null);
+
+    const persistFail = await fixture.captureLightSpecialOpening({
+      label: "open_seed_persist_fail",
+      statement: fixture.MARCUS_PUBLIC_FIRST,
+      locale: "en",
+      sessionId: "sess_r3b2_open_persist",
+      sourceTurnId: "turn_open_persist",
+      seedPersistFail: true,
+    });
+    assert.notEqual(persistFail.opening_decision, "accept:usable");
+    assert.equal(persistFail.session?.decision_context ?? null, null);
   });
 
   await check("stale_binding_and_persist_failure_do_not_report_success", async () => {
@@ -2045,52 +2243,139 @@ async function main() {
       understanding,
     );
     assert.equal(staleTurn.ok, false);
+    if (!staleTurn.ok) {
+      assert.equal(staleTurn.status, "rejected");
+      assert.equal(staleTurn.reason, "stale_current_message");
+    }
 
-    const planMut = cloneJson(inbound);
-    assert.ok(planMut.decision_understanding?.last_sent_question?.plan_id);
-    planMut.decision_understanding.last_sent_question = {
-      ...planMut.decision_understanding.last_sent_question,
+    assert.equal(legal.ok, true);
+    if (!legal.ok) throw new Error("stale_legal_parse");
+
+    const planMutA = cloneJson(inbound);
+    assert.ok(planMutA.decision_understanding?.last_sent_question?.plan_id);
+    planMutA.decision_understanding.last_sent_question = {
+      ...planMutA.decision_understanding.last_sent_question,
       plan_id: "plan_changed",
     };
-    const stalePlan = special.parseLightSpecialInterviewOutput(
+    const staleParseA = special.parseLightSpecialInterviewOutput(
       output,
       built.request,
-      planMut,
+      planMutA,
       built.binding,
       understanding,
     );
-    assert.equal(stalePlan.ok, false);
-    if (!stalePlan.ok) {
-      assert.equal(stalePlan.status, "rejected");
-      assert.equal(stalePlan.reason, "stale_plan");
+    assert.equal(staleParseA.ok, false);
+    if (!staleParseA.ok) {
+      assert.equal(staleParseA.status, "rejected");
+      assert.equal(staleParseA.reason, "stale_understanding_plan");
     }
-    if (legal.ok) {
-      const staleAdapt = special.adaptLightSpecialInterviewOutput({
-        parsed: legal.output,
-        request: built.request,
-        session: planMut,
-        understanding,
-        binding: built.binding,
-      });
-      assert.equal(staleAdapt.ok, false);
-      if (!staleAdapt.ok) {
-        assert.equal(staleAdapt.status, "rejected");
-        assert.equal(staleAdapt.reason, "stale_plan");
-      }
+    const staleAdaptA = special.adaptLightSpecialInterviewOutput({
+      parsed: legal.output,
+      request: built.request,
+      session: planMutA,
+      understanding,
+      binding: built.binding,
+    });
+    assert.equal(staleAdaptA.ok, false);
+    if (!staleAdaptA.ok) {
+      assert.equal(staleAdaptA.status, "rejected");
+      assert.equal(staleAdaptA.reason, "stale_understanding_plan");
     }
-    const missingPlan = cloneJson(inbound);
-    if (missingPlan.decision_understanding) {
-      missingPlan.decision_understanding.last_sent_question = null;
-    }
-    const staleMissing = special.parseLightSpecialInterviewOutput(
+
+    const planMutB = cloneJson(inbound);
+    assert.ok(planMutB.decision_understanding?.last_sent_question?.plan_id);
+    planMutB.decision_understanding.last_sent_question = {
+      ...planMutB.decision_understanding.last_sent_question,
+      plan_id: "plan_changed",
+    };
+    const understandingB = cloneJson(understanding);
+    assert.ok(understandingB.last_sent_question?.plan_id);
+    understandingB.last_sent_question = {
+      ...understandingB.last_sent_question,
+      plan_id: "plan_changed",
+    };
+    const staleParseB = special.parseLightSpecialInterviewOutput(
       output,
       built.request,
-      missingPlan,
+      planMutB,
+      built.binding,
+      understandingB,
+    );
+    assert.equal(staleParseB.ok, false);
+    if (!staleParseB.ok) {
+      assert.equal(staleParseB.status, "rejected");
+      assert.equal(staleParseB.reason, "stale_plan");
+    }
+    const staleAdaptB = special.adaptLightSpecialInterviewOutput({
+      parsed: legal.output,
+      request: built.request,
+      session: planMutB,
+      understanding: understandingB,
+      binding: built.binding,
+    });
+    assert.equal(staleAdaptB.ok, false);
+    if (!staleAdaptB.ok) {
+      assert.equal(staleAdaptB.status, "rejected");
+      assert.equal(staleAdaptB.reason, "stale_plan");
+    }
+
+    const missingPlanC = cloneJson(inbound);
+    assert.ok(missingPlanC.decision_understanding);
+    missingPlanC.decision_understanding.last_sent_question = null;
+    const staleParseC = special.parseLightSpecialInterviewOutput(
+      output,
+      built.request,
+      missingPlanC,
       built.binding,
       understanding,
     );
-    assert.equal(staleMissing.ok, false);
-    if (!staleMissing.ok) assert.equal(staleMissing.reason, "stale_plan");
+    assert.equal(staleParseC.ok, false);
+    if (!staleParseC.ok) {
+      assert.equal(staleParseC.status, "rejected");
+      assert.equal(staleParseC.reason, "stale_understanding_plan");
+    }
+    const staleAdaptC = special.adaptLightSpecialInterviewOutput({
+      parsed: legal.output,
+      request: built.request,
+      session: missingPlanC,
+      understanding,
+      binding: built.binding,
+    });
+    assert.equal(staleAdaptC.ok, false);
+    if (!staleAdaptC.ok) {
+      assert.equal(staleAdaptC.status, "rejected");
+      assert.equal(staleAdaptC.reason, "stale_understanding_plan");
+    }
+
+    const missingPlanD = cloneJson(inbound);
+    assert.ok(missingPlanD.decision_understanding);
+    missingPlanD.decision_understanding.last_sent_question = null;
+    const understandingD = cloneJson(understanding);
+    understandingD.last_sent_question = null;
+    const staleParseD = special.parseLightSpecialInterviewOutput(
+      output,
+      built.request,
+      missingPlanD,
+      built.binding,
+      understandingD,
+    );
+    assert.equal(staleParseD.ok, false);
+    if (!staleParseD.ok) {
+      assert.equal(staleParseD.status, "rejected");
+      assert.equal(staleParseD.reason, "stale_plan");
+    }
+    const staleAdaptD = special.adaptLightSpecialInterviewOutput({
+      parsed: legal.output,
+      request: built.request,
+      session: missingPlanD,
+      understanding: understandingD,
+      binding: built.binding,
+    });
+    assert.equal(staleAdaptD.ok, false);
+    if (!staleAdaptD.ok) {
+      assert.equal(staleAdaptD.status, "rejected");
+      assert.equal(staleAdaptD.reason, "stale_plan");
+    }
     assert.deepEqual(built.binding, bindingSnapshot);
     assert.deepEqual(
       inbound.decision_understanding?.last_sent_question,
@@ -2165,12 +2450,11 @@ async function main() {
           protectionKind: "invalid_off_topic",
         }),
     });
-    const after = invalid.session ?? pending;
+    assert.equal(invalid.constructor_error, null, String(invalid.constructor_error));
+    const after = requireSession(invalid, "pending_invalid");
     assert.equal(isActivePendingAnswerResolution(after.pending_answer_resolution), true);
     assert.equal(addedFacts(pending, after).length, 0);
-    const afterBudget = after.decision_understanding?.budget
-      ? budgetOf(after)
-      : before;
+    const afterBudget = budgetOf(after);
     assert.equal(afterBudget.asked, before.asked);
     assert.ok(afterBudget.effective <= before.effective + 0);
   });
@@ -2191,7 +2475,7 @@ async function main() {
       sourceTurnId: "turn_marcus_r1",
       session: clones.left,
     });
-    const marcusLight = await fixture.captureLightFirstTurn({
+    const marcusLight = await fixture.captureLightSpecialOpening({
       label: "vol_marcus_light",
       statement: fixture.MARCUS_PUBLIC_FIRST,
       locale: "en",
@@ -2223,7 +2507,7 @@ async function main() {
         sourceTurnId: "turn_zh_short",
         session: zhClones.left,
       }),
-      lightRound: await fixture.captureLightFirstTurn({
+      lightRound: await fixture.captureLightSpecialOpening({
         label: "vol_zh_light",
         statement: fixture.ZH_SHORT_FIRST,
         locale: "zh",
@@ -2249,7 +2533,7 @@ async function main() {
         sourceTurnId: "turn_s2",
         session: s2Clones.left,
       }),
-      lightRound: await fixture.captureLightFirstTurn({
+      lightRound: await fixture.captureLightSpecialOpening({
         label: "vol_s2_light",
         statement: fixture.DI21_S2_COMPLEX_FIRST_STATEMENT,
         locale: "zh",
@@ -2277,17 +2561,38 @@ async function main() {
         askMode: "ask",
         extractConstraint: true,
       }),
-      lightRound: await fixture.captureLightOrdinary({
+      lightRound: await fixture.captureLightSpecialOrdinary({
         label: "vol_ord_light",
         session: ordinaryClones.right,
         statement: ordinaryStatement,
         sourceTurnId: "turn_ordinary",
         locale: "zh",
-        askMode: "ask",
-        extractConstraint: true,
+        injectOutput: ({ request }) =>
+          fixture.syntheticLightSpecialOutput({
+            request,
+            statement: ordinaryStatement,
+            locale: "zh",
+            askMode: "ask",
+            changes: [
+              {
+                kind: "constraint",
+                source_quote: ordinaryStatement,
+                role_code_hint: fixture.DI21_CONSTRAINT_ROLE,
+                certainty: "explicit",
+                text: ordinaryStatement,
+                constraint_category: "time",
+                rigidity: "hard",
+              },
+            ],
+          }),
       }),
     });
     for (const item of scenes) {
+      assert.equal(item.lightRound.constructor_error, null, String(item.lightRound.constructor_error));
+      assert.ok(item.lightRound.request);
+      assert.ok(item.lightRound.instructions);
+      assert.equal(item.lightRound.instructions.includes("classification must be one of"), true);
+      assert.equal(item.lightRound.instructions.includes("intake_protection"), true);
       const legacyParts = fixture.legacyHistoryAndCurrent(item.legacy.user);
       const legacyMeasure = fixture.measureLogicalFixed({
         instructions: item.legacy.instructions,
@@ -2309,6 +2614,7 @@ async function main() {
             100;
       volumeRows.push({
         scene: item.scene,
+        entry: "b2",
         fixed_reduction_percent: Number(reduction.toFixed(2)),
         call_count: item.lightRound.call_count,
       });
@@ -2317,9 +2623,13 @@ async function main() {
     }
 
     const pending = await fixture.buildPendingAnswerSession(ordinaryBase);
-    const pendingUnderstanding = await fixture.buildUnderstandingFromSession(pending);
+    const pendingInbound = fixture.appendUserAuthoredMessage(pending, {
+      statement: "角色是现状。",
+      sourceTurnId: "turn_vol_pending",
+    });
+    const pendingUnderstanding = await fixture.buildUnderstandingFromSession(pendingInbound);
     const pendingBuilt = special.buildLightSpecialInterviewRequest({
-      session: pending,
+      session: pendingInbound,
       understanding: pendingUnderstanding,
       locale: "zh",
       init_only: false,
@@ -2339,7 +2649,219 @@ async function main() {
       assert.equal(json.includes("decision_context"), false);
       assert.equal(json.includes(fixture.DI21_PFA_SENTINEL), false);
       assert.ok(pendingBuilt.request.inquiry.catalog.length < REPORT_INFORMATION_NEEDS.length);
+      assert.equal(pendingBuilt.instructions.includes("pending_answer_resolution"), true);
     }
+
+    const controlStart = await fixture.buildAnswerSession({
+      sessionId: "sess_r3b2_vol_control",
+      locale: "en",
+      originalQuestion: "Should I stay or take the offer?",
+      lastQuestion: "Which hard constraints cannot move right now?",
+    });
+    const controlAspect = await fixture.captureLightSpecialOrdinary({
+      label: "vol_control_aspect",
+      session: controlStart,
+      statement: "The hard limit depends on something I still need to check.",
+      sourceTurnId: "turn_vol_control_aspect",
+      locale: "en",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "The hard limit depends on something I still need to check.",
+          locale: "en",
+          classification: "partial_answer",
+          protectionKind: "valid_uncertain",
+          unresolvedAspects: ["the binding time limit is still unchecked"],
+        }),
+    });
+    const controlSession = requireSession(controlAspect, "vol_control_aspect");
+    const controlInbound = fixture.appendUserAuthoredMessage(controlSession, {
+      statement: "The written offer expires in three weeks.",
+      sourceTurnId: "turn_vol_control",
+    });
+    const controlBuilt = special.buildLightSpecialInterviewRequest({
+      session: controlInbound,
+      understanding: await fixture.buildUnderstandingFromSession(controlInbound),
+      locale: "en",
+      init_only: false,
+      current_message: {
+        id: "turn_vol_control",
+        text: "The written offer expires in three weeks.",
+      },
+    });
+    assert.equal(controlBuilt.ok, true);
+    if (controlBuilt.ok) {
+      const json = JSON.stringify(controlBuilt.request);
+      volumeRows.push({
+        scene: "pending_control_construct",
+        request_utf8: fixture.utf8Bytes(json),
+        catalog: controlBuilt.request.inquiry.catalog.length,
+      });
+      assert.equal(controlBuilt.flow, "pending_control");
+      assert.equal(controlBuilt.request.inquiry.catalog.length, 0);
+      assert.equal(controlBuilt.instructions.includes("pending_control_resolution"), true);
+    }
+  });
+
+  await check("dedicated_unsupported_classifications_and_judgment_consistency", async () => {
+    const start = await fixture.buildAnswerSession({
+      sessionId: "sess_r3b2_fu11",
+      locale: "en",
+      originalQuestion: "Should I stay or take the offer?",
+      lastQuestion: "Which hard constraints cannot move right now?",
+    });
+    const aspect = await fixture.captureLightSpecialOrdinary({
+      label: "fu11_aspect",
+      session: start,
+      statement: "The hard limit depends on something I still need to check.",
+      sourceTurnId: "turn_fu11_aspect",
+      locale: "en",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "The hard limit depends on something I still need to check.",
+          locale: "en",
+          classification: "partial_answer",
+          protectionKind: "valid_uncertain",
+          unresolvedAspects: ["the binding time limit is still unchecked"],
+        }),
+    });
+    const aspectSession = requireSession(aspect, "fu11_aspect");
+    const beforeProtect = protectionSnapshot(aspectSession);
+    const correctionAttempt = await fixture.captureLightSpecialOrdinary({
+      label: "fu11_clarification_correction",
+      session: aspectSession,
+      statement: "Correction: the written offer expires in three weeks.",
+      sourceTurnId: "turn_fu11_corr",
+      locale: "en",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "Correction: the written offer expires in three weeks.",
+          locale: "en",
+          classification: "correction",
+          protectionKind: "valid_correction",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: "the written offer expires in three weeks",
+              role_code_hint: lastRole(aspectSession),
+              certainty: "explicit",
+              text: "the written offer expires in three weeks",
+            },
+          ],
+        }),
+    });
+    assert.match(String(correctionAttempt.constructor_error), /unsupported:correction/);
+    const afterCorr = correctionAttempt.session ?? aspectSession;
+    assertUnchangedAuthority(aspectSession, afterCorr, "fu11_corr");
+    assert.deepEqual(protectionSnapshot(afterCorr), beforeProtect);
+
+    const pending = await fixture.buildPendingAnswerSession(start);
+    const pendingCorr = await fixture.captureLightSpecialOrdinary({
+      label: "fu11_pending_correction",
+      session: pending,
+      statement: "Correction: I am still employed.",
+      sourceTurnId: "turn_fu11_pending_corr",
+      locale: "zh",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "Correction: I am still employed.",
+          locale: "zh",
+          classification: "correction",
+          protectionKind: "valid_correction",
+        }),
+    });
+    assert.match(String(pendingCorr.constructor_error), /unsupported:correction/);
+    assert.equal(
+      isActivePendingAnswerResolution((pendingCorr.session ?? pending).pending_answer_resolution),
+      true,
+    );
+
+    const skipAcceptStart = await fixture.buildAnswerSession({
+      sessionId: "sess_r3b2_fu11_goal",
+      locale: "zh",
+      originalQuestion: fixture.DI21_S2_COMPLEX_FIRST_STATEMENT,
+      lastQuestion: "眼下有哪些硬性约束绝对不能突破？",
+    });
+    const proposed = await fixture.captureLightSpecialOrdinary({
+      label: "fu11_goal_propose",
+      session: skipAcceptStart,
+      statement: "我想改成决定是否现在就搬去奥斯汀。",
+      sourceTurnId: "turn_fu11_goal",
+      locale: "zh",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "我想改成决定是否现在就搬去奥斯汀。",
+          locale: "zh",
+          classification: "goal_change",
+          protectionKind: "valid_answer",
+          goal_change_target_quote: "是否现在就搬去奥斯汀",
+        }),
+    });
+    const proposedSession = requireSession(proposed, "fu11_goal_propose");
+    const skipAccept = await fixture.captureLightSpecialOrdinary({
+      label: "fu11_skip_accept",
+      session: proposedSession,
+      statement: "先跳过，但确认更换决策目标。",
+      sourceTurnId: "turn_fu11_skip_accept",
+      locale: "zh",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "先跳过，但确认更换决策目标。",
+          locale: "zh",
+          classification: "clear_answer",
+          protectionKind: "valid_skip",
+          pending_control_resolution: {
+            control_id: proposedSession.pending_intake_control!.items[0]!.item_id,
+            control_kind: "goal_change",
+            resolution: "accept",
+            intent_certainty: "explicit",
+            evidence_summary: "skip cannot confirm the proposed goal",
+          },
+        }),
+    });
+    assert.match(String(skipAccept.constructor_error), /dedicated_judgment_inconsistent/);
+    const afterSkip = skipAccept.session ?? proposedSession;
+    assert.equal(
+      afterSkip.pending_intake_control?.items[0]?.proposed_decision_target,
+      proposedSession.pending_intake_control?.items[0]?.proposed_decision_target,
+    );
+    assert.equal(
+      afterSkip.decision_blueprint?.blueprint_version,
+      proposedSession.decision_blueprint?.blueprint_version,
+    );
+    assert.equal(afterSkip.intake_protection?.invalid_streak ?? 0, proposedSession.intake_protection?.invalid_streak ?? 0);
+
+    const topicSession = await fixture.buildPendingControlSession(start);
+    const topicRound = await fixture.captureLightSpecialOrdinary({
+      label: "fu11_topic_unsupported",
+      session: topicSession,
+      statement: "先保持原主题。",
+      sourceTurnId: "turn_fu11_topic",
+      locale: "zh",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "先保持原主题。",
+          locale: "zh",
+          pending_control_resolution: {
+            control_id: topicSession.pending_intake_control!.items[0]!.item_id,
+            control_kind: "topic_reassessment",
+            resolution: "accept",
+            intent_certainty: "explicit",
+            evidence_summary: "topic revision is not supported in this light path",
+          },
+        }),
+    });
+    assert.match(String(topicRound.constructor_error), /unsupported:topic_change/);
+    assert.equal(
+      (topicRound.session ?? topicSession).decision_blueprint?.blueprint_version,
+      topicSession.decision_blueprint?.blueprint_version,
+    );
   });
 
   await check("length_unicode_mixed_short_and_legacy_homology", async () => {
@@ -2580,6 +3102,18 @@ async function main() {
         (row) => row.source_turn_id === "turn_homology",
       ),
     );
+    assert.equal(
+      isActivePendingAnswerResolution(lightSession.pending_answer_resolution),
+      isActivePendingAnswerResolution(legacySession.pending_answer_resolution),
+    );
+    assert.equal(
+      lightSession.intake_protection?.invalid_streak ?? 0,
+      legacySession.intake_protection?.invalid_streak ?? 0,
+    );
+    assert.equal(
+      lightSession.decision_understanding?.budget.session_asked_count,
+      legacySession.decision_understanding?.budget.session_asked_count,
+    );
     if (lightRound.adapted) {
       const parsed = parsePrimaryQaModelOutput(lightRound.adapted, {
         session: fixture.appendUserAuthoredMessage(homologyStart, {
@@ -2596,6 +3130,660 @@ async function main() {
       });
       assert.equal(parsed.ok, true);
     }
+  });
+
+  await check("current_input_and_dedicated_target_binding_rejects_precisely", async () => {
+    const start = await fixture.buildAnswerSession({
+      sessionId: "sess_r3b2_fu12",
+      locale: "en",
+      originalQuestion: "Should I stay or take the offer?",
+      lastQuestion: "Which hard constraints cannot move right now?",
+    });
+    const inbound = fixture.appendUserAuthoredMessage(start, {
+      statement: "The hard limit is the review window.",
+      sourceTurnId: "turn_fu12_current",
+    });
+    const understanding = await fixture.buildUnderstandingFromSession(inbound);
+    const built = special.buildLightSpecialInterviewRequest({
+      session: inbound,
+      understanding,
+      locale: "en",
+      init_only: false,
+      current_message: {
+        id: "turn_fu12_current",
+        text: "The hard limit is the review window.",
+      },
+    });
+    assert.equal(built.ok, true);
+    if (!built.ok) throw new Error("fu12_build");
+    const output = fixture.syntheticLightSpecialOutput({
+      request: built.request,
+      statement: "The hard limit is the review window.",
+      locale: "en",
+    });
+    const legal = special.parseLightSpecialInterviewOutput(
+      output,
+      built.request,
+      inbound,
+      built.binding,
+      understanding,
+    );
+    assert.equal(legal.ok, true);
+
+    const appended = fixture.appendUserAuthoredMessage(inbound, {
+      statement: "A later user message arrived.",
+      sourceTurnId: "turn_fu12_later",
+    });
+    const staleAppendBuild = special.buildLightSpecialInterviewRequest({
+      session: appended,
+      understanding,
+      locale: "en",
+      init_only: false,
+      current_message: built.request.current_message,
+    });
+    assert.equal(staleAppendBuild.ok, false);
+    if (!staleAppendBuild.ok) {
+      assert.equal(staleAppendBuild.status, "rejected");
+      assert.equal(staleAppendBuild.reason, "stale_current_message");
+    }
+    const staleAppendParse = special.parseLightSpecialInterviewOutput(
+      output,
+      built.request,
+      appended,
+      built.binding,
+      understanding,
+    );
+    assert.equal(staleAppendParse.ok, false);
+    if (!staleAppendParse.ok) {
+      assert.equal(staleAppendParse.status, "rejected");
+      assert.equal(staleAppendParse.reason, "stale_current_message");
+    }
+    if (legal.ok) {
+      const staleAppendAdapt = special.adaptLightSpecialInterviewOutput({
+        parsed: legal.output,
+        request: built.request,
+        session: appended,
+        understanding,
+        binding: built.binding,
+      });
+      assert.equal(staleAppendAdapt.ok, false);
+      if (!staleAppendAdapt.ok) {
+        assert.equal(staleAppendAdapt.status, "rejected");
+        assert.equal(staleAppendAdapt.reason, "stale_current_message");
+      }
+    }
+
+    const textChanged = cloneJson(inbound);
+    const lastUser = [...(textChanged.messages ?? [])].reverse().find((row) => row.role === "user");
+    assert.ok(lastUser);
+    lastUser!.content = "The hard limit is a different window.";
+    const staleTextParse = special.parseLightSpecialInterviewOutput(
+      output,
+      built.request,
+      textChanged,
+      built.binding,
+      understanding,
+    );
+    assert.equal(staleTextParse.ok, false);
+    if (!staleTextParse.ok) {
+      assert.equal(staleTextParse.status, "rejected");
+      assert.equal(staleTextParse.reason, "stale_current_text");
+    }
+
+    const pending = await fixture.buildPendingAnswerSession(start);
+    const pendingInbound = fixture.appendUserAuthoredMessage(pending, {
+      statement: "Yes, that is definite.",
+      sourceTurnId: "turn_fu12_pending",
+    });
+    const pendingUnderstanding = await fixture.buildUnderstandingFromSession(pendingInbound);
+    const pendingBuilt = special.buildLightSpecialInterviewRequest({
+      session: pendingInbound,
+      understanding: pendingUnderstanding,
+      locale: "en",
+      init_only: false,
+      current_message: { id: "turn_fu12_pending", text: "Yes, that is definite." },
+    });
+    assert.equal(pendingBuilt.ok, true);
+    if (!pendingBuilt.ok) throw new Error("fu12_pending_build");
+    const pendingItem = pendingInbound.pending_answer_resolution!.unresolved_items[0]!;
+    const pendingOutput = fixture.syntheticLightSpecialOutput({
+      request: pendingBuilt.request,
+      statement: "Yes, that is definite.",
+      locale: "en",
+      pending_answer_resolution: {
+        item_id: pendingItem.item_id,
+        source_turn_id: pendingItem.source_turn_id,
+        resolution: "explicit",
+        role_code: null,
+        evidence_summary: "user confirmed the pending item",
+      },
+    });
+    const pendingLegal = special.parseLightSpecialInterviewOutput(
+      pendingOutput,
+      pendingBuilt.request,
+      pendingInbound,
+      pendingBuilt.binding,
+      pendingUnderstanding,
+    );
+    assert.equal(pendingLegal.ok, true);
+    const pendingSourceChanged = cloneJson(pendingInbound);
+    pendingSourceChanged.pending_answer_resolution!.unresolved_items[0]!.source_turn_id =
+      "turn_changed_source";
+    const stalePendingParse = special.parseLightSpecialInterviewOutput(
+      pendingOutput,
+      pendingBuilt.request,
+      pendingSourceChanged,
+      pendingBuilt.binding,
+      pendingUnderstanding,
+    );
+    assert.equal(stalePendingParse.ok, false);
+    if (!stalePendingParse.ok) {
+      assert.equal(stalePendingParse.status, "rejected");
+      assert.equal(stalePendingParse.reason, "stale_pending_source_turn");
+    }
+    if (pendingLegal.ok) {
+      const stalePendingAdapt = special.adaptLightSpecialInterviewOutput({
+        parsed: pendingLegal.output,
+        request: pendingBuilt.request,
+        session: pendingSourceChanged,
+        understanding: pendingUnderstanding,
+        binding: pendingBuilt.binding,
+      });
+      assert.equal(stalePendingAdapt.ok, false);
+      if (!stalePendingAdapt.ok) {
+        assert.equal(stalePendingAdapt.reason, "stale_pending_source_turn");
+      }
+    }
+
+    const conflictSession = fixture.withConflictClarification(
+      fixture.cloneSession(start),
+      "conflict_fu12",
+      ["fact_fu12_a", "fact_fu12_b"],
+    );
+    const conflictDc = cloneJson(conflictSession);
+    conflictDc.decision_context = {
+      ...conflictDc.decision_context!,
+      reality_facts: [
+        ...(conflictDc.decision_context?.reality_facts ?? []),
+        {
+          fact_id: "fact_fu12_a",
+          statement: "I can stay.",
+          status: "unverified",
+          verification_level: "user_asserted",
+          source_stage: "collecting",
+          source_turn_id: "turn_fu12_a",
+          user_confirmed: false,
+        },
+        {
+          fact_id: "fact_fu12_b",
+          statement: "I cannot stay.",
+          status: "unverified",
+          verification_level: "user_asserted",
+          source_stage: "collecting",
+          source_turn_id: "turn_fu12_b",
+          user_confirmed: false,
+        },
+      ],
+      conflicts: [
+        ...(conflictDc.decision_context?.conflicts ?? []),
+        {
+          conflict_id: "conflict_fu12",
+          fact_ids: ["fact_fu12_a", "fact_fu12_b"],
+          conflict_field: "statement",
+          statements_snapshot: ["I can stay.", "I cannot stay."],
+          source_refs: [],
+          state: "open",
+          resolution: null,
+          user_confirmation: false,
+          affects_preferred_path: true,
+        },
+      ],
+    };
+    const conflictInbound = fixture.appendUserAuthoredMessage(conflictDc, {
+      statement: "The first statement is accurate.",
+      sourceTurnId: "turn_fu12_conflict",
+    });
+    const conflictUnderstanding = await fixture.buildUnderstandingFromSession(conflictInbound);
+    const conflictBuilt = special.buildLightSpecialInterviewRequest({
+      session: conflictInbound,
+      understanding: conflictUnderstanding,
+      locale: "en",
+      init_only: false,
+      current_message: {
+        id: "turn_fu12_conflict",
+        text: "The first statement is accurate.",
+      },
+    });
+    assert.equal(conflictBuilt.ok, true, conflictBuilt.ok ? "" : conflictBuilt.reason);
+    if (!conflictBuilt.ok) throw new Error("fu12_conflict_build");
+    volumeRows.push({
+      scene: "conflict_construct",
+      request_utf8: fixture.utf8Bytes(JSON.stringify(conflictBuilt.request)),
+      catalog: conflictBuilt.request.inquiry.catalog.length,
+    });
+    const factsChanged = cloneJson(conflictInbound);
+    factsChanged.decision_understanding!.last_sent_question!.conflict_clarification = {
+      conflict_id: "conflict_fu12",
+      fact_ids: ["fact_fu12_a", "fact_fu12_c"],
+    };
+    const staleFactsParse = special.parseLightSpecialInterviewOutput(
+      fixture.syntheticLightSpecialOutput({
+        request: conflictBuilt.request,
+        statement: "The first statement is accurate.",
+        locale: "en",
+        conflict_clarification_resolution: {
+          conflict_id: "conflict_fu12",
+          resolution: "uncertain",
+          selected_fact_id: null,
+          intent_certainty: "ambiguous",
+          evidence_summary: "user did not choose",
+        },
+      }),
+      conflictBuilt.request,
+      factsChanged,
+      conflictBuilt.binding,
+      conflictUnderstanding,
+    );
+    assert.equal(staleFactsParse.ok, false);
+    if (!staleFactsParse.ok) {
+      assert.equal(staleFactsParse.status, "rejected");
+      assert.equal(staleFactsParse.reason, "stale_conflict_facts");
+    }
+  });
+
+  await check("dedicated_legacy_homology_pending_control_and_conflict", async () => {
+    const start = await fixture.buildAnswerSession({
+      sessionId: "sess_r3b2_ded_hom",
+      locale: "en",
+      originalQuestion: "Should I stay or take the offer?",
+      lastQuestion: "Which hard constraints cannot move right now?",
+    });
+    const pending = await fixture.buildPendingAnswerSession(start);
+    const pendingClones = fixture.cloneAndAssertSameSeed(pending);
+    const pendingStatement = "Yes, I am currently employed.";
+    const pendingItem = pending.pending_answer_resolution!.unresolved_items[0]!;
+    const lightPending = await fixture.captureLightSpecialOrdinary({
+      label: "hom_pending_light",
+      session: pendingClones.left,
+      statement: pendingStatement,
+      sourceTurnId: "turn_hom_pending",
+      locale: "zh",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: pendingStatement,
+          locale: "zh",
+          pending_answer_resolution: {
+            item_id: pendingItem.item_id,
+            source_turn_id: pendingItem.source_turn_id,
+            resolution: "explicit",
+            role_code: null,
+            evidence_summary: "user confirmed the pending employment fact",
+          },
+        }),
+    });
+    const legacyPending = await fixture.captureLegacyOrdinary({
+      label: "hom_pending_legacy",
+      session: pendingClones.right,
+      statement: pendingStatement,
+      sourceTurnId: "turn_hom_pending",
+      locale: "zh",
+      injectLegacyOutput: () => ({
+        answer_interpretation: {
+          classification: "clear_answer",
+          extracted_items: [],
+          unresolved_aspects: [],
+          explanation: "The user confirmed the pending employment statement.",
+          goal_change_target_quote: null,
+        },
+        understanding: {
+          current_understanding_narrative:
+            "The user is clarifying a previously unclear employment statement.",
+          understood_labels: [],
+          need_to_understand: [],
+        },
+        report_need_assessment: [],
+        investigation_path: {
+          current_focus: "",
+          selected_need_id: null,
+          formal_question: null,
+          selection_reason: "synthetic_no_selection",
+          deferred_need_ids: [],
+          not_relevant_need_ids: [],
+          already_sufficient_need_ids: [],
+          insufficient_evidence_need_ids: [],
+          topic_reassessment_required: false,
+          next_focus_hints: [],
+          topic_hypothesis: null,
+        },
+        question_preferences: [],
+        response: {
+          response_text: "I recorded the clarified employment statement and will continue from there.",
+          suggested_replies: [
+            { label: "Stay", value: "I want to stay" },
+            { label: "Leave", value: "I want to leave" },
+            { label: "Unsure", value: "I am still comparing" },
+          ],
+        },
+        pending_control_resolution: null,
+        pending_answer_resolution: {
+          item_id: pendingItem.item_id,
+          source_turn_id: pendingItem.source_turn_id,
+          resolution: "explicit",
+          role_code: null,
+          evidence_summary: "user confirmed the pending employment fact",
+        },
+        intake_protection_resolution: {
+          kind: "valid_answer",
+          evidence_summary: "synthetic protection judgment from this turn",
+        },
+        conflict_clarification_resolution: null,
+      }),
+    });
+    const lightPendingSession = requireSession(lightPending, "hom_pending_light");
+    const legacyPendingSession = requireSession(legacyPending, "hom_pending_legacy");
+    assert.equal(lightPending.constructor_error, null, String(lightPending.constructor_error));
+    assert.equal(
+      isActivePendingAnswerResolution(lightPendingSession.pending_answer_resolution),
+      isActivePendingAnswerResolution(legacyPendingSession.pending_answer_resolution),
+    );
+    const lightPendingFacts = (lightPendingSession.decision_context?.reality_facts ?? []).filter(
+      (row) => row.source_turn_id === pendingItem.source_turn_id,
+    );
+    const legacyPendingFacts = (legacyPendingSession.decision_context?.reality_facts ?? []).filter(
+      (row) => row.source_turn_id === pendingItem.source_turn_id,
+    );
+    assert.equal(lightPendingFacts.length, legacyPendingFacts.length);
+    assert.equal(lightPendingFacts[0]?.statement, legacyPendingFacts[0]?.statement);
+    assert.equal(
+      lightPendingSession.intake_protection?.invalid_streak ?? 0,
+      legacyPendingSession.intake_protection?.invalid_streak ?? 0,
+    );
+    assert.equal(
+      lightPendingSession.decision_understanding?.budget.session_asked_count,
+      legacyPendingSession.decision_understanding?.budget.session_asked_count,
+    );
+
+    const aspect = await fixture.captureLightSpecialOrdinary({
+      label: "hom_control_aspect",
+      session: start,
+      statement: "The hard limit depends on something I still need to check.",
+      sourceTurnId: "turn_hom_aspect",
+      locale: "en",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "The hard limit depends on something I still need to check.",
+          locale: "en",
+          classification: "partial_answer",
+          protectionKind: "valid_uncertain",
+          unresolvedAspects: ["the binding time limit is still unchecked"],
+        }),
+    });
+    const aspectSession = requireSession(aspect, "hom_control_aspect");
+    const controlClones = fixture.cloneAndAssertSameSeed(aspectSession);
+    const controlStatement = "The written offer expires in three weeks.";
+    const lightControl = await fixture.captureLightSpecialOrdinary({
+      label: "hom_control_light",
+      session: controlClones.left,
+      statement: controlStatement,
+      sourceTurnId: "turn_hom_control",
+      locale: "en",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: controlStatement,
+          locale: "en",
+          classification: "clear_answer",
+          protectionKind: "valid_answer",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: controlStatement,
+              role_code_hint: lastRole(aspectSession),
+              certainty: "explicit",
+              text: controlStatement,
+            },
+          ],
+        }),
+    });
+    const legacyControl = await fixture.captureLegacyOrdinary({
+      label: "hom_control_legacy",
+      session: controlClones.right,
+      statement: controlStatement,
+      sourceTurnId: "turn_hom_control",
+      locale: "en",
+      injectLegacyOutput: ({ previousAssessment }) => ({
+        answer_interpretation: {
+          classification: "clear_answer",
+          extracted_items: [
+            {
+              text: controlStatement,
+              semantic_kind: "reality_fact",
+              role_code_hint: lastRole(aspectSession),
+              role_hint: null,
+              certainty: "explicit",
+              source_quote: controlStatement,
+            },
+          ],
+          unresolved_aspects: [],
+          explanation: "The user stated the written offer expiry.",
+          goal_change_target_quote: null,
+        },
+        understanding: {
+          current_understanding_narrative:
+            "The user clarified the previously unresolved time limit.",
+          understood_labels: [],
+          need_to_understand: [],
+        },
+        report_need_assessment: previousAssessment,
+        investigation_path: {
+          current_focus: "",
+          selected_need_id: null,
+          formal_question: null,
+          selection_reason: "synthetic_no_selection",
+          deferred_need_ids: [],
+          not_relevant_need_ids: [],
+          already_sufficient_need_ids: [],
+          insufficient_evidence_need_ids: [],
+          topic_reassessment_required: false,
+          next_focus_hints: [],
+          topic_hypothesis: null,
+        },
+        question_preferences: [],
+        response: {
+          response_text: "I recorded the clarified time limit and will continue the comparison.",
+          suggested_replies: [
+            { label: "Time", value: "The hard limit is the time window" },
+            { label: "Money", value: "I cannot accept more than three months without income" },
+            { label: "Family", value: "Family responsibility is a hard constraint" },
+          ],
+        },
+        pending_control_resolution: null,
+        pending_answer_resolution: null,
+        intake_protection_resolution: {
+          kind: "valid_answer",
+          evidence_summary: "synthetic protection judgment from this turn",
+        },
+        conflict_clarification_resolution: null,
+      }),
+    });
+    const lightControlSession = requireSession(lightControl, "hom_control_light");
+    const legacyControlSession = requireSession(legacyControl, "hom_control_legacy");
+    assert.equal(lightControl.constructor_error, null, String(lightControl.constructor_error));
+    assert.equal(
+      addedFacts(aspectSession, lightControlSession).length,
+      addedFacts(aspectSession, legacyControlSession).length,
+    );
+    assert.equal(
+      addedFacts(aspectSession, lightControlSession)[0]?.source_turn_id,
+      addedFacts(aspectSession, legacyControlSession)[0]?.source_turn_id,
+    );
+    assert.equal(
+      isActivePendingIntakeControl(lightControlSession.pending_intake_control),
+      isActivePendingIntakeControl(legacyControlSession.pending_intake_control),
+    );
+    assert.equal(
+      lightControlSession.decision_understanding?.budget.session_asked_count,
+      legacyControlSession.decision_understanding?.budget.session_asked_count,
+    );
+
+    const conflictSeed = fixture.withConflictClarification(
+      fixture.cloneSession(start),
+      "conflict_hom",
+      ["fact_hom_a", "fact_hom_b"],
+    );
+    conflictSeed.decision_context = {
+      ...conflictSeed.decision_context!,
+      reality_facts: [
+        ...(conflictSeed.decision_context?.reality_facts ?? []),
+        {
+          fact_id: "fact_hom_a",
+          statement: "I can stay at the current company.",
+          status: "unverified",
+          verification_level: "user_asserted",
+          source_stage: "collecting",
+          source_turn_id: "turn_hom_a",
+          user_confirmed: false,
+        },
+        {
+          fact_id: "fact_hom_b",
+          statement: "I cannot stay; the only real option is the Austin offer.",
+          status: "unverified",
+          verification_level: "user_asserted",
+          source_stage: "collecting",
+          source_turn_id: "turn_hom_b",
+          user_confirmed: false,
+        },
+      ],
+      conflicts: [
+        ...(conflictSeed.decision_context?.conflicts ?? []),
+        {
+          conflict_id: "conflict_hom",
+          fact_ids: ["fact_hom_a", "fact_hom_b"],
+          conflict_field: "statement",
+          statements_snapshot: [
+            "I can stay at the current company.",
+            "I cannot stay; the only real option is the Austin offer.",
+          ],
+          source_refs: [
+            { fact_id: "fact_hom_a", source_stage: "collecting", source_turn_id: "turn_hom_a" },
+            { fact_id: "fact_hom_b", source_stage: "collecting", source_turn_id: "turn_hom_b" },
+          ],
+          state: "open",
+          resolution: null,
+          user_confirmation: false,
+          affects_preferred_path: true,
+        },
+      ],
+    };
+    const conflictClones = fixture.cloneAndAssertSameSeed(conflictSeed);
+    const conflictStatement = "The first statement is the accurate one.";
+    const lightConflict = await fixture.captureLightSpecialOrdinary({
+      label: "hom_conflict_light",
+      session: conflictClones.left,
+      statement: conflictStatement,
+      sourceTurnId: "turn_hom_conflict",
+      locale: "en",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: conflictStatement,
+          locale: "en",
+          conflict_clarification_resolution: {
+            conflict_id: "conflict_hom",
+            resolution: "select_fact",
+            selected_fact_id: "fact_hom_a",
+            intent_certainty: "explicit",
+            evidence_summary: "user explicitly chose the first recorded statement",
+          },
+        }),
+    });
+    const legacyConflict = await fixture.captureLegacyOrdinary({
+      label: "hom_conflict_legacy",
+      session: conflictClones.right,
+      statement: conflictStatement,
+      sourceTurnId: "turn_hom_conflict",
+      locale: "en",
+      injectLegacyOutput: () => ({
+        answer_interpretation: {
+          classification: "clear_answer",
+          extracted_items: [],
+          unresolved_aspects: [],
+          explanation: "The user selected the first recorded statement.",
+          goal_change_target_quote: null,
+        },
+        understanding: {
+          current_understanding_narrative:
+            "The user resolved which of the two recorded statements is accurate.",
+          understood_labels: [],
+          need_to_understand: [],
+        },
+        report_need_assessment: [],
+        investigation_path: {
+          current_focus: "",
+          selected_need_id: null,
+          formal_question: null,
+          selection_reason: "synthetic_no_selection",
+          deferred_need_ids: [],
+          not_relevant_need_ids: [],
+          already_sufficient_need_ids: [],
+          insufficient_evidence_need_ids: [],
+          topic_reassessment_required: false,
+          next_focus_hints: [],
+          topic_hypothesis: null,
+        },
+        question_preferences: [],
+        response: {
+          response_text: "I kept the selected statement and closed that clarification.",
+          suggested_replies: [
+            { label: "Stay", value: "I want to stay" },
+            { label: "Leave", value: "I want to leave" },
+            { label: "Unsure", value: "I am still comparing" },
+          ],
+        },
+        pending_control_resolution: null,
+        pending_answer_resolution: null,
+        intake_protection_resolution: {
+          kind: "valid_answer",
+          evidence_summary: "synthetic protection judgment from this turn",
+        },
+        conflict_clarification_resolution: {
+          conflict_id: "conflict_hom",
+          resolution: "select_fact",
+          selected_fact_id: "fact_hom_a",
+          intent_certainty: "explicit",
+          evidence_summary: "user explicitly chose the first recorded statement",
+        },
+      }),
+    });
+    const lightConflictSession = lightConflict.session ?? conflictClones.left;
+    const legacyConflictSession = legacyConflict.session ?? conflictClones.right;
+    if (lightConflict.constructor_error || legacyConflict.constructor_error) {
+      throw new Error(
+        `conflict_homology_path_not_executed:${JSON.stringify({
+          light: lightConflict.constructor_error,
+          legacy: legacyConflict.constructor_error,
+          light_turn: lightConflict.turn_result,
+          legacy_turn: legacyConflict.turn_result,
+        })}`,
+      );
+    }
+    const lightResolved = (lightConflictSession.decision_context?.conflicts ?? []).find(
+      (row) => row.conflict_id === "conflict_hom",
+    );
+    const legacyResolved = (legacyConflictSession.decision_context?.conflicts ?? []).find(
+      (row) => row.conflict_id === "conflict_hom",
+    );
+    assert.equal(lightResolved?.state, legacyResolved?.state);
+    assert.equal(
+      lightConflictSession.intake_protection?.invalid_streak ?? 0,
+      legacyConflictSession.intake_protection?.invalid_streak ?? 0,
+    );
+    assert.equal(
+      lightConflictSession.decision_understanding?.budget.session_asked_count,
+      legacyConflictSession.decision_understanding?.budget.session_asked_count,
+    );
   });
 
   await fixture.restoreDi21DateClock();
