@@ -562,6 +562,195 @@ async function main() {
     });
   }
 
+  async function collectReadyEstimateStop(sessionId: string): Promise<POJUSessionState> {
+    const opening = await fixture.captureLightSpecialOpening({
+      label: `${sessionId}_open`,
+      statement: fixture.MARCUS_PUBLIC_FIRST,
+      locale: "en",
+      sessionId,
+      sourceTurnId: `${sessionId}_open`,
+    });
+    assert.equal(opening.constructor_error, null, String(opening.constructor_error));
+    let session = requireSession(opening, `${sessionId}_open`);
+    if (opening.plan && opening.authorized_question) {
+      const attached = await fixture.attachLightSpecialAuthorizedSend({
+        round: opening,
+        turnId: `${sessionId}_open`,
+        assistantTurnId: `${sessionId}_asst_open`,
+        locale: "en",
+      });
+      session = attached.session;
+    }
+    session = await continueUntilStop({
+      session,
+      sessionId,
+      locale: "en",
+      until: "ready",
+      answerStyle: "estimate",
+    });
+    assert.equal(session.decision_understanding?.readiness.verdict, "ready_for_final_confirm");
+    assert.equal(sessionReadyForFinalConfirm(session), true);
+    return session;
+  }
+
+  function lastSentRole(session: POJUSessionState): string {
+    const role = session.decision_understanding?.last_sent_question?.fact_role_codes?.[0];
+    if (!role) throw new Error("missing_last_sent_role");
+    return role;
+  }
+
+  async function collectClarifiedConflictThenReady(sessionId: string): Promise<{
+    session: POJUSessionState;
+    conflictId: string;
+    selectedFactId: string;
+    unselectedFactId: string;
+  }> {
+    const start = await fixture.buildAnswerSession({
+      sessionId,
+      locale: "en",
+      originalQuestion: "Should I stay or take the offer?",
+      lastQuestion: "Which options are actually available right now?",
+    });
+    const first = "I can stay at the current company.";
+    const write = await fixture.captureLightSpecialOrdinary({
+      label: `${sessionId}_conflict_first`,
+      session: start,
+      statement: first,
+      sourceTurnId: `${sessionId}_cf_first`,
+      locale: "en",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: first,
+          locale: "en",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: first,
+              role_code_hint: lastSentRole(start),
+              certainty: "explicit",
+              text: first,
+            },
+          ],
+        }),
+    });
+    const afterFirst = requireSession(write, `${sessionId}_conflict_first`);
+    const second = "I cannot stay; the only real option is the Austin offer.";
+    const contradicted = await fixture.captureLightSpecialOrdinary({
+      label: `${sessionId}_conflict_second`,
+      session: afterFirst,
+      statement: second,
+      sourceTurnId: `${sessionId}_cf_second`,
+      locale: "en",
+      injectOutput: ({ request }) => {
+        const lastDirs = new Set(request.last_question?.dir_ids ?? []);
+        const associated = request.inquiry.catalog.find((row) => {
+          if (!row.formal_selection_eligible) return false;
+          const need = REPORT_INFORMATION_NEEDS.find((item) => item.need_id === row.need_id);
+          return (need?.dir_ids ?? []).some((dirId) => lastDirs.has(dirId));
+        });
+        return fixture.syntheticLightSpecialOutput({
+          request,
+          statement: second,
+          locale: "en",
+          classification: "contradiction",
+          protectionKind: "valid_answer",
+          askMode: "ask",
+          preferredNeedId: associated?.need_id ?? fixture.DI21_NEED_CONSTRAINTS,
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: second,
+              role_code_hint: lastSentRole(afterFirst),
+              certainty: "explicit",
+              text: second,
+            },
+          ],
+        });
+      },
+    });
+    let conflictSession = requireSession(contradicted, `${sessionId}_conflict_second`);
+    const open = (conflictSession.decision_context?.conflicts ?? []).filter(
+      (row) => row.state === "open",
+    );
+    if (open.length < 1) {
+      throw new Error(`${sessionId}_open_conflict_missing`);
+    }
+    const conflict = open[0]!;
+    if (contradicted.plan && contradicted.authorized_question) {
+      const attached = await fixture.attachLightSpecialAuthorizedSend({
+        round: contradicted,
+        turnId: `${sessionId}_cf_second`,
+        assistantTurnId: `${sessionId}_asst_cf_second`,
+        locale: "en",
+      });
+      conflictSession = attached.session;
+    }
+    const sent = conflictSession.decision_understanding?.last_sent_question?.conflict_clarification;
+    if (!sent) {
+      throw new Error(`${sessionId}_conflict_clarification_not_sent`);
+    }
+    const selectedFactId = sent.fact_ids[0];
+    const unselectedFactId = sent.fact_ids.find((id) => id !== selectedFactId);
+    if (!selectedFactId || !unselectedFactId) {
+      throw new Error(`${sessionId}_conflict_member_ids_missing`);
+    }
+    const selected = await fixture.captureLightSpecialOrdinary({
+      label: `${sessionId}_conflict_select`,
+      session: conflictSession,
+      statement: "The first statement is the accurate one.",
+      sourceTurnId: `${sessionId}_cf_select`,
+      locale: "en",
+      injectOutput: ({ request }) =>
+        fixture.syntheticLightSpecialOutput({
+          request,
+          statement: "The first statement is the accurate one.",
+          locale: "en",
+          conflict_clarification_resolution: {
+            conflict_id: sent.conflict_id,
+            resolution: "select_fact",
+            selected_fact_id: selectedFactId,
+            intent_certainty: "explicit",
+            evidence_summary: "user explicitly chose the first recorded statement",
+          },
+        }),
+    });
+    let selectedSession = requireSession(selected, `${sessionId}_conflict_select`);
+    const resolved = (selectedSession.decision_context?.conflicts ?? []).find(
+      (row) => row.conflict_id === sent.conflict_id,
+    );
+    if (resolved?.state !== "clarified" || resolved.user_confirmation !== true) {
+      throw new Error(`${sessionId}_conflict_not_clarified`);
+    }
+    const parsed = JSON.parse(resolved.resolution ?? "") as { selected_fact_id?: unknown };
+    if (parsed.selected_fact_id !== selectedFactId) {
+      throw new Error(`${sessionId}_selected_fact_mismatch:${String(parsed.selected_fact_id)}`);
+    }
+    if (selected.plan && selected.authorized_question) {
+      const attached = await fixture.attachLightSpecialAuthorizedSend({
+        round: selected,
+        turnId: `${sessionId}_cf_select`,
+        assistantTurnId: `${sessionId}_asst_cf_select`,
+        locale: "en",
+      });
+      selectedSession = attached.session;
+    }
+    const readySession = await continueUntilStop({
+      session: selectedSession,
+      sessionId,
+      locale: "en",
+      until: "ready",
+      answerStyle: "explicit",
+    });
+    assert.equal(readySession.decision_understanding?.readiness.verdict, "ready_for_final_confirm");
+    return {
+      session: readySession,
+      conflictId: sent.conflict_id,
+      selectedFactId,
+      unselectedFactId,
+    };
+  }
+
   function scanEligibleOpenNeeds(session: POJUSessionState): {
     hits: Array<{
       need_id: string;
@@ -644,22 +833,154 @@ async function main() {
     return { hits, rejects };
   }
 
-  function authorizedHistoricalSupplementRole(session: POJUSessionState): string {
+  function authorizedHistoricalSupplementRole(
+    session: POJUSessionState,
+    review: { evidence_refs: Array<{ kind: string; id: string; current: boolean }> },
+  ): {
+    fact_id: string;
+    source_turn_id: string;
+    role_code: string;
+    dir_id: string;
+    fact_role: string;
+    statement: string;
+  } {
     const sources = new Map(
       (session.intake_answer_sources ?? []).map((row) => [row.source_turn_id, row] as const),
     );
+    const currentIds = new Set(
+      review.evidence_refs
+        .filter((row) => row.kind === "reality_fact" && row.current)
+        .map((row) => row.id),
+    );
+    const refs = reviewMod.buildFinalReviewEditReferences({
+      session,
+      review: review as never,
+    });
+    const candidates: Array<{
+      fact_id: string;
+      source_turn_id: string;
+      role_code: string;
+      dir_id: string;
+      fact_role: string;
+    }> = [];
     for (const fact of session.decision_context?.reality_facts ?? []) {
-      if (fact.status !== "unverified" && fact.status !== "confirmed") continue;
-      const record = fact.source_turn_id ? sources.get(fact.source_turn_id) : undefined;
+      if (!currentIds.has(fact.fact_id)) continue;
+      if (!fact.source_turn_id) continue;
+      const record = sources.get(fact.source_turn_id);
       if (!record) continue;
-      const dirId = fact.related_dir_ids?.[0];
-      const role = fact.fact_roles?.[0];
-      if (!dirId || !role) continue;
-      const code = `v1/dir/${dirId}/role/${role}`;
-      if (!record.authorized_role_codes.includes(code)) continue;
-      return code;
+      for (const dirId of fact.related_dir_ids ?? []) {
+        for (const role of fact.fact_roles ?? []) {
+          const code = `v1/dir/${dirId}/role/${role}`;
+          if (!record.authorized_role_codes.includes(code)) continue;
+          const sourceKeys = new Set(
+            refs
+              .filter((row) => row.kind !== "correction_target" && row.role_code === code)
+              .map((row) =>
+                row.kind === "open_need"
+                  ? `need:${row.need_id ?? ""}`
+                  : `asr:${row.source_turn_id ?? ""}`,
+              ),
+          );
+          if (sourceKeys.size !== 1) continue;
+          candidates.push({
+            fact_id: fact.fact_id,
+            source_turn_id: fact.source_turn_id,
+            role_code: code,
+            dir_id: dirId,
+            fact_role: role,
+          });
+        }
+      }
     }
-    throw new Error("no_historically_authorized_supplement_role");
+    const unique = candidates.find((row) => {
+      const sameRole = candidates.filter((item) => item.role_code === row.role_code);
+      const factIds = new Set(sameRole.map((item) => item.fact_id));
+      const turnIds = new Set(sameRole.map((item) => item.source_turn_id));
+      return factIds.size === 1 && turnIds.size === 1 && !row.role_code.includes("constraint");
+    });
+    if (!unique) {
+      throw new Error(
+        `no_unique_historically_authorized_supplement_source:${JSON.stringify(candidates)}`,
+      );
+    }
+    return {
+      ...unique,
+      statement: `I supplement the currently authorized ${unique.fact_role} detail for this decision.`,
+    };
+  }
+
+  function authorizedOptionStopSource(
+    session: POJUSessionState,
+    review: { evidence_refs: Array<{ kind: string; id: string; current: boolean }> },
+    optionFactId: string,
+    optionTurnId: string,
+  ): {
+    fact_id: string;
+    source_turn_id: string;
+    role_code: string;
+    dir_id: string;
+    fact_role: string;
+  } {
+    assert.equal(sessionReadyForFinalConfirm(session), true);
+    assert.equal(session.decision_understanding?.last_sent_question ?? null, null);
+    const fact = (session.decision_context?.reality_facts ?? []).find(
+      (row) => row.fact_id === optionFactId,
+    );
+    assert.ok(fact, "option_fact_missing");
+    assert.equal(fact!.source_turn_id, optionTurnId);
+    assert.equal((fact!.fact_roles ?? []).includes("option"), true);
+    assert.equal((fact!.related_dir_ids ?? []).includes("DIR-OPT-ON-TABLE"), true);
+    const record = (session.intake_answer_sources ?? []).find(
+      (row) => row.source_turn_id === optionTurnId,
+    );
+    assert.ok(record, "option_historical_asr_missing");
+    assert.equal(record!.turn_kind, "ordinary_answer");
+    assert.equal(record!.authorized_role_codes.includes(fixture.DI21_OPTION_ROLE), true);
+    assert.equal(record!.authorized_dir_ids.includes("DIR-OPT-ON-TABLE"), true);
+    assert.ok(record!.sent_question_id.length > 0, "option_sent_question_id_missing");
+    assert.ok(record!.sent_question_text.length > 0, "option_sent_question_text_missing");
+    const shown = review.evidence_refs.find(
+      (row) => row.kind === "reality_fact" && row.id === optionFactId && row.current,
+    );
+    assert.ok(shown, "option_fact_not_currently_displayed");
+    const refs = reviewMod.buildFinalReviewEditReferences({
+      session,
+      review: review as never,
+    });
+    const optionSupplementRefs = refs.filter(
+      (row) => row.kind !== "correction_target" && row.role_code === fixture.DI21_OPTION_ROLE,
+    );
+    const sourceKeys = new Set(
+      optionSupplementRefs.map((row) =>
+        row.kind === "open_need" ? `need:${row.need_id ?? ""}` : `asr:${row.source_turn_id ?? ""}`,
+      ),
+    );
+    assert.equal(
+      sourceKeys.size,
+      1,
+      `option_authorization_source_not_unique:${JSON.stringify([...sourceKeys])}`,
+    );
+    assert.equal(
+      optionSupplementRefs.every(
+        (row) =>
+          row.kind === "historical_role" &&
+          row.fact_id === optionFactId &&
+          row.source_turn_id === optionTurnId,
+      ),
+      true,
+      "option_source_identity_mismatch_with_original_send",
+    );
+    assert.equal(
+      correctableFactIds(session, "turn_probe_option_unique", "DIR-OPT-ON-TABLE", "option").length,
+      1,
+    );
+    return {
+      fact_id: optionFactId,
+      source_turn_id: optionTurnId,
+      role_code: fixture.DI21_OPTION_ROLE,
+      dir_id: "DIR-OPT-ON-TABLE",
+      fact_role: "option",
+    };
   }
 
   function wrapPersist(store: ReturnType<typeof fixture.createIsolatedMemoryPersist>) {
@@ -670,11 +991,51 @@ async function main() {
         previous: POJUSessionState,
         next: POJUSessionState,
         idempotency_key: string,
+        expected?: { context_id: string; context_version: number },
       ) => {
         calls += 1;
+        if (
+          expected &&
+          (previous.decision_context?.context_id !== expected.context_id ||
+            previous.decision_context?.version !== expected.context_version)
+        ) {
+          return {
+            session: previous,
+            committed: false,
+            error: "persist_version_mismatch",
+          };
+        }
         return store.persist(previous, next, idempotency_key);
       },
     };
+  }
+
+  async function readyStopController(sessionId: string) {
+    const readyStop = await collectUntilReady(sessionId);
+    const stopSession = readyStop.session;
+    const store = fixture.createIsolatedMemoryPersist();
+    const controller = reviewMod.createLightInterviewFinalReviewController({
+      session_id: stopSession.session_id,
+      persist: store.persist,
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    const built = controller.buildFinalReview(stopSession);
+    if (!built.ok) throw new Error(`${sessionId}_build_failed:${built.reason}`);
+    const currentFact = (stopSession.decision_context?.reality_facts ?? []).find((fact) => {
+      const record = (stopSession.intake_answer_sources ?? []).find(
+        (row) => row.source_turn_id === fact.source_turn_id,
+      );
+      const dirId = fact.related_dir_ids?.[0];
+      const role = fact.fact_roles?.[0];
+      if (!record || !dirId || !role) return false;
+      if (!record.authorized_role_codes.includes(`v1/dir/${dirId}/role/${role}`)) {
+        return false;
+      }
+      return correctableFactIds(stopSession, "turn_probe_unique", dirId, role).length === 1;
+    });
+    if (!currentFact) throw new Error(`${sessionId}_missing_unique_historical_fact`);
+    const histRole = `v1/dir/${currentFact.related_dir_ids![0]}/role/${currentFact.fact_roles![0]}`;
+    return { stopSession, store, controller, built, histRole, currentFact };
   }
 
   const ready = await collectUntilReady("sess_r3c_ready");
@@ -804,16 +1165,35 @@ async function main() {
     assertNoSideEffects(session, "budget");
   });
 
-  await check("classifications_keep_estimate_unknown_declined_without_promotion", () => {
-    const built = controller.currentReview();
-    assert.ok(built);
-    for (const ref of built!.evidence_refs) {
-      if (ref.verification_level === "user_estimate") {
-        assert.equal(ref.classification, "user_estimate");
-        assert.notEqual(ref.status, "confirmed");
-      }
-      if (ref.status === "unknown") assert.equal(ref.classification, "unknown");
-      if (ref.status === "declined") assert.equal(ref.classification, "declined");
+  await check("classifications_keep_estimate_unknown_declined_without_promotion", async () => {
+    const estimateStop = await collectReadyEstimateStop("sess_r3c_estimate_class");
+    const estimateFacts = (estimateStop.decision_context?.reality_facts ?? []).filter(
+      (row) => row.verification_level === "user_estimate",
+    );
+    assert.ok(estimateFacts.length > 0, "estimate_sample_missing");
+    const estimateController = reviewMod.createLightInterviewFinalReviewController({
+      session_id: estimateStop.session_id,
+      persist: persist.persist,
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    const built = estimateController.buildFinalReview(estimateStop);
+    assert.equal(built.ok, true);
+    if (!built.ok) throw new Error(built.reason);
+    const estimates = built.review.evidence_refs.filter(
+      (row) => row.verification_level === "user_estimate",
+    );
+    assert.ok(estimates.length > 0, "estimate_sample_missing");
+    for (const ref of estimates) {
+      assert.equal(ref.classification, "user_estimate");
+      assert.notEqual(ref.status, "confirmed");
+    }
+    const unknowns = built.review.evidence_refs.filter((row) => row.status === "unknown");
+    const declined = built.review.evidence_refs.filter((row) => row.status === "declined");
+    for (const ref of unknowns) assert.equal(ref.classification, "unknown");
+    for (const ref of declined) assert.equal(ref.classification, "declined");
+    if (built.review.desired_outcome) {
+      assert.notEqual(built.review.desired_outcome, "unknown");
+      assert.notEqual(built.review.desired_outcome, "declined");
     }
   });
 
@@ -1388,14 +1768,16 @@ async function main() {
   });
 
   await check("unauthorized_role_forged_need_and_stale_review_write_nothing", async () => {
-    const beforeFacts = cloneJson(editSession.decision_context?.reality_facts ?? []);
+    const ready = await readyStopController("sess_r3c_unauth");
+    const beforeFacts = cloneJson(ready.stopSession.decision_context?.reality_facts ?? []);
     const statement = "This should not bind to a forged target.";
-    const began = editController.beginFinalReviewUpdate(editSession);
-    const inbound = fixture.appendUserAuthoredMessage(editSession, {
+    const began = ready.controller.beginFinalReviewUpdate(ready.stopSession);
+    assert.equal(began.ok, true);
+    const inbound = fixture.appendUserAuthoredMessage(ready.stopSession, {
       statement,
       sourceTurnId: "turn_r3c_unauth",
     });
-    const rejected = await editController.completeFinalReviewUpdate({
+    const rejected = await ready.controller.completeFinalReviewUpdate({
       session: inbound,
       statement,
       source_turn_id: "turn_r3c_unauth",
@@ -1421,12 +1803,12 @@ async function main() {
     assert.equal(rejected.ok, true);
     if (rejected.ok) assert.equal(rejected.status, "needs_clarification");
     assert.deepEqual(inbound.decision_context?.reality_facts ?? [], beforeFacts);
-    const click = await editController.confirmCurrentFinalReview({
+    const click = await ready.controller.confirmCurrentFinalReview({
       event: {
         type: "confirm_and_generate_report",
-        session_id: editSession.session_id,
-        review_id: editBuilt.review.review_id,
-        review_revision: 1,
+        session_id: ready.stopSession.session_id,
+        review_id: ready.built.review.review_id,
+        review_revision: ready.built.review.review_revision,
       },
       loadSession: () => inbound,
     });
@@ -1434,14 +1816,16 @@ async function main() {
   });
 
   await check("unlocated_quote_overlong_and_vague_keep_original_without_fake_facts", async () => {
-    const before = cloneJson(editSession.decision_context?.reality_facts ?? []);
+    const unlocatedReady = await readyStopController("sess_r3c_unlocated");
+    const before = cloneJson(unlocatedReady.stopSession.decision_context?.reality_facts ?? []);
     const unlocated = "The quote will not match this sentence.";
-    let began = editController.beginFinalReviewUpdate(editSession);
-    let inbound = fixture.appendUserAuthoredMessage(editSession, {
+    let began = unlocatedReady.controller.beginFinalReviewUpdate(unlocatedReady.stopSession);
+    assert.equal(began.ok, true);
+    let inbound = fixture.appendUserAuthoredMessage(unlocatedReady.stopSession, {
       statement: unlocated,
       sourceTurnId: "turn_r3c_unlocated",
     });
-    const badQuote = await editController.completeFinalReviewUpdate({
+    const badQuote = await unlocatedReady.controller.completeFinalReviewUpdate({
       session: inbound,
       statement: unlocated,
       source_turn_id: "turn_r3c_unlocated",
@@ -1457,7 +1841,7 @@ async function main() {
             {
               kind: "reality_fact",
               source_quote: "not in the message",
-              role_code_hint: histRole,
+              role_code_hint: unlocatedReady.histRole,
               certainty: "explicit",
               text: "not in the message",
             },
@@ -1467,13 +1851,15 @@ async function main() {
     assert.equal(badQuote.ok, false);
     assert.deepEqual(inbound.decision_context?.reality_facts ?? [], before);
 
+    const longReady = await readyStopController("sess_r3c_long");
     const long = fixture.padToUtf16(501, "overlong-final-review-");
-    began = editController.beginFinalReviewUpdate(editSession);
-    inbound = fixture.appendUserAuthoredMessage(editSession, {
+    began = longReady.controller.beginFinalReviewUpdate(longReady.stopSession);
+    assert.equal(began.ok, true);
+    inbound = fixture.appendUserAuthoredMessage(longReady.stopSession, {
       statement: long,
       sourceTurnId: "turn_r3c_long",
     });
-    const overlong = await editController.completeFinalReviewUpdate({
+    const overlong = await longReady.controller.completeFinalReviewUpdate({
       session: inbound,
       statement: long,
       source_turn_id: "turn_r3c_long",
@@ -1489,7 +1875,7 @@ async function main() {
             {
               kind: "reality_fact",
               source_quote: "overlong-final-review-",
-              role_code_hint: histRole,
+              role_code_hint: longReady.histRole,
               certainty: "explicit",
               text: "overlong-final-review-",
             },
@@ -1502,13 +1888,15 @@ async function main() {
       assert.equal(overlong.session.messages?.some((row) => row.content === long), true);
     }
 
+    const vagueReady = await readyStopController("sess_r3c_vague");
     const vague = "I am still not sure about that part.";
-    began = editController.beginFinalReviewUpdate(editSession);
-    inbound = fixture.appendUserAuthoredMessage(editSession, {
+    began = vagueReady.controller.beginFinalReviewUpdate(vagueReady.stopSession);
+    assert.equal(began.ok, true);
+    inbound = fixture.appendUserAuthoredMessage(vagueReady.stopSession, {
       statement: vague,
       sourceTurnId: "turn_r3c_vague",
     });
-    const vagueResult = await editController.completeFinalReviewUpdate({
+    const vagueResult = await vagueReady.controller.completeFinalReviewUpdate({
       session: inbound,
       statement: vague,
       source_turn_id: "turn_r3c_vague",
@@ -1525,7 +1913,7 @@ async function main() {
             {
               kind: "reality_fact",
               source_quote: vague,
-              role_code_hint: histRole,
+              role_code_hint: vagueReady.histRole,
               certainty: "unclear",
               text: vague,
             },
@@ -1533,18 +1921,23 @@ async function main() {
         }),
     });
     assert.equal(vagueResult.ok, true);
-    if (vagueResult.ok) assert.equal(vagueResult.status, "needs_clarification");
+    if (vagueResult.ok) {
+      assert.equal(vagueResult.status, "needs_clarification");
+      assert.ok(vagueResult.session.pending_answer_resolution);
+    }
   });
 
   await check("unknown_declined_without_explicit_target_do_not_batch_markers", async () => {
-    const before = (editSession.decision_context?.reality_facts ?? []).length;
+    const unknownReady = await readyStopController("sess_r3c_unknown");
+    const before = (unknownReady.stopSession.decision_context?.reality_facts ?? []).length;
     const statement = "I don't know.";
-    const began = editController.beginFinalReviewUpdate(editSession);
-    const inbound = fixture.appendUserAuthoredMessage(editSession, {
+    const began = unknownReady.controller.beginFinalReviewUpdate(unknownReady.stopSession);
+    assert.equal(began.ok, true);
+    const inbound = fixture.appendUserAuthoredMessage(unknownReady.stopSession, {
       statement,
       sourceTurnId: "turn_r3c_unknown",
     });
-    const result = await editController.completeFinalReviewUpdate({
+    const result = await unknownReady.controller.completeFinalReviewUpdate({
       session: inbound,
       statement,
       source_turn_id: "turn_r3c_unknown",
@@ -1564,13 +1957,15 @@ async function main() {
     if (!result.ok) assert.equal(result.reason, "boundary_requires_explicit_target");
     assert.equal((inbound.decision_context?.reality_facts ?? []).length, before);
 
+    const declinedReady = await readyStopController("sess_r3c_declined");
     const declined = "I'd rather not say.";
-    const began2 = editController.beginFinalReviewUpdate(editSession);
-    const inbound2 = fixture.appendUserAuthoredMessage(editSession, {
+    const began2 = declinedReady.controller.beginFinalReviewUpdate(declinedReady.stopSession);
+    assert.equal(began2.ok, true);
+    const inbound2 = fixture.appendUserAuthoredMessage(declinedReady.stopSession, {
       statement: declined,
       sourceTurnId: "turn_r3c_declined",
     });
-    const declinedResult = await editController.completeFinalReviewUpdate({
+    const declinedResult = await declinedReady.controller.completeFinalReviewUpdate({
       session: inbound2,
       statement: declined,
       source_turn_id: "turn_r3c_declined",
@@ -1590,13 +1985,16 @@ async function main() {
   });
 
   await check("replay_concurrency_and_persist_failure_do_not_revive_old_button", async () => {
+    const replayReady = await readyStopController("sess_r3c_replay");
+    let replaySession = replayReady.stopSession;
     const statement = "Replay-safe supplement about the current option set.";
-    const began = editController.beginFinalReviewUpdate(editSession);
-    const inbound = fixture.appendUserAuthoredMessage(editSession, {
+    const began = replayReady.controller.beginFinalReviewUpdate(replaySession);
+    assert.equal(began.ok, true);
+    const inbound = fixture.appendUserAuthoredMessage(replaySession, {
       statement,
       sourceTurnId: "turn_r3c_replay",
     });
-    const first = await editController.completeFinalReviewUpdate({
+    const first = await replayReady.controller.completeFinalReviewUpdate({
       session: inbound,
       statement,
       source_turn_id: "turn_r3c_replay",
@@ -1612,7 +2010,7 @@ async function main() {
             {
               kind: "reality_fact",
               source_quote: statement,
-              role_code_hint: histRole,
+              role_code_hint: replayReady.histRole,
               certainty: "explicit",
               text: statement,
             },
@@ -1620,10 +2018,12 @@ async function main() {
         }),
     });
     assert.equal(first.ok, true, first.ok ? "" : first.reason);
-    if (first.ok) editSession = first.session;
-    const replayBegin = editController.beginFinalReviewUpdate(editSession);
-    const replay = await editController.completeFinalReviewUpdate({
-      session: editSession,
+    if (first.ok) replaySession = first.session;
+    const factsAfterFirst = cloneJson(replaySession.decision_context?.reality_facts ?? []);
+    const replayBegin = replayReady.controller.beginFinalReviewUpdate(replaySession);
+    assert.equal(replayBegin.ok, true);
+    const replay = await replayReady.controller.completeFinalReviewUpdate({
+      session: replaySession,
       statement,
       source_turn_id: "turn_r3c_replay",
       locale: "en",
@@ -1638,7 +2038,7 @@ async function main() {
             {
               kind: "reality_fact",
               source_quote: statement,
-              role_code_hint: histRole,
+              role_code_hint: replayReady.histRole,
               certainty: "explicit",
               text: statement,
             },
@@ -1646,12 +2046,15 @@ async function main() {
         }),
     });
     assert.equal(replay.ok, false);
-    if (!replay.ok) assert.equal(replay.reason, "replay_rejected");
+    assert.deepEqual(replaySession.decision_context?.reality_facts ?? [], factsAfterFirst);
 
-    const lateBegin = editController.beginFinalReviewUpdate(editSession);
-    const newer = editController.beginFinalReviewUpdate(editSession);
-    const late = await editController.completeFinalReviewUpdate({
-      session: editSession,
+    const lateReady = await readyStopController("sess_r3c_late");
+    const lateBegin = lateReady.controller.beginFinalReviewUpdate(lateReady.stopSession);
+    assert.equal(lateBegin.ok, true);
+    const newer = lateReady.controller.beginFinalReviewUpdate(lateReady.stopSession);
+    assert.equal(newer.ok, false);
+    const late = await lateReady.controller.completeFinalReviewUpdate({
+      session: lateReady.stopSession,
       statement: "late",
       source_turn_id: "turn_late",
       locale: "en",
@@ -1664,24 +2067,48 @@ async function main() {
         }),
     });
     assert.equal(late.ok, false);
-    void newer;
 
-    const persistReady = await collectUntilReady("sess_r3c_persist");
-    const persistSnapshot = persistReady.session;
-    const persistRole = authorizedHistoricalSupplementRole(persistSnapshot);
-    const persistStatement = "Persist-proof supplement about the currently authorized detail.";
+    const persistCollected = await collectAuthorizedOptionThenStop("sess_r3c_persist");
+    const persistSnapshot = persistCollected.session;
+    const persistProbeStore = fixture.createIsolatedMemoryPersist();
+    const persistReviewProbe = reviewMod.createLightInterviewFinalReviewController({
+      session_id: persistSnapshot.session_id,
+      persist: persistProbeStore.persist,
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    const persistProbeBuilt = persistReviewProbe.buildFinalReview(persistSnapshot);
+    assert.equal(persistProbeBuilt.ok, true);
+    if (!persistProbeBuilt.ok) throw new Error(persistProbeBuilt.reason);
+    const persistSource = authorizedOptionStopSource(
+      persistSnapshot,
+      persistProbeBuilt.review,
+      persistCollected.optionFactId,
+      persistCollected.optionTurnId,
+    );
+    const persistRole = persistSource.role_code;
+    const persistStatement = "Staying in Chicago is still an available option.";
+    const successSnapshot = cloneJson(persistSnapshot);
+    const failSnapshot = cloneJson(persistSnapshot);
 
     const successStore = fixture.createIsolatedMemoryPersist();
     const successWrap = wrapPersist(successStore);
     const successController = reviewMod.createLightInterviewFinalReviewController({
-      session_id: persistSnapshot.session_id,
+      session_id: successSnapshot.session_id,
       persist: successWrap.persist,
       nowIso: () => fixture.DI21_SYNTH_NOW,
     });
-    const successBuilt = successController.buildFinalReview(persistSnapshot);
+    const successBuilt = successController.buildFinalReview(successSnapshot);
     assert.equal(successBuilt.ok, true);
-    const successBegin = successController.beginFinalReviewUpdate(persistSnapshot);
-    const successInbound = fixture.appendUserAuthoredMessage(cloneJson(persistSnapshot), {
+    if (!successBuilt.ok) throw new Error(successBuilt.reason);
+    authorizedOptionStopSource(
+      successSnapshot,
+      successBuilt.review,
+      persistCollected.optionFactId,
+      persistCollected.optionTurnId,
+    );
+    const successBegin = successController.beginFinalReviewUpdate(successSnapshot);
+    assert.equal(successBegin.ok, true);
+    const successInbound = fixture.appendUserAuthoredMessage(cloneJson(successSnapshot), {
       statement: persistStatement,
       sourceTurnId: "turn_r3c_persist_ok",
     });
@@ -1699,14 +2126,11 @@ async function main() {
           classification: "supplement",
           changes: [
             {
-              kind: persistRole.includes("constraint") ? "constraint" : "reality_fact",
+              kind: "reality_fact",
               source_quote: persistStatement,
               role_code_hint: persistRole,
               certainty: "explicit",
               text: persistStatement,
-              ...(persistRole.includes("constraint")
-                ? { constraint_category: "time", rigidity: "hard" }
-                : {}),
             },
           ],
         }),
@@ -1727,24 +2151,48 @@ async function main() {
         ),
       true,
     );
+    assert.equal(
+      (successUpdate.session.intake_answer_sources ?? []).some(
+        (row) =>
+          row.source_turn_id === "turn_r3c_persist_ok" &&
+          row.turn_kind === "final_review_update",
+      ),
+      true,
+    );
+    assert.equal(
+      (successUpdate.session.decision_context?.reality_facts ?? []).some(
+        (row) =>
+          row.source_turn_id === "turn_r3c_persist_ok" &&
+          row.statement === persistStatement &&
+          (row.fact_roles ?? []).includes("option"),
+      ),
+      true,
+    );
 
     const failStore = fixture.createIsolatedMemoryPersist();
     const failWrap = wrapPersist(failStore);
     const failController = reviewMod.createLightInterviewFinalReviewController({
-      session_id: persistSnapshot.session_id,
+      session_id: failSnapshot.session_id,
       persist: failWrap.persist,
       nowIso: () => fixture.DI21_SYNTH_NOW,
     });
-    const failBuilt = failController.buildFinalReview(cloneJson(persistSnapshot));
+    const failBuilt = failController.buildFinalReview(cloneJson(failSnapshot));
     assert.equal(failBuilt.ok, true);
     if (!failBuilt.ok) throw new Error(failBuilt.reason);
+    authorizedOptionStopSource(
+      failSnapshot,
+      failBuilt.review,
+      persistCollected.optionFactId,
+      persistCollected.optionTurnId,
+    );
     failStore.failNext = true;
-    const failBegin = failController.beginFinalReviewUpdate(persistSnapshot);
-    const failInbound = fixture.appendUserAuthoredMessage(cloneJson(persistSnapshot), {
+    const failBegin = failController.beginFinalReviewUpdate(failSnapshot);
+    assert.equal(failBegin.ok, true);
+    const failInbound = fixture.appendUserAuthoredMessage(cloneJson(failSnapshot), {
       statement: persistStatement,
       sourceTurnId: "turn_r3c_persist_fail",
     });
-    const beforeFailDc = cloneJson(persistSnapshot.decision_context);
+    const beforeFailDc = cloneJson(failSnapshot.decision_context);
     const failUpdate = await failController.completeFinalReviewUpdate({
       session: failInbound,
       statement: persistStatement,
@@ -1759,14 +2207,11 @@ async function main() {
           classification: "supplement",
           changes: [
             {
-              kind: persistRole.includes("constraint") ? "constraint" : "reality_fact",
+              kind: "reality_fact",
               source_quote: persistStatement,
               role_code_hint: persistRole,
               certainty: "explicit",
               text: persistStatement,
-              ...(persistRole.includes("constraint")
-                ? { constraint_category: "time", rigidity: "hard" }
-                : {}),
             },
           ],
         }),
@@ -1782,16 +2227,30 @@ async function main() {
     assert.equal(failStore.failNext, false);
     assert.equal(failStore.keys.length, 0);
     assert.equal(failStore.sessions.length, 0);
-    assert.deepEqual(failInbound.decision_context, persistSnapshot.decision_context);
-    assert.deepEqual(persistSnapshot.decision_context, beforeFailDc);
+    assert.deepEqual(failInbound.decision_context, failSnapshot.decision_context);
+    assert.deepEqual(failSnapshot.decision_context, beforeFailDc);
+    assert.equal(
+      (failUpdate.session.decision_context?.reality_facts ?? []).some(
+        (row) => row.source_turn_id === "turn_r3c_persist_fail",
+      ),
+      false,
+    );
+    assert.equal(
+      (failUpdate.session.intake_answer_sources ?? []).some(
+        (row) =>
+          row.source_turn_id === "turn_r3c_persist_fail" &&
+          row.turn_kind === "final_review_update",
+      ),
+      false,
+    );
     const failClick = await failController.confirmCurrentFinalReview({
       event: {
         type: "confirm_and_generate_report",
-        session_id: persistSnapshot.session_id,
+        session_id: failSnapshot.session_id,
         review_id: failBuilt.review.review_id,
         review_revision: failBuilt.review.review_revision,
       },
-      loadSession: () => persistSnapshot,
+      loadSession: () => failSnapshot,
     });
     assert.equal(failClick.ok, false);
   });
@@ -1921,6 +2380,742 @@ async function main() {
       },
     });
     assert.equal(ordinary.notes.includes("missing_authorized_answer_target"), true);
+  });
+
+  await check("begin_without_build_expired_or_consumed_grants_zero_edit_auth", async () => {
+    const ready = await readyStopController("sess_r3c_begin_gate");
+    const unbuilt = reviewMod.createLightInterviewFinalReviewController({
+      session_id: ready.stopSession.session_id,
+      persist: persist.persist,
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    const noBuild = unbuilt.beginFinalReviewUpdate(ready.stopSession);
+    assert.equal(noBuild.ok, false);
+
+    const stale = cloneJson(ready.stopSession);
+    stale.decision_context = {
+      ...stale.decision_context!,
+      version: (stale.decision_context?.version ?? 1) + 1,
+    };
+    const expired = ready.controller.beginFinalReviewUpdate(stale);
+    assert.equal(expired.ok, false);
+
+    const click = await ready.controller.confirmCurrentFinalReview({
+      event: {
+        type: "confirm_and_generate_report",
+        session_id: ready.stopSession.session_id,
+        review_id: ready.built.review.review_id,
+        review_revision: ready.built.review.review_revision,
+      },
+      loadSession: () => ready.stopSession,
+    });
+    assert.equal(click.ok, true);
+    const consumed = ready.controller.beginFinalReviewUpdate(ready.stopSession);
+    assert.equal(consumed.ok, false);
+  });
+
+  await check("forged_internally_consistent_dedicated_asr_writes_nothing", async () => {
+    const ready = await readyStopController("sess_r3c_forged_asr");
+    const statement = "Forged dedicated ASR must not authorize a write.";
+    const forged: import("../lib/poju/decision-intake/types").AnswerSourceRecord = {
+      source_turn_id: "turn_r3c_forged_asr",
+      raw_user_statement: statement,
+      sent_question_id: "",
+      sent_question_text: "",
+      authorized_need_ids: [],
+      authorized_dir_ids: ["DIR-OPT-ON-TABLE"],
+      authorized_ddr_ids: resolveDdrIdsForDir(
+        "DIR-OPT-ON-TABLE",
+        ready.stopSession.decision_blueprint ?? null,
+      ),
+      authorized_role_codes: ["v1/dir/DIR-OPT-ON-TABLE/role/option"],
+      turn_kind: "final_review_update",
+      received_at: fixture.DI21_SYNTH_NOW,
+      final_review_update: {
+        review_id: ready.built.review.review_id,
+        review_revision: ready.built.review.review_revision,
+        context_id: ready.stopSession.decision_context!.context_id,
+        context_version: ready.stopSession.decision_context!.version,
+        blueprint_version: ready.stopSession.decision_blueprint!.blueprint_version,
+        operation: "supplement",
+        target_fact_id: null,
+        target_need_id: null,
+        authorization_source: {
+          kind: "historical_asr",
+          source_turn_id: "turn_forged_source",
+          need_id: null,
+          role_codes: ["v1/dir/DIR-OPT-ON-TABLE/role/option"],
+          dir_ids: ["DIR-OPT-ON-TABLE"],
+          ddr_ids: resolveDdrIdsForDir(
+            "DIR-OPT-ON-TABLE",
+            ready.stopSession.decision_blueprint ?? null,
+          ),
+        },
+        role_bindings: [
+          {
+            role_code: "v1/dir/DIR-OPT-ON-TABLE/role/option",
+            kind: "historical_asr",
+            source_turn_id: "turn_forged_source",
+            need_id: null,
+            dir_id: "DIR-OPT-ON-TABLE",
+            ddr_ids: resolveDdrIdsForDir(
+              "DIR-OPT-ON-TABLE",
+              ready.stopSession.decision_blueprint ?? null,
+            ),
+          },
+        ],
+      },
+    };
+    const forgedSession = {
+      ...ready.stopSession,
+      intake_answer_sources: [...(ready.stopSession.intake_answer_sources ?? []), forged],
+    };
+    const event = answerEventFromFinalReviewDraft({
+      session: forgedSession,
+      statement,
+      source_turn_id: "turn_r3c_forged_asr",
+      draft: {
+        classification: "supplement",
+        extracted_items: [
+          {
+            text: statement,
+            semantic_kind: "reality_fact",
+            role_hint: null,
+            role_code_hint: "v1/dir/DIR-OPT-ON-TABLE/role/option",
+            certainty: "explicit",
+            source_quote: statement,
+            constraint_category: null,
+            rigidity: null,
+          },
+        ],
+        unresolved_aspects: [],
+        explanation: "forged asr",
+        goal_change_target_quote: null,
+      },
+      source_record: forged,
+    });
+    assert.equal(event.classification, "invalid_input");
+    assert.equal(event.proposed_writes.length, 0);
+  });
+
+  await check("same_version_asr_message_boundary_or_blueprint_change_rejects_old_click", async () => {
+    const cases: Array<(session: POJUSessionState) => POJUSessionState> = [
+      (session) => {
+        const next = cloneJson(session);
+        const first = next.intake_answer_sources?.[0];
+        if (!first) throw new Error("asr_missing_for_mutation");
+        first.raw_user_statement = `${first.raw_user_statement} mutated`;
+        return next;
+      },
+      (session) => {
+        const next = cloneJson(session);
+        const user = [...(next.messages ?? [])].reverse().find((row) => row.role === "user");
+        if (!user) throw new Error("user_message_missing_for_mutation");
+        user.content = `${user.content} rewritten`;
+        return next;
+      },
+      (session) => {
+        const next = cloneJson(session);
+        next.decision_context = {
+          ...next.decision_context!,
+          information_boundaries: [
+            ...(next.decision_context?.information_boundaries ?? []),
+            "mutated_boundary",
+          ],
+        };
+        return next;
+      },
+      (session) => {
+        const next = cloneJson(session);
+        next.decision_blueprint = {
+          ...next.decision_blueprint!,
+          session_id: "sess_other_owner",
+        };
+        return next;
+      },
+    ];
+    for (const [index, mutate] of cases.entries()) {
+      const ready = await readyStopController(`sess_r3c_click_mut_${index}`);
+      const mutated = mutate(ready.stopSession);
+      const rejected = await ready.controller.confirmCurrentFinalReview({
+        event: {
+          type: "confirm_and_generate_report",
+          session_id: ready.stopSession.session_id,
+          review_id: ready.built.review.review_id,
+          review_revision: ready.built.review.review_revision,
+        },
+        loadSession: () => mutated,
+      });
+      assert.equal(rejected.ok, false, `mutation_${index}_should_reject`);
+    }
+  });
+
+  await check("rebuild_after_confirm_does_not_reissue_consumed_authorization", async () => {
+    const ready = await readyStopController("sess_r3c_rebuild_consumed");
+    const first = await ready.controller.confirmCurrentFinalReview({
+      event: {
+        type: "confirm_and_generate_report",
+        session_id: ready.stopSession.session_id,
+        review_id: ready.built.review.review_id,
+        review_revision: ready.built.review.review_revision,
+      },
+      loadSession: () => ready.stopSession,
+    });
+    assert.equal(first.ok, true);
+    const rebuilt = ready.controller.buildFinalReview(ready.stopSession);
+    assert.equal(rebuilt.ok, true);
+    if (!rebuilt.ok) throw new Error(rebuilt.reason);
+    assert.equal(rebuilt.review.confirmable, false);
+    const second = await ready.controller.confirmCurrentFinalReview({
+      event: {
+        type: "confirm_and_generate_report",
+        session_id: ready.stopSession.session_id,
+        review_id: rebuilt.review.review_id,
+        review_revision: rebuilt.review.review_revision,
+      },
+      loadSession: () => ready.stopSession,
+    });
+    assert.equal(second.ok, false);
+  });
+
+  await check("persist_in_flight_begin_destroy_or_version_change_cannot_revive_old_state", async () => {
+    const ready = await readyStopController("sess_r3c_persist_race");
+    let release: (() => void) | null = null;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered = false;
+    const store = fixture.createIsolatedMemoryPersist();
+    const controller = reviewMod.createLightInterviewFinalReviewController({
+      session_id: ready.stopSession.session_id,
+      persist: async (previous, next, key, expected) => {
+        entered = true;
+        await gate;
+        if (
+          expected &&
+          previous.decision_context?.version !== expected.context_version
+        ) {
+          return { session: previous, committed: false, error: "persist_version_mismatch" };
+        }
+        return store.persist(previous, next, key);
+      },
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    assert.equal(controller.buildFinalReview(ready.stopSession).ok, true);
+    const statement = "In-flight persist must not revive a destroyed review.";
+    const began = controller.beginFinalReviewUpdate(ready.stopSession);
+    assert.equal(began.ok, true);
+    const inbound = fixture.appendUserAuthoredMessage(ready.stopSession, {
+      statement,
+      sourceTurnId: "turn_r3c_persist_race",
+    });
+    const pending = controller.completeFinalReviewUpdate({
+      session: inbound,
+      statement,
+      source_turn_id: "turn_r3c_persist_race",
+      locale: "en",
+      operation_id: began.ok ? began.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement,
+          locale: "en",
+          classification: "supplement",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: statement,
+              role_code_hint: ready.histRole,
+              certainty: "explicit",
+              text: statement,
+            },
+          ],
+        }),
+    });
+    const waitStarted = Date.now();
+    while (!entered && Date.now() - waitStarted < 4000) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(entered, true);
+    const busyBegin = controller.beginFinalReviewUpdate(ready.stopSession);
+    assert.equal(busyBegin.ok, false);
+    controller.destroy();
+    release?.();
+    const finished = await pending;
+    assert.equal(finished.ok, false);
+    assert.equal(controller.currentReview(), null);
+  });
+
+  await check("persist_throw_fails_closed_and_later_legal_operation_recovers", async () => {
+    const ready = await readyStopController("sess_r3c_persist_throw");
+    let throwOnce = true;
+    const store = fixture.createIsolatedMemoryPersist();
+    let calls = 0;
+    const controller = reviewMod.createLightInterviewFinalReviewController({
+      session_id: ready.stopSession.session_id,
+      persist: async (previous, next, key) => {
+        calls += 1;
+        if (throwOnce) {
+          throwOnce = false;
+          throw new Error("persist_boom");
+        }
+        return store.persist(previous, next, key);
+      },
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    assert.equal(controller.buildFinalReview(ready.stopSession).ok, true);
+    const statement = "Persist throw must fail closed without hanging.";
+    const began = controller.beginFinalReviewUpdate(ready.stopSession);
+    assert.equal(began.ok, true);
+    const inbound = fixture.appendUserAuthoredMessage(ready.stopSession, {
+      statement,
+      sourceTurnId: "turn_r3c_persist_throw",
+    });
+    const started = Date.now();
+    const failed = await controller.completeFinalReviewUpdate({
+      session: inbound,
+      statement,
+      source_turn_id: "turn_r3c_persist_throw",
+      locale: "en",
+      operation_id: began.ok ? began.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement,
+          locale: "en",
+          classification: "supplement",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: statement,
+              role_code_hint: ready.histRole,
+              certainty: "explicit",
+              text: statement,
+            },
+          ],
+        }),
+    });
+    assert.equal(failed.ok, false);
+    if (!failed.ok) assert.equal(failed.reason, "persist_threw");
+    assert.equal(Date.now() - started < 5000, true);
+    const rebuilt = controller.buildFinalReview(ready.stopSession);
+    assert.equal(rebuilt.ok, true);
+    const retryBegin = controller.beginFinalReviewUpdate(ready.stopSession);
+    assert.equal(retryBegin.ok, true);
+    const retryInbound = fixture.appendUserAuthoredMessage(ready.stopSession, {
+      statement: "Recovered persist after throw.",
+      sourceTurnId: "turn_r3c_persist_recover",
+    });
+    const recovered = await controller.completeFinalReviewUpdate({
+      session: retryInbound,
+      statement: "Recovered persist after throw.",
+      source_turn_id: "turn_r3c_persist_recover",
+      locale: "en",
+      operation_id: retryBegin.ok ? retryBegin.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement: "Recovered persist after throw.",
+          locale: "en",
+          classification: "supplement",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: "Recovered persist after throw.",
+              role_code_hint: ready.histRole,
+              certainty: "explicit",
+              text: "Recovered persist after throw.",
+            },
+          ],
+        }),
+    });
+    assert.equal(recovered.ok, true, recovered.ok ? "" : recovered.reason);
+    if (recovered.ok) assert.equal(recovered.status, "review_ready");
+    assert.equal(calls, 2);
+  });
+
+  await check("confirmed_estimate_and_clarified_conflict_keep_identity", async () => {
+    const estimateStop = await collectReadyEstimateStop("sess_r3c_confirmed_estimate");
+    const estimateFacts = (estimateStop.decision_context?.reality_facts ?? []).filter(
+      (row) => row.verification_level === "user_estimate",
+    );
+    assert.ok(estimateFacts.length > 0, "confirmed_estimate_sample_missing");
+    const estimateFact = estimateFacts[0]!;
+    const confirmedEstimate = cloneJson(estimateStop);
+    const target = confirmedEstimate.decision_context!.reality_facts.find(
+      (row) => row.fact_id === estimateFact.fact_id,
+    );
+    assert.ok(target);
+    target!.user_confirmed = true;
+    const estimateController = reviewMod.createLightInterviewFinalReviewController({
+      session_id: confirmedEstimate.session_id,
+      persist: persist.persist,
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    const estimateReview = estimateController.buildFinalReview(confirmedEstimate);
+    assert.equal(estimateReview.ok, true);
+    if (!estimateReview.ok) throw new Error(estimateReview.reason);
+    const shownEstimate = estimateReview.review.evidence_refs.find(
+      (row) => row.id === estimateFact.fact_id,
+    );
+    assert.ok(shownEstimate);
+    assert.equal(shownEstimate?.classification, "user_estimate");
+    assert.equal(shownEstimate?.user_confirmed, true);
+    assert.equal(shownEstimate?.verification_level, "user_estimate");
+
+    const clarified = await collectClarifiedConflictThenReady("sess_r3c_clarified_conflict");
+    const resolved = (clarified.session.decision_context?.conflicts ?? []).find(
+      (row) => row.conflict_id === clarified.conflictId,
+    );
+    assert.equal(resolved?.state, "clarified");
+    assert.equal(resolved?.user_confirmation, true);
+    const parsed = JSON.parse(resolved?.resolution ?? "") as { selected_fact_id?: unknown };
+    assert.equal(parsed.selected_fact_id, clarified.selectedFactId);
+    assert.equal((resolved?.fact_ids ?? []).includes(clarified.selectedFactId), true);
+    assert.equal((resolved?.fact_ids ?? []).includes(clarified.unselectedFactId), true);
+    const conflictController = reviewMod.createLightInterviewFinalReviewController({
+      session_id: clarified.session.session_id,
+      persist: persist.persist,
+      nowIso: () => fixture.DI21_SYNTH_NOW,
+    });
+    const conflictReview = conflictController.buildFinalReview(clarified.session);
+    assert.equal(conflictReview.ok, true);
+    if (!conflictReview.ok) throw new Error(conflictReview.reason);
+    const selected = conflictReview.review.evidence_refs.find(
+      (row) => row.id === clarified.selectedFactId,
+    );
+    const unselected = conflictReview.review.evidence_refs.find(
+      (row) => row.id === clarified.unselectedFactId,
+    );
+    assert.ok(selected);
+    assert.ok(unselected);
+    assert.equal(selected?.current, true);
+    assert.equal(unselected?.current, false);
+    assert.equal((unselected?.conflict_ids ?? []).includes(clarified.conflictId), true);
+    assert.equal((selected?.conflict_ids ?? []).includes(clarified.conflictId), true);
+  });
+
+  await check("mixed_source_supplement_and_mixed_unresolved_keep_pending", async () => {
+    const ready = await readyStopController("sess_r3c_mixed_source");
+    const facts = (ready.stopSession.decision_context?.reality_facts ?? []).filter((fact) => {
+      const record = (ready.stopSession.intake_answer_sources ?? []).find(
+        (row) => row.source_turn_id === fact.source_turn_id,
+      );
+      const dirId = fact.related_dir_ids?.[0];
+      const role = fact.fact_roles?.[0];
+      if (!record || !dirId || !role || !fact.source_turn_id) return false;
+      return record.authorized_role_codes.includes(`v1/dir/${dirId}/role/${role}`);
+    });
+    const first = facts[0];
+    const second = facts.find(
+      (row) =>
+        row.source_turn_id !== first?.source_turn_id &&
+        `v1/dir/${row.related_dir_ids![0]}/role/${row.fact_roles![0]}` !==
+          `v1/dir/${first!.related_dir_ids![0]}/role/${first!.fact_roles![0]}`,
+    );
+    assert.ok(first && second, "mixed_source_roles_missing");
+    const roleA = `v1/dir/${first!.related_dir_ids![0]}/role/${first!.fact_roles![0]}`;
+    const roleB = `v1/dir/${second!.related_dir_ids![0]}/role/${second!.fact_roles![0]}`;
+    const statement = "Keep the Chicago team informed and confirm the March deadline remains.";
+    const began = ready.controller.beginFinalReviewUpdate(ready.stopSession);
+    assert.equal(began.ok, true);
+    const inbound = fixture.appendUserAuthoredMessage(ready.stopSession, {
+      statement,
+      sourceTurnId: "turn_r3c_mixed_source",
+    });
+    const mixed = await ready.controller.completeFinalReviewUpdate({
+      session: inbound,
+      statement,
+      source_turn_id: "turn_r3c_mixed_source",
+      locale: "en",
+      operation_id: began.ok ? began.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement,
+          locale: "en",
+          classification: "supplement",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: "Keep the Chicago team informed",
+              role_code_hint: roleA,
+              certainty: "explicit",
+              text: "Keep the Chicago team informed",
+            },
+            {
+              kind: "reality_fact",
+              source_quote: "confirm the March deadline remains",
+              role_code_hint: roleB,
+              certainty: "explicit",
+              text: "confirm the March deadline remains",
+            },
+          ],
+        }),
+    });
+    assert.equal(mixed.ok, true);
+    if (mixed.ok) {
+      assert.equal(mixed.status, "needs_clarification");
+      assert.equal(mixed.reason, "supplement_mixed_authorization_sources");
+    }
+    assert.equal(
+      (inbound.intake_answer_sources ?? []).some(
+        (row) => row.source_turn_id === "turn_r3c_mixed_source",
+      ),
+      false,
+    );
+
+    const optionExplicitStatement = "Staying in Chicago is still an available option.";
+    const optionUnclearStatement =
+      "A temporary assignment in Austin might also be possible, but I am not sure.";
+
+    async function optionMixedGroup(sessionId: string) {
+      const collected = await collectAuthorizedOptionThenStop(sessionId);
+      const snapshot = cloneJson(collected.session);
+      const store = fixture.createIsolatedMemoryPersist();
+      const controller = reviewMod.createLightInterviewFinalReviewController({
+        session_id: snapshot.session_id,
+        persist: store.persist,
+        nowIso: () => fixture.DI21_SYNTH_NOW,
+      });
+      const built = controller.buildFinalReview(snapshot);
+      assert.equal(built.ok, true);
+      if (!built.ok) throw new Error(built.reason);
+      const source = authorizedOptionStopSource(
+        snapshot,
+        built.review,
+        collected.optionFactId,
+        collected.optionTurnId,
+      );
+      assert.equal(source.role_code, fixture.DI21_OPTION_ROLE);
+      return { collected, snapshot, store, controller, built, source };
+    }
+
+    const explicitGroup = await optionMixedGroup("sess_r3c_mixed_explicit");
+    const uniqueSource = explicitGroup.source;
+    const explicitStatement = optionExplicitStatement;
+    const explicitBegin = explicitGroup.controller.beginFinalReviewUpdate(explicitGroup.snapshot);
+    assert.equal(explicitBegin.ok, true);
+    const explicitInbound = fixture.appendUserAuthoredMessage(explicitGroup.snapshot, {
+      statement: explicitStatement,
+      sourceTurnId: "turn_r3c_mixed_explicit",
+    });
+    const explicitUpdate = await explicitGroup.controller.completeFinalReviewUpdate({
+      session: explicitInbound,
+      statement: explicitStatement,
+      source_turn_id: "turn_r3c_mixed_explicit",
+      locale: "en",
+      operation_id: explicitBegin.ok ? explicitBegin.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement: explicitStatement,
+          locale: "en",
+          classification: "supplement",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: explicitStatement,
+              role_code_hint: uniqueSource.role_code,
+              certainty: "explicit",
+              text: explicitStatement,
+              ...fixture.quoteOffsetsAgainstTrimmed(explicitStatement, explicitStatement),
+            },
+          ],
+        }),
+    });
+    if (!explicitUpdate.ok || explicitUpdate.status !== "review_ready") {
+      throw new Error(
+        `legal_single_source_explicit_rejected:${JSON.stringify({
+          ok: explicitUpdate.ok,
+          status: explicitUpdate.ok ? explicitUpdate.status : null,
+          reason: explicitUpdate.ok ? explicitUpdate.reason ?? null : explicitUpdate.reason,
+          role_code: uniqueSource.role_code,
+          source_turn_id: uniqueSource.source_turn_id,
+          fact_id: uniqueSource.fact_id,
+          source_count: 1,
+        })}`,
+      );
+    }
+    assert.equal(
+      (explicitUpdate.session.decision_context?.reality_facts ?? []).some(
+        (row) =>
+          row.source_turn_id === "turn_r3c_mixed_explicit" &&
+          row.statement === explicitStatement &&
+          (row.fact_roles ?? []).includes("option"),
+      ),
+      true,
+    );
+
+    const unclearGroup = await optionMixedGroup("sess_r3c_mixed_unclear");
+    const unclearSource = unclearGroup.source;
+    assert.equal(unclearSource.role_code, uniqueSource.role_code);
+    const unclearStatement = optionUnclearStatement;
+    const unclearBegin = unclearGroup.controller.beginFinalReviewUpdate(unclearGroup.snapshot);
+    assert.equal(unclearBegin.ok, true);
+    const unclearInbound = fixture.appendUserAuthoredMessage(unclearGroup.snapshot, {
+      statement: unclearStatement,
+      sourceTurnId: "turn_r3c_mixed_unclear",
+    });
+    const unclearUpdate = await unclearGroup.controller.completeFinalReviewUpdate({
+      session: unclearInbound,
+      statement: unclearStatement,
+      source_turn_id: "turn_r3c_mixed_unclear",
+      locale: "en",
+      operation_id: unclearBegin.ok ? unclearBegin.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement: unclearStatement,
+          locale: "en",
+          classification: "vague_answer",
+          protectionKind: "valid_uncertain",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: unclearStatement,
+              role_code_hint: unclearSource.role_code,
+              certainty: "unclear",
+              text: unclearStatement,
+              ...fixture.quoteOffsetsAgainstTrimmed(unclearStatement, unclearStatement),
+            },
+          ],
+        }),
+    });
+    assert.equal(unclearUpdate.ok, true, unclearUpdate.ok ? "" : unclearUpdate.reason);
+    if (!unclearUpdate.ok) throw new Error(unclearUpdate.reason);
+    assert.equal(unclearUpdate.status, "needs_clarification");
+    assert.ok(unclearUpdate.session.pending_answer_resolution);
+    assert.equal(
+      (unclearUpdate.session.pending_answer_resolution?.unresolved_items.length ?? 0) >= 1,
+      true,
+    );
+    assert.equal(
+      (unclearUpdate.session.intake_answer_sources ?? []).some(
+        (row) =>
+          row.source_turn_id === "turn_r3c_mixed_unclear" &&
+          row.turn_kind === "final_review_update",
+      ),
+      true,
+    );
+
+    const mixedGroup = await optionMixedGroup("sess_r3c_mixed_unresolved");
+    const mixedSource = mixedGroup.source;
+    assert.equal(mixedSource.role_code, uniqueSource.role_code);
+    const mixedQuoteA = optionExplicitStatement;
+    const mixedQuoteB = optionUnclearStatement;
+    const mixedStatement = `${mixedQuoteA} ${mixedQuoteB}`;
+    const mixedOffsetsA = fixture.quoteOffsetsAgainstTrimmed(mixedStatement, mixedQuoteA);
+    const mixedOffsetsB = fixture.quoteOffsetsAgainstTrimmed(mixedStatement, mixedQuoteB);
+    assert.equal(mixedOffsetsA.source_end <= mixedOffsetsB.source_start, true);
+    assert.equal(
+      mixedStatement.slice(mixedOffsetsA.source_start, mixedOffsetsA.source_end),
+      mixedQuoteA,
+    );
+    assert.equal(
+      mixedStatement.slice(mixedOffsetsB.source_start, mixedOffsetsB.source_end),
+      mixedQuoteB,
+    );
+    const mixedBegin = mixedGroup.controller.beginFinalReviewUpdate(mixedGroup.snapshot);
+    assert.equal(mixedBegin.ok, true);
+    const mixedInbound = fixture.appendUserAuthoredMessage(mixedGroup.snapshot, {
+      statement: mixedStatement,
+      sourceTurnId: "turn_r3c_mixed_unresolved",
+    });
+    const unresolved = await mixedGroup.controller.completeFinalReviewUpdate({
+      session: mixedInbound,
+      statement: mixedStatement,
+      source_turn_id: "turn_r3c_mixed_unresolved",
+      locale: "en",
+      operation_id: mixedBegin.ok ? mixedBegin.operation_id : 0,
+      interpret: ({ request }) =>
+        interpretFromSynthetic({
+          request,
+          statement: mixedStatement,
+          locale: "en",
+          classification: "partial_answer",
+          protectionKind: "valid_uncertain",
+          changes: [
+            {
+              kind: "reality_fact",
+              source_quote: mixedQuoteA,
+              role_code_hint: mixedSource.role_code,
+              certainty: "explicit",
+              text: mixedQuoteA,
+              ...mixedOffsetsA,
+            },
+            {
+              kind: "reality_fact",
+              source_quote: mixedQuoteB,
+              role_code_hint: mixedSource.role_code,
+              certainty: "unclear",
+              text: mixedQuoteB,
+              ...mixedOffsetsB,
+            },
+          ],
+        }),
+    });
+    const mixedSession = unresolved.session;
+    const mixedAsr = (mixedSession.intake_answer_sources ?? []).find(
+      (row) => row.source_turn_id === "turn_r3c_mixed_unresolved",
+    );
+    const wroteFact = (mixedSession.decision_context?.reality_facts ?? []).some(
+      (row) =>
+        row.source_turn_id === "turn_r3c_mixed_unresolved" &&
+        row.statement === mixedQuoteA,
+    );
+    const pendingCount = mixedSession.pending_answer_resolution?.unresolved_items.length ?? 0;
+    if (!unresolved.ok) {
+      throw new Error(
+        `mixed_explicit_unclear_rejected:${JSON.stringify({
+          ok: false,
+          status: null,
+          reason: unresolved.reason,
+          role_code: mixedSource.role_code,
+          authorized_role_codes: mixedAsr?.authorized_role_codes ?? [],
+          role_bindings: mixedAsr?.final_review_update?.role_bindings ?? [],
+          source_count: 1,
+          wrote_fact: wroteFact,
+          pending_unresolved: pendingCount,
+        })}`,
+      );
+    }
+    if (unresolved.status !== "needs_clarification" || !wroteFact || pendingCount < 1) {
+      throw new Error(
+        `mixed_explicit_unclear_rejected:${JSON.stringify({
+          ok: true,
+          status: unresolved.status,
+          reason: unresolved.reason ?? null,
+          role_code: mixedSource.role_code,
+          authorized_role_codes: mixedAsr?.authorized_role_codes ?? [],
+          role_bindings: mixedAsr?.final_review_update?.role_bindings ?? [],
+          source_count: 1,
+          wrote_fact: wroteFact,
+          pending_unresolved: pendingCount,
+        })}`,
+      );
+    }
+    assert.equal(unresolved.ok, true);
+    if (!unresolved.ok) throw new Error(unresolved.reason);
+    assert.equal(unresolved.status, "needs_clarification");
+    assert.ok(unresolved.session.pending_answer_resolution);
+    assert.equal(
+      (unresolved.session.intake_answer_sources ?? []).some(
+        (row) => row.source_turn_id === "turn_r3c_mixed_unresolved",
+      ),
+      true,
+    );
+    assert.equal(wroteFact, true);
+    const blockedClick = await mixedGroup.controller.confirmCurrentFinalReview({
+      event: {
+        type: "confirm_and_generate_report",
+        session_id: mixedGroup.snapshot.session_id,
+        review_id: mixedGroup.built.review.review_id,
+        review_revision: mixedGroup.built.review.review_revision,
+      },
+      loadSession: () => unresolved.session,
+    });
+    assert.equal(blockedClick.ok, false);
   });
 
   console.log(`\n${passed} passed, ${failed} failed`);

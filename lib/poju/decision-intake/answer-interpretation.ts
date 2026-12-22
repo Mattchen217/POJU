@@ -8,11 +8,18 @@
 /** Phase 4: context-aware deterministic classifier (not full model interpretation). */
 export const ANSWER_INTERPRETATION_VERSION = "deterministic_m2_4_r1" as const;
 
+import { dirDefinitionById } from "@/lib/poju/decision-context/catalog/dir-definition-catalog.v1";
 import type { POJUSessionState } from "@/lib/poju/types";
+import { resolveDdrIdsForDir } from "./blueprint";
+import {
+  evaluatePrimaryNeedStructuralEligibility,
+} from "./report-need-primary-contract";
+import { reportInformationNeedById } from "./report-information-needs.v1";
 import type {
   AnswerClass,
   AnswerEvent,
   AnswerSourceRecord,
+  FinalReviewRoleBinding,
   IntakeControlItem,
   ModelAnswerDraft,
   ProposedWrite,
@@ -774,6 +781,9 @@ export function correctablePriorAnswers(
     if (f.status !== "unverified" && f.status !== "confirmed") continue;
     const record = f.source_turn_id ? sources.get(f.source_turn_id) : undefined;
     if (!record) continue;
+    if (record.turn_kind === "final_review_update" || record.final_review_update) {
+      continue;
+    }
     for (const dirId of f.related_dir_ids ?? []) {
       for (const role of f.fact_roles ?? []) {
         const code = `v1/dir/${dirId}/role/${role}`;
@@ -834,6 +844,135 @@ function sameStringList(left: readonly string[], right: readonly string[]): bool
   return left.every((value, index) => value === right[index]);
 }
 
+function sameStringSet(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  const expected = new Set(left);
+  return right.every((value) => expected.has(value)) && expected.size === new Set(right).size;
+}
+
+function needIsOpenOnSession(needId: string, session: POJUSessionState): boolean {
+  const need = reportInformationNeedById(needId);
+  if (!need) return false;
+  if (need.source_kind !== "decision_context") return false;
+  if (need.ask_policy !== "ask_if_material") return false;
+  const dc = session.decision_context;
+  if (!dc) return false;
+  if (need.dir_ids.length === 0) return true;
+  return need.dir_ids.some((dirId) => {
+    const dir = dc.dirs.find((row) => row.dir_id === dirId);
+    if (!dir) return true;
+    if (dir.id_lifecycle === "deprecated") return false;
+    return dir.current_state !== "known" && dir.current_state !== "n_a";
+  });
+}
+
+function historicalRecordAuthorizesRole(
+  session: POJUSessionState,
+  sourceTurnId: string,
+  roleCode: string,
+  currentTurnId: string,
+): boolean {
+  if (!sourceTurnId || sourceTurnId === currentTurnId) return false;
+  const record = (session.intake_answer_sources ?? []).find(
+    (row) => row.source_turn_id === sourceTurnId,
+  );
+  if (!record) return false;
+  if (record.raw_user_statement.trim().length === 0) return false;
+  if (!record.authorized_role_codes.includes(roleCode)) return false;
+  if (record.turn_kind === "final_review_update" || record.final_review_update) {
+    return revalidateStoredFinalReviewRecord(session, record);
+  }
+  return true;
+}
+
+function roleBindingLegalOnSession(
+  session: POJUSessionState,
+  binding: FinalReviewRoleBinding,
+  currentTurnId: string,
+  operation: "supplement" | "correction",
+): boolean {
+  const match = ROLE_CODE_RE.exec(binding.role_code);
+  if (!match) return false;
+  const dirId = match[1]!;
+  const role = match[2]!;
+  if (binding.dir_id !== dirId) return false;
+  const catalog = dirDefinitionById(dirId);
+  if (!catalog?.required_fact_roles.includes(role)) return false;
+  const ddrs = resolveDdrIdsForDir(dirId, session.decision_blueprint ?? null);
+  if (!ddrs.length || ddrs.some((id) => id.startsWith("DDR_FOR_"))) return false;
+  if (!sameStringSet(binding.ddr_ids, ddrs)) return false;
+  if (binding.kind === "open_need") {
+    if (operation !== "supplement") return false;
+    const needId = binding.need_id ?? "";
+    const need = reportInformationNeedById(needId);
+    if (!need) return false;
+    if (!need.dir_ids.includes(dirId)) return false;
+    if (!need.fact_role_refs.some((row) => row.dir_id === dirId && row.fact_role === role)) {
+      return false;
+    }
+    const eligible = evaluatePrimaryNeedStructuralEligibility({
+      need_id: need.need_id,
+      blueprint: session.decision_blueprint,
+      dc: session.decision_context,
+    });
+    if (!eligible.eligible) return false;
+    return needIsOpenOnSession(need.need_id, session);
+  }
+  if (binding.kind === "historical_asr") {
+    if (operation !== "supplement") return false;
+    return historicalRecordAuthorizesRole(
+      session,
+      binding.source_turn_id ?? "",
+      binding.role_code,
+      currentTurnId,
+    );
+  }
+  if (binding.kind === "correction_target") {
+    if (operation !== "correction") return false;
+    const factId = binding.target_fact_id ?? "";
+    const fact = (session.decision_context?.reality_facts ?? []).find(
+      (row) => row.fact_id === factId,
+    );
+    if (!fact) return false;
+    if (!(fact.related_dir_ids ?? []).includes(dirId)) return false;
+    if (!(fact.fact_roles ?? []).includes(role)) return false;
+    if (fact.source_turn_id && fact.source_turn_id !== (binding.source_turn_id ?? null)) {
+      return false;
+    }
+    return historicalRecordAuthorizesRole(
+      session,
+      fact.source_turn_id ?? binding.source_turn_id ?? "",
+      binding.role_code,
+      currentTurnId,
+    );
+  }
+  return false;
+}
+
+function revalidateStoredFinalReviewRecord(
+  session: POJUSessionState,
+  record: AnswerSourceRecord,
+): boolean {
+  const binding = record.final_review_update;
+  if (!binding) return false;
+  const dc = session.decision_context;
+  const blueprint = session.decision_blueprint;
+  if (!dc || !blueprint) return false;
+  if (blueprint.session_id !== session.session_id) return false;
+  if (blueprint.context_id !== dc.context_id) return false;
+  if (record.sent_question_id !== "" || record.sent_question_text !== "") return false;
+  if (record.turn_kind !== "final_review_update") return false;
+  const roleBindings = binding.role_bindings ?? [];
+  if (roleBindings.length === 0) return false;
+  const codes = roleBindings.map((row) => row.role_code);
+  if (!sameStringList(record.authorized_role_codes, codes) && !sameStringSet(record.authorized_role_codes, codes)) {
+    return false;
+  }
+  return roleBindings.every((row) =>
+    roleBindingLegalOnSession(session, row, record.source_turn_id, binding.operation),
+  );
+}
+
 function finalReviewTargetsFromRecord(
   session: POJUSessionState,
   record: AnswerSourceRecord,
@@ -849,11 +988,23 @@ function finalReviewTargetsFromRecord(
     !blueprint ||
     dc.context_id !== binding.context_id ||
     dc.version !== binding.context_version ||
-    blueprint.blueprint_version !== binding.blueprint_version
+    blueprint.blueprint_version !== binding.blueprint_version ||
+    blueprint.session_id !== session.session_id ||
+    blueprint.context_id !== dc.context_id
   ) {
     return { auth_error: "missing_authorized_answer_target" };
   }
   if (record.sent_question_id !== "" || record.sent_question_text !== "") {
+    return { auth_error: "missing_authorized_answer_target" };
+  }
+  const sessionRecord = (session.intake_answer_sources ?? []).find(
+    (row) => row.source_turn_id === record.source_turn_id,
+  );
+  if (
+    !sessionRecord ||
+    sessionRecord.raw_user_statement !== record.raw_user_statement ||
+    sessionRecord.turn_kind !== "final_review_update"
+  ) {
     return { auth_error: "missing_authorized_answer_target" };
   }
   const codes = [...record.authorized_role_codes];
@@ -869,6 +1020,18 @@ function finalReviewTargetsFromRecord(
   ) {
     return { auth_error: "missing_authorized_answer_target" };
   }
+  const roleBindings = binding.role_bindings ?? [];
+  if (roleBindings.length === 0) {
+    return { auth_error: "missing_authorized_answer_target" };
+  }
+  if (!sameStringSet(roleBindings.map((row) => row.role_code), codes)) {
+    return { auth_error: "missing_authorized_fact_roles" };
+  }
+  for (const row of roleBindings) {
+    if (!roleBindingLegalOnSession(session, row, record.source_turn_id, binding.operation)) {
+      return { auth_error: "missing_authorized_answer_target" };
+    }
+  }
   const roles: string[] = [];
   for (const code of codes) {
     const match = ROLE_CODE_RE.exec(code);
@@ -876,6 +1039,15 @@ function finalReviewTargetsFromRecord(
       return { auth_error: "missing_authorized_fact_roles" };
     }
     roles.push(match[2]!);
+  }
+  const recomputedDdrs: string[] = [];
+  for (const dirId of dirs) {
+    for (const ddr of resolveDdrIdsForDir(dirId, blueprint)) {
+      if (!recomputedDdrs.includes(ddr)) recomputedDdrs.push(ddr);
+    }
+  }
+  if (!sameStringSet(recomputedDdrs, ddrs)) {
+    return { auth_error: "missing_authorized_answer_target" };
   }
   return {
     dir_ids: dirs,
@@ -939,17 +1111,133 @@ export function answerEventFromFinalReviewDraft(input: {
   if (!("dir_ids" in targets) || !("fact_role_codes" in targets)) {
     return fail("missing_authorized_answer_target");
   }
-  return assembleAnswerEventFromDraft({
-    session: input.session,
+  return separateFinalReviewMixedWriteFragments(
+    assembleAnswerEventFromDraft({
+      session: input.session,
+      statement,
+      source_turn_id: input.source_turn_id,
+      draft: input.draft,
+      source_record: record,
+      model_call: input.model_call,
+      targets,
+      sentQuestionId: "",
+      allowUnknownDeclinedBatchMarkers: false,
+    }),
     statement,
-    source_turn_id: input.source_turn_id,
-    draft: input.draft,
-    source_record: record,
-    model_call: input.model_call,
-    targets,
-    sentQuestionId: "",
-    allowUnknownDeclinedBatchMarkers: false,
-  });
+  );
+}
+
+function rangesOverlap(
+  leftStart: number,
+  leftEnd: number,
+  rightStart: number,
+  rightEnd: number,
+): boolean {
+  return leftStart < rightEnd && rightStart < leftEnd;
+}
+
+function uniqueGroundedWriteFragment(
+  write: ProposedWrite,
+  rawUserStatement: string,
+): { start: number; end: number; quote: string } | null {
+  const provenances = write.provenance ?? [];
+  if (provenances.length === 0) return null;
+  const fragments: Array<{ start: number; end: number; quote: string }> = [];
+  for (const row of provenances) {
+    if (row.statement_basis !== "raw_user_statement") return null;
+    if (row.located_start == null || row.located_end == null || row.source_quote == null) {
+      return null;
+    }
+    const start = row.located_start;
+    const end = row.located_end;
+    if (!Number.isInteger(start) || !Number.isInteger(end)) return null;
+    if (start < 0 || end > rawUserStatement.length || start >= end) return null;
+    const slice = rawUserStatement.slice(start, end);
+    if (slice !== row.source_quote) return null;
+    fragments.push({ start, end, quote: row.source_quote });
+  }
+  const first = fragments[0]!;
+  if (
+    fragments.some(
+      (row) =>
+        row.start !== first.start || row.end !== first.end || row.quote !== first.quote,
+    )
+  ) {
+    return null;
+  }
+  if (first.quote.length === 0 || first.quote.length > FACT_STATEMENT_MAX_CHARS) {
+    return null;
+  }
+  return first;
+}
+
+function failClosedMixedWriteFragments(event: AnswerEvent): AnswerEvent {
+  return {
+    ...event,
+    proposed_writes: [],
+    notes: [...event.notes, "final_review_mixed_fragment_unseparated"].slice(0, 40),
+  };
+}
+
+function separateFinalReviewMixedWriteFragments(
+  event: AnswerEvent,
+  rawUserStatement: string,
+): AnswerEvent {
+  const legalWrites = event.proposed_writes.filter(
+    (row) => row.kind === "reality_fact" || row.kind === "constraint",
+  );
+  if (legalWrites.length === 0 || event.unresolved_items.length === 0) {
+    return event;
+  }
+  const unresolvedRanges: Array<{ start: number; end: number }> = [];
+  for (const item of event.unresolved_items) {
+    if (item.located_start == null || item.located_end == null) {
+      return failClosedMixedWriteFragments(event);
+    }
+    if (
+      !Number.isInteger(item.located_start) ||
+      !Number.isInteger(item.located_end) ||
+      item.located_start < 0 ||
+      item.located_end > rawUserStatement.length ||
+      item.located_start >= item.located_end
+    ) {
+      return failClosedMixedWriteFragments(event);
+    }
+    unresolvedRanges.push({ start: item.located_start, end: item.located_end });
+  }
+  const nextWrites: ProposedWrite[] = [];
+  const statementByRole = new Map<string, string>();
+  for (const write of event.proposed_writes) {
+    if (write.kind !== "reality_fact" && write.kind !== "constraint") {
+      nextWrites.push(write);
+      continue;
+    }
+    const fragment = uniqueGroundedWriteFragment(write, rawUserStatement);
+    if (!fragment) return failClosedMixedWriteFragments(event);
+    if (
+      unresolvedRanges.some((range) =>
+        rangesOverlap(fragment.start, fragment.end, range.start, range.end),
+      )
+    ) {
+      return failClosedMixedWriteFragments(event);
+    }
+    const sliced = rawUserStatement.slice(fragment.start, fragment.end);
+    if (sliced !== fragment.quote) return failClosedMixedWriteFragments(event);
+    const roleKey = `${write.related_dir_ids[0] ?? ""}:${write.fact_roles[0] ?? ""}`;
+    const prior = statementByRole.get(roleKey);
+    if (prior !== undefined && prior !== sliced) {
+      return failClosedMixedWriteFragments(event);
+    }
+    statementByRole.set(roleKey, sliced);
+    nextWrites.push({
+      ...write,
+      statement: sliced,
+    });
+  }
+  return {
+    ...event,
+    proposed_writes: nextWrites,
+  };
 }
 
 function assembleAnswerEventFromDraft(input: AnswerEventAssembleInput): AnswerEvent {

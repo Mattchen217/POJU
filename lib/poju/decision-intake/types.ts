@@ -39,6 +39,16 @@ export type ProposedWriteKind =
  * Dedicated final-review edit binding. Ordinary sent-question ASR stays
  * unchanged; this records only a review-scoped update after a legal stop.
  */
+export type FinalReviewRoleBinding = {
+  role_code: string;
+  kind: "historical_asr" | "open_need" | "correction_target";
+  source_turn_id?: string | null;
+  need_id?: string | null;
+  dir_id: string;
+  ddr_ids: string[];
+  target_fact_id?: string | null;
+};
+
 export type FinalReviewUpdateBinding = {
   review_id: string;
   review_revision: number;
@@ -56,6 +66,8 @@ export type FinalReviewUpdateBinding = {
     dir_ids: string[];
     ddr_ids: string[];
   };
+  /** Per-role source binding. Mixed sources must be listed here; records may not self-prove. */
+  role_bindings?: FinalReviewRoleBinding[];
 };
 
 /**
