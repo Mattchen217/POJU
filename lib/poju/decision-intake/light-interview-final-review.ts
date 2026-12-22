@@ -205,6 +205,7 @@ type ClarificationHold =
       source_turn_id: string;
       context_id: string;
       context_version: number;
+      snapshot: string;
       review: FinalReviewProjection;
     }
   | {
@@ -218,6 +219,10 @@ type ClarificationHold =
       source_quote: string | null;
       located_start: number | null;
       located_end: number | null;
+      authorized_role_codes: string[];
+      authorized_dir_ids: string[];
+      existing_fact_ids: string[];
+      existing_constraint_ids: string[];
     }
   | {
       kind: "pending_control";
@@ -227,6 +232,8 @@ type ClarificationHold =
       control_item_id: string;
       control_source_turn_id: string;
       clarification_plan_id: string | null;
+      existing_fact_ids: string[];
+      existing_constraint_ids: string[];
     };
 
 const CONTROL_TERMINAL_STATUSES = new Set([
@@ -668,6 +675,51 @@ function dcAuthoritySnapshot(session: POJUSessionState): string {
   const full = JSON.parse(authoritySnapshot(session)) as Record<string, unknown>;
   delete full.messages;
   return JSON.stringify(full);
+}
+
+function existingAuthorityIds(session: POJUSessionState): {
+  existing_fact_ids: string[];
+  existing_constraint_ids: string[];
+} {
+  return {
+    existing_fact_ids: (session.decision_context?.reality_facts ?? []).map((row) => row.fact_id),
+    existing_constraint_ids: (session.decision_context?.constraints ?? []).map(
+      (row) => row.constraint_id,
+    ),
+  };
+}
+
+function roleCodeParts(code: string): { dir_id: string; role: string } | null {
+  const match = ROLE_CODE_RE.exec(code);
+  if (!match) return null;
+  return { dir_id: match[1]!, role: match[2]! };
+}
+
+function factMatchesHoldAuthority(
+  fact: { fact_roles?: string[]; related_dir_ids?: string[] },
+  hold: { authorized_role_codes: string[]; authorized_dir_ids: string[] },
+): boolean {
+  if (hold.authorized_role_codes.length === 0 && hold.authorized_dir_ids.length === 0) {
+    return true;
+  }
+  const roles = fact.fact_roles ?? [];
+  const dirs = fact.related_dir_ids ?? [];
+  if (hold.authorized_role_codes.length > 0) {
+    return hold.authorized_role_codes.some((code) => {
+      const parts = roleCodeParts(code);
+      return Boolean(parts && dirs.includes(parts.dir_id) && roles.includes(parts.role));
+    });
+  }
+  return hold.authorized_dir_ids.some((dirId) => dirs.includes(dirId));
+}
+
+function constraintMatchesHoldAuthority(
+  constraint: { related_dir_ids?: string[] },
+  hold: { authorized_dir_ids: string[] },
+): boolean {
+  if (hold.authorized_dir_ids.length === 0) return true;
+  const dirs = constraint.related_dir_ids ?? [];
+  return hold.authorized_dir_ids.some((dirId) => dirs.includes(dirId));
 }
 
 function legalAppendedUserMessage(input: {
@@ -1232,6 +1284,7 @@ export function createLightInterviewFinalReviewController(input: {
         : null;
     if (pendingItem && pending && pendingItem.item_id && pendingItem.source_turn_id) {
       const planId = pending.clarification_plan_id ?? pending.clarification_plan?.plan_id ?? "";
+      const existing = existingAuthorityIds(pendingSession);
       state.clarification_hold = {
         kind: "pending_answer",
         source_turn_id: sourceTurnId,
@@ -1243,6 +1296,18 @@ export function createLightInterviewFinalReviewController(input: {
         source_quote: pendingItem.source_quote ?? null,
         located_start: pendingItem.located_start ?? null,
         located_end: pendingItem.located_end ?? null,
+        authorized_role_codes: [
+          ...(pendingItem.authorized_role_codes.length > 0
+            ? pendingItem.authorized_role_codes
+            : pending.authorized_role_codes),
+        ],
+        authorized_dir_ids: [
+          ...((pendingItem.authorized_dir_ids ?? []).length > 0
+            ? pendingItem.authorized_dir_ids ?? []
+            : pending.authorized_dir_ids),
+        ],
+        existing_fact_ids: existing.existing_fact_ids,
+        existing_constraint_ids: existing.existing_constraint_ids,
       };
       return;
     }
@@ -1258,6 +1323,7 @@ export function createLightInterviewFinalReviewController(input: {
           null
         : null;
     if (controlItem) {
+      const existing = existingAuthorityIds(pendingSession);
       state.clarification_hold = {
         kind: "pending_control",
         source_turn_id: sourceTurnId,
@@ -1267,6 +1333,8 @@ export function createLightInterviewFinalReviewController(input: {
         control_source_turn_id: controlItem.source_turn_id,
         clarification_plan_id:
           control?.clarification_plan_id ?? control?.clarification_plan?.plan_id ?? null,
+        existing_fact_ids: existing.existing_fact_ids,
+        existing_constraint_ids: existing.existing_constraint_ids,
       };
       return;
     }
@@ -1275,6 +1343,7 @@ export function createLightInterviewFinalReviewController(input: {
       source_turn_id: sourceTurnId,
       context_id,
       context_version,
+      snapshot: authoritySnapshot(pendingSession),
       review: cloneJson(review),
     };
   };
@@ -1282,44 +1351,96 @@ export function createLightInterviewFinalReviewController(input: {
   const pendingAnswerItemCompleted = (
     session: POJUSessionState,
     hold: Extract<ClarificationHold, { kind: "pending_answer" }>,
+    processingTurnId: string,
   ): boolean => {
     const rejected = (session.pending_answer_resolution?.rejected_items ?? []).some(
       (row) =>
         row.item_id === hold.pending_item_id &&
-        row.source_turn_id === hold.pending_source_turn_id,
+        row.source_turn_id === hold.pending_source_turn_id &&
+        row.rejected_at_turn_id === processingTurnId,
     );
     if (rejected) return true;
     const quote = hold.source_quote;
     if (!quote) return false;
+    const existingFacts = new Set(hold.existing_fact_ids);
     const factHit = (session.decision_context?.reality_facts ?? []).some(
       (row) =>
+        !existingFacts.has(row.fact_id) &&
         row.source_turn_id === hold.pending_source_turn_id &&
-        (row.statement === quote ||
-          (hold.located_start != null &&
-            hold.located_end != null &&
-            row.statement === quote)),
+        row.statement === quote &&
+        factMatchesHoldAuthority(row, hold),
     );
     if (factHit) return true;
+    const existingConstraints = new Set(hold.existing_constraint_ids);
     return (session.decision_context?.constraints ?? []).some(
-      (row) => row.source_turn_id === hold.pending_source_turn_id && row.statement === quote,
+      (row) =>
+        !existingConstraints.has(row.constraint_id) &&
+        row.source_turn_id === hold.pending_source_turn_id &&
+        row.statement === quote &&
+        constraintMatchesHoldAuthority(row, hold),
     );
   };
 
-  const clarificationHoldBlocks = (session: POJUSessionState): boolean => {
+  const pendingControlItemCompleted = (
+    session: POJUSessionState,
+    hold: Extract<ClarificationHold, { kind: "pending_control" }>,
+  ): boolean => {
+    const controlItem = (session.pending_intake_control?.items ?? []).find(
+      (row) => row.item_id === hold.control_item_id,
+    );
+    if (!controlItem) return false;
+    if (controlItem.source_turn_id !== hold.control_source_turn_id) return false;
+    if (!CONTROL_TERMINAL_STATUSES.has(controlItem.status)) return false;
+    const processingTurnId = session.pending_intake_control?.last_resolved_turn_id ?? null;
+    if (!processingTurnId || processingTurnId === hold.control_source_turn_id) return false;
+    if (!hold.clarification_plan_id) return false;
+    const followUpAsr = (session.intake_answer_sources ?? []).find(
+      (row) =>
+        row.source_turn_id === processingTurnId &&
+        row.turn_kind === "intake_control_follow_up" &&
+        row.sent_question_id === hold.clarification_plan_id,
+    );
+    if (!followUpAsr) return false;
+    const heldAsr = (session.intake_answer_sources ?? []).find(
+      (row) =>
+        row.source_turn_id === hold.source_turn_id &&
+        row.turn_kind === "final_review_update",
+    );
+    if (!heldAsr) return false;
+    if (
+      controlItem.status === "declined" ||
+      controlItem.status === "closed_uncertain" ||
+      controlItem.status === "closed_budget_exhausted" ||
+      controlItem.status === "closed_depth_exhausted"
+    ) {
+      return true;
+    }
+    const existingFacts = new Set(hold.existing_fact_ids);
+    const existingConstraints = new Set(hold.existing_constraint_ids);
+    const newFact = (session.decision_context?.reality_facts ?? []).some(
+      (row) => !existingFacts.has(row.fact_id),
+    );
+    const newConstraint = (session.decision_context?.constraints ?? []).some(
+      (row) => !existingConstraints.has(row.constraint_id),
+    );
+    return newFact || newConstraint;
+  };
+
+  const clarificationHoldCompleted = (session: POJUSessionState): boolean => {
     const hold = state.clarification_hold;
-    if (!hold) return false;
-    if (isActivePendingAnswerResolution(session.pending_answer_resolution)) return true;
-    if (isActivePendingIntakeControl(session.pending_intake_control)) return true;
-    if (session.decision_context?.context_id !== hold.context_id) return true;
-    if ((session.decision_context?.version ?? 0) < hold.context_version) return true;
-    if (hold.kind === "reexpression") return true;
+    if (!hold) return true;
+    if (isActivePendingAnswerResolution(session.pending_answer_resolution)) return false;
+    if (isActivePendingIntakeControl(session.pending_intake_control)) return false;
+    if (session.decision_context?.context_id !== hold.context_id) return false;
+    if ((session.decision_context?.version ?? 0) < hold.context_version) return false;
+    if (hold.kind === "reexpression") return false;
     if (hold.kind === "pending_answer") {
       const heldAsr = (session.intake_answer_sources ?? []).find(
         (row) =>
           row.source_turn_id === hold.pending_source_turn_id &&
           row.turn_kind === "final_review_update",
       );
-      if (!heldAsr) return true;
+      if (!heldAsr) return false;
       const laterClarification = (session.intake_answer_sources ?? []).find(
         (row) =>
           row.turn_kind === "pending_clarification" &&
@@ -1327,35 +1448,15 @@ export function createLightInterviewFinalReviewController(input: {
           row.source_turn_id !== hold.pending_source_turn_id &&
           row.sent_question_id === hold.clarification_plan_id,
       );
-      if (!laterClarification) return true;
-      if (!pendingAnswerItemCompleted(session, hold)) return true;
-      state.clarification_hold = null;
-      return false;
+      if (!laterClarification) return false;
+      return pendingAnswerItemCompleted(session, hold, laterClarification.source_turn_id);
     }
-    const controlItem = (session.pending_intake_control?.items ?? []).find(
-      (row) => row.item_id === hold.control_item_id,
-    );
-    if (!controlItem) return true;
-    if (controlItem.source_turn_id !== hold.control_source_turn_id) return true;
-    if (!CONTROL_TERMINAL_STATUSES.has(controlItem.status)) return true;
-    const processingTurnId = session.pending_intake_control?.last_resolved_turn_id ?? null;
-    if (!processingTurnId || processingTurnId === hold.control_source_turn_id) return true;
-    const followUpAsr = (session.intake_answer_sources ?? []).find(
-      (row) =>
-        row.source_turn_id === processingTurnId &&
-        (row.turn_kind === "intake_control_follow_up" ||
-          (hold.clarification_plan_id != null &&
-            row.sent_question_id === hold.clarification_plan_id)),
-    );
-    if (!followUpAsr) return true;
-    const heldAsr = (session.intake_answer_sources ?? []).find(
-      (row) =>
-        row.source_turn_id === hold.source_turn_id &&
-        row.turn_kind === "final_review_update",
-    );
-    if (!heldAsr) return true;
-    state.clarification_hold = null;
-    return false;
+    return pendingControlItemCompleted(session, hold);
+  };
+
+  const clarificationHoldBlocks = (session: POJUSessionState): boolean => {
+    if (!state.clarification_hold) return false;
+    return !clarificationHoldCompleted(session);
   };
 
   const currentSession = (session: POJUSessionState): POJUSessionState => {
@@ -1384,10 +1485,20 @@ export function createLightInterviewFinalReviewController(input: {
       return fail(blocked, session);
     }
     const snapshot = authoritySnapshot(session);
+    const releaseCompletedHold = () => {
+      if (
+        state.clarification_hold &&
+        state.clarification_hold.kind !== "reexpression" &&
+        clarificationHoldCompleted(session)
+      ) {
+        state.clarification_hold = null;
+      }
+    };
     if (state.confirm_consumed) {
       if (state.snapshot === snapshot && state.review) {
         const frozen = { ...cloneJson(state.review), confirmable: false };
         state.review = frozen;
+        releaseCompletedHold();
         return { ok: true, review: cloneJson(frozen), session };
       }
       state.review_revision += 1;
@@ -1402,9 +1513,11 @@ export function createLightInterviewFinalReviewController(input: {
       };
       state.review = cloneJson(frozenReview);
       state.snapshot = snapshot;
+      releaseCompletedHold();
       return { ok: true, review: cloneJson(frozenReview), session };
     }
     if (state.snapshot === snapshot && state.review) {
+      releaseCompletedHold();
       return { ok: true, review: cloneJson(state.review), session };
     }
     state.review_revision += 1;
@@ -1416,6 +1529,7 @@ export function createLightInterviewFinalReviewController(input: {
     });
     state.review = cloneJson(review);
     state.snapshot = snapshot;
+    releaseCompletedHold();
     return { ok: true, review: cloneJson(review), session };
   };
 
@@ -1444,6 +1558,9 @@ export function createLightInterviewFinalReviewController(input: {
         return fail("pending_control", session);
       }
       if (session.decision_context?.context_id !== reexpressionHold.context_id) {
+        return fail("stale_authority_snapshot", session);
+      }
+      if (authoritySnapshot(session) !== reexpressionHold.snapshot) {
         return fail("stale_authority_snapshot", session);
       }
       const blocked = reviewEligible(session, state.last_success, nowMs());
@@ -1858,6 +1975,7 @@ export function createLightInterviewFinalReviewController(input: {
             role_code: row.role_code,
             dir_id: row.dir_id,
           })),
+          final_review_update: cloneJson(binding),
         },
       });
     };
@@ -2095,7 +2213,7 @@ export function createLightInterviewFinalReviewController(input: {
     if (state.persisting) return fail("controller_busy", loaded);
     if (state.update_open) return fail("update_in_progress", loaded);
     if (state.confirm_consumed) return fail("confirm_already_consumed", loaded);
-    if (clarificationHoldBlocks(currentSession(loaded))) {
+    if (state.clarification_hold) {
       return fail("pending_answer", loaded);
     }
     if (!state.review || !state.snapshot) return fail("no_current_review", loaded);

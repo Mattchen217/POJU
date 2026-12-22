@@ -1137,6 +1137,10 @@ function legalFinalReviewUpdateBinding(
   });
 }
 
+function sameJson(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
 function cPendingMarkerMatches(
   marker: FinalReviewCPendingBind,
   record: AnswerSourceRecord,
@@ -1145,9 +1149,11 @@ function cPendingMarkerMatches(
   if (marker.raw_user_statement !== record.raw_user_statement) return false;
   const binding = record.final_review_update;
   if (!binding) return false;
+  if (!marker.final_review_update) return false;
   if (marker.review_id !== binding.review_id) return false;
   if (marker.context_id !== binding.context_id) return false;
   if (marker.context_version !== binding.context_version) return false;
+  if (!sameJson(marker.final_review_update, binding)) return false;
   const expected = marker.role_bindings.map((row) => `${row.dir_id}::${row.role_code}`).sort();
   const actual = (binding.role_bindings ?? [])
     .map((row) => `${row.dir_id}::${row.role_code}`)

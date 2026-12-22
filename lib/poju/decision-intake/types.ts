@@ -707,6 +707,8 @@ export type FinalReviewCPendingBind = {
     role_code: string;
     dir_id: string;
   }>;
+  /** Deep copy of the dedicated final-review binding captured at pending creation. */
+  final_review_update: FinalReviewUpdateBinding;
 };
 
 export type PendingAnswerResolution = {
