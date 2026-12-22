@@ -36,6 +36,29 @@ export type ProposedWriteKind =
   | "none";
 
 /**
+ * Dedicated final-review edit binding. Ordinary sent-question ASR stays
+ * unchanged; this records only a review-scoped update after a legal stop.
+ */
+export type FinalReviewUpdateBinding = {
+  review_id: string;
+  review_revision: number;
+  context_id: string;
+  context_version: number;
+  blueprint_version: number;
+  operation: "supplement" | "correction";
+  target_fact_id?: string | null;
+  target_need_id?: string | null;
+  authorization_source: {
+    kind: "historical_asr" | "open_need" | "correction_target";
+    source_turn_id?: string | null;
+    need_id?: string | null;
+    role_codes: string[];
+    dir_ids: string[];
+    ddr_ids: string[];
+  };
+};
+
+/**
  * Immutable record of one user answer as received, bound to the question that
  * was actually sent. The only authority for fact statements derived from it.
  * Append-only on the session (first record per source_turn_id wins).
@@ -59,7 +82,13 @@ export type AnswerSourceRecord = {
     | "ordinary_answer"
     | "pending_clarification"
     | "intake_control_follow_up"
-    | "conflict_clarification";
+    | "conflict_clarification"
+    | "final_review_update";
+  /**
+   * Present only for final_review_update. Ordinary ASR must omit this field.
+   * sent_question_id/text stay empty on that path; they are never forged.
+   */
+  final_review_update?: FinalReviewUpdateBinding;
   received_at: string;
   /**
    * Audit of the first successful interpretation of this turn: where each

@@ -798,6 +798,20 @@ export function correctablePriorAnswers(
  * Targets always come from activeTargets(); model fields never authorize
  * DIR/DDR/roles or confirmation. explanation is never written as a fact.
  */
+type AnswerEventTargets = ReturnType<typeof activeTargets>;
+
+type AnswerEventAssembleInput = {
+  session: POJUSessionState;
+  statement: string;
+  source_turn_id: string;
+  draft: ModelAnswerDraft;
+  source_record?: AnswerSourceRecord | null;
+  model_call?: { provider: string | null; model: string | null } | null;
+  targets: AnswerEventTargets;
+  sentQuestionId: string;
+  allowUnknownDeclinedBatchMarkers: boolean;
+};
+
 export function answerEventFromModelDraft(input: {
   session: POJUSessionState;
   statement: string;
@@ -806,10 +820,143 @@ export function answerEventFromModelDraft(input: {
   source_record?: AnswerSourceRecord | null;
   model_call?: { provider: string | null; model: string | null } | null;
 }): AnswerEvent {
+  return assembleAnswerEventFromDraft({
+    ...input,
+    targets: activeTargets(input.session),
+    sentQuestionId:
+      input.session.decision_understanding?.last_sent_question?.plan_id ?? "",
+    allowUnknownDeclinedBatchMarkers: true,
+  });
+}
+
+function sameStringList(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((value, index) => value === right[index]);
+}
+
+function finalReviewTargetsFromRecord(
+  session: POJUSessionState,
+  record: AnswerSourceRecord,
+): AnswerEventTargets | { auth_error: "missing_authorized_answer_target" | "missing_authorized_fact_roles" } {
+  const binding = record.final_review_update;
+  if (!binding) {
+    return { auth_error: "missing_authorized_answer_target" };
+  }
+  const dc = session.decision_context;
+  const blueprint = session.decision_blueprint;
+  if (
+    !dc ||
+    !blueprint ||
+    dc.context_id !== binding.context_id ||
+    dc.version !== binding.context_version ||
+    blueprint.blueprint_version !== binding.blueprint_version
+  ) {
+    return { auth_error: "missing_authorized_answer_target" };
+  }
+  if (record.sent_question_id !== "" || record.sent_question_text !== "") {
+    return { auth_error: "missing_authorized_answer_target" };
+  }
+  const codes = [...record.authorized_role_codes];
+  const dirs = [...record.authorized_dir_ids];
+  const ddrs = [...record.authorized_ddr_ids];
+  if (codes.length === 0 || dirs.length === 0) {
+    return { auth_error: "missing_authorized_fact_roles" };
+  }
+  if (
+    !sameStringList(codes, binding.authorization_source.role_codes) ||
+    !sameStringList(dirs, binding.authorization_source.dir_ids) ||
+    !sameStringList(ddrs, binding.authorization_source.ddr_ids)
+  ) {
+    return { auth_error: "missing_authorized_answer_target" };
+  }
+  const roles: string[] = [];
+  for (const code of codes) {
+    const match = ROLE_CODE_RE.exec(code);
+    if (!match || !dirs.includes(match[1]!)) {
+      return { auth_error: "missing_authorized_fact_roles" };
+    }
+    roles.push(match[2]!);
+  }
+  return {
+    dir_ids: dirs,
+    ddr_ids: ddrs,
+    fact_roles: roles,
+    fact_role_codes: codes,
+  };
+}
+
+/**
+ * Final-review edit entry. Ordinary callers must keep using
+ * answerEventFromModelDraft / activeTargets. This path accepts only a
+ * review-bound final_review_update ASR and re-checks it against the session.
+ */
+export function answerEventFromFinalReviewDraft(input: {
+  session: POJUSessionState;
+  statement: string;
+  source_turn_id: string;
+  draft: ModelAnswerDraft;
+  source_record: AnswerSourceRecord;
+  model_call?: { provider: string | null; model: string | null } | null;
+}): AnswerEvent {
+  const statement = input.statement.trim();
+  const record = input.source_record;
+  const fail = (
+    reason: "missing_authorized_answer_target" | "missing_authorized_fact_roles",
+  ): AnswerEvent =>
+    assembleAnswerEventFromDraft({
+      session: input.session,
+      statement,
+      source_turn_id: input.source_turn_id,
+      draft: input.draft,
+      source_record: record,
+      model_call: input.model_call,
+      targets: {
+        dir_ids: [],
+        ddr_ids: [],
+        fact_roles: [],
+        fact_role_codes: [],
+        auth_error: reason,
+      },
+      sentQuestionId: "",
+      allowUnknownDeclinedBatchMarkers: false,
+    });
+
+  if (
+    record.turn_kind !== "final_review_update" ||
+    record.source_turn_id !== input.source_turn_id ||
+    record.raw_user_statement !== statement
+  ) {
+    return fail("missing_authorized_answer_target");
+  }
+  const targets = finalReviewTargetsFromRecord(input.session, record);
+  const authError = "auth_error" in targets ? targets.auth_error : undefined;
+  if (
+    authError === "missing_authorized_answer_target" ||
+    authError === "missing_authorized_fact_roles"
+  ) {
+    return fail(authError);
+  }
+  if (!("dir_ids" in targets) || !("fact_role_codes" in targets)) {
+    return fail("missing_authorized_answer_target");
+  }
+  return assembleAnswerEventFromDraft({
+    session: input.session,
+    statement,
+    source_turn_id: input.source_turn_id,
+    draft: input.draft,
+    source_record: record,
+    model_call: input.model_call,
+    targets,
+    sentQuestionId: "",
+    allowUnknownDeclinedBatchMarkers: false,
+  });
+}
+
+function assembleAnswerEventFromDraft(input: AnswerEventAssembleInput): AnswerEvent {
   const statement = input.statement.trim();
   const statementTooLong = statement.length > FACT_STATEMENT_MAX_CHARS;
   const statementFitsFact = statement.length > 0 && !statementTooLong;
-  const targets = activeTargets(input.session);
+  const targets = input.targets;
   const notes: string[] = [];
   const unresolved: string[] = [];
   const unresolvedItems: UnresolvedAnswerItem[] = [];
@@ -818,8 +965,7 @@ export function answerEventFromModelDraft(input: {
   const authorizedDirIds = [...targets.dir_ids];
   const authorizedDdrIds = [...targets.ddr_ids];
   let cls: AnswerClass = input.draft.classification;
-  const sentQuestionId =
-    input.session.decision_understanding?.last_sent_question?.plan_id ?? "";
+  const sentQuestionId = input.sentQuestionId;
 
   const aspectTexts = input.draft.unresolved_aspects
     .map((text) => text.slice(0, 200))
@@ -1148,6 +1294,10 @@ export function answerEventFromModelDraft(input: {
   if (cls === "unknown" || cls === "declined") {
     if (!statementFitsFact) return eventShell([], cls);
     if (input.draft.extracted_items.length === 0) {
+      if (!input.allowUnknownDeclinedBatchMarkers) {
+        notes.push("final_review_boundary_requires_explicit_target");
+        return eventShell([], cls);
+      }
       // The user answered the sent question as a whole with unknown / declined.
       for (const code of authorizedRoleCodes) {
         const match = ROLE_CODE_RE.exec(code);
