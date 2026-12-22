@@ -1,5 +1,5 @@
 /**
- * DI21 R3-A synthetic light-interview fixtures.
+ * DI21 R3-A / R3-B1 synthetic light-interview fixtures.
  * scripts/** only. Never import from production modules.
  *
  * Date-only clock, in-memory persist, and simulated interview outputs.
@@ -134,6 +134,8 @@ export type LightCapturedRound = {
   parse_ok: boolean | null;
   authorization_result: string | null;
   turn_result: string | null;
+  persist_error: string | null;
+  answer_event: unknown;
   constructor_error: string | null;
   session: POJUSessionState | null;
   plan: CapturedPrimaryRound["plan"];
@@ -145,6 +147,14 @@ export type LightCapturedRound = {
   suggested_replies: unknown;
   business: CapturedPrimaryRound["business"];
 };
+
+export type LightModelInjectFn = (input: {
+  request: LightInterviewRequest;
+  statement: string;
+  locale: string;
+}) => unknown;
+
+export type LightModelInject = unknown | LightModelInjectFn;
 
 export type SharedInterviewIntent = {
   initOnly: boolean;
@@ -342,6 +352,9 @@ export function syntheticLightOutput(input: {
   protectionKind?: string;
   formalQuestion?: string | null;
   selectedNeedId?: string | null;
+  unresolvedAspects?: string[];
+  changes?: Array<Record<string, unknown>>;
+  extractCertainty?: string;
 }): Record<string, unknown> {
   const copy = localeCopy(input.locale);
   const askMode = input.askMode ?? "auto";
@@ -364,18 +377,24 @@ export function syntheticLightOutput(input: {
   }
 
   const classification = input.classification ?? "clear_answer";
+  const invalidTurn =
+    classification === "off_topic" || classification === "invalid_input";
+  if (invalidTurn) selected = null;
   const extractQuote =
     typeof input.extractQuote === "string" && input.extractQuote
       ? input.extractQuote
       : input.statement.trim();
-  const extract =
-    input.extractOption && input.statement.trim()
+  const certainty = input.extractCertainty ?? "explicit";
+  const extract = invalidTurn
+    ? []
+    : input.changes ??
+    (input.extractOption && input.statement.trim()
       ? [
           {
             kind: "reality_fact",
             source_quote: extractQuote,
             role_code_hint: DI21_OPTION_ROLE,
-            certainty: "explicit",
+            certainty,
             text: extractQuote,
           },
         ]
@@ -385,13 +404,13 @@ export function syntheticLightOutput(input: {
               kind: "constraint",
               source_quote: extractQuote,
               role_code_hint: DI21_CONSTRAINT_ROLE,
-              certainty: "explicit",
+              certainty,
               text: extractQuote,
               constraint_category: "financial",
               rigidity: "hard",
             },
           ]
-        : [];
+        : []);
 
   return {
     answer: input.request.init_only
@@ -399,6 +418,11 @@ export function syntheticLightOutput(input: {
       : {
           classification,
           changes: extract,
+          ...(invalidTurn
+            ? { unresolved_aspects: [] }
+            : input.unresolvedAspects
+              ? { unresolved_aspects: [...input.unresolvedAspects] }
+              : {}),
         },
     understanding: copy.understanding,
     next: selected
@@ -416,15 +440,16 @@ export function syntheticLightOutput(input: {
           kind: input.protectionKind ?? protectionFromClassification(classification),
           evidence_summary: "synthetic protection judgment from this turn",
         },
-    need_opinions: selected
-      ? [
-          {
-            need_id: selected,
-            status: "relevant_now",
-            rationale: "synthetic selected need remains material",
-          },
-        ]
-      : [],
+    need_opinions:
+      selected && !invalidTurn
+        ? [
+            {
+              need_id: selected,
+              status: "relevant_now",
+              rationale: "synthetic selected need remains material",
+            },
+          ]
+        : [],
   };
 }
 
@@ -434,6 +459,7 @@ function protectionFromClassification(classification: string): string {
   if (classification === "off_topic") return "invalid_off_topic";
   if (classification === "invalid_input") return "invalid_unusable";
   if (classification === "estimate") return "valid_uncertain";
+  if (classification === "vague_answer") return "valid_uncertain";
   return "valid_answer";
 }
 
@@ -449,6 +475,10 @@ export function createLightPrimaryHook(input: {
   protectionKind?: string;
   formalQuestion?: string | null;
   selectedNeedId?: string | null;
+  unresolvedAspects?: string[];
+  changes?: Array<Record<string, unknown>>;
+  extractCertainty?: string;
+  injectOutput?: LightModelInject;
   capture?: {
     request: LightInterviewRequest | null;
     instructions: string;
@@ -476,21 +506,33 @@ export function createLightPrimaryHook(input: {
       }
       throw new Error(`light_interview_${built.status}:${built.reason}`);
     }
-    const light_output = syntheticLightOutput({
-      request: built.request,
-      statement: hookInput.user_statement,
-      locale: hookInput.locale,
-      askMode: input.askMode,
-      preferredNeedId: input.preferredNeedId,
-      useSecondEligible: input.useSecondEligible,
-      extractConstraint: input.extractConstraint,
-      extractOption: input.extractOption,
-      extractQuote: input.extractQuote,
-      classification: input.classification,
-      protectionKind: input.protectionKind,
-      formalQuestion: input.formalQuestion,
-      selectedNeedId: input.selectedNeedId,
-    });
+    const light_output =
+      input.injectOutput === undefined
+        ? syntheticLightOutput({
+            request: built.request,
+            statement: hookInput.user_statement,
+            locale: hookInput.locale,
+            askMode: input.askMode,
+            preferredNeedId: input.preferredNeedId,
+            useSecondEligible: input.useSecondEligible,
+            extractConstraint: input.extractConstraint,
+            extractOption: input.extractOption,
+            extractQuote: input.extractQuote,
+            classification: input.classification,
+            protectionKind: input.protectionKind,
+            formalQuestion: input.formalQuestion,
+            selectedNeedId: input.selectedNeedId,
+            unresolvedAspects: input.unresolvedAspects,
+            changes: input.changes,
+            extractCertainty: input.extractCertainty,
+          })
+        : typeof input.injectOutput === "function"
+          ? (input.injectOutput as LightModelInjectFn)({
+              request: built.request,
+              statement: hookInput.user_statement,
+              locale: hookInput.locale,
+            })
+          : input.injectOutput;
     const parsed = parseLightInterviewOutput(
       light_output,
       built.request,
@@ -613,6 +655,8 @@ export async function captureLightFirstTurn(input: {
   let plan: CapturedPrimaryRound["plan"] = null;
   let authorization: string | null = null;
   let turnResult: string | null = null;
+  let persistError: string | null = null;
+  let answerEvent: unknown = null;
   let authorizedQuestion: string | null = null;
   let answerSource: CapturedPrimaryRound["answer_source"] = null;
   let responseText: string | null = null;
@@ -648,6 +692,8 @@ export async function captureLightFirstTurn(input: {
     plan = turn.plan ?? null;
     answerSource = answerSourceForTurn(turn.session, input.sourceTurnId);
     turnResult = turn.outcome;
+    persistError = turn.persist_error ?? null;
+    answerEvent = turn.answer_event ?? null;
     authorizedQuestion = turn.authorized_question;
     responseText = turn.model_response_text ?? null;
     suggestedReplies = turn.suggested_replies ?? null;
@@ -694,6 +740,8 @@ export async function captureLightFirstTurn(input: {
     parse_ok: Boolean(capture.adapted) && !constructorError,
     authorization_result: authorization,
     turn_result: turnResult,
+    persist_error: persistError,
+    answer_event: answerEvent,
     constructor_error: constructorError,
     session,
     plan,
@@ -726,6 +774,11 @@ export async function captureLightOrdinary(input: {
   protectionKind?: string;
   formalQuestion?: string | null;
   selectedNeedId?: string | null;
+  unresolvedAspects?: string[];
+  changes?: Array<Record<string, unknown>>;
+  extractCertainty?: string;
+  injectOutput?: LightModelInject;
+  appendMessage?: boolean;
   now?: string;
 }): Promise<LightCapturedRound> {
   const { runAdaptiveQuestionTurn } = await import(
@@ -744,16 +797,21 @@ export async function captureLightOrdinary(input: {
   let plan: CapturedPrimaryRound["plan"] = null;
   let authorization: string | null = null;
   let turnResult: string | null = null;
+  let persistError: string | null = null;
+  let answerEvent: unknown = null;
   let authorizedQuestion: string | null = null;
   let answerSource: CapturedPrimaryRound["answer_source"] = null;
   let responseText: string | null = null;
   let suggestedReplies: unknown = null;
   try {
-    const inbound = appendUserAuthoredMessage(input.session, {
-      statement: input.statement,
-      sourceTurnId: input.sourceTurnId,
-      timestamp: input.now ?? DI21_SYNTH_NOW,
-    });
+    const inbound =
+      input.appendMessage === false
+        ? input.session
+        : appendUserAuthoredMessage(input.session, {
+            statement: input.statement,
+            sourceTurnId: input.sourceTurnId,
+            timestamp: input.now ?? DI21_SYNTH_NOW,
+          });
     const turn = await runAdaptiveQuestionTurn({
       session: inbound,
       statement: input.statement,
@@ -776,6 +834,10 @@ export async function captureLightOrdinary(input: {
           protectionKind: input.protectionKind,
           formalQuestion: input.formalQuestion,
           selectedNeedId: input.selectedNeedId,
+          unresolvedAspects: input.unresolvedAspects,
+          changes: input.changes,
+          extractCertainty: input.extractCertainty,
+          injectOutput: input.injectOutput,
           capture,
         }),
       },
@@ -784,6 +846,8 @@ export async function captureLightOrdinary(input: {
     plan = turn.plan ?? null;
     answerSource = answerSourceForTurn(turn.session, input.sourceTurnId);
     turnResult = turn.outcome;
+    persistError = turn.persist_error ?? null;
+    answerEvent = turn.answer_event ?? null;
     authorizedQuestion = turn.authorized_question;
     responseText = turn.model_response_text ?? null;
     suggestedReplies = turn.suggested_replies ?? null;
@@ -827,6 +891,8 @@ export async function captureLightOrdinary(input: {
     parse_ok: Boolean(capture.adapted) && !constructorError,
     authorization_result: authorization,
     turn_result: turnResult,
+    persist_error: persistError,
+    answer_event: answerEvent,
     constructor_error: constructorError,
     session,
     plan,
@@ -928,6 +994,7 @@ export function syntheticLegacyPrimaryOutput(input: {
   protectionKind?: string;
   formalQuestion?: string | null;
   selectedNeedId?: string | null;
+  unresolvedAspects?: string[];
   previousAssessment?: Array<{
     need_id: string;
     status: string;
@@ -1006,7 +1073,7 @@ export function syntheticLegacyPrimaryOutput(input: {
       : {
           classification,
           extracted_items: extracted,
-          unresolved_aspects: [],
+          unresolved_aspects: [...(input.unresolvedAspects ?? [])],
           explanation: copy.understanding,
           goal_change_target_quote: null,
         },
@@ -1084,6 +1151,8 @@ export async function captureLegacyFirstTurn(input: {
   let plan: CapturedPrimaryRound["plan"] = null;
   let authorization: string | null = null;
   let turnResult: string | null = null;
+  let persistError: string | null = null;
+  let answerEvent: unknown = null;
   let authorizedQuestion: string | null = null;
   let answerSource: CapturedPrimaryRound["answer_source"] = null;
   let responseText: string | null = null;
@@ -1144,6 +1213,8 @@ export async function captureLegacyFirstTurn(input: {
     plan = turn.plan ?? null;
     answerSource = answerSourceForTurn(turn.session, input.sourceTurnId);
     turnResult = turn.outcome;
+    persistError = turn.persist_error ?? null;
+    answerEvent = turn.answer_event ?? null;
     authorizedQuestion = turn.authorized_question;
     responseText = turn.model_response_text ?? null;
     suggestedReplies = turn.suggested_replies ?? null;
@@ -1182,6 +1253,8 @@ export async function captureLegacyFirstTurn(input: {
     parse_ok: Boolean(syntheticContent) && !constructorError,
     authorization_result: authorization,
     turn_result: turnResult,
+    persist_error: persistError,
+    answer_event: answerEvent,
     constructor_error: constructorError,
     session,
     plan,
@@ -1209,6 +1282,9 @@ export async function captureLegacyOrdinary(input: {
   protectionKind?: string;
   formalQuestion?: string | null;
   selectedNeedId?: string | null;
+  unresolvedAspects?: string[];
+  injectLegacyOutput?: unknown;
+  appendMessage?: boolean;
   now?: string;
 }): Promise<LightCapturedRound> {
   const { runAdaptiveQuestionTurn } = await import(
@@ -1224,17 +1300,22 @@ export async function captureLegacyOrdinary(input: {
   let plan: CapturedPrimaryRound["plan"] = null;
   let authorization: string | null = null;
   let turnResult: string | null = null;
+  let persistError: string | null = null;
+  let answerEvent: unknown = null;
   let authorizedQuestion: string | null = null;
   let answerSource: CapturedPrimaryRound["answer_source"] = null;
   let responseText: string | null = null;
   let suggestedReplies: unknown = null;
   let selectedNeedId: string | null = null;
   try {
-    const inbound = appendUserAuthoredMessage(input.session, {
-      statement: input.statement,
-      sourceTurnId: input.sourceTurnId,
-      timestamp: input.now ?? DI21_SYNTH_NOW,
-    });
+    const inbound =
+      input.appendMessage === false
+        ? input.session
+        : appendUserAuthoredMessage(input.session, {
+            statement: input.statement,
+            sourceTurnId: input.sourceTurnId,
+            timestamp: input.now ?? DI21_SYNTH_NOW,
+          });
     const turn = await runAdaptiveQuestionTurn({
       session: inbound,
       statement: input.statement,
@@ -1257,27 +1338,34 @@ export async function captureLegacyOrdinary(input: {
             typed.find((row) => row.role === "system")?.content ?? "";
           capturedUser = typed.find((row) => row.role === "user")?.content ?? "";
           const user = capturedUser ? parseCapturedUser(capturedUser) : {};
-          const stub = syntheticLegacyPrimaryOutput({
-            initOnly: false,
-            user,
-            statement: input.statement,
-            locale: input.locale,
-            askMode: input.askMode ?? "auto",
-            preferredNeedId: input.preferredNeedId,
-            extractConstraint: input.extractConstraint,
-            extractOption: input.extractOption,
-            classification: input.classification,
-            protectionKind: input.protectionKind,
-            formalQuestion: input.formalQuestion,
-            selectedNeedId: input.selectedNeedId,
-            previousAssessment: (
-              inbound.decision_understanding?.report_need_assessment?.items ?? []
-            ).map((row) => ({
-              need_id: row.need_id,
-              status: row.status,
-              rationale: row.rationale,
-            })),
-          });
+          const stub =
+            input.injectLegacyOutput &&
+            typeof input.injectLegacyOutput === "object" &&
+            !Array.isArray(input.injectLegacyOutput)
+              ? (input.injectLegacyOutput as Record<string, unknown>)
+              : syntheticLegacyPrimaryOutput({
+                  initOnly: false,
+                  user,
+                  statement: input.statement,
+                  locale: input.locale,
+                  askMode: input.askMode ?? "auto",
+                  preferredNeedId: input.preferredNeedId,
+                  extractConstraint: input.extractConstraint,
+                  extractOption: input.extractOption,
+                  classification: input.classification,
+                  protectionKind: input.protectionKind,
+                  formalQuestion: input.formalQuestion,
+                  selectedNeedId: input.selectedNeedId,
+                  unresolvedAspects: input.unresolvedAspects,
+                  previousAssessment: (
+                    inbound.decision_understanding?.report_need_assessment?.items ??
+                    []
+                  ).map((row) => ({
+                    need_id: row.need_id,
+                    status: row.status,
+                    rationale: row.rationale,
+                  })),
+                });
           selectedNeedId =
             stub.investigation_path &&
             typeof stub.investigation_path === "object" &&
@@ -1296,6 +1384,8 @@ export async function captureLegacyOrdinary(input: {
     plan = turn.plan ?? null;
     answerSource = answerSourceForTurn(turn.session, input.sourceTurnId);
     turnResult = turn.outcome;
+    persistError = turn.persist_error ?? null;
+    answerEvent = turn.answer_event ?? null;
     authorizedQuestion = turn.authorized_question;
     responseText = turn.model_response_text ?? null;
     suggestedReplies = turn.suggested_replies ?? null;
@@ -1331,6 +1421,8 @@ export async function captureLegacyOrdinary(input: {
     parse_ok: Boolean(syntheticContent) && !constructorError,
     authorization_result: authorization,
     turn_result: turnResult,
+    persist_error: persistError,
+    answer_event: answerEvent,
     constructor_error: constructorError,
     session,
     plan,

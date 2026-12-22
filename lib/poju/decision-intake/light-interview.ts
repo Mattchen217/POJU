@@ -22,11 +22,14 @@ import {
   MODEL_CONSTRAINT_CATEGORIES,
   MODEL_CONSTRAINT_RIGIDITIES,
   MODEL_SEMANTIC_KINDS,
+  MAX_ASPECT_TEXT_LENGTH,
   MAX_SOURCE_QUOTE_LENGTH,
+  MAX_UNRESOLVED_ASPECTS,
   type ModelAnswerClassification,
   type ModelCertainty,
   type ModelSemanticKind,
 } from "./answer-interpretation-model";
+import { locateSourceQuote } from "./answer-interpretation";
 import { resolveAwaitingConflictClarificationTarget } from "./conflict-clarification-primary";
 import {
   resolveMessageProvenance,
@@ -34,6 +37,7 @@ import {
 } from "./conversation-provenance";
 import {
   INTAKE_PROTECTION_RESOLUTION_KINDS,
+  parseIntakeProtectionResolution,
   sessionRequiresIntakeProtectionResolution,
   type IntakeProtectionResolutionKind,
 } from "./intake-protection-primary";
@@ -148,6 +152,7 @@ export type LightInterviewOutput = {
   answer: {
     classification: ModelAnswerClassification;
     changes: LightInterviewChange[];
+    unresolved_aspects?: string[];
   } | null;
   understanding: string;
   next: {
@@ -193,8 +198,14 @@ const KIND_SET = new Set<string>(MODEL_SEMANTIC_KINDS);
 const CERT_SET = new Set<string>(MODEL_CERTAINTIES);
 const CAT_SET = new Set<string>(MODEL_CONSTRAINT_CATEGORIES);
 const RIG_SET = new Set<string>(MODEL_CONSTRAINT_RIGIDITIES);
-const PROTECTION_SET = new Set<string>(INTAKE_PROTECTION_RESOLUTION_KINDS);
 const OPINION_STATUS_SET = new Set<string>(REPORT_NEED_ASSESSMENT_STATUSES);
+const INVALID_CLASSIFICATIONS = new Set<string>(["off_topic", "invalid_input"]);
+const SKIP_BLOCKED_CLASSIFICATIONS = new Set<string>([
+  "off_topic",
+  "invalid_input",
+  "unknown",
+  "declined",
+]);
 const ASK_BLOCKING_OPINION = new Set<ReportNeedAssessmentStatus>([
   "not_relevant",
   "already_sufficient",
@@ -349,11 +360,13 @@ export function buildLightInterviewInstructions(language: string): string {
     "Independently decide the next most useful thing to learn. Investigate only when it may affect the decision judgment, practical feasibility, or an important report conclusion. When a question is needed, focus on one main information gap, ask naturally in the user's language, and give three short selectable answer directions.",
     "Do not make the user's final decision. Do not generate a report. Do not analyze a birth chart. Do not treat prior assistant guesses as user facts. Do not display internal rules, fields, or investigation workflow.",
     "Quotes used as evidence must be copied from the current user message. Keep facts and constraints as separate identities. Do not invent goals, options, or facts from keyword lists.",
-    "When a formal question is needed, choose one real need_id from inquiry.catalog where formal_selection_eligible is true. Never ask about catalog rows that are not eligible. Do not ask when inquiry.can_ask is false. When inquiry.must_ask is true, a formal question is required.",
+    "When a formal question is needed, choose one real need_id from inquiry.catalog where formal_selection_eligible is true. Never ask about catalog rows that are not eligible. Do not ask when inquiry.can_ask is false. When inquiry.must_ask is true, a formal question is required. Protection state outranks must_ask: an invalid reply must not invent a new formal question.",
+    "Read the whole conversation and judge this turn by meaning. Short wording, spelling mistakes, hesitation, or mixed languages are not invalid by themselves. If the user still gives substantial decision information, understand the valid content first.",
+    "Do not decide semantic class from keyword lists, character frequency, or language-specific patterns. Unrelated to the current decision: classification off_topic and intake_protection invalid_off_topic. Noise that cannot form an answer: invalid_input and invalid_unusable. Explicit not-knowing: unknown and valid_unknown. Explicit refusal to share: declined and valid_declined. A request to skip for now: intake_protection valid_skip; do not invent known facts or treat skip as unknown or declined. Related but vague: vague_answer and valid_uncertain; keep unresolved_aspects, or a locatable unclear item. Estimates keep estimate identity: classification estimate or certainty estimated. Partial or supplementary answers keep reliable located items and unresolved aspects separate. Correction, withdrawal, goal change, or contradiction must return unsupported, not an ordinary answer.",
     "Return only one JSON object with keys: answer, understanding, next, reply, suggestions, intake_protection, need_opinions.",
-    `answer is null on the first turn. Later answer is {classification, changes}. classification must be one of: ${classifications}. changes is an array; each item is {kind, source_quote, role_code_hint, certainty} and may also include text, constraint_category, rigidity, source_start, source_end. kind must be one of: ${kinds}. certainty must be one of: ${certainties}. constraint_category must be one of: ${categories}. rigidity must be one of: ${rigidities}.`,
+    `answer is null on the first turn. Later answer is {classification, changes, unresolved_aspects?}. classification must be one of: ${classifications}. changes is an array; each item is {kind, source_quote, role_code_hint, certainty} and may also include text, constraint_category, rigidity, source_start, source_end. kind must be one of: ${kinds}. certainty must be one of: ${certainties}. constraint_category must be one of: ${categories}. rigidity must be one of: ${rigidities}. unresolved_aspects, if present, is an array of short clarification notes; omit it or use [] when nothing is unresolved. Unresolved notes explain what still needs clarification. They are not facts, confirmation, or write authority. If a fact cannot be quoted from the current message, put the aspect in unresolved_aspects and do not invent a quote.`,
     "understanding must be a real summary of the current conversation, not a fixed placeholder. next is either null or one object { need_id, question, reason }. suggestions must be exactly three { label, value } items consistent with the current question.",
-    `intake_protection is null on the first turn. Later it is {kind, evidence_summary} and kind must be one of: ${protections}. Do not default it to valid_answer.`,
+    `intake_protection is null on the first turn. Later it is {kind, evidence_summary} and kind must be one of: ${protections}. Do not default it to valid_answer. Invalid kinds must match the classification. Invalid replies must not carry fact changes, unresolved aspects, or sufficiency judgments.`,
     `need_opinions is an array of {need_id, status, rationale}. status must be one of: ${opinionStatuses}. Include condition when status is conditional. Include evidence_anchors (current uncorrected fact ids) when status is already_sufficient. need_id must be from inquiry.catalog. Duplicate need_id values are invalid. Do not mark every need sufficient or irrelevant.`,
     `If the turn is a pending control, pending answer, conflict clarification, goal or topic change that needs formal confirmation, or a correction / withdrawal / long write that cannot be bound, return only {"unsupported":{"reason":"..."}} where reason is one of: ${unsupportedReasons}. Do not mix unsupported with ordinary answer, understanding, next, reply, suggestions, intake_protection, need_opinions, or changes fields.`,
     `Reply language follows the user. Session language hint: ${language}.`,
@@ -698,9 +711,35 @@ function parseSuggestions(
   return out;
 }
 
+function parseUnresolvedAspects(
+  raw: unknown,
+): string[] | LightInterviewFailure {
+  if (raw == null) return [];
+  if (!Array.isArray(raw)) {
+    return fail("invalid", "unresolved_aspects_not_array");
+  }
+  if (raw.length > MAX_UNRESOLVED_ASPECTS) {
+    return fail("invalid", "unresolved_aspects_over_limit");
+  }
+  const aspects: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      return fail("invalid", "unresolved_aspect_not_string");
+    }
+    const text = item.trim();
+    if (!text) return fail("invalid", "unresolved_aspect_empty");
+    if (text.length > MAX_ASPECT_TEXT_LENGTH) {
+      return fail("invalid", "unresolved_aspect_too_long");
+    }
+    aspects.push(text);
+  }
+  return aspects;
+}
+
 function parseChanges(
   raw: unknown,
   currentText: string,
+  requireOffsets: boolean,
 ): LightInterviewChange[] | LightInterviewFailure {
   if (!Array.isArray(raw)) {
     return fail("invalid", "changes_not_array");
@@ -718,6 +757,23 @@ function parseChanges(
     }
     if (!locateQuote(source_quote, currentText)) {
       return fail("invalid", "change_source_quote_unlocated");
+    }
+    const hasStart = typeof item.source_start === "number";
+    const hasEnd = typeof item.source_end === "number";
+    if (requireOffsets && (!hasStart || !hasEnd)) {
+      return fail("invalid", "mixed_answer_locator_required");
+    }
+    if (hasStart || hasEnd) {
+      if (!hasStart || !hasEnd) {
+        return fail("invalid", "change_source_offset_incomplete");
+      }
+      const located = locateSourceQuote(source_quote, currentText, {
+        source_start: item.source_start as number,
+        source_end: item.source_end as number,
+      });
+      if (!located.ok) {
+        return fail("invalid", `change_source_locator_${located.reason}`);
+      }
     }
     const certainty = asTrimmed(item.certainty, 20);
     if (!CERT_SET.has(certainty)) return fail("invalid", "invalid_certainty");
@@ -790,6 +846,84 @@ function parseUnsupportedOutput(
   return fail("unsupported", reason as LightInterviewUnsupportedReason);
 }
 
+function expectedProtectionKinds(
+  classification: string,
+  protectionKind: IntakeProtectionResolutionKind,
+): boolean {
+  if (protectionKind === "valid_skip") {
+    return !SKIP_BLOCKED_CLASSIFICATIONS.has(classification);
+  }
+  if (classification === "off_topic") return protectionKind === "invalid_off_topic";
+  if (classification === "invalid_input") return protectionKind === "invalid_unusable";
+  if (classification === "unknown") return protectionKind === "valid_unknown";
+  if (classification === "declined") return protectionKind === "valid_declined";
+  if (classification === "vague_answer") return protectionKind === "valid_uncertain";
+  if (classification === "estimate") {
+    return protectionKind === "valid_uncertain" || protectionKind === "valid_answer";
+  }
+  if (
+    classification === "clear_answer" ||
+    classification === "partial_answer" ||
+    classification === "supplement" ||
+    classification === "insight_mismatch"
+  ) {
+    return protectionKind === "valid_answer" || protectionKind === "valid_uncertain";
+  }
+  return false;
+}
+
+function validateOrdinaryTurnConsistency(input: {
+  answer: NonNullable<LightInterviewOutput["answer"]>;
+  intake_protection: LightInterviewOutput["intake_protection"];
+  need_opinions: LightInterviewOutput["need_opinions"];
+  next: LightInterviewOutput["next"];
+}): LightInterviewFailure | null {
+  const classification = input.answer.classification;
+  const protection = input.intake_protection;
+  if (!protection) return fail("invalid", "intake_protection_required");
+  if (!expectedProtectionKinds(classification, protection.kind)) {
+    return fail("invalid", "protection_classification_conflict");
+  }
+  const unresolved = input.answer.unresolved_aspects ?? [];
+  if (INVALID_CLASSIFICATIONS.has(classification)) {
+    if (input.answer.changes.length > 0) {
+      return fail("invalid", "invalid_input_carries_changes");
+    }
+    if (unresolved.length > 0) {
+      return fail("invalid", "invalid_input_carries_unresolved_aspects");
+    }
+    if (input.next != null) {
+      return fail("invalid", "invalid_input_carries_next");
+    }
+    if (input.need_opinions.length > 0) {
+      return fail("invalid", "invalid_input_carries_need_opinions");
+    }
+  }
+  if (classification === "unknown" || classification === "declined") {
+    if (input.answer.changes.length > 0) {
+      return fail("invalid", "boundary_answer_carries_changes");
+    }
+    if (input.need_opinions.some((row) => row.status === "already_sufficient")) {
+      return fail("invalid", "boundary_answer_carries_sufficiency");
+    }
+  }
+  if (protection.kind === "valid_skip") {
+    if (input.answer.changes.length > 0) {
+      return fail("invalid", "skip_carries_changes");
+    }
+    if (input.need_opinions.some((row) => row.status === "already_sufficient")) {
+      return fail("invalid", "skip_carries_sufficiency");
+    }
+  }
+  if (classification === "vague_answer") {
+    const hasUnclear = input.answer.changes.some((row) => row.certainty === "unclear");
+    if (unresolved.length === 0 && !hasUnclear) {
+      return fail("invalid", "vague_answer_missing_unresolved_or_unclear");
+    }
+  }
+  return null;
+}
+
 export function parseLightInterviewOutput(
   raw: unknown,
   request: LightInterviewRequest,
@@ -826,14 +960,22 @@ export function parseLightInterviewOutput(
     if (UNSUPPORTED_CLASSIFICATIONS.has(classification)) {
       return fail("unsupported", `classification_${classification}`);
     }
+    const unresolved = parseUnresolvedAspects(value.answer.unresolved_aspects);
+    if (!Array.isArray(unresolved)) return unresolved;
+    const mixed =
+      Array.isArray(value.answer.changes) &&
+      value.answer.changes.length > 0 &&
+      unresolved.length > 0;
     const changes = parseChanges(
       value.answer.changes,
       request.current_message.text,
+      mixed,
     );
     if (!Array.isArray(changes)) return changes;
     answer = {
       classification: classification as ModelAnswerClassification,
       changes,
+      unresolved_aspects: unresolved,
     };
   }
 
@@ -886,21 +1028,16 @@ export function parseLightInterviewOutput(
       return fail("invalid", "intake_protection_required");
     }
   } else {
-    if (!isPlainObject(value.intake_protection)) {
-      return fail("invalid", "intake_protection_not_object");
+    const protectionParsed = parseIntakeProtectionResolution(value.intake_protection);
+    if (!protectionParsed.ok || !protectionParsed.value) {
+      return fail(
+        "invalid",
+        protectionParsed.ok
+          ? "intake_protection_invalid"
+          : protectionParsed.reason,
+      );
     }
-    const kind = asTrimmed(value.intake_protection.kind, 40);
-    const evidence_summary = asTrimmed(
-      value.intake_protection.evidence_summary,
-      600,
-    );
-    if (!PROTECTION_SET.has(kind) || evidence_summary.length < 2) {
-      return fail("invalid", "intake_protection_invalid");
-    }
-    intake_protection = {
-      kind: kind as IntakeProtectionResolutionKind,
-      evidence_summary,
-    };
+    intake_protection = protectionParsed.value;
   }
 
   const catalogIds = catalogById(request);
@@ -1003,6 +1140,16 @@ export function parseLightInterviewOutput(
         `selected_need_status_blocks_ask:${selectedOpinion.status}`,
       );
     }
+  }
+
+  if (!request.init_only && answer) {
+    const consistency = validateOrdinaryTurnConsistency({
+      answer,
+      intake_protection,
+      need_opinions,
+      next,
+    });
+    if (consistency) return consistency;
   }
 
   return {
@@ -1130,7 +1277,7 @@ export function adaptLightInterviewOutput(input: {
         ? {
             classification: input.parsed.answer.classification,
             extracted_items,
-            unresolved_aspects: [],
+            unresolved_aspects: [...(input.parsed.answer.unresolved_aspects ?? [])],
             explanation: input.parsed.understanding,
             goal_change_target_quote: null,
           }
