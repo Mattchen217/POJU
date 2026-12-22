@@ -1,0 +1,125 @@
+# DI21-H Phase E Measurement Protocol — R1 → R1-FU1 revision diff
+# R1 = previous on-disk protocol after the first independent review request.
+# R1-FU1 = current contents of DI21-H-PHASE-E-MEASUREMENT-PROTOCOL-R1.md
+# This file is a review diff of protocol text only. It is not a production-code diff.
+
+--- R1
++++ R1-FU1
+
+@@ Document header
+- MEASUREMENT PROTOCOL DRAFT — R1
+- Phase E Protocol Draft (R0) independently reviewed; not approved
++ MEASUREMENT PROTOCOL DRAFT — R1-FU1
++ Phase E Protocol R1 independent review NOT PASS; this file is R1-FU1
++ Protocol pass, if later granted, would only allow instrumentation design
++ Protocol pass would not authorize instrumentation development, real model calls, or High/XHigh comparison
+
+@@ 1. Budget formula
+- Total = Primary invocations + PFA invocations + additional generation retries + comparison invocations
+- Retry invocations could be counted twice
++ Total actual generation invocations = Primary invocation rows + PFA invocation rows + Other invocation rows + Comparison invocation rows
++ Each actual generation invocation has one unique invocation_id
++ Generation retries are a subset of those rows and are counted separately, not added again
++ HTTP retry does not automatically create a generation invocation
++ CAS commit retry does not create a generation invocation
++ Idempotent replay creates no generation invocation when the model is not called again
++ PFA is never a Primary retry
++ Budget reserve is per started invocation_id, including fail / timeout / abort
+
+@@ 2. Browser render events
+- client_first_wait_status_painted / client_first_reasoning_summary_painted / client_answer_first_painted
+- double requestAnimationFrame offered as an optional paint implementation
+- hidden summary treated mainly as an observation gap
++ Separate React state update, DOM commit, browser render opportunity, and observable actual paint
++ Double rAF may support only the render-opportunity class and does not prove actual paint
++ If no reliable paint API exists, use *_render_opportunity or *_dom_committed and label them as not actual screen-paint time
++ actual_paint samples and render_opportunity/dom_committed samples must not be pooled
++ Wait status, reasoning summary, and final answer each have their own observation track
++ If reasoning summary is hidden by wait copy or otherwise not shown, record not_displayed, not instrumentation missing
++ If an actual-paint API is used, record browser support, fallback, and missing/unsupported status
+
+@@ 3. Server SSE event names
+- server_complete_emitted defined from controller.enqueue()
+- enqueue risked being read as transmission or client receipt
++ server_complete_enqueued = server wrote complete into the response stream
++ server_complete_enqueued is not network-transmission completion and not client receipt
++ No server_complete_transmitted metric is invented
++ True network-transmission time = NOT OBSERVABLE
++ client_complete_received remains client SSE parser success
++ server_stream_closed = controller.close(); not client read completion
++ client_stream_closed remains a separate client event
+
+@@ 4. PFA parallel timing
+- pfa_started_before_primary / pfa_completed_before_primary / pfa_completed_after_primary
+- Primary reference event was ambiguous
+- kick order could be mistaken for provider-invocation order
+- PFA tail 0 could collapse several different outcomes
++ Record primary_invocation_started/completed, pfa_invocation_started/completed, server_complete_enqueued, pfa_drain_started/completed, server_stream_closed
++ Order fields name both events explicitly
++ pfa_kick_called is a control-flow mark only, not provider invocation start
++ Outcome classes separate: not eligible, eligible not started, started model not invoked, completed before complete enqueue, completed after complete enqueue, failed/interrupted, drain no data, unknown
++ PFA tail is computed only for a drain interval that actually ran
++ Tail 0 is allowed only for a measured zero drain interval
+
+@@ 5. Failure-rate denominators
+- Failure rate denominator described as user turn attempts
+- HTTP attempts and generation invocations were not given separate rates
++ Logical-turn failure rate = finally failed logical turns / logical turns
++ HTTP request failure rate = failed HTTP attempts / HTTP attempts
++ Generation invocation failure rate = failed generation invocations / started generation invocations
++ Generation failure is layered by Primary, PFA, other call_type, and comparison if ever authorized
++ Multiple HTTP attempts of one logical turn do not inflate the logical-turn denominator
++ A finally successful retried turn remains a logical-turn success, while failed intermediate attempts stay in HTTP/invocation failure rates
+
+@@ 6. Cohort versus outcome
+- E4 defined as formal-question successful display
+- E5 defined as natural-reply path
+- E6 defined as longer JSON output, risking post-generation selection
++ Cohorts are defined from pre-call business conditions
++ Outcomes are classified after the call
++ E4 includes every attempt on the pre-call formal-question-eligible path, then classifies display success
++ E5 treats natural reply as an outcome class and does not drop failed or missing natural replies
++ E6 does not select samples by post-generation completion_tokens; length is an analysis dimension
++ Failed and incomplete samples stay in the cohort and outcome report
++ Outcome-based sample exclusion is forbidden
+
+@@ 7. Independence and clustering
+- Different sessions treated as the default independent-sample unit
++ Keep session_unit_id
++ Add randomized non-identity test_subject_cluster_id
++ Report test subject cluster count, independent session count, logical turn count, invocation count, and same-session repeated turn count
++ Different session_id values from the same tester/device/browser/network setup are not automatically fully independent
++ Do not persist real identity, account identifiers, or unrelated personal information
+
+@@ 8. Semantic scoring
+- Five dimensions named, with no score meaning or review-consistency rule
++ Candidate 0–3 scale: 0 material failure, 1 partial with clear omission, 2 largely met with minor issue, 3 fully met
++ unable_to_judge and, for question relevance, not_applicable
++ Operational guidance and typical issue types for each dimension
++ Proposed dual independent review; reviewers blinded to performance results
++ Disagreement adjudication; unresolved cases persist as unable_to_judge
++ If dual review is not approved, report scores as single-reviewer and unadjudicated
++ No semantic total-score pass threshold
+
+@@ Retained from R1 review
++ Primary / PFA measured separately
++ Server and client clocks remain separate
++ High remains production default
++ Q&A XHigh comparison remains forbidden and unbypassed
++ Provider-internal retry remains NOT OBSERVABLE
++ cached_tokens remains separate from runtime isolate
++ 8–12 sessions remain exploratory pilot only
++ Performance, structure quality, and semantic quality remain three results
++ Failed samples are not deleted
++ Semantic-review consent and privacy limits remain
+
+@@ Safety boundary unchanged
++ No production reasoning-policy change
++ No model / provider / routing / fallback / timeout change
++ No Q&A comparison allowlist change
++ No XHigh comparison
++ No Primary / PFA business-logic change
++ No production log or telemetry change
++ No client retry-behavior change
++ No instrumentation implemented
++ No real model calls
