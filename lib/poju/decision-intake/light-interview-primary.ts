@@ -1,0 +1,411 @@
+/**
+ * DI21 R3-E1 — reusable light Primary call adapter.
+ *
+ * Builds the verified D1 light-interview request, invokes one explicit
+ * PrimaryQaLunaCaller, then parses and adapts onto the existing Primary
+ * contract. Does not import scripts, fixtures, or test hooks. Does not
+ * default to a real model call and does not fall back to the heavy Primary
+ * request constructor.
+ */
+
+import type { POJUSessionState } from "@/lib/poju/types";
+import {
+  mapQaMaxOutputTokens,
+  QA_LUNA_MAX_OUTPUT_TOKENS,
+} from "@/lib/poju/qa-gpt-luna/call-json";
+import {
+  buildModelInterpretationContext,
+} from "./answer-interpretation-model";
+import { inspectLightInterviewDeliveryReadiness } from "./light-interview-delivery-readiness";
+import {
+  compactLightInterviewCatalogRoleMapping,
+  type LightInterviewVolunteeredEvidenceItem,
+} from "./light-interview-evidence";
+import {
+  adaptLightSpecialInterviewOutput,
+  buildLightSpecialInterviewRequest,
+  lightSpecialRequestJson,
+  parseLightSpecialInterviewOutput,
+  type LightSpecialBindingSnapshot,
+  type LightSpecialCorrectionBinding,
+  type LightSpecialFlowMode,
+  type LightSpecialInterviewOutput,
+  type LightSpecialInterviewRequest,
+} from "./light-interview-special";
+import {
+  emptyPrimaryProfileStub,
+  parsePrimaryQaModelOutput,
+  PRIMARY_QA_CALL_TYPE,
+  PRIMARY_QA_TIMEOUT_MS,
+  primaryTransportFailurePartial,
+  type PrimaryQaCallMeta,
+  type PrimaryQaLunaCaller,
+  type PrimaryQaResult,
+} from "./primary-qa-model";
+import {
+  computeMustAsk,
+} from "./report-need-primary-contract";
+import { REPORT_INFORMATION_NEEDS } from "./report-information-needs.v1";
+import type { UnderstandingState } from "./types";
+
+export type LightInterviewPrimaryTurnInput = {
+  session: POJUSessionState;
+  understanding: UnderstandingState;
+  user_statement: string;
+  source_turn_id: string | null;
+  locale: string;
+  init_only: boolean;
+  now: string;
+  signal?: AbortSignal;
+  lunaCaller: PrimaryQaLunaCaller;
+};
+
+export type LightInterviewPrimaryByproducts = {
+  flow: LightSpecialFlowMode | null;
+  request: LightSpecialInterviewRequest | null;
+  instructions: string | null;
+  user_json: string | null;
+  binding: LightSpecialBindingSnapshot | null;
+  light_output: LightSpecialInterviewOutput | null;
+  volunteered_evidence: LightInterviewVolunteeredEvidenceItem[];
+  correction: LightSpecialCorrectionBinding | null;
+  caller_invoke_count: number;
+};
+
+export type LightInterviewPrimaryTurnResult = PrimaryQaResult &
+  LightInterviewPrimaryByproducts;
+
+function ssotNeedIdSet(): Set<string> {
+  return new Set(REPORT_INFORMATION_NEEDS.map((row) => row.need_id));
+}
+
+function cloneJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function isAbortError(error: unknown, signal: AbortSignal | undefined): boolean {
+  if (signal?.aborted) return true;
+  if (!error || typeof error !== "object") return false;
+  const name = "name" in error ? String((error as { name?: unknown }).name) : "";
+  const message =
+    "message" in error ? String((error as { message?: unknown }).message) : "";
+  return name === "AbortError" || /abort/i.test(message);
+}
+
+function applyD1CatalogAndReadiness(input: {
+  request: LightSpecialInterviewRequest;
+  session: POJUSessionState;
+  now: string;
+  init_only: boolean;
+  source_turn_id: string | null;
+}): Promise<void> {
+  input.request.inquiry.catalog = input.request.inquiry.catalog.map((row) => ({
+    ...row,
+    fact_role_refs: compactLightInterviewCatalogRoleMapping(row.need_id),
+  }));
+  return inspectLightInterviewDeliveryReadiness({
+    session: input.session,
+    now: input.now,
+    persist_ok: true,
+    answered_source_turn_id: input.init_only ? null : input.source_turn_id,
+  }).then((inspected) => {
+    if (
+      inspected.disposition === "continue_collecting" &&
+      inspected.can_send_another_ordinary_question
+    ) {
+      input.request.inquiry.can_ask = true;
+      input.request.inquiry.material_gaps = [...inspected.material_gap_need_ids];
+      input.request.inquiry.must_ask = inspected.material_gap_need_ids.length > 0;
+      return;
+    }
+    if (
+      inspected.disposition === "ready_for_review" ||
+      inspected.disposition === "blocked" ||
+      (inspected.disposition === "continue_collecting" &&
+        !inspected.can_send_another_ordinary_question)
+    ) {
+      input.request.inquiry.can_ask = false;
+      input.request.inquiry.must_ask = false;
+      input.request.inquiry.material_gaps = [];
+    }
+  });
+}
+
+function emptyByproducts(): LightInterviewPrimaryByproducts {
+  return {
+    flow: null,
+    request: null,
+    instructions: null,
+    user_json: null,
+    binding: null,
+    light_output: null,
+    volunteered_evidence: [],
+    correction: null,
+    caller_invoke_count: 0,
+  };
+}
+
+function parseCallerJson(content: string): unknown {
+  const trimmed = content.trim();
+  if (!trimmed) return null;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Real light Primary turn. Request construction happens before the caller.
+ * The caller is required; there is no default model invoke and no retry.
+ */
+export async function generateLightInterviewPrimaryTurn(
+  input: LightInterviewPrimaryTurnInput,
+): Promise<LightInterviewPrimaryTurnResult> {
+  const startedAt = Date.now();
+  const locale =
+    input.locale?.trim() || input.session.locked_output_locale || "zh";
+  const init_only = Boolean(input.init_only);
+  const user_statement = input.user_statement ?? "";
+  const profile = emptyPrimaryProfileStub();
+  const answer_interpretation_context = buildModelInterpretationContext({
+    session: input.session,
+    statement: user_statement.trim() || "(init_only)",
+    locale,
+  });
+  const byproducts = emptyByproducts();
+
+  const fail = (
+    reason: string,
+    detail?: string,
+    extras?: Partial<LightInterviewPrimaryByproducts>,
+  ): LightInterviewPrimaryTurnResult => ({
+    ok: false,
+    reason,
+    detail,
+    primary_partial: primaryTransportFailurePartial(),
+    profile,
+    call_meta: {
+      source: "openrouter",
+      provider: null,
+      model: null,
+      latency_ms: Date.now() - startedAt,
+      attempt_count: 1,
+      model_status: "model_failed",
+    },
+    answer_interpretation_context,
+    ...byproducts,
+    ...extras,
+    volunteered_evidence: [],
+    correction: null,
+  });
+
+  if (typeof input.lunaCaller !== "function") {
+    return fail("luna_caller_required");
+  }
+  if (!input.now?.trim()) {
+    return fail("now_required");
+  }
+  if (input.signal?.aborted) {
+    return fail("aborted");
+  }
+
+  const built = buildLightSpecialInterviewRequest({
+    session: input.session,
+    understanding: input.understanding,
+    locale,
+    init_only,
+    current_message: {
+      id: input.source_turn_id,
+      text: user_statement,
+    },
+    d1_volunteered_correction: true,
+  });
+  if (!built.ok) {
+    return fail(`light_special_${built.status}`, built.reason);
+  }
+
+  try {
+    await applyD1CatalogAndReadiness({
+      request: built.request,
+      session: input.session,
+      now: input.now,
+      init_only,
+      source_turn_id: input.source_turn_id,
+    });
+  } catch (error) {
+    return fail(
+      "delivery_readiness_failed",
+      error instanceof Error ? error.message : String(error),
+      {
+        flow: built.flow,
+        request: cloneJson(built.request),
+        instructions: built.instructions,
+        binding: cloneJson(built.binding),
+      },
+    );
+  }
+
+  const request = cloneJson(built.request);
+  const binding = cloneJson(built.binding);
+  const instructions = built.instructions;
+  const user_json = lightSpecialRequestJson(request);
+  byproducts.flow = built.flow;
+  byproducts.request = request;
+  byproducts.instructions = instructions;
+  byproducts.user_json = user_json;
+  byproducts.binding = binding;
+
+  if (input.signal?.aborted) {
+    return fail("aborted");
+  }
+
+  let lunaContent = "";
+  let call_meta: PrimaryQaCallMeta = {
+    source: "openrouter",
+    provider: null,
+    model: null,
+    latency_ms: Date.now() - startedAt,
+    attempt_count: 1,
+    model_status: "model_failed",
+  };
+  try {
+    byproducts.caller_invoke_count = 1;
+    const luna = await input.lunaCaller({
+      messages: [
+        { role: "system", content: instructions },
+        { role: "user", content: user_json },
+      ],
+      max_output_tokens: mapQaMaxOutputTokens(
+        QA_LUNA_MAX_OUTPUT_TOKENS,
+        QA_LUNA_MAX_OUTPUT_TOKENS,
+      ),
+      temperature: 0.2,
+      session_id: input.session.session_id,
+      preferred_provider: input.session.locked_provider ?? null,
+      timeout_ms: PRIMARY_QA_TIMEOUT_MS,
+      signal: input.signal,
+      call_type: PRIMARY_QA_CALL_TYPE,
+      phase_name: "Decision Intake Primary Q&A",
+    });
+    call_meta = {
+      source: "openrouter",
+      provider: luna.provider ?? null,
+      model: luna.model ?? null,
+      latency_ms: Date.now() - startedAt,
+      attempt_count: 1,
+      model_status: "model_failed",
+    };
+    lunaContent = luna.content ?? "";
+  } catch (error) {
+    if (isAbortError(error, input.signal)) {
+      return fail(
+        "aborted",
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    return fail(
+      "luna_caller_failed",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+
+  if (input.signal?.aborted) {
+    return fail("aborted");
+  }
+
+  const raw = parseCallerJson(lunaContent);
+  if (raw == null) {
+    return fail("invalid_json");
+  }
+
+  const parsed = parseLightSpecialInterviewOutput(
+    raw,
+    request,
+    input.session,
+    binding,
+    input.understanding,
+    true,
+  );
+  if (!parsed.ok) {
+    return fail(`light_special_${parsed.status}`, parsed.reason);
+  }
+
+  byproducts.light_output = cloneJson(parsed.output);
+
+  const adapted = adaptLightSpecialInterviewOutput({
+    parsed: parsed.output,
+    request,
+    session: input.session,
+    understanding: input.understanding,
+    binding,
+    d1VolunteeredCorrection: true,
+  });
+  if (!adapted.ok) {
+    return fail(`light_special_${adapted.status}`, adapted.reason);
+  }
+
+  const readinessCanAsk = input.understanding.readiness.can_ask !== false;
+  const unresolved_conflict = Boolean(
+    input.session.decision_context?.conflicts?.some(
+      (row) => row.state === "open" || row.state === "unresolved_in_final",
+    ),
+  );
+  const mustAsk = computeMustAsk({
+    can_ask: readinessCanAsk,
+    understanding: input.understanding,
+    unresolved_conflict,
+    blueprint: input.session.decision_blueprint,
+    dc: input.session.decision_context,
+  });
+  const validated = parsePrimaryQaModelOutput(adapted.primary, {
+    legalCandidateIds: new Set<string>(),
+    readinessCanAsk,
+    mustAsk,
+    ssotNeedIds: ssotNeedIdSet(),
+    candidateNeedIds: new Map<string, readonly string[]>(),
+    session: input.session,
+    codeLayer: input.understanding.current_intake_layer ?? null,
+    init_only,
+  });
+  if (!validated.ok) {
+    return {
+      ok: false,
+      reason: validated.reason,
+      detail: validated.detail,
+      ...(validated.salvage_response_text
+        ? { salvage_response_text: validated.salvage_response_text }
+        : {}),
+      ...(validated.salvage_suggested_replies?.length === 3
+        ? { salvage_suggested_replies: validated.salvage_suggested_replies }
+        : {}),
+      primary_partial: validated.primary_partial,
+      ...(validated.failure_audit ? { failure_audit: validated.failure_audit } : {}),
+      profile,
+      call_meta,
+      answer_interpretation_context,
+      ...byproducts,
+      volunteered_evidence: [],
+      correction: null,
+    };
+  }
+
+  byproducts.volunteered_evidence = cloneJson(
+    parsed.output.volunteered_evidence ?? [],
+  );
+  byproducts.correction = parsed.output.correction
+    ? cloneJson(parsed.output.correction)
+    : null;
+
+  return {
+    ok: true,
+    output: validated.output,
+    ...(validated.preference_error
+      ? { preference_error: validated.preference_error }
+      : {}),
+    profile,
+    call_meta: { ...call_meta, model_status: "model_success" },
+    answer_interpretation_context,
+    ...byproducts,
+  };
+}
