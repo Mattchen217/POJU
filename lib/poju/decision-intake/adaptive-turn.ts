@@ -36,8 +36,11 @@ import {
   generatePrimaryQaTurn,
   type PrimaryQaLunaCaller,
   type PrimaryQaModelOutput,
+  type PrimaryQaResult,
   type PrimaryQaTestHook,
 } from "./primary-qa-model";
+import { generateLightInterviewPrimaryTurn } from "./light-interview-primary";
+import type { LightSpecialCorrectionBinding } from "./light-interview-special";
 import {
   buildAdaptiveQuestionPlanFromPrimaryNeed,
   computeMustAsk,
@@ -200,8 +203,24 @@ function eventFromInterpretation(input: {
   });
 }
 
+type E1VerifiedByproducts = {
+  volunteered_evidence: readonly LightInterviewVolunteeredEvidenceItem[];
+  correction: LightSpecialCorrectionBinding | null;
+};
+
+function d1ParsedCorrectionTarget(input: {
+  hooks: AdaptiveTurnTestHooks | undefined;
+  e1Correction?: LightSpecialCorrectionBinding | null;
+}): { target_fact_id: string; role_code: string } | null {
+  if (input.e1Correction !== undefined) {
+    return input.e1Correction;
+  }
+  return input.hooks?.lightInterviewD1Candidate?.parsedCorrectionTarget?.() ?? null;
+}
+
 function d1CorrectionValidatorFromHooks(
   hooks: AdaptiveTurnTestHooks | undefined,
+  e1Correction?: LightSpecialCorrectionBinding | null,
 ): LightInterviewD1CorrectionValidator | null {
   if (!hooks?.lightInterviewDeliveryPolicy || !hooks.lightInterviewD1Candidate) {
     return null;
@@ -209,7 +228,7 @@ function d1CorrectionValidatorFromHooks(
   const inner = hooks.lightInterviewD1Candidate.validateD1Correction;
   if (!inner) return null;
   return (input) => {
-    const parsed = hooks.lightInterviewD1Candidate?.parsedCorrectionTarget?.() ?? null;
+    const parsed = d1ParsedCorrectionTarget({ hooks, e1Correction });
     return inner({
       ...input,
       target_fact_id: parsed?.target_fact_id ?? input.target_fact_id ?? null,
@@ -237,11 +256,15 @@ function d1RevalidateCorrectionBeforeWrite(input: {
   session: POJUSessionState;
   source_turn_id: string;
   event: AnswerEvent;
+  e1Correction?: LightSpecialCorrectionBinding | null;
 }): AnswerEvent {
   if (input.event.classification !== "correction") return input.event;
-  const validator = d1CorrectionValidatorFromHooks(input.hooks);
+  const validator = d1CorrectionValidatorFromHooks(input.hooks, input.e1Correction);
   if (!validator) return input.event;
-  const parsed = input.hooks?.lightInterviewD1Candidate?.parsedCorrectionTarget?.() ?? null;
+  const parsed = d1ParsedCorrectionTarget({
+    hooks: input.hooks,
+    e1Correction: input.e1Correction,
+  });
   const checked = validator({
     session: input.session,
     source_turn_id: input.source_turn_id,
@@ -923,6 +946,16 @@ export type AdaptiveTurnTestHooks = {
    * real USER payload build. Prefer this over any module-global mock.
    */
   primaryQaLunaCaller?: PrimaryQaLunaCaller;
+  /**
+   * @internal Test-only request-scoped E1 light Primary dependency.
+   * When present on an ordinary collecting turn, the existing Primary call
+   * site invokes generateLightInterviewPrimaryTurn with this lunaCaller.
+   * Production omits this hook; uninjected turns keep generatePrimaryQaTurn.
+   * Must never be set from client params, headers, or environment switches.
+   */
+  lightInterviewPrimaryE1?: {
+    lunaCaller: PrimaryQaLunaCaller;
+  };
   /**
    * @internal Test-only C1 substitute for ordinary collect DC persist.
    * When omitted (production default), persistDcLifecycleChange is used.
@@ -2666,6 +2699,7 @@ async function runAdaptiveQuestionTurnInner(
       };
     }
   }
+  let e1VerifiedByproducts: E1VerifiedByproducts | null = null;
   const buildUnderstanding = (
     args: Parameters<typeof buildUnderstandingState>[0],
   ): UnderstandingState => {
@@ -3146,20 +3180,46 @@ async function runAdaptiveQuestionTurnInner(
       signal: input.signal,
       eligible: true,
     });
-    const primary = await generatePrimaryQaTurn({
-      session: current,
-      understanding: understandingPre,
-      plan: liveNonClarificationPlan(current),
-      legal_candidate_ids: legalPre.map((c) => c.candidate_id),
-      legal_candidates: legalPre,
-      locale: input.locale,
-      init_only: false,
-      user_statement: statement,
-      source_turn_id: input.source_turn_id,
-      signal: input.signal,
-      testHook: input.test_hooks?.primaryQaModel,
-      testLunaCaller: input.test_hooks?.primaryQaLunaCaller,
-    });
+    const e1Hook = input.test_hooks?.lightInterviewPrimaryE1;
+    let primary: PrimaryQaResult;
+    if (e1Hook) {
+      const e1 = await generateLightInterviewPrimaryTurn({
+        session: current,
+        understanding: understandingPre,
+        user_statement: statement,
+        source_turn_id: input.source_turn_id,
+        locale:
+          input.locale?.trim() ||
+          current.locked_output_locale ||
+          "zh",
+        init_only: false,
+        now: input.now,
+        signal: input.signal,
+        lunaCaller: e1Hook.lunaCaller,
+      });
+      if (e1.ok) {
+        e1VerifiedByproducts = {
+          volunteered_evidence: e1.volunteered_evidence,
+          correction: e1.correction,
+        };
+      }
+      primary = e1;
+    } else {
+      primary = await generatePrimaryQaTurn({
+        session: current,
+        understanding: understandingPre,
+        plan: liveNonClarificationPlan(current),
+        legal_candidate_ids: legalPre.map((c) => c.candidate_id),
+        legal_candidates: legalPre,
+        locale: input.locale,
+        init_only: false,
+        user_statement: statement,
+        source_turn_id: input.source_turn_id,
+        signal: input.signal,
+        testHook: input.test_hooks?.primaryQaModel,
+        testLunaCaller: input.test_hooks?.primaryQaLunaCaller,
+      });
+    }
     if (!primary.ok) {
       discardPrimaryOutput(primaryScope);
       const mappedReason: Extract<ModelInterpretationResult, { ok: false }>["reason"] =
@@ -3231,12 +3291,18 @@ async function runAdaptiveQuestionTurnInner(
         latency_ms: primary.call_meta.latency_ms,
       },
     };
+    const e1Correction = e1VerifiedByproducts
+      ? e1VerifiedByproducts.correction
+      : undefined;
     answer_event = eventFromInterpretation({
       session: current,
       statement,
       source_turn_id: input.source_turn_id,
       interpreted,
-      d1CorrectionValidator: d1CorrectionValidatorFromHooks(input.test_hooks),
+      d1CorrectionValidator: d1CorrectionValidatorFromHooks(
+        input.test_hooks,
+        e1Correction,
+      ),
     });
     const d1Candidate =
       input.test_hooks?.lightInterviewDeliveryPolicy &&
@@ -3255,8 +3321,9 @@ async function runAdaptiveQuestionTurnInner(
           answer_event.raw_text,
         );
         const groundedOrdinaryWrites = answer_event.proposed_writes;
-        const volunteeredItems =
-          input.test_hooks?.lightInterviewVolunteeredEvidence?.() ?? null;
+        const volunteeredItems = e1VerifiedByproducts
+          ? e1VerifiedByproducts.volunteered_evidence
+          : input.test_hooks?.lightInterviewVolunteeredEvidence?.() ?? null;
         const dedicatedActive =
           isActivePendingAnswerResolution(current.pending_answer_resolution) ||
           isActivePendingIntakeControl(current.pending_intake_control);
@@ -3322,6 +3389,7 @@ async function runAdaptiveQuestionTurnInner(
         session: current,
         source_turn_id: input.source_turn_id,
         event: answer_event,
+        e1Correction,
       });
     }
     current = recordAnswerInterpretation(current, input.source_turn_id, answer_event, input.now);
