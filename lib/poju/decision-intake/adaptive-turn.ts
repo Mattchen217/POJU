@@ -948,13 +948,24 @@ export type AdaptiveTurnTestHooks = {
   primaryQaLunaCaller?: PrimaryQaLunaCaller;
   /**
    * @internal Test-only request-scoped E1 light Primary dependency.
-   * When present on an ordinary collecting turn, the existing Primary call
-   * site invokes generateLightInterviewPrimaryTurn with this lunaCaller.
-   * Production omits this hook; uninjected turns keep generatePrimaryQaTurn.
-   * Must never be set from client params, headers, or environment switches.
+   * When present on an ordinary collecting turn or an init_only first ask,
+   * the existing Primary call site invokes generateLightInterviewPrimaryTurn
+   * with this lunaCaller. Production omits this hook; uninjected turns keep
+   * generatePrimaryQaTurn. Must never be set from client params, headers, or
+   * environment switches.
    */
   lightInterviewPrimaryE1?: {
     lunaCaller: PrimaryQaLunaCaller;
+  };
+  /**
+   * @internal Request-scoped opening capture written by the init_only E1
+   * call. Bootstrap reads verified byproducts only after e1.ok.
+   */
+  lightInterviewOpeningCapture?: {
+    light_output: unknown;
+    primary_parse_ok: boolean;
+    volunteered_evidence: LightInterviewVolunteeredEvidenceItem[];
+    e1_ok: boolean;
   };
   /**
    * @internal Test-only C1 substitute for ordinary collect DC persist.
@@ -1177,6 +1188,16 @@ type Di21PrimaryRequestScope = {
   /** True after generatePrimaryQaTurn was attempted (success or failure). */
   invoked: boolean;
 };
+
+function lightInterviewCandidateHooksComplete(
+  hooks: AdaptiveTurnTestHooks | undefined,
+): boolean {
+  return Boolean(
+    hooks?.lightInterviewPrimaryE1?.lunaCaller &&
+      hooks.lightInterviewDeliveryPolicy &&
+      hooks.lightInterviewD1Candidate,
+  );
+}
 
 function markPrimaryInvoked(scope: Di21PrimaryRequestScope): void {
   scope.invoked = true;
@@ -1868,20 +1889,63 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     signal: input.signal,
     eligible: true,
   });
-  const primary = await generatePrimaryQaTurn({
-    session: result.session,
-    understanding,
-    plan: result.plan,
-    legal_candidate_ids,
-    legal_candidates,
-    locale: input.locale,
-    init_only: Boolean(input.init_only),
-    user_statement: input.statement,
-    source_turn_id: input.source_turn_id,
-    signal: input.signal,
-    testHook: input.test_hooks?.primaryQaModel,
-    testLunaCaller: input.test_hooks?.primaryQaLunaCaller,
-  });
+  const e1Hook = input.test_hooks?.lightInterviewPrimaryE1;
+  const openingCandidateE1 =
+    Boolean(input.init_only) &&
+    Boolean(e1Hook) &&
+    Boolean(input.test_hooks?.lightInterviewOpeningCapture);
+  let primary: PrimaryQaResult;
+  if (openingCandidateE1 && e1Hook) {
+    if (!lightInterviewCandidateHooksComplete(input.test_hooks)) {
+      discardPrimaryOutput(primaryScope);
+      return {
+        ...result,
+        outcome: "understanding_model_failed",
+        ask_error: "understanding_model_failed:light_interview_opening_candidate_incomplete",
+        authorized_question: null,
+        understanding_model_status: "model_failed",
+      };
+    }
+    const e1 = await generateLightInterviewPrimaryTurn({
+      session: result.session,
+      understanding,
+      user_statement: input.statement,
+      source_turn_id: input.source_turn_id,
+      locale:
+        input.locale?.trim() ||
+        result.session.locked_output_locale ||
+        "zh",
+      init_only: true,
+      now: input.now,
+      signal: input.signal,
+      lunaCaller: e1Hook.lunaCaller,
+    });
+    const openingCapture = input.test_hooks?.lightInterviewOpeningCapture;
+    if (openingCapture) {
+      openingCapture.e1_ok = e1.ok;
+      openingCapture.primary_parse_ok = e1.ok;
+      openingCapture.light_output = e1.ok ? e1.light_output : null;
+      openingCapture.volunteered_evidence = e1.ok
+        ? [...(e1.volunteered_evidence ?? [])]
+        : [];
+    }
+    primary = e1;
+  } else {
+    primary = await generatePrimaryQaTurn({
+      session: result.session,
+      understanding,
+      plan: result.plan,
+      legal_candidate_ids,
+      legal_candidates,
+      locale: input.locale,
+      init_only: Boolean(input.init_only),
+      user_statement: input.statement,
+      source_turn_id: input.source_turn_id,
+      signal: input.signal,
+      testHook: input.test_hooks?.primaryQaModel,
+      testLunaCaller: input.test_hooks?.primaryQaLunaCaller,
+    });
+  }
 
   if (!primary.ok) {
     discardPrimaryOutput(primaryScope);
@@ -3183,6 +3247,14 @@ async function runAdaptiveQuestionTurnInner(
     const e1Hook = input.test_hooks?.lightInterviewPrimaryE1;
     let primary: PrimaryQaResult;
     if (e1Hook) {
+      if (!lightInterviewCandidateHooksComplete(input.test_hooks)) {
+        discardPrimaryOutput(primaryScope);
+        return interpretationFailureResult(failureSession, {
+          ok: false,
+          reason: "call_failed",
+          detail: "light_interview_candidate_incomplete",
+        });
+      }
       const e1 = await generateLightInterviewPrimaryTurn({
         session: current,
         understanding: understandingPre,

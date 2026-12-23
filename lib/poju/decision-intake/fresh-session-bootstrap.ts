@@ -29,6 +29,33 @@ import { topicScopeFromValidatedHypothesis } from "./topic-classify";
 import { bindPersonalAnalysisProfile } from "./personal-analysis-profile";
 import { seedOpeningAssertedFacts } from "./opening-asserted-facts";
 import type { AdaptiveTurnResult, UnderstandingState } from "./types";
+import {
+  applyLightInterviewOpeningVolunteeredEvidence,
+} from "./light-interview-evidence";
+import {
+  inspectLightInterviewDeliveryReadiness,
+  lightInterviewNeedAllowedByCurrentGaps,
+} from "./light-interview-delivery-readiness";
+import {
+  applyLightSpecialOpeningAcceptProtection,
+  applyLightSpecialOpeningDiscard,
+  buildLightSpecialOpeningSeedCopy,
+  decideLightSpecialOpeningCommit,
+  inspectLightSpecialOpeningEligibility,
+  inspectLightSpecialOpeningResumeRecord,
+  lightSpecialOpeningRejectedTurnCannotSeed,
+  parseLightSpecialOpeningJudgment,
+  reconstructConsecutiveRejectedOpeningTurnIds,
+  restoreLightSpecialOpeningAuthoritativeMessages,
+} from "./light-interview-special";
+import {
+  decideOrdinaryFormalAskAuthorization,
+  evaluatePrimaryNeedStructuralEligibility,
+} from "./report-need-primary-contract";
+import {
+  intakeProtectionUserMessage,
+  readIntakeProtection,
+} from "./intake-protection";
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -279,6 +306,561 @@ function rebaseBlueprintFromInitialTopicHypothesis(
   }
 }
 
+function cloneSession(session: POJUSessionState): POJUSessionState {
+  return JSON.parse(JSON.stringify(session)) as POJUSessionState;
+}
+
+function lightInterviewOpeningCandidateEnabled(
+  hooks: import("./adaptive-turn").AdaptiveTurnTestHooks | undefined,
+): boolean {
+  return Boolean(hooks?.lightInterviewPrimaryE1);
+}
+
+function lightInterviewOpeningCandidateComplete(
+  hooks: import("./adaptive-turn").AdaptiveTurnTestHooks | undefined,
+): boolean {
+  return Boolean(
+    hooks?.lightInterviewPrimaryE1?.lunaCaller &&
+      hooks.lightInterviewDeliveryPolicy &&
+      hooks.lightInterviewD1Candidate,
+  );
+}
+
+function candidateFailClosed(
+  session: POJUSessionState,
+  reason: string,
+): FreshSessionBootstrapResult {
+  return {
+    session,
+    outcome: "understanding_model_failed",
+    answer_event: null,
+    understanding: null,
+    plan: null,
+    authorized_question: null,
+    persist_error: reason,
+    ask_error: `understanding_model_failed:${reason}`,
+    understanding_model_status: "model_failed",
+    bootstrapped: false,
+    bootstrap_error: reason,
+  };
+}
+
+function discardOpeningCandidate(input: {
+  inbound: POJUSessionState;
+  statement: string;
+  source_turn_id: string;
+  now: string;
+  locale?: string;
+  protection_kind: "invalid_off_topic" | "invalid_unusable";
+  reason: string;
+}): FreshSessionBootstrapResult {
+  const discarded = applyLightSpecialOpeningDiscard({
+    inbound: markOpeningUserTurnRejected(input.inbound, input.source_turn_id),
+    source_turn_id: input.source_turn_id,
+    now: input.now,
+    protection_kind: input.protection_kind,
+    discarded_statement: input.statement,
+  });
+  const protection = readIntakeProtection(discarded);
+  const mapped =
+    protection.status === "locked"
+      ? "intake_locked"
+      : protection.status === "terminated"
+        ? "intake_terminated"
+        : protection.status === "expired"
+          ? "intake_expired"
+          : "intake_warned";
+  return {
+    session: discarded,
+    outcome: mapped,
+    answer_event: null,
+    understanding: null,
+    plan: null,
+    authorized_question: null,
+    persist_error: input.reason,
+    user_visible_message: intakeProtectionUserMessage(
+      {
+        state: protection,
+        action:
+          mapped === "intake_locked"
+            ? "lock"
+            : mapped === "intake_terminated"
+              ? "terminate"
+              : mapped === "intake_expired"
+                ? "expire"
+                : "warn_and_reask",
+        kind: input.protection_kind,
+        block_model: mapped !== "intake_warned",
+        block_dc_write: true,
+        block_pass_charge: true,
+        allow_continue: mapped === "intake_warned",
+        idempotent_replay: false,
+        recoverable: mapped !== "intake_terminated",
+      },
+      input.locale ?? discarded.locked_output_locale ?? "en",
+      null,
+    ),
+    bootstrapped: false,
+  };
+}
+
+function markOpeningUserTurnRejected(
+  session: POJUSessionState,
+  source_turn_id: string,
+): POJUSessionState {
+  return {
+    ...session,
+    messages: (session.messages ?? []).map((message) =>
+      message.role === "user" && message.client_id === source_turn_id
+        ? { ...message, is_rejected: true }
+        : message,
+    ),
+  };
+}
+
+function persistFailClosed(
+  session: POJUSessionState,
+  reason: string,
+  thrown = false,
+): FreshSessionBootstrapResult {
+  return {
+    session,
+    outcome: thrown ? "dc_persist_threw" : "dc_persist_failed",
+    answer_event: null,
+    understanding: null,
+    plan: null,
+    authorized_question: null,
+    persist_error: reason,
+    bootstrapped: false,
+    bootstrap_error: reason,
+  };
+}
+
+function independentCommittedOpeningProof(input: {
+  inbound: POJUSessionState;
+  accepted: POJUSessionState;
+  persisted: { session: POJUSessionState; committed: boolean; error?: string };
+  idempotency_key: string;
+}): boolean {
+  const inboundDc = input.inbound.decision_context;
+  if (!inboundDc) return false;
+  if (input.inbound.session_id !== input.accepted.session_id) return false;
+  if (!(input.inbound.decision_context_idempotency_keys ?? []).includes(input.idempotency_key)) {
+    return false;
+  }
+  const persistedDc = input.persisted.session.decision_context;
+  if (!persistedDc) return false;
+  if (input.persisted.session.session_id !== input.inbound.session_id) return false;
+  if (persistedDc.context_id !== inboundDc.context_id) return false;
+  if (persistedDc.version !== inboundDc.version) return false;
+  return (input.persisted.session.decision_context_idempotency_keys ?? []).includes(
+    input.idempotency_key,
+  );
+}
+
+function openingC1ReceiptProvesCommit(input: {
+  inbound: POJUSessionState;
+  accepted: POJUSessionState;
+  persisted: { session: POJUSessionState; committed: boolean; error?: string };
+  idempotency_key: string;
+}): boolean {
+  if (input.persisted.committed === true) {
+    const candidateDc = input.accepted.decision_context;
+    const persistedDc = input.persisted.session.decision_context;
+    if (!candidateDc || !persistedDc) return false;
+    if (input.persisted.session.session_id !== input.accepted.session_id) return false;
+    if (input.persisted.session.session_id !== input.inbound.session_id) return false;
+    if (persistedDc.context_id !== candidateDc.context_id) return false;
+    if (persistedDc.version !== candidateDc.version) return false;
+    return (input.persisted.session.decision_context_idempotency_keys ?? []).includes(
+      input.idempotency_key,
+    );
+  }
+  if (input.persisted.error === "idempotent_skip") {
+    return independentCommittedOpeningProof(input);
+  }
+  return false;
+}
+
+export function d1ProvesReadyNoQuestion(input: {
+  outcome: string;
+  authorized_question: string | null;
+  plan: unknown;
+  inspected: Awaited<ReturnType<typeof inspectLightInterviewDeliveryReadiness>> | null;
+}): boolean {
+  if (input.outcome !== "ready_no_question") return false;
+  if (input.authorized_question) return false;
+  if (input.plan) return false;
+  if (!input.inspected) return false;
+  if (input.inspected.disposition !== "ready_for_review") return false;
+  return input.inspected.missing.length === 0;
+}
+
+async function bootstrapLightInterviewOpeningCandidate(input: {
+  session: POJUSessionState;
+  statement: string;
+  source_turn_id: string;
+  now: string;
+  test_hooks?: import("./adaptive-turn").AdaptiveTurnTestHooks;
+  locale?: string;
+  signal?: AbortSignal;
+}): Promise<FreshSessionBootstrapResult> {
+  const inbound = cloneSession(input.session);
+  if (input.signal?.aborted) {
+    return candidateFailClosed(inbound, "aborted");
+  }
+  if (!lightInterviewOpeningCandidateComplete(input.test_hooks)) {
+    return candidateFailClosed(
+      inbound,
+      "light_interview_opening_candidate_incomplete",
+    );
+  }
+
+  const preblock = inspectLightSpecialOpeningEligibility({
+    session: inbound,
+    source_turn_id: input.source_turn_id,
+    now: input.now,
+  });
+  if (preblock) {
+    return {
+      session: inbound,
+      outcome: "not_applicable_phase",
+      answer_event: null,
+      understanding: null,
+      plan: null,
+      authorized_question: null,
+      persist_error: preblock.reason,
+      bootstrapped: false,
+      bootstrap_error: preblock.reason,
+    };
+  }
+
+  const reconstructed = reconstructConsecutiveRejectedOpeningTurnIds(inbound);
+  if (!reconstructed.ok) {
+    return candidateFailClosed(inbound, "opening_rejected_record_unproven");
+  }
+  const resume = inspectLightSpecialOpeningResumeRecord({
+    session: inbound,
+    stash: {
+      session_id: inbound.session_id,
+      rejected_turn_ids: reconstructed.ids,
+    },
+    stash_provided: true,
+  });
+  if (!resume.ok) {
+    return candidateFailClosed(inbound, resume.reason);
+  }
+  if (
+    lightSpecialOpeningRejectedTurnCannotSeed({
+      source_turn_id: input.source_turn_id,
+      rejected_turn_ids: reconstructed.ids,
+    })
+  ) {
+    return candidateFailClosed(inbound, "opening_rejected_turn_cannot_seed");
+  }
+
+  let seed: POJUSessionState;
+  try {
+    seed = buildLightSpecialOpeningSeedCopy({
+      inbound,
+      statement: input.statement,
+      source_turn_id: input.source_turn_id,
+      rejected_turn_ids: reconstructed.ids,
+    });
+  } catch (error) {
+    return candidateFailClosed(
+      inbound,
+      error instanceof Error ? error.message : "opening_seed_failed",
+    );
+  }
+
+  let current = bindPersonalAnalysisProfile(
+    ensureCollectingAgent(seed, input.statement),
+    input.now,
+  );
+  const seeded = seedOpeningDraftDcOnSession(current, { now: input.now });
+  if (!seeded.created && !seeded.session.decision_context) {
+    return {
+      session: inbound,
+      outcome: "dc_persist_failed",
+      answer_event: null,
+      understanding: null,
+      plan: null,
+      authorized_question: null,
+      persist_error: seeded.skipped_reason ?? "seed_failed",
+      bootstrapped: false,
+      bootstrap_error: seeded.skipped_reason ?? "seed_failed",
+    };
+  }
+  current = ensureCollectingAgent(seeded.session, input.statement);
+  const appliedInit = applyBlueprintInit(
+    current,
+    input.statement,
+    input.now,
+    true,
+    input.source_turn_id,
+  );
+  current = appliedInit.session;
+
+  const openingCapture = {
+    light_output: null as unknown,
+    primary_parse_ok: false,
+    volunteered_evidence: [] as import("./light-interview-evidence").LightInterviewVolunteeredEvidenceItem[],
+    e1_ok: false,
+  };
+  const turn = await runAdaptiveQuestionTurn({
+    session: current,
+    statement: input.statement,
+    source_turn_id: input.source_turn_id,
+    now: input.now,
+    init_only: true,
+    test_hooks: {
+      ...input.test_hooks,
+      lightInterviewOpeningCapture: openingCapture,
+    },
+    locale: input.locale,
+    signal: input.signal,
+  });
+
+  if (input.signal?.aborted) {
+    return candidateFailClosed(inbound, "aborted");
+  }
+
+  // Parse / adapt / cancel / system failure must never punish the user.
+  // Diagnostic light_output from a failed E1 call is not a write or discard authority.
+  if (openingCapture.e1_ok !== true || openingCapture.primary_parse_ok !== true) {
+    return {
+      session: inbound,
+      outcome: "understanding_model_failed",
+      answer_event: null,
+      understanding: null,
+      plan: null,
+      authorized_question: null,
+      persist_error: turn.persist_error ?? "primary_parse_failed",
+      ask_error: turn.ask_error ?? "understanding_model_failed:primary_parse_failed",
+      understanding_model_status: "model_failed",
+      bootstrapped: false,
+      bootstrap_error: turn.ask_error ?? "primary_parse_failed",
+    };
+  }
+
+  const openingJudgment = parseLightSpecialOpeningJudgment(
+    openingCapture.light_output,
+  );
+  if (!openingJudgment.ok) {
+    return {
+      session: inbound,
+      outcome: "understanding_model_failed",
+      answer_event: null,
+      understanding: null,
+      plan: null,
+      authorized_question: null,
+      persist_error: openingJudgment.reason,
+      ask_error: `understanding_model_failed:${openingJudgment.reason}`,
+      understanding_model_status: "model_failed",
+      bootstrapped: false,
+      bootstrap_error: openingJudgment.reason,
+    };
+  }
+  if (
+    openingJudgment.opening.disposition === "off_topic" ||
+    openingJudgment.opening.disposition === "unusable"
+  ) {
+    return discardOpeningCandidate({
+      inbound,
+      statement: input.statement,
+      source_turn_id: input.source_turn_id,
+      now: input.now,
+      locale: input.locale,
+      protection_kind:
+        openingJudgment.opening.disposition === "off_topic"
+          ? "invalid_off_topic"
+          : "invalid_unusable",
+      reason: openingJudgment.opening.disposition,
+    });
+  }
+
+  let candidate = turn.session;
+  if (
+    openingCapture.volunteered_evidence.length > 0 &&
+    candidate.decision_context
+  ) {
+    const applied = applyLightInterviewOpeningVolunteeredEvidence({
+      session: candidate,
+      statement: input.statement,
+      source_turn_id: input.source_turn_id,
+      now: input.now,
+      items: openingCapture.volunteered_evidence,
+    });
+    candidate = applied.session;
+  }
+
+  candidate = rebaseBlueprintFromInitialTopicHypothesis(
+    candidate,
+    turn.understanding,
+    input.now,
+  );
+
+  const inspected = candidate.decision_context
+    ? await inspectLightInterviewDeliveryReadiness({
+        session: candidate,
+        now: input.now,
+        persist_ok: true,
+      })
+    : null;
+  const selected = turn.plan?.need_ids?.[0] ?? null;
+  const structuralEligible =
+    selected != null &&
+    evaluatePrimaryNeedStructuralEligibility({
+      need_id: selected,
+      blueprint: candidate.decision_blueprint,
+      dc: candidate.decision_context ?? null,
+    }).eligible;
+  const stillOpen =
+    selected != null &&
+    inspected != null &&
+    structuralEligible === true &&
+    lightInterviewNeedAllowedByCurrentGaps(
+      selected,
+      inspected.material_gap_need_ids,
+    ) &&
+    inspected.can_send_another_ordinary_question;
+  const authorized =
+    selected && turn.plan?.question_text
+      ? decideOrdinaryFormalAskAuthorization({
+          selected_need_id: selected,
+          formal_question: turn.plan.question_text,
+          must_ask: (inspected?.material_gap_need_ids.length ?? 0) > 0,
+          assessment:
+            candidate.decision_understanding?.report_need_assessment?.items ?? [],
+          blueprint: candidate.decision_blueprint,
+          dc: candidate.decision_context ?? null,
+        })
+      : { authorize: false as const };
+  const revalidationFailed = Boolean(selected) && (!stillOpen || !authorized.authorize);
+
+  const persistReady =
+    Boolean(candidate.decision_context) && Boolean(candidate.decision_blueprint);
+  const formalRequired =
+    inspected != null &&
+    inspected.can_send_another_ordinary_question &&
+    inspected.material_gap_need_ids.length > 0;
+  const authorizedPlanOk =
+    Boolean(turn.authorized_question) &&
+    Boolean(turn.plan?.question_text) &&
+    turn.authorized_question === turn.plan?.question_text &&
+    stillOpen &&
+    authorized.authorize === true;
+  const plannedLegal =
+    turn.outcome === "planned" &&
+    persistReady &&
+    Boolean(candidate.decision_understanding) &&
+    authorizedPlanOk === true &&
+    revalidationFailed !== true;
+  const readyNoQuestionLegal =
+    persistReady &&
+    Boolean(candidate.decision_understanding) &&
+    d1ProvesReadyNoQuestion({
+      outcome: turn.outcome,
+      authorized_question: turn.authorized_question,
+      plan: turn.plan,
+      inspected,
+    }) &&
+    formalRequired !== true;
+  const businessOk = plannedLegal === true || readyNoQuestionLegal === true;
+
+  if (businessOk !== true) {
+    const parseFailed =
+      turn.outcome === "understanding_model_failed" ||
+      openingCapture.primary_parse_ok !== true;
+    const reason =
+      turn.outcome === "ask_authorization_rejected"
+        ? (turn.ask_error ?? "ask_authorization_rejected")
+        : parseFailed
+          ? (turn.ask_error ?? "understanding_model_failed")
+          : "business_result_illegal";
+    return {
+      session: inbound,
+      outcome: parseFailed
+        ? "understanding_model_failed"
+        : turn.outcome === "ask_authorization_rejected"
+          ? "ask_authorization_rejected"
+          : "understanding_model_failed",
+      answer_event: null,
+      understanding: null,
+      plan: null,
+      authorized_question: null,
+      persist_error: reason,
+      ask_error: turn.ask_error ?? reason,
+      understanding_model_status: "model_failed",
+      bootstrapped: false,
+      bootstrap_error: reason,
+    };
+  }
+
+  const accepted = applyLightSpecialOpeningAcceptProtection({
+    session: restoreLightSpecialOpeningAuthoritativeMessages({
+      candidate,
+      inbound,
+    }),
+    source_turn_id: input.source_turn_id,
+    now: input.now,
+  });
+  const persistFn =
+    input.test_hooks?.dcCollectPersist ?? persistDcLifecycleChange;
+  const key = `dc_seed:m1r:${accepted.session_id}:${input.source_turn_id}`;
+  try {
+    const persisted = await persistFn(inbound, accepted, key);
+    const persistOk = openingC1ReceiptProvesCommit({
+      inbound,
+      accepted,
+      persisted,
+      idempotency_key: key,
+    });
+    const decision = decideLightSpecialOpeningCommit({
+      session: inbound,
+      source_turn_id: input.source_turn_id,
+      now: input.now,
+      model_output: openingCapture.light_output,
+      bootstrap_ok: true,
+      primary_parse_ok: true,
+      persist_ok: persistOk === true,
+      business_ok: true,
+      formal_question_required: formalRequired === true,
+      authorized_plan_ok: authorizedPlanOk === true,
+    });
+    if (persistOk !== true || decision.action !== "accept") {
+      return persistFailClosed(
+        inbound,
+        persisted.error ?? decision.reason ?? "persist_failed",
+      );
+    }
+    const persistedDc = persisted.session.decision_context;
+    if (!persistedDc) {
+      return persistFailClosed(inbound, "persist_failed");
+    }
+    const session = {
+      ...accepted,
+      decision_context: persistedDc,
+      decision_context_versions: persisted.session.decision_context_versions ?? [],
+      decision_context_idempotency_keys:
+        persisted.session.decision_context_idempotency_keys ?? [],
+      control_plane: persisted.session.control_plane ?? accepted.control_plane,
+      session_revision: persisted.session.session_revision,
+      dc_write_revision: persisted.session.dc_write_revision,
+    };
+    return {
+      ...turn,
+      session,
+      bootstrapped: true,
+      blueprint_scope_source:
+        session.decision_blueprint?.scope_source ?? appliedInit.scope_source,
+    };
+  } catch (error) {
+    return persistFailClosed(inbound, errorText(error), true);
+  }
+}
+
 function applyBlueprintInit(
   session: POJUSessionState,
   statement: string,
@@ -413,6 +995,18 @@ export async function bootstrapFreshSessionMainLoop(input: {
       blueprint_scope_source:
         session.decision_blueprint?.scope_source ?? scope_source,
     };
+  }
+
+  if (lightInterviewOpeningCandidateEnabled(input.test_hooks)) {
+    return bootstrapLightInterviewOpeningCandidate({
+      session: input.session,
+      statement,
+      source_turn_id: input.source_turn_id,
+      now: input.now,
+      test_hooks: input.test_hooks,
+      locale: input.locale,
+      signal: input.signal,
+    });
   }
 
   const seeded = seedOpeningDraftDcOnSession(current, { now: input.now });

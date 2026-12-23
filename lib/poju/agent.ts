@@ -264,6 +264,42 @@ function m1AuditFields(m1: POJUSessionState, fallback: POJUSessionState) {
   };
 }
 
+function isIntakeProtectionOutcome(
+  outcome: CollectingDcTurnResult["outcome"] | undefined,
+): boolean {
+  return (
+    outcome === "intake_warned" ||
+    outcome === "intake_locked" ||
+    outcome === "intake_terminated" ||
+    outcome === "intake_expired" ||
+    outcome === "intake_continued"
+  );
+}
+
+function preserveOpeningRejectedUserMarks(
+  messagesWithUser: POJUMessage[],
+  candidateMessages: POJUMessage[] | undefined,
+): POJUMessage[] {
+  const rejectedIds = new Set(
+    (candidateMessages ?? [])
+      .filter(
+        (message) =>
+          message.role === "user" &&
+          message.is_rejected === true &&
+          Boolean(message.client_id?.trim()),
+      )
+      .map((message) => message.client_id!.trim()),
+  );
+  if (rejectedIds.size === 0) return messagesWithUser;
+  return messagesWithUser.map((message) =>
+    message.role === "user" &&
+    message.client_id &&
+    rejectedIds.has(message.client_id.trim())
+      ? { ...message, is_rejected: true }
+      : message,
+  );
+}
+
 function ensureAgentV2(session: POJUSessionState): POJUAgentState {
   const merge = (base: POJUAgentState): POJUAgentState => {
     const defaults = createInitialAgentState({
@@ -1477,7 +1513,12 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         // Every M1 answer turn ends in an authorized question, a readiness stop,
         // or an independently validated Primary natural reply (DI21-G). Anything
         // else fails closed instead of falling back to free asking.
+        const injectedNoDcOpeningProtection =
+          Boolean(input.__testOnlyM1Hooks?.lightInterviewPrimaryE1) &&
+          !hasDraftDc &&
+          isIntakeProtectionOutcome(m1CollectingTurn.outcome);
         if (
+          !injectedNoDcOpeningProtection &&
           !m1CollectingTurn.authorized_question &&
           m1CollectingTurn.understanding?.readiness.can_ask !== false &&
           !m1CollectingTurn.model_response_text?.trim()
@@ -1592,10 +1633,22 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           | "intake_continued",
       },
     };
+    const injectedNoDcOpeningProtection =
+      Boolean(input.__testOnlyM1Hooks?.lightInterviewPrimaryE1) &&
+      !(
+        sessionForLlm.decision_context?.status === "draft" ||
+        sessionForLlm.decision_context?.status === "final"
+      );
+    const protectionMessages = injectedNoDcOpeningProtection
+      ? preserveOpeningRejectedUserMarks(
+          messagesWithUser,
+          m1CollectingTurn.session.messages,
+        )
+      : messagesWithUser;
     const protectSession = await finalizeCollectingAssistantTurn({
       session: withSessionProfileFlags({
         ...m1CollectingTurn.session,
-        messages: [...messagesWithUser, protectAssistant],
+        messages: [...protectionMessages, protectAssistant],
         last_interaction_at: nowProtect,
         decision_context: m1CollectingTurn.session.decision_context,
         decision_blueprint: m1CollectingTurn.session.decision_blueprint,
