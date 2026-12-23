@@ -869,6 +869,22 @@ function lightInterviewFactHasBeenCorrectedSafe(
  */
 type AnswerEventTargets = ReturnType<typeof activeTargets>;
 
+export type LightInterviewD1CorrectionValidator = (input: {
+  session: POJUSessionState;
+  source_turn_id: string;
+  classification: string;
+  role_code_hint: string | null;
+  target_fact_id?: string | null;
+}) =>
+  | {
+      ok: true;
+      target_fact_id: string;
+      role_code: string;
+      dir_id: string;
+      role: string;
+    }
+  | { ok: false; reason: string };
+
 type AnswerEventAssembleInput = {
   session: POJUSessionState;
   statement: string;
@@ -879,6 +895,7 @@ type AnswerEventAssembleInput = {
   targets: AnswerEventTargets;
   sentQuestionId: string;
   allowUnknownDeclinedBatchMarkers: boolean;
+  d1CorrectionValidator?: LightInterviewD1CorrectionValidator | null;
 };
 
 export function answerEventFromModelDraft(input: {
@@ -888,6 +905,7 @@ export function answerEventFromModelDraft(input: {
   draft: ModelAnswerDraft;
   source_record?: AnswerSourceRecord | null;
   model_call?: { provider: string | null; model: string | null } | null;
+  d1CorrectionValidator?: LightInterviewD1CorrectionValidator | null;
 }): AnswerEvent {
   return assembleAnswerEventFromDraft({
     ...input,
@@ -1628,11 +1646,31 @@ function assembleAnswerEventFromDraft(input: AnswerEventAssembleInput): AnswerEv
     bound_role_code: string;
   };
   const acceptedItems: AcceptedItem[] = [];
+  const d1CorrectionEnabled = cls === "correction" && Boolean(input.d1CorrectionValidator);
+  const d1Correction =
+    d1CorrectionEnabled && input.d1CorrectionValidator
+      ? input.d1CorrectionValidator({
+          session: input.session,
+          source_turn_id: input.source_turn_id,
+          classification: cls,
+          role_code_hint:
+            input.draft.extracted_items.find((item) => item.role_code_hint)?.role_code_hint ??
+            null,
+        })
+      : null;
+  if (d1CorrectionEnabled && !d1Correction?.ok) {
+    notes.push(`d1_correction_rejected:${d1Correction?.reason ?? "correction_validation_failed"}`);
+    return eventShell([], cls);
+  }
   const priorCorrectionCodes =
     cls === "correction"
-      ? correctablePriorAnswers(input.session, input.source_turn_id)
-          .map((p) => p.role_code)
-          .filter((c) => !authorizedRoleCodes.includes(c))
+      ? (
+          d1CorrectionEnabled
+            ? d1Correction?.ok
+              ? [d1Correction.role_code]
+              : []
+            : correctablePriorAnswers(input.session, input.source_turn_id).map((p) => p.role_code)
+        ).filter((c, index, all) => all.indexOf(c) === index && !authorizedRoleCodes.includes(c))
       : [];
 
   for (let extractedIndex = 0; extractedIndex < input.draft.extracted_items.length; extractedIndex++) {
@@ -1879,17 +1917,43 @@ function assembleAnswerEventFromDraft(input: AnswerEventAssembleInput): AnswerEv
   }
 
   if (cls === "correction") {
-    for (const write of writes) {
-      if (write.kind !== "reality_fact") continue;
-      const corrected = correctableFactIds(
-        input.session,
-        input.source_turn_id,
-        write.related_dir_ids[0]!,
-        write.fact_roles[0]!,
+    if (d1CorrectionEnabled) {
+      if (!d1Correction?.ok) {
+        notes.push("d1_correction_rejected_no_fallback");
+        return eventShell([], cls);
+      }
+      for (const write of writes) {
+        if (write.kind !== "reality_fact") continue;
+        const writeRole = write.fact_roles[0] ?? "";
+        const writeDir = write.related_dir_ids[0] ?? "";
+        if (writeDir === d1Correction.dir_id && writeRole === d1Correction.role) {
+          write.corrects_fact_ids = [d1Correction.target_fact_id];
+          notes.push(`correction_links:${d1Correction.target_fact_id}`.slice(0, 200));
+        }
+      }
+      const linked = writes.filter(
+        (write) =>
+          write.kind === "reality_fact" &&
+          JSON.stringify(write.corrects_fact_ids ?? []) ===
+            JSON.stringify([d1Correction.target_fact_id]),
       );
-      if (corrected.length > 0) {
-        write.corrects_fact_ids = corrected;
-        notes.push(`correction_links:${corrected.join(",")}`.slice(0, 200));
+      if (linked.length !== 1) {
+        notes.push("d1_correction_target_inconsistent");
+        return eventShell([], cls);
+      }
+    } else {
+      for (const write of writes) {
+        if (write.kind !== "reality_fact") continue;
+        const corrected = correctableFactIds(
+          input.session,
+          input.source_turn_id,
+          write.related_dir_ids[0]!,
+          write.fact_roles[0]!,
+        );
+        if (corrected.length > 0) {
+          write.corrects_fact_ids = corrected;
+          notes.push(`correction_links:${corrected.join(",")}`.slice(0, 200));
+        }
       }
     }
   }

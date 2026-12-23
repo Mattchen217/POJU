@@ -1,0 +1,755 @@
+/**
+ * DI21 R3-D1 — light-interview delivery readiness projection.
+ *
+ * Pure code eligibility over current Session/DC authority. Does not persist,
+ * mutate DIR/fact/NA/budget state, invent confirmation events, or grant write
+ * authority. Final freeze still uses the original sufficiency contract.
+ */
+
+import { buildProductionNaValidationContextFromSession } from "@/lib/poju/decision-context/na-validation-from-session";
+import { aggregateDirStateIntake } from "@/lib/poju/decision-context/dir-aggregator-intake";
+import { resolveDirRoleEvidence } from "@/lib/poju/decision-context/role-resolver";
+import {
+  conflictAffectsPreferredPath,
+  dirUnknownAffectsP5Ranking,
+  evaluateDecisionSufficiency,
+} from "@/lib/poju/decision-context/stop-criteria";
+import type {
+  Constraint,
+  DecisionContext,
+  DIR,
+  RealityFact,
+} from "@/lib/poju/decision-context/types";
+import { isLegalFactCombination } from "@/lib/poju/decision-context/fact-combination";
+import type { POJUSessionState } from "@/lib/poju/types";
+import { canAskOrdinary } from "./budget-ledger";
+import {
+  evaluateDesiredOutcomeGate,
+  evaluateProblemUnderstandingGate,
+} from "./intake-layer-gates";
+import { inspectIntakeProtectionGate, readIntakeProtection } from "./intake-protection";
+import { isActivePendingAnswerResolution } from "./pending-answer-resolution";
+import { isActivePendingIntakeControl } from "./pending-intake-control";
+import { evaluatePrimaryNeedStructuralEligibility } from "./report-need-primary-contract";
+import {
+  REPORT_INFORMATION_NEEDS,
+  type ReportInformationNeed,
+} from "./report-information-needs.v1";
+import { computeReportSectionCoverage } from "./report-section-coverage";
+import {
+  findValidatedVolunteeredBinding,
+  validateLightInterviewD1CorrectionInheritance,
+  volunteeredConstraintLooksLikeD1Evidence,
+  volunteeredFactLooksLikeD1Evidence,
+} from "./light-interview-evidence";
+
+export type LightInterviewDeliveryDisposition =
+  | "continue_collecting"
+  | "ready_for_review"
+  | "dedicated_flow"
+  | "blocked";
+
+export type LightInterviewDeliveryBlockedReason =
+  | "insufficient_required_information"
+  | "budget_exhausted"
+  | "no_authorized_need"
+  | "evidence_not_admissible";
+
+export type LightInterviewDeliveryMissing = {
+  dir_id: string;
+  role_code: string;
+  need_ids: string[];
+  reason: string;
+};
+
+export type LightInterviewConfirmableTarget = {
+  kind: "fact" | "constraint";
+  id: string;
+  source_turn_id: string;
+};
+
+export type LightInterviewDeliveryReadiness = {
+  disposition: LightInterviewDeliveryDisposition;
+  missing: LightInterviewDeliveryMissing[];
+  confirmable_targets: LightInterviewConfirmableTarget[];
+  boundary_dir_ids: string[];
+  blocking_conflict_ids: string[];
+  blocked_reason?: LightInterviewDeliveryBlockedReason;
+  material_gap_need_ids: string[];
+  /** A live sent question may still be answered. Independent of sending the next question. */
+  can_accept_existing_answer: boolean;
+  /** Another ordinary question may be sent. Cap reached makes this false even while a last answer is pending. */
+  can_send_another_ordinary_question: boolean;
+};
+
+export type InspectLightInterviewDeliveryReadinessInput = {
+  session: POJUSessionState;
+  now: string;
+  persist_ok?: boolean;
+  answered_source_turn_id?: string | null;
+};
+
+const CONSTRAINT_ROLES = new Set(["hard_constraint", "soft_constraint"]);
+
+function parseBareRole(roleCode: string): string {
+  const match = /^v1\/dir\/[^/]+\/role\/(.+)$/.exec(roleCode);
+  return match?.[1] ?? roleCode;
+}
+
+function userMessageExists(session: POJUSessionState, sourceTurnId: string): boolean {
+  return (session.messages ?? []).some(
+    (row) =>
+      row.role === "user" &&
+      row.client_id === sourceTurnId &&
+      row.content.trim().length > 0 &&
+      row.is_rejected !== true,
+  );
+}
+
+export function lightInterviewNeedAllowedByCurrentGaps(
+  needId: string,
+  gapNeedIds: readonly string[],
+): boolean {
+  if (gapNeedIds.includes(needId)) return true;
+  const selected = REPORT_INFORMATION_NEEDS.find((row) => row.need_id === needId);
+  if (!selected) return false;
+  const selectedKeys = new Set(
+    (selected.fact_role_refs ?? []).map((row) => `${row.dir_id}:${row.fact_role}`),
+  );
+  if (selectedKeys.size === 0) return false;
+  return gapNeedIds.some((gapId) => {
+    const gap = REPORT_INFORMATION_NEEDS.find((row) => row.need_id === gapId);
+    return (gap?.fact_role_refs ?? []).some((row) =>
+      selectedKeys.has(`${row.dir_id}:${row.fact_role}`),
+    );
+  });
+}
+
+function factHasRole(fact: RealityFact, dirId: string, role: string): boolean {
+  const bare = parseBareRole(role);
+  const roles = fact.fact_roles ?? [];
+  return (
+    (fact.related_dir_ids ?? []).includes(dirId) &&
+    (roles.includes(bare) || roles.includes(`v1/dir/${dirId}/role/${bare}`))
+  );
+}
+
+function factHasBeenCorrected(dc: DecisionContext, factId: string): boolean {
+  return dc.reality_facts.some((row) => (row.corrects_fact_ids ?? []).includes(factId));
+}
+
+function needIdsForDir(dirId: string): string[] {
+  return REPORT_INFORMATION_NEEDS.filter((need) => need.dir_ids.includes(dirId)).map(
+    (need) => need.need_id,
+  );
+}
+
+function isHardReportNeed(need: ReportInformationNeed): boolean {
+  if (need.source_kind !== "decision_context") return false;
+  if (need.ask_policy !== "ask_if_material") return false;
+  return need.readiness_effect === "block_when_missing" || need.necessity === "required";
+}
+
+function dedicatedFlowReason(session: POJUSessionState, now: string): string | null {
+  if (isActivePendingAnswerResolution(session.pending_answer_resolution)) {
+    return "pending_answer";
+  }
+  if (isActivePendingIntakeControl(session.pending_intake_control)) {
+    return "pending_control";
+  }
+  const gate = inspectIntakeProtectionGate(readIntakeProtection(session), Date.parse(now));
+  if (gate.block_model) return `protection_${gate.action}`;
+  return null;
+}
+
+function blockingConflictIds(dc: DecisionContext): string[] {
+  return dc.conflicts
+    .filter(
+      (row) =>
+        (row.state === "open" || row.state === "unresolved_in_final") &&
+        conflictAffectsPreferredPath(row),
+    )
+    .map((row) => row.conflict_id);
+}
+
+const REPRESENTABLE_ANSWER_CLASSES = new Set(["invalid_input", "off_topic"]);
+
+function lastSentAssistantIndex(session: POJUSessionState): number {
+  const last = session.decision_understanding?.last_sent_question;
+  if (!last?.plan_id) return -1;
+  const messages = session.messages ?? [];
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const row = messages[i]!;
+    if (row.role !== "assistant") continue;
+    const stamped = row.meta?.di2_authorized_ask_plan_id;
+    if (stamped && stamped === last.plan_id) return i;
+    if (last.question_text && row.content.includes(last.question_text)) return i;
+  }
+  return -1;
+}
+
+function answerSourceForTurn(session: POJUSessionState, sourceTurnId: string) {
+  return (session.intake_answer_sources ?? []).find((row) => row.source_turn_id === sourceTurnId);
+}
+
+function sourceTurnConsumedSentQuestion(
+  session: POJUSessionState,
+  sourceTurnId: string,
+): boolean {
+  const record = answerSourceForTurn(session, sourceTurnId);
+  const classification = record?.interpretation?.classification;
+  if (classification && !REPRESENTABLE_ANSWER_CLASSES.has(classification)) return true;
+  const dc = session.decision_context;
+  if (!dc) return false;
+  return (
+    dc.reality_facts.some((row) => row.source_turn_id === sourceTurnId) ||
+    dc.constraints.some((row) => row.source_turn_id === sourceTurnId)
+  );
+}
+
+/**
+ * True when a successfully sent ordinary question still needs a legal answer.
+ * A later invalid/off-topic reply re-presents the same plan, so it does not
+ * consume the sent question. Budget exhaustion must not flip this to false.
+ */
+export function lastSentAwaitingOrdinaryAnswer(
+  session: POJUSessionState,
+  answeredSourceTurnId?: string | null,
+): boolean {
+  const last = session.decision_understanding?.last_sent_question;
+  if (!last) return false;
+  const assistantIndex = lastSentAssistantIndex(session);
+  if (assistantIndex < 0) return false;
+  if (answeredSourceTurnId) {
+    if (sourceTurnConsumedSentQuestion(session, answeredSourceTurnId)) return false;
+    const boundUser = (session.messages ?? []).some(
+      (row) => row.role === "user" && row.client_id === answeredSourceTurnId,
+    );
+    if (boundUser) return true;
+  }
+  const usersAfter = (session.messages ?? [])
+    .slice(assistantIndex + 1)
+    .filter((row) => row.role === "user" && Boolean(row.client_id));
+  if (usersAfter.length === 0) return true;
+  const latest = usersAfter[usersAfter.length - 1]!;
+  return !sourceTurnConsumedSentQuestion(session, latest.client_id!);
+}
+
+export type LightInterviewAnswerAcceptResult = {
+  ok: boolean;
+  reason: string | null;
+};
+
+/**
+ * Accept a reply to an already-sent question. Reaching the ordinary send cap
+ * does not revoke this right. Sending the next question is a separate check.
+ */
+export function canAcceptExistingAnswer(input: {
+  session: POJUSessionState;
+  now: string;
+  source_turn_id?: string | null;
+}): LightInterviewAnswerAcceptResult {
+  const dedicated = dedicatedFlowReason(input.session, input.now);
+  if (dedicated) return { ok: false, reason: dedicated };
+  const last = input.session.decision_understanding?.last_sent_question;
+  if (!last?.plan_id) return { ok: false, reason: "missing_sent_plan" };
+  const assistantIndex = lastSentAssistantIndex(input.session);
+  if (assistantIndex < 0) return { ok: false, reason: "missing_assistant_message" };
+  const assistant = (input.session.messages ?? [])[assistantIndex];
+  const stamped = assistant?.meta?.di2_authorized_ask_plan_id;
+  if (stamped && stamped !== last.plan_id) return { ok: false, reason: "stale_plan" };
+  if (input.source_turn_id) {
+    if (!userMessageExists(input.session, input.source_turn_id)) {
+      return { ok: false, reason: "missing_user_answer" };
+    }
+    const usersAfter = (input.session.messages ?? [])
+      .slice(assistantIndex + 1)
+      .filter((row) => row.role === "user");
+    if (!usersAfter.some((row) => row.client_id === input.source_turn_id)) {
+      return { ok: false, reason: "answer_not_bound_to_sent_question" };
+    }
+    if (sourceTurnConsumedSentQuestion(input.session, input.source_turn_id)) {
+      return { ok: false, reason: "answer_already_consumed" };
+    }
+    return { ok: true, reason: null };
+  }
+  if (!lastSentAwaitingOrdinaryAnswer(input.session, null)) {
+    return { ok: false, reason: "no_awaiting_sent_question" };
+  }
+  return { ok: true, reason: null };
+}
+
+function lastSentUnprocessed(
+  session: POJUSessionState,
+  answeredSourceTurnId: string | null | undefined,
+): boolean {
+  return lastSentAwaitingOrdinaryAnswer(session, answeredSourceTurnId);
+}
+
+function explicitFactConfirmable(
+  session: POJUSessionState,
+  dc: DecisionContext,
+  fact: RealityFact,
+  dirId: string,
+  role: string,
+): boolean {
+  if (!factHasRole(fact, dirId, role)) return false;
+  if (fact.status !== "unverified" || fact.verification_level !== "user_asserted") return false;
+  if (fact.user_confirmed === true) return false;
+  if (!isLegalFactCombination(fact.status, fact.verification_level)) return false;
+  const source = fact.source_turn_id?.trim() ?? "";
+  if (!source || !userMessageExists(session, source)) return false;
+  if (!fact.statement.trim()) return false;
+  const inherited = validateLightInterviewD1CorrectionInheritance({
+    session,
+    fact,
+    dir_id: dirId,
+    role: parseBareRole(role),
+  });
+  if (!inherited.ok && volunteeredFactLooksLikeD1Evidence(session, fact)) {
+    const binding = findValidatedVolunteeredBinding({
+      session,
+      source_turn_id: source,
+      dir_id: dirId,
+      role: parseBareRole(role),
+      statement: fact.statement,
+      fact,
+    });
+    if (!binding) return false;
+  }
+  if (factHasBeenCorrected(dc, fact.fact_id)) return false;
+  const blocked = dc.conflicts.some(
+    (row) =>
+      (row.state === "open" || row.state === "unresolved_in_final") &&
+      conflictAffectsPreferredPath(row) &&
+      row.fact_ids.includes(fact.fact_id),
+  );
+  return !blocked;
+}
+
+function explicitConstraintConfirmable(
+  session: POJUSessionState,
+  constraint: Constraint,
+  dirId: string,
+  role: string,
+): boolean {
+  const bare = parseBareRole(role);
+  if (!CONSTRAINT_ROLES.has(bare)) return false;
+  if (bare === "hard_constraint" && constraint.rigidity !== "hard") return false;
+  if (bare === "soft_constraint" && constraint.rigidity !== "soft") return false;
+  if (!(constraint.related_dir_ids ?? []).includes(dirId)) return false;
+  if (constraint.status !== "unverified" || constraint.verification_level !== "user_asserted") {
+    return false;
+  }
+  if (constraint.user_confirmed === true) return false;
+  if (!isLegalFactCombination(constraint.status, constraint.verification_level)) return false;
+  const source = constraint.source_turn_id?.trim() ?? "";
+  if (!source || !userMessageExists(session, source)) return false;
+  if (!constraint.statement.trim()) return false;
+  if (volunteeredConstraintLooksLikeD1Evidence(session, constraint)) {
+    const binding = findValidatedVolunteeredBinding({
+      session,
+      source_turn_id: source,
+      dir_id: dirId,
+      role: bare,
+      statement: constraint.statement,
+      constraint,
+    });
+    if (!binding) return false;
+  }
+  return true;
+}
+
+function missingReasonForRole(input: {
+  facts: RealityFact[];
+  constraints: Constraint[];
+  dirId: string;
+  role: string;
+}): string {
+  const facts = input.facts.filter((row) => factHasRole(row, input.dirId, input.role));
+  if (facts.some((row) => row.verification_level === "user_estimate")) {
+    return "estimate_only";
+  }
+  if (facts.some((row) => row.status === "unknown" || row.status === "declined")) {
+    return "unknown_or_declined";
+  }
+  if (facts.some((row) => row.status === "unverified" && row.verification_level !== "user_asserted")) {
+    return "unverified_not_explicit";
+  }
+  if (
+    input.constraints.some(
+      (row) =>
+        (row.related_dir_ids ?? []).includes(input.dirId) &&
+        (row.status === "unknown" ||
+          row.status === "declined" ||
+          row.verification_level === "user_estimate"),
+    )
+  ) {
+    return "constraint_boundary_or_estimate";
+  }
+  if (facts.length === 0 && input.constraints.length === 0) return "no_legal_evidence";
+  return "evidence_not_admissible";
+}
+
+function ordinaryAskBudgetAvailable(session: POJUSessionState): boolean {
+  const budget = session.decision_understanding?.budget;
+  if (!budget) return false;
+  if ((budget.remaining_hard_budget ?? 0) <= 0) return false;
+  if (!canAskOrdinary(budget)) return false;
+  const cap = budget.core_round_hard_cap ?? 7;
+  const clarification = budget.clarification_rounds ?? 0;
+  const ordinaryAsked = Math.max(0, (budget.session_asked_count ?? 0) - clarification);
+  if (ordinaryAsked >= cap) return false;
+  return true;
+}
+
+/** Whether another ordinary question may be sent. Independent of answering a live send. */
+export function canSendAnotherOrdinaryQuestion(session: POJUSessionState): boolean {
+  return ordinaryAskBudgetAvailable(session);
+}
+
+function authorizedNeedIds(
+  session: POJUSessionState,
+  missing: LightInterviewDeliveryMissing[],
+): { need_ids: string[]; unauthorized: boolean } {
+  const needIds = new Set<string>();
+  let unauthorized = false;
+  for (const row of missing) {
+    const candidates = row.need_ids.length > 0 ? row.need_ids : needIdsForDir(row.dir_id);
+    let any = false;
+    for (const needId of candidates) {
+      const eligible = evaluatePrimaryNeedStructuralEligibility({
+        need_id: needId,
+        blueprint: session.decision_blueprint,
+        dc: session.decision_context,
+      });
+      if (!eligible.eligible) continue;
+      needIds.add(needId);
+      any = true;
+    }
+    if (!any) unauthorized = true;
+  }
+  return { need_ids: [...needIds], unauthorized };
+}
+
+function applicableRequiredDirs(session: POJUSessionState, dc: DecisionContext): DIR[] {
+  const blueprintIds = new Set(session.decision_blueprint?.dir_ids ?? []);
+  return dc.dirs.filter((dir) => {
+    if (dir.id_lifecycle !== "active") return false;
+    if (blueprintIds.size > 0 && !blueprintIds.has(dir.dir_id)) return false;
+    const hardNeed = REPORT_INFORMATION_NEEDS.some(
+      (need) => isHardReportNeed(need) && need.dir_ids.includes(dir.dir_id),
+    );
+    return hardNeed || dirUnknownAffectsP5Ranking(dir);
+  });
+}
+
+function stampDeliveryAskGates(
+  session: POJUSessionState,
+  now: string,
+  answeredSourceTurnId: string | null | undefined,
+  partial: Omit<
+    LightInterviewDeliveryReadiness,
+    "can_accept_existing_answer" | "can_send_another_ordinary_question"
+  >,
+): LightInterviewDeliveryReadiness {
+  const accept = canAcceptExistingAnswer({
+    session,
+    now,
+    source_turn_id: answeredSourceTurnId,
+  });
+  return {
+    ...partial,
+    can_accept_existing_answer: accept.ok,
+    can_send_another_ordinary_question:
+      partial.disposition === "continue_collecting" && canSendAnotherOrdinaryQuestion(session),
+  };
+}
+
+export async function inspectLightInterviewDeliveryReadiness(
+  input: InspectLightInterviewDeliveryReadinessInput,
+): Promise<LightInterviewDeliveryReadiness> {
+  const session = input.session;
+  const finish = (
+    partial: Omit<
+      LightInterviewDeliveryReadiness,
+      "can_accept_existing_answer" | "can_send_another_ordinary_question"
+    >,
+  ) => stampDeliveryAskGates(session, input.now, input.answered_source_turn_id, partial);
+  const empty = finish({
+    disposition: "blocked",
+    missing: [],
+    confirmable_targets: [],
+    boundary_dir_ids: [],
+    blocking_conflict_ids: [],
+    blocked_reason: "evidence_not_admissible",
+    material_gap_need_ids: [],
+  });
+  const dc = session.decision_context;
+  if (!dc || !session.decision_blueprint) return empty;
+  if (input.persist_ok === false) {
+    return finish({
+      disposition: "blocked",
+      missing: [],
+      confirmable_targets: [],
+      boundary_dir_ids: [],
+      blocking_conflict_ids: [],
+      blocked_reason: "evidence_not_admissible",
+      material_gap_need_ids: [],
+    });
+  }
+
+  const dedicated = dedicatedFlowReason(session, input.now);
+  const blocking = blockingConflictIds(dc);
+  if (dedicated || blocking.length > 0) {
+    return finish({
+      disposition: "dedicated_flow",
+      missing: [],
+      confirmable_targets: [],
+      boundary_dir_ids: [],
+      blocking_conflict_ids: blocking,
+      material_gap_need_ids: [],
+    });
+  }
+
+  const problem = evaluateProblemUnderstandingGate(dc);
+  const desired = evaluateDesiredOutcomeGate(dc);
+  void computeReportSectionCoverage({
+    dc,
+    blueprint: session.decision_blueprint,
+    now: input.now,
+  });
+  void evaluateDecisionSufficiency(dc);
+
+  let na;
+  try {
+    na = await buildProductionNaValidationContextFromSession(session, {
+      nowIso: input.now,
+    });
+  } catch {
+    return empty;
+  }
+
+  const missing: LightInterviewDeliveryMissing[] = [];
+  const confirmable: LightInterviewConfirmableTarget[] = [];
+  const boundaryDirIds: string[] = [];
+  const seenConfirmable = new Set<string>();
+  const seenMissingSource = new Set<string>();
+
+  for (const dir of applicableRequiredDirs(session, dc)) {
+    const aggregated = aggregateDirStateIntake(
+      dir,
+      dc.reality_facts,
+      dc.conflicts,
+      dc.constraints,
+      dc.explicit_na_evidence ?? [],
+      na,
+    );
+    if (aggregated.current_state === "n_a" || aggregated.current_state === "known") {
+      continue;
+    }
+    if (aggregated.current_state === "conflict") {
+      return finish({
+        disposition: "dedicated_flow",
+        missing: [],
+        confirmable_targets: [],
+        boundary_dir_ids: [],
+        blocking_conflict_ids: blockingConflictIds(dc),
+        material_gap_need_ids: [],
+      });
+    }
+    if (!dirUnknownAffectsP5Ranking(dir)) {
+      const hard = REPORT_INFORMATION_NEEDS.some(
+        (need) => isHardReportNeed(need) && need.dir_ids.includes(dir.dir_id),
+      );
+      if (!hard) {
+        boundaryDirIds.push(dir.dir_id);
+        continue;
+      }
+    }
+    for (const role of dir.required_fact_roles) {
+      const resolved = resolveDirRoleEvidence({
+        dir,
+        roleCode: role,
+        realityFacts: dc.reality_facts,
+        constraints: dc.constraints,
+        explicitNaEvidence: dc.explicit_na_evidence ?? [],
+        conflicts: dc.conflicts,
+        naValidation: na,
+      });
+      if (resolved.state === "confirmed" || resolved.state === "n_a") continue;
+      if (resolved.state === "conflict") {
+        return finish({
+          disposition: "dedicated_flow",
+          missing: [],
+          confirmable_targets: [],
+          boundary_dir_ids: [],
+          blocking_conflict_ids: blockingConflictIds(dc),
+          material_gap_need_ids: [],
+        });
+      }
+      const factTargets = dc.reality_facts.filter((fact) =>
+        explicitFactConfirmable(session, dc, fact, dir.dir_id, role),
+      );
+      const constraintTargets = dc.constraints.filter((constraint) =>
+        explicitConstraintConfirmable(session, constraint, dir.dir_id, role),
+      );
+      if (factTargets.length > 0 || constraintTargets.length > 0) {
+        for (const fact of factTargets) {
+          const key = `fact:${fact.fact_id}`;
+          if (seenConfirmable.has(key)) continue;
+          seenConfirmable.add(key);
+          confirmable.push({
+            kind: "fact",
+            id: fact.fact_id,
+            source_turn_id: fact.source_turn_id ?? "",
+          });
+        }
+        for (const constraint of constraintTargets) {
+          const key = `constraint:${constraint.constraint_id}`;
+          if (seenConfirmable.has(key)) continue;
+          seenConfirmable.add(key);
+          confirmable.push({
+            kind: "constraint",
+            id: constraint.constraint_id,
+            source_turn_id: constraint.source_turn_id ?? "",
+          });
+        }
+        continue;
+      }
+      const companionTurn =
+        dc.reality_facts.find((fact) => factHasRole(fact, dir.dir_id, role))?.source_turn_id ??
+        dc.constraints.find((row) => (row.related_dir_ids ?? []).includes(dir.dir_id))
+          ?.source_turn_id ??
+        null;
+      const missingKey = companionTurn ? `${companionTurn}:${dir.dir_id}` : `${dir.dir_id}:${role}`;
+      if (seenMissingSource.has(missingKey)) continue;
+      seenMissingSource.add(missingKey);
+      missing.push({
+        dir_id: dir.dir_id,
+        role_code: role,
+        need_ids: needIdsForDir(dir.dir_id),
+        reason: missingReasonForRole({
+          facts: dc.reality_facts,
+          constraints: dc.constraints,
+          dirId: dir.dir_id,
+          role,
+        }),
+      });
+    }
+  }
+
+  const layerOk = problem.passed && desired.passed;
+  const unprocessed = lastSentUnprocessed(session, input.answered_source_turn_id);
+  const authorized = authorizedNeedIds(session, missing);
+  const acceptExisting = canAcceptExistingAnswer({
+    session,
+    now: input.now,
+    source_turn_id: input.answered_source_turn_id,
+  });
+
+  if (!layerOk || unprocessed) {
+    if (unprocessed && acceptExisting.ok) {
+      return finish({
+        disposition: "continue_collecting",
+        missing,
+        confirmable_targets: confirmable,
+        boundary_dir_ids: boundaryDirIds,
+        blocking_conflict_ids: [],
+        material_gap_need_ids: authorized.need_ids,
+      });
+    }
+    if (missing.length > 0 && !canSendAnotherOrdinaryQuestion(session) && layerOk) {
+      return finish({
+        disposition: "blocked",
+        missing,
+        confirmable_targets: confirmable,
+        boundary_dir_ids: boundaryDirIds,
+        blocking_conflict_ids: [],
+        blocked_reason: "budget_exhausted",
+        material_gap_need_ids: [],
+      });
+    }
+    return finish({
+      disposition: "continue_collecting",
+      missing,
+      confirmable_targets: confirmable,
+      boundary_dir_ids: boundaryDirIds,
+      blocking_conflict_ids: [],
+      material_gap_need_ids: authorized.need_ids,
+    });
+  }
+
+  if (missing.length === 0) {
+    return finish({
+      disposition: "ready_for_review",
+      missing: [],
+      confirmable_targets: confirmable,
+      boundary_dir_ids: boundaryDirIds,
+      blocking_conflict_ids: [],
+      material_gap_need_ids: [],
+    });
+  }
+
+  if (!canSendAnotherOrdinaryQuestion(session)) {
+    return finish({
+      disposition: "blocked",
+      missing,
+      confirmable_targets: confirmable,
+      boundary_dir_ids: boundaryDirIds,
+      blocking_conflict_ids: [],
+      blocked_reason: "budget_exhausted",
+      material_gap_need_ids: [],
+    });
+  }
+  if (authorized.unauthorized || authorized.need_ids.length === 0) {
+    return finish({
+      disposition: "blocked",
+      missing,
+      confirmable_targets: confirmable,
+      boundary_dir_ids: boundaryDirIds,
+      blocking_conflict_ids: [],
+      blocked_reason: authorized.unauthorized
+        ? "no_authorized_need"
+        : "insufficient_required_information",
+      material_gap_need_ids: [],
+    });
+  }
+  return finish({
+    disposition: "continue_collecting",
+    missing,
+    confirmable_targets: confirmable,
+    boundary_dir_ids: boundaryDirIds,
+    blocking_conflict_ids: [],
+    material_gap_need_ids: authorized.need_ids,
+  });
+}
+
+export function createLightInterviewDeliveryPolicyHook() {
+  return async (input: {
+    session: POJUSessionState;
+    now: string;
+    persist_ok: boolean;
+    answered_source_turn_id: string | null;
+  }) => {
+    const inspected = await inspectLightInterviewDeliveryReadiness({
+      session: input.session,
+      now: input.now,
+      persist_ok: input.persist_ok,
+      answered_source_turn_id: input.answered_source_turn_id,
+    });
+    const canSendNext =
+      inspected.disposition === "continue_collecting" &&
+      inspected.can_send_another_ordinary_question;
+    return {
+      disposition: inspected.disposition,
+      continue_ordinary_ask: canSendNext,
+      stop_ordinary_ask: inspected.disposition !== "dedicated_flow" && !canSendNext,
+      material_gap_need_ids: inspected.material_gap_need_ids,
+      missing: inspected.missing,
+      blocked_reason: inspected.blocked_reason,
+      can_accept_existing_answer: inspected.can_accept_existing_answer,
+      can_send_another_ordinary_question: inspected.can_send_another_ordinary_question,
+    };
+  };
+}

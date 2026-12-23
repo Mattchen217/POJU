@@ -30,6 +30,7 @@ import {
   type ModelSemanticKind,
 } from "./answer-interpretation-model";
 import { locateSourceQuote } from "./answer-interpretation";
+import { parseLightInterviewVolunteeredEvidence } from "./light-interview-evidence";
 import { resolveAwaitingConflictClarificationTarget } from "./conflict-clarification-primary";
 import {
   resolveMessageProvenance,
@@ -96,6 +97,8 @@ export type LightNeedCatalogItem = {
   meaning: string;
   open: boolean;
   formal_selection_eligible: boolean;
+  /** Compact SSOT role mapping; added on the D1 candidate request only. */
+  fact_role_refs?: Array<{ dir_id: string; fact_role: string }>;
 };
 
 export type LightInterviewRequest = {
@@ -173,6 +176,19 @@ export type LightInterviewOutput = {
     condition?: string;
     evidence_anchors?: string[];
   }>;
+  volunteered_evidence?: LightInterviewVolunteeredEvidenceItem[];
+};
+
+export type LightInterviewVolunteeredEvidenceItem = {
+  need_id: string;
+  role_code: string;
+  kind: "reality_fact" | "constraint";
+  source_quote: string;
+  source_start: number;
+  source_end: number;
+  certainty: "explicit" | "estimated";
+  constraint_category?: string;
+  rigidity?: "hard" | "soft";
 };
 
 export type LightInterviewFailure = {
@@ -376,7 +392,9 @@ export function lightInterviewPublicOutputStructureLines(): string[] {
   const protections = INTAKE_PROTECTION_RESOLUTION_KINDS.join(",");
   const opinionStatuses = REPORT_NEED_ASSESSMENT_STATUSES.join(",");
   return [
-    "Return only one JSON object with keys: answer, understanding, next, reply, suggestions, intake_protection, need_opinions.",
+    "Return only one JSON object with keys: answer, understanding, next, reply, suggestions, intake_protection, need_opinions, and optional volunteered_evidence.",
+    "Identify what the user has already made clear in this message, including information offered without being asked. Choose one useful remaining question. Do not ask again for information supplied in the same response.",
+    "volunteered_evidence, if present, is an array of {need_id, role_code, kind, source_quote, source_start, source_end, certainty} and may also include constraint_category and rigidity. It records explicit current-message evidence that was not the formal question answer. Each quote must copy the current message exactly. Offsets index the trimmed current_message.text as UTF-16 units, left-closed and right-open. Do not invent need_id, role_code, fact_id, confirmation, or write authority. Omit the field or use [] when nothing extra is explicit.",
     `answer is null on the first turn. Later answer is {classification, changes, unresolved_aspects?}. classification must be one of: ${classifications}. changes is an array; each item is {kind, source_quote, role_code_hint, certainty} and may also include text, constraint_category, rigidity. kind must be one of: ${kinds}. certainty must be one of: ${certainties}. constraint_category must be one of: ${categories}. rigidity must be one of: ${rigidities}. source_start and source_end stay optional for a single located item. When changes and unresolved_aspects are both non-empty, every change must include paired integer source_start and source_end. Those offsets index the trimmed current_message.text as UTF-16 units, left-closed and right-open. Do not guess, search-fill, or fuzzy-complete missing offsets. unresolved_aspects, if present, is an array of short clarification notes; omit it or use [] when nothing is unresolved. Unresolved notes explain what still needs clarification. They are not facts, confirmation, or write authority. If a fact cannot be quoted from the current message, put the aspect in unresolved_aspects and do not invent a quote.`,
     "understanding must be a real summary of the current conversation, not a fixed placeholder. next is either null or one object { need_id, question, reason }. suggestions must be exactly three { label, value } items consistent with the current question.",
     `intake_protection is null on the first turn. Later it is {kind, evidence_summary} and kind must be one of: ${protections}. Do not default it to valid_answer. Invalid kinds must match the classification. Invalid replies must set next=null, changes=[], unresolved_aspects=[], and need_opinions=[], and must not carry fact changes, unresolved aspects, or sufficiency judgments.`,
@@ -390,6 +408,8 @@ export function buildLightInterviewInstructions(language: string): string {
     "You help the user clarify the decision they face, the result they want, and the information still needed for a reliable judgment.",
     "Read the complete effective conversation and understand what is new this turn. Do not repeat questions about information that is already clear. Distinguish user statements, estimates, unconfirmed items, and unknowns.",
     "Independently decide the next most useful thing to learn. Investigate only when it may affect the decision judgment, practical feasibility, or an important report conclusion. When a question is needed, focus on one main information gap, ask naturally in the user's language, and give three short selectable answer directions.",
+    "Prefer filling currently missing information that actually affects the report. Do not re-ask a fact the user already stated clearly and that is only waiting for final confirmation.",
+    "First consider this turn's answer and any volunteered evidence already in the conversation. Ask a next question only when a real remaining report gap still exists after that information. Do not ask a catalog need that is structurally eligible but is not a current remaining gap.",
     "Do not make the user's final decision. Do not generate a report. Do not analyze a birth chart. Do not treat prior assistant guesses as user facts. Do not display internal rules, fields, or investigation workflow.",
     "Quotes used as evidence must be copied from the current user message. Keep facts and constraints as separate identities. Do not invent goals, options, or facts from keyword lists.",
     "When a formal question is needed, choose one real need_id from inquiry.catalog where formal_selection_eligible is true. Never ask about catalog rows that are not eligible. Do not ask when inquiry.can_ask is false. When inquiry.must_ask is true, a formal question is required. Protection state outranks must_ask: an invalid reply must not invent a new formal question.",
@@ -1301,6 +1321,18 @@ export function parseLightInterviewOutput(
     if (consistency) return consistency;
   }
 
+  let volunteered_evidence: LightInterviewVolunteeredEvidenceItem[] | undefined;
+  if (value.volunteered_evidence != null) {
+    const parsedVolunteered = parseLightInterviewVolunteeredEvidence(
+      value.volunteered_evidence,
+      request.current_message.text,
+    );
+    if (!parsedVolunteered.ok) {
+      return fail(parsedVolunteered.status, parsedVolunteered.reason);
+    }
+    volunteered_evidence = parsedVolunteered.items;
+  }
+
   return {
     ok: true,
     output: {
@@ -1311,6 +1343,7 @@ export function parseLightInterviewOutput(
       suggestions,
       intake_protection,
       need_opinions,
+      ...(volunteered_evidence ? { volunteered_evidence } : {}),
     },
   };
 }

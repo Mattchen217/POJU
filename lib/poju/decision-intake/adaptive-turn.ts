@@ -26,7 +26,10 @@ import {
   activeTargets,
   answerEventFromModelDraft,
   extractGroundedProposedDecisionTarget,
+  type LightInterviewD1CorrectionValidator,
 } from "./answer-interpretation";
+import type { LightInterviewAnswerAcceptResult } from "./light-interview-delivery-readiness";
+import type { LightInterviewVolunteeredEvidenceItem } from "./light-interview-evidence";
 import { applyAnswerEventToSessionDc } from "./apply-answer-to-dc";
 import {
   applyPrimaryQaToUnderstandingState,
@@ -122,6 +125,7 @@ import type {
   AdaptiveQuestionPlan,
   AdaptiveTurnResult,
   AnswerEvent,
+  AnswerVolunteeredBinding,
   FormalAskAudit,
   IntakeControlItem,
   IntakeControlResolutionRecord,
@@ -182,6 +186,7 @@ function eventFromInterpretation(input: {
   statement: string;
   source_turn_id: string;
   interpreted: Extract<ModelInterpretationResult, { ok: true }>;
+  d1CorrectionValidator?: LightInterviewD1CorrectionValidator | null;
 }): AnswerEvent {
   const meta = input.interpreted.call_meta;
   return answerEventFromModelDraft({
@@ -191,7 +196,75 @@ function eventFromInterpretation(input: {
     draft: input.interpreted.draft,
     source_record: answerSourceFor(input.session, input.source_turn_id),
     model_call: meta ? { provider: meta.provider, model: meta.model } : null,
+    d1CorrectionValidator: input.d1CorrectionValidator ?? null,
   });
+}
+
+function d1CorrectionValidatorFromHooks(
+  hooks: AdaptiveTurnTestHooks | undefined,
+): LightInterviewD1CorrectionValidator | null {
+  if (!hooks?.lightInterviewDeliveryPolicy || !hooks.lightInterviewD1Candidate) {
+    return null;
+  }
+  const inner = hooks.lightInterviewD1Candidate.validateD1Correction;
+  if (!inner) return null;
+  return (input) => {
+    const parsed = hooks.lightInterviewD1Candidate?.parsedCorrectionTarget?.() ?? null;
+    return inner({
+      ...input,
+      target_fact_id: parsed?.target_fact_id ?? input.target_fact_id ?? null,
+      role_code_hint: parsed?.role_code ?? input.role_code_hint,
+    });
+  };
+}
+
+function d1NeedOutsideCurrentGaps(input: {
+  selected_need_id: string | null | undefined;
+  gap_need_ids: readonly string[] | null | undefined;
+  dedicated: boolean;
+  hooks: AdaptiveTurnTestHooks | undefined;
+}): boolean {
+  if (input.dedicated || !input.gap_need_ids) return false;
+  const selected = input.selected_need_id?.trim() || "";
+  if (!selected) return false;
+  const allowed = input.hooks?.lightInterviewD1Candidate?.needAllowedByCurrentGaps;
+  if (!allowed) return true;
+  return !allowed(selected, input.gap_need_ids);
+}
+
+function d1RevalidateCorrectionBeforeWrite(input: {
+  hooks: AdaptiveTurnTestHooks | undefined;
+  session: POJUSessionState;
+  source_turn_id: string;
+  event: AnswerEvent;
+}): AnswerEvent {
+  if (input.event.classification !== "correction") return input.event;
+  const validator = d1CorrectionValidatorFromHooks(input.hooks);
+  if (!validator) return input.event;
+  const parsed = input.hooks?.lightInterviewD1Candidate?.parsedCorrectionTarget?.() ?? null;
+  const checked = validator({
+    session: input.session,
+    source_turn_id: input.source_turn_id,
+    classification: "correction",
+    role_code_hint: parsed?.role_code ?? null,
+    target_fact_id: parsed?.target_fact_id ?? null,
+  });
+  const linked = input.event.proposed_writes.flatMap((write) => write.corrects_fact_ids ?? []);
+  if (
+    !checked.ok ||
+    !parsed ||
+    checked.target_fact_id !== parsed.target_fact_id ||
+    checked.role_code !== parsed.role_code ||
+    linked.length !== 1 ||
+    linked[0] !== parsed.target_fact_id
+  ) {
+    return {
+      ...input.event,
+      proposed_writes: [],
+      notes: [...input.event.notes, "d1_correction_revalidation_failed"].slice(0, 40),
+    };
+  }
+  return input.event;
 }
 
 /**
@@ -908,7 +981,156 @@ export type AdaptiveTurnTestHooks = {
       plan_validation_reason?: string;
     };
   };
+  /**
+   * @internal Test-only request-scoped volunteered evidence from the same
+   * Primary output. Production omits this hook; default writes stay unchanged.
+   */
+  lightInterviewVolunteeredEvidence?: () =>
+    | readonly LightInterviewVolunteeredEvidenceItem[]
+    | null;
+  /**
+   * @internal Test-only request-scoped D1 candidate handlers. Production
+   * omits this hook; default interpretation stays the BASE full-raw path.
+   * Volunteered writes and last-answer acceptance run only when both this
+   * hook and lightInterviewDeliveryPolicy are present.
+   */
+  lightInterviewD1Candidate?: {
+    canAcceptExistingAnswer: (input: {
+      session: POJUSessionState;
+      now: string;
+      source_turn_id?: string | null;
+    }) => LightInterviewAnswerAcceptResult;
+    projectGroundedWrites: (event: AnswerEvent, rawUserStatement?: string) => AnswerEvent;
+    volunteeredWritesAllowed: (input: {
+      classification: string;
+      unresolved_count: number;
+      dedicated_active: boolean;
+    }) => boolean;
+    mergeVolunteeredWrites: (input: {
+      event: AnswerEvent;
+      session: POJUSessionState;
+      source_turn_id: string;
+      items: readonly LightInterviewVolunteeredEvidenceItem[];
+    }) => {
+      event: AnswerEvent;
+      bindings: readonly AnswerVolunteeredBinding[];
+      rejected: Array<{ need_id: string; role_code: string; reason: string }>;
+      ok: boolean;
+      reason: string | null;
+    };
+    attachVolunteeredBindings: (
+      session: POJUSessionState,
+      sourceTurnId: string,
+      bindings: readonly AnswerVolunteeredBinding[],
+    ) => { session: POJUSessionState; ok: boolean; reason: string | null };
+    validateD1Correction?: LightInterviewD1CorrectionValidator;
+    parsedCorrectionTarget?: () => { target_fact_id: string; role_code: string } | null;
+    needAllowedByCurrentGaps?: (
+      needId: string,
+      gapNeedIds: readonly string[],
+    ) => boolean;
+  };
+  /**
+   * @internal Test-only request-scoped light-interview delivery derivation.
+   * May only return stage / gap / continue-ordinary-ask decisions computed
+   * from the real session. Must not invent plans, ASR, facts, or authorization.
+   * Omitted in production; default path is unchanged when unset.
+   */
+  lightInterviewDeliveryPolicy?: (input: {
+    session: POJUSessionState;
+    understanding: UnderstandingState;
+    now: string;
+    phase: "pre_primary_refresh" | "post_dc_rejudge" | "pre_ask_authorization";
+    persist_ok: boolean;
+    answered_source_turn_id: string | null;
+  }) =>
+    | Promise<{
+        disposition: "continue_collecting" | "ready_for_review" | "dedicated_flow" | "blocked";
+        continue_ordinary_ask: boolean;
+        stop_ordinary_ask: boolean;
+        material_gap_need_ids: string[];
+      } | null>
+    | {
+        disposition: "continue_collecting" | "ready_for_review" | "dedicated_flow" | "blocked";
+        continue_ordinary_ask: boolean;
+        stop_ordinary_ask: boolean;
+        material_gap_need_ids: string[];
+      }
+    | null;
 };
+
+type LightInterviewDeliveryPolicyResult = NonNullable<
+  Awaited<
+    ReturnType<NonNullable<AdaptiveTurnTestHooks["lightInterviewDeliveryPolicy"]>>
+  >
+>;
+
+type LightInterviewDeliveryPlanOpts = {
+  continue_ordinary_ask: boolean;
+  stop_ordinary_ask: boolean;
+};
+
+async function deriveLightInterviewDeliveryPolicy(input: {
+  test_hooks?: AdaptiveTurnTestHooks;
+  session: POJUSessionState;
+  understanding: UnderstandingState;
+  now: string;
+  phase: "pre_primary_refresh" | "post_dc_rejudge" | "pre_ask_authorization";
+  persist_ok: boolean;
+  answered_source_turn_id: string | null;
+}): Promise<LightInterviewDeliveryPolicyResult | null> {
+  const hook = input.test_hooks?.lightInterviewDeliveryPolicy;
+  if (!hook) return null;
+  return (
+    (await hook({
+      session: input.session,
+      understanding: input.understanding,
+      now: input.now,
+      phase: input.phase,
+      persist_ok: input.persist_ok,
+      answered_source_turn_id: input.answered_source_turn_id,
+    })) ?? null
+  );
+}
+
+function overlayUnderstandingForDelivery(
+  understanding: UnderstandingState,
+  policy: LightInterviewDeliveryPolicyResult | null,
+): UnderstandingState {
+  if (!policy || policy.disposition === "dedicated_flow") return understanding;
+  if (policy.continue_ordinary_ask) {
+    return {
+      ...understanding,
+      readiness: {
+        ...understanding.readiness,
+        verdict: "continue",
+        can_ask: true,
+        reasons: [
+          ...understanding.readiness.reasons,
+          "light_interview_delivery_continue_collecting",
+        ],
+      },
+    };
+  }
+  if (policy.stop_ordinary_ask) {
+    return {
+      ...understanding,
+      readiness: {
+        ...understanding.readiness,
+        verdict:
+          policy.disposition === "ready_for_review"
+            ? "ready_for_final_confirm"
+            : understanding.readiness.verdict,
+        can_ask: false,
+        reasons: [
+          ...understanding.readiness.reasons,
+          `light_interview_delivery_${policy.disposition}`,
+        ],
+      },
+    };
+  }
+  return understanding;
+}
 
 /**
  * Request-scoped Primary lifecycle for this runAdaptiveQuestionTurn() call only.
@@ -1367,7 +1589,62 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       },
     };
   }
-  const understanding = result.understanding!;
+  let understanding = result.understanding!;
+  const preAskPolicy = await deriveLightInterviewDeliveryPolicy({
+    test_hooks: input.test_hooks,
+    session: result.session,
+    understanding,
+    now: input.now,
+    phase: "pre_ask_authorization",
+    persist_ok: !result.persist_error,
+    answered_source_turn_id: input.source_turn_id ?? null,
+  });
+  understanding = overlayUnderstandingForDelivery(understanding, preAskPolicy);
+  if (preAskPolicy) {
+    result = {
+      ...result,
+      understanding,
+      session: withUnderstanding(
+        result.session,
+        understanding,
+        result.plan,
+        result.session.intake_ask_plan ?? null,
+      ),
+    };
+    if (
+      preAskPolicy.stop_ordinary_ask &&
+      result.plan &&
+      !result.plan.conflict_clarification &&
+      !isPendingClarificationPlan(result.plan) &&
+      !isIntakeControlPlan(result.plan)
+    ) {
+      const stoppedUnderstanding: UnderstandingState = {
+        ...understanding,
+        next_question_plan: null,
+        last_sent_question:
+          understanding.last_sent_question ??
+          result.session.decision_understanding?.last_sent_question ??
+          null,
+        readiness: {
+          ...understanding.readiness,
+          can_ask: false,
+        },
+      };
+      understanding = stoppedUnderstanding;
+      result = {
+        ...result,
+        plan: null,
+        authorized_question: null,
+        understanding: stoppedUnderstanding,
+        session: withUnderstanding(
+          result.session,
+          stoppedUnderstanding,
+          null,
+          result.session.intake_ask_plan ?? null,
+        ),
+      };
+    }
+  }
   const intake_layer = understanding.current_intake_layer ?? null;
   const legal_candidates = buildLegalCandidatesForUnderstanding({
     session: result.session,
@@ -1435,6 +1712,23 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
         blueprint: blueprintPost,
         dc: dcPost,
       });
+      if (
+        askDecisionPost.authorize &&
+        d1NeedOutsideCurrentGaps({
+          selected_need_id: askDecisionPost.need_id,
+          gap_need_ids: preAskPolicy?.material_gap_need_ids,
+          dedicated: codeGateDedicated,
+          hooks: input.test_hooks,
+        })
+      ) {
+        askDecisionPost = {
+          authorize: false,
+          reason: "selected_need_outside_current_report_gaps",
+          need_id: null,
+          formal_question: null,
+          candidate_id: null,
+        };
+      }
       pendingPath = syncInvestigationPathToNeed({
         path: basePath,
         need_id: null,
@@ -1635,6 +1929,23 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
         blueprint: blueprintInit,
         dc: dcInit,
       });
+      if (
+        askDecisionInit.authorize &&
+        d1NeedOutsideCurrentGaps({
+          selected_need_id: askDecisionInit.need_id,
+          gap_need_ids: preAskPolicy?.material_gap_need_ids,
+          dedicated: codeGateDedicatedInit,
+          hooks: input.test_hooks,
+        })
+      ) {
+        askDecisionInit = {
+          authorize: false,
+          reason: "selected_need_outside_current_report_gaps",
+          need_id: null,
+          formal_question: null,
+          candidate_id: null,
+        };
+      }
       pendingPathInit = syncInvestigationPathToNeed({
         path: basePathInit,
         need_id: null,
@@ -1866,6 +2177,35 @@ async function continueEnrichAfterPrimary(args: {
       blueprint,
       dc: result.session.decision_context,
     });
+    if (
+      ordinaryAsk.authorize &&
+      d1NeedOutsideCurrentGaps({
+        selected_need_id: ordinaryAsk.need_id,
+        gap_need_ids: input.test_hooks?.lightInterviewDeliveryPolicy
+          ? (
+              await deriveLightInterviewDeliveryPolicy({
+                test_hooks: input.test_hooks,
+                session: result.session,
+                understanding,
+                now: input.now,
+                phase: "pre_ask_authorization",
+                persist_ok: !result.persist_error,
+                answered_source_turn_id: input.source_turn_id ?? null,
+              })
+            )?.material_gap_need_ids
+          : null,
+        dedicated: dedicatedAuthorityPlan,
+        hooks: input.test_hooks,
+      })
+    ) {
+      ordinaryAsk = {
+        authorize: false,
+        reason: "selected_need_outside_current_report_gaps",
+        need_id: null,
+        formal_question: null,
+        candidate_id: null,
+      };
+    }
     if (!ordinaryAsk.authorize) {
       const attemptedSelection =
         Boolean(selectedNeedId) || formalQuestion != null;
@@ -2733,6 +3073,25 @@ async function runAdaptiveQuestionTurnInner(
     }
 
     current = refreshDecisionUnderstanding(current, { now: input.now });
+    if (current.decision_understanding && input.test_hooks?.lightInterviewDeliveryPolicy) {
+      const prePrimaryPolicy = await deriveLightInterviewDeliveryPolicy({
+        test_hooks: input.test_hooks,
+        session: current,
+        understanding: current.decision_understanding,
+        now: input.now,
+        phase: "pre_primary_refresh",
+        persist_ok: true,
+        answered_source_turn_id: input.source_turn_id,
+      });
+      const overlaid = overlayUnderstandingForDelivery(
+        current.decision_understanding,
+        prePrimaryPolicy,
+      );
+      current = {
+        ...current,
+        decision_understanding: overlaid,
+      };
+    }
     // Already-committed ordinary turn: replay without a second Primary generation.
     if (ordinarySourceTurnAlreadyApplied(current, input.source_turn_id)) {
       discardPrimaryOutput(primaryScope);
@@ -2877,7 +3236,94 @@ async function runAdaptiveQuestionTurnInner(
       statement,
       source_turn_id: input.source_turn_id,
       interpreted,
+      d1CorrectionValidator: d1CorrectionValidatorFromHooks(input.test_hooks),
     });
+    const d1Candidate =
+      input.test_hooks?.lightInterviewDeliveryPolicy &&
+      input.test_hooks?.lightInterviewD1Candidate
+        ? input.test_hooks.lightInterviewD1Candidate
+        : null;
+    if (d1Candidate) {
+      const acceptExisting = d1Candidate.canAcceptExistingAnswer({
+        session: current,
+        now: input.now,
+        source_turn_id: input.source_turn_id,
+      });
+      if (acceptExisting.ok) {
+        answer_event = d1Candidate.projectGroundedWrites(
+          answer_event,
+          answer_event.raw_text,
+        );
+        const groundedOrdinaryWrites = answer_event.proposed_writes;
+        const volunteeredItems =
+          input.test_hooks?.lightInterviewVolunteeredEvidence?.() ?? null;
+        const dedicatedActive =
+          isActivePendingAnswerResolution(current.pending_answer_resolution) ||
+          isActivePendingIntakeControl(current.pending_intake_control);
+        if (
+          volunteeredItems &&
+          volunteeredItems.length > 0 &&
+          d1Candidate.volunteeredWritesAllowed({
+            classification: answer_event.classification,
+            unresolved_count: answer_event.unresolved_items.length,
+            dedicated_active: dedicatedActive,
+          })
+        ) {
+          const merged = d1Candidate.mergeVolunteeredWrites({
+            event: answer_event,
+            session: current,
+            source_turn_id: input.source_turn_id,
+            items: volunteeredItems,
+          });
+          if (!merged.ok) {
+            answer_event = {
+              ...answer_event,
+              proposed_writes: groundedOrdinaryWrites,
+              notes: [
+                ...answer_event.notes,
+                `light_interview_volunteered_reject:${merged.reason ?? "binding_rejected"}`,
+              ].slice(0, 40),
+            };
+          } else if (merged.bindings.length > 0) {
+            const attached = d1Candidate.attachVolunteeredBindings(
+              current,
+              input.source_turn_id,
+              merged.bindings,
+            );
+            if (!attached.ok) {
+              answer_event = {
+                ...merged.event,
+                proposed_writes: groundedOrdinaryWrites,
+                notes: [
+                  ...merged.event.notes,
+                  `light_interview_volunteered_reject:${attached.reason ?? "binding_attach_failed"}`,
+                ].slice(0, 40),
+              };
+            } else {
+              answer_event = merged.event;
+              current = attached.session;
+            }
+          } else {
+            answer_event = merged.event;
+          }
+        }
+      } else {
+        answer_event = {
+          ...answer_event,
+          proposed_writes: [],
+          notes: [
+            ...answer_event.notes,
+            `light_interview_answer_not_accepted:${acceptExisting.reason ?? "rejected"}`,
+          ].slice(0, 40),
+        };
+      }
+      answer_event = d1RevalidateCorrectionBeforeWrite({
+        hooks: input.test_hooks,
+        session: current,
+        source_turn_id: input.source_turn_id,
+        event: answer_event,
+      });
+    }
     current = recordAnswerInterpretation(current, input.source_turn_id, answer_event, input.now);
     const pendingUnresolved = continuableUnresolvedItems(
       answer_event.unresolved_items,
@@ -3170,7 +3616,31 @@ async function runAdaptiveQuestionTurnInner(
       now: input.now,
       last_answer_event_id: answer_event?.event_id ?? null,
     });
-    const planned = await planFromState(current, understanding0, input.now);
+    let deliveryPlanOpts: LightInterviewDeliveryPlanOpts | null = null;
+    if (input.test_hooks?.lightInterviewDeliveryPolicy) {
+      const postDcPolicy = await deriveLightInterviewDeliveryPolicy({
+        test_hooks: input.test_hooks,
+        session: current,
+        understanding: understanding0,
+        now: input.now,
+        phase: "post_dc_rejudge",
+        persist_ok: !persist_error,
+        answered_source_turn_id: input.source_turn_id,
+      });
+      understanding0 = overlayUnderstandingForDelivery(understanding0, postDcPolicy);
+      if (postDcPolicy) {
+        deliveryPlanOpts = {
+          continue_ordinary_ask: postDcPolicy.continue_ordinary_ask,
+          stop_ordinary_ask: postDcPolicy.stop_ordinary_ask,
+        };
+      }
+    }
+    const planned = await planFromState(
+      current,
+      understanding0,
+      input.now,
+      deliveryPlanOpts,
+    );
     return {
       session: planned.session,
       outcome: outcomeFromPlanResult(planned),
@@ -3268,6 +3738,7 @@ async function planFromState(
   session: POJUSessionState,
   understanding: UnderstandingState,
   now: string,
+  deliveryPlanOpts?: LightInterviewDeliveryPlanOpts | null,
 ): Promise<{
   session: POJUSessionState;
   understanding: UnderstandingState;
@@ -3283,7 +3754,26 @@ async function planFromState(
   const finalizePlan = (builtPlan: AdaptiveQuestionPlan): AdaptiveQuestionPlan =>
     bindConflictClarificationToPlan(session, builtPlan);
 
-  if (!understanding.readiness.can_ask) {
+  if (deliveryPlanOpts?.stop_ordinary_ask) {
+    const u = {
+      ...understanding,
+      next_question_plan: null,
+      last_sent_question:
+        understanding.last_sent_question ??
+        session.decision_understanding?.last_sent_question ??
+        null,
+      budget,
+    };
+    return {
+      session: withUnderstanding(session, u, null, session.intake_ask_plan ?? null),
+      understanding: u,
+      plan: null,
+      authorized_question: null,
+      planner_block: null,
+    };
+  }
+
+  if (!understanding.readiness.can_ask && !deliveryPlanOpts?.continue_ordinary_ask) {
     const u = {
       ...understanding,
       next_question_plan: null,
@@ -4321,12 +4811,21 @@ async function handlePendingAnswerResolutionTurn(input: {
     }
   }
 
-  const answer_event = answerEventFromPendingBind({
+  let answer_event = answerEventFromPendingBind({
     session: current,
     pending,
     item: resolving,
     choice: parsed.choice,
   });
+  if (
+    input.test_hooks?.lightInterviewDeliveryPolicy &&
+    input.test_hooks?.lightInterviewD1Candidate
+  ) {
+    answer_event = input.test_hooks.lightInterviewD1Candidate.projectGroundedWrites(
+      answer_event,
+      answer_event.raw_text,
+    );
+  }
 
   const followUp = continuableUnresolvedItems(answer_event.unresolved_items).map(
     (item) => ({
@@ -5006,12 +5505,28 @@ async function handlePendingIntakeControlTurn(input: {
         latency_ms: primary.call_meta.latency_ms,
       },
     };
-    const event = eventFromInterpretation({
+    let event = eventFromInterpretation({
       session: current,
       statement: input.statement,
       source_turn_id: input.source_turn_id,
       interpreted,
+      d1CorrectionValidator: d1CorrectionValidatorFromHooks(input.test_hooks),
     });
+    if (
+      input.test_hooks?.lightInterviewDeliveryPolicy &&
+      input.test_hooks?.lightInterviewD1Candidate
+    ) {
+      event = input.test_hooks.lightInterviewD1Candidate.projectGroundedWrites(
+        event,
+        event.raw_text,
+      );
+      event = d1RevalidateCorrectionBeforeWrite({
+        hooks: input.test_hooks,
+        session: current,
+        source_turn_id: input.source_turn_id,
+        event,
+      });
+    }
     current = recordAnswerInterpretation(current, input.source_turn_id, event, input.now);
     return { ok: true, draft: interpreted.draft, event };
   };

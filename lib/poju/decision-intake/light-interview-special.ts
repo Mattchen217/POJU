@@ -18,6 +18,10 @@ import {
   locateSourceQuote,
 } from "./answer-interpretation";
 import {
+  d1CorrectableFactIds,
+  d1CorrectablePriorAnswers,
+} from "./light-interview-evidence";
+import {
   CONFLICT_CLARIFICATION_INTENT_CERTAINTIES,
   CONFLICT_CLARIFICATION_RESOLUTIONS,
   buildConflictClarificationContextPayload,
@@ -532,9 +536,13 @@ function projectCorrectablePriors(input: {
   session: POJUSessionState;
   sourceTurnId: string | null;
   request: LightInterviewRequest;
+  d1VolunteeredCorrection?: boolean;
 }): LightSpecialCorrectablePrior[] {
   const turnId = input.sourceTurnId ?? "";
-  return correctablePriorAnswers(input.session, turnId).map((row) => ({
+  const priors = input.d1VolunteeredCorrection
+    ? d1CorrectablePriorAnswers(input.session, turnId)
+    : correctablePriorAnswers(input.session, turnId);
+  return priors.map((row) => ({
     role_code: row.role_code,
     fact_ids: [...row.fact_ids],
     text_or_ref:
@@ -586,6 +594,7 @@ export function buildLightSpecialInterviewInstructions(
     "You help the user clarify the decision they face, the result they want, and the information still needed for a reliable judgment.",
     "Read the complete effective conversation and understand what is new this turn. Do not repeat questions about information that is already clear. Distinguish user statements, estimates, unconfirmed items, and unknowns.",
     "Independently decide the next most useful thing to learn only on an ordinary interview turn. Investigate only when it may affect the decision judgment, practical feasibility, or an important report conclusion.",
+    "First consider this turn's answer and any volunteered evidence already in the conversation. Ask a next question only when a real remaining report gap still exists after that information. Do not ask a catalog need that is structurally eligible but is not a current remaining gap.",
     "Do not make the user's final decision. Do not generate a report. Do not analyze a birth chart. Do not treat prior assistant guesses as user facts. Do not display internal rules, fields, or investigation workflow.",
     "Quotes used as evidence must be copied from the current user message. Keep facts and constraints as separate identities. Do not invent goals, options, or facts from keyword lists.",
     "Read the whole conversation and judge this turn by meaning. Short wording, spelling mistakes, hesitation, or mixed languages are not invalid by themselves. If the user still gives substantial decision information, understand the valid content first.",
@@ -649,6 +658,7 @@ export function buildLightSpecialInterviewRequest(input: {
   locale: string;
   init_only: boolean;
   current_message: { id: string | null; text: string };
+  d1_volunteered_correction?: boolean;
 }): LightSpecialBuildResult {
   const currentInput = verifyLightSpecialCurrentInput({
     session: input.session,
@@ -682,6 +692,7 @@ export function buildLightSpecialInterviewRequest(input: {
       session: input.session,
       sourceTurnId: input.current_message.id,
       request: built.request,
+      d1VolunteeredCorrection: input.d1_volunteered_correction === true,
     });
     if (priors.length > 0) {
       request = { ...built.request, correctable_prior_answers: priors };
@@ -924,6 +935,7 @@ export function parseLightSpecialInterviewOutput(
   session: POJUSessionState,
   binding: LightSpecialBindingSnapshot,
   understanding: UnderstandingState,
+  d1VolunteeredCorrection = false,
 ): LightSpecialParseResult {
   return parseLightSpecialInterviewOutputCore(
     raw,
@@ -932,6 +944,7 @@ export function parseLightSpecialInterviewOutput(
     binding,
     understanding,
     "ordinary",
+    d1VolunteeredCorrection,
   );
 }
 
@@ -942,6 +955,7 @@ function parseLightSpecialInterviewOutputCore(
   binding: LightSpecialBindingSnapshot,
   understanding: UnderstandingState,
   correctionMode: "ordinary" | "final_review",
+  d1VolunteeredCorrection = false,
 ): LightSpecialParseResult {
   const stale = verifyLightSpecialBinding({
     binding,
@@ -987,6 +1001,12 @@ function parseLightSpecialInterviewOutputCore(
   const classification = ordinary.output.answer?.classification ?? null;
   const invalidTurn =
     classification === "off_topic" || classification === "invalid_input";
+  if (
+    dedicatedModeOf(flow) &&
+    (ordinary.output.volunteered_evidence?.length ?? 0) > 0
+  ) {
+    return fail("invalid", "dedicated_carries_volunteered_evidence");
+  }
   if (
     dedicatedModeOf(flow) &&
     invalidTurn &&
@@ -1155,6 +1175,7 @@ function parseLightSpecialInterviewOutputCore(
             request,
             output: ordinary.output,
             correction,
+            d1VolunteeredCorrection,
           });
     if (checked) return checked;
   } else if (flow === "ordinary" && value.correction != null) {
@@ -1213,9 +1234,12 @@ function validateCorrectionBinding(input: {
   request: LightSpecialInterviewRequest;
   output: LightInterviewOutput;
   correction: LightSpecialCorrectionBinding;
+  d1VolunteeredCorrection?: boolean;
 }): LightInterviewFailure | null {
   const sourceTurnId = input.request.current_message.id ?? "";
-  const priors = correctablePriorAnswers(input.session, sourceTurnId);
+  const priors = input.d1VolunteeredCorrection
+    ? d1CorrectablePriorAnswers(input.session, sourceTurnId)
+    : correctablePriorAnswers(input.session, sourceTurnId);
   const prior = priors.find((row) => row.role_code === input.correction.role_code);
   if (!prior) return fail("rejected", "correction_role_not_historically_authorized");
   const oldFact = (input.session.decision_context?.reality_facts ?? []).find(
@@ -1239,12 +1263,14 @@ function validateCorrectionBinding(input: {
   if (lightInterviewFactHasBeenCorrected(input.session.decision_context, input.correction.target_fact_id)) {
     return fail("rejected", "correction_target_superseded");
   }
-  const corrected = correctableFactIds(
-    input.session,
-    sourceTurnId,
-    roleMatch[1]!,
-    roleMatch[2]!,
-  );
+  const corrected = input.d1VolunteeredCorrection
+    ? d1CorrectableFactIds(input.session, sourceTurnId, roleMatch[1]!, roleMatch[2]!)
+    : correctableFactIds(
+        input.session,
+        sourceTurnId,
+        roleMatch[1]!,
+        roleMatch[2]!,
+      );
   if (corrected.length > 1) {
     return fail("unsupported", "correction_multiple_targets");
   }
@@ -1350,6 +1376,7 @@ export function adaptLightSpecialInterviewOutput(input: {
   session: POJUSessionState;
   understanding: UnderstandingState;
   binding: LightSpecialBindingSnapshot;
+  d1VolunteeredCorrection?: boolean;
 }): LightSpecialAdaptResult {
   const stale = verifyLightSpecialBinding({
     binding: input.binding,
@@ -1390,6 +1417,7 @@ export function adaptLightSpecialInterviewOutput(input: {
       request: input.request,
       output: input.parsed,
       correction: input.parsed.correction,
+      d1VolunteeredCorrection: input.d1VolunteeredCorrection === true,
     });
     if (checked) return checked;
   }
@@ -1445,12 +1473,19 @@ export function adaptLightSpecialInterviewOutput(input: {
     input.parsed.conflict_clarification_resolution;
 
   if (input.parsed.correction) {
-    const corrected = correctableFactIds(
-      input.session,
-      input.request.current_message.id ?? "",
-      ROLE_CODE_RE.exec(input.parsed.correction.role_code)?.[1] ?? "",
-      ROLE_CODE_RE.exec(input.parsed.correction.role_code)?.[2] ?? "",
-    );
+    const corrected = input.d1VolunteeredCorrection
+      ? d1CorrectableFactIds(
+          input.session,
+          input.request.current_message.id ?? "",
+          ROLE_CODE_RE.exec(input.parsed.correction.role_code)?.[1] ?? "",
+          ROLE_CODE_RE.exec(input.parsed.correction.role_code)?.[2] ?? "",
+        )
+      : correctableFactIds(
+          input.session,
+          input.request.current_message.id ?? "",
+          ROLE_CODE_RE.exec(input.parsed.correction.role_code)?.[1] ?? "",
+          ROLE_CODE_RE.exec(input.parsed.correction.role_code)?.[2] ?? "",
+        );
     if (corrected.length > 1) {
       return fail("unsupported", "correction_multiple_targets");
     }

@@ -70,6 +70,19 @@ export type FinalReviewUpdateBinding = {
   role_bindings?: FinalReviewRoleBinding[];
 };
 
+export type AnswerVolunteeredBinding = {
+  origin: "opening" | "ordinary_volunteered";
+  need_id: string;
+  dir_id: string;
+  role_code: string;
+  ddr_ids: readonly string[];
+  source_turn_id: string;
+  source_start: number;
+  source_end: number;
+  source_quote: string;
+  extracted_index: number;
+};
+
 /**
  * Immutable record of one user answer as received, bound to the question that
  * was actually sent. The only authority for fact statements derived from it.
@@ -95,12 +108,18 @@ export type AnswerSourceRecord = {
     | "pending_clarification"
     | "intake_control_follow_up"
     | "conflict_clarification"
-    | "final_review_update";
+    | "final_review_update"
+    | "opening";
   /**
    * Present only for final_review_update. Ordinary ASR must omit this field.
    * sent_question_id/text stay empty on that path; they are never forged.
    */
   final_review_update?: FinalReviewUpdateBinding;
+  /**
+   * D1 candidate only. Opening / ordinary volunteered evidence bindings.
+   * Never copied into the six sent-question authorization fields.
+   */
+  volunteered_bindings?: readonly AnswerVolunteeredBinding[];
   received_at: string;
   /**
    * Audit of the first successful interpretation of this turn: where each

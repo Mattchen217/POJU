@@ -10,7 +10,29 @@
 import type { POJUMessage, POJUSessionState } from "../../lib/poju/types";
 import type { UnderstandingState } from "../../lib/poju/decision-intake/types";
 import type { PrimaryQaTestHook } from "../../lib/poju/decision-intake/primary-qa-model";
-import { REPORT_INFORMATION_NEEDS_VERSION } from "../../lib/poju/decision-intake/report-information-needs.v1";
+import {
+  canAcceptExistingAnswer,
+  createLightInterviewDeliveryPolicyHook,
+  inspectLightInterviewDeliveryReadiness,
+  lightInterviewNeedAllowedByCurrentGaps,
+} from "../../lib/poju/decision-intake/light-interview-delivery-readiness";
+import {
+  applyLightInterviewOpeningVolunteeredEvidence,
+  attachVolunteeredBindingsToAnswerSource,
+  compactLightInterviewCatalogRoleMapping,
+  mergeLightInterviewVolunteeredWrites,
+  parseLightInterviewVolunteeredEvidence,
+  projectLightInterviewGroundedWrites,
+  validateLightInterviewD1Correction,
+  volunteeredWritesAllowedForOrdinaryTurn,
+  type LightInterviewVolunteeredEvidenceItem,
+} from "../../lib/poju/decision-intake/light-interview-evidence";
+import { decideOrdinaryFormalAskAuthorization } from "../../lib/poju/decision-intake/report-need-primary-contract";
+import {
+  REPORT_INFORMATION_NEEDS,
+  REPORT_INFORMATION_NEEDS_VERSION,
+  reportInformationNeedById,
+} from "../../lib/poju/decision-intake/report-information-needs.v1";
 import type { ReportNeedAssessmentStatus } from "../../lib/poju/decision-intake/report-need-primary-contract";
 import {
   adaptLightInterviewOutput,
@@ -108,6 +130,44 @@ export const MARCUS_PUBLIC_FIRST = [
 
 export const ZH_SHORT_FIRST = "我该不该换现在这份工作？";
 
+export const MARCUS_RICH_FIRST = [
+  MARCUS_PUBLIC_FIRST,
+  "",
+  "My hard constraint is that I cannot accept a move that leaves my household without a workable income plan.",
+  "If this choice goes badly, I could lose stable income and the possible Director path.",
+  "The written offer expires in three weeks.",
+  "Management growth matters more than a short-term salary increase.",
+  "I can compare the written offer terms against my current role this week.",
+  "My household would be directly affected by a relocation to Austin.",
+].join("\n");
+
+export const MARCUS_IRRELEVANT_FIRST = [
+  MARCUS_PUBLIC_FIRST,
+  "",
+  "Unrelated personal note: my favorite color is green and I keep a ceramic mug on my desk.",
+].join("\n");
+
+export const RELOCATION_PUBLIC_FIRST =
+  "Should I move from Chicago to Denver this summer? My Chicago lease ends in August, and a Denver apartment is available, but I have not decided whether relocating is the right choice for my household.";
+
+export const COMPLEX_PUBLIC_FIRST = [
+  "Should I leave my current job, take a partner buy-in at a Denver clinic, and also move my household this summer?",
+  "If the buy-in fails I would lose my savings and cannot reverse the clinic contract.",
+  "My household cannot absorb a move that leaves us without a workable income plan.",
+  "I have not decided among staying, taking the clinic partnership, or relocating without the partnership.",
+].join(" ");
+
+export const MULTI_OPTION_PUBLIC_FIRST =
+  "I need to decide between two available options. I can remain in my current Chicago position. I can also accept the written Denver offer. I want to choose the better long-term career path.";
+
+export const D1_MULTI_OPTION_OPENING_VOLUNTEERED_CLAIMS: Array<{
+  role: string;
+  quote: string;
+}> = [
+  { role: "option", quote: "I can remain in my current Chicago position." },
+  { role: "option", quote: "I can also accept the written Denver offer." },
+];
+
 export const MARCUS_ROUND2_SYNTHETIC =
   "The written offer expires in three weeks, and I have not yet confirmed the relocation package.";
 
@@ -168,6 +228,13 @@ export type LightCapturedRound = {
   response_text: string | null;
   suggested_replies: unknown;
   business: CapturedPrimaryRound["business"];
+  ask_error?: string | null;
+  formal_ask_audit?: {
+    stage: string | null;
+    reason: string | null;
+    status: string | null;
+    selected_need_id: string | null;
+  } | null;
 };
 
 export type LightModelInjectFn = (input: {
@@ -2095,6 +2162,8 @@ export function syntheticLightSpecialOutput(input: {
   opening?: { disposition: "usable" | "off_topic" | "unusable"; evidence_summary: string } | null;
   askMode?: LightAskMode;
   preferredNeedId?: string | null;
+  selectedNeedId?: string | null;
+  formalQuestion?: string | null;
 }): Record<string, unknown> {
   const copy = localeSpecialCopy(input.locale);
   const flow = input.flow ?? (input.request.init_only ? "opening" : input.request.special?.mode ?? "ordinary");
@@ -2107,6 +2176,8 @@ export function syntheticLightSpecialOutput(input: {
     locale: input.locale,
     askMode: dedicated || invalidTurn ? "no_ask" : input.askMode ?? "auto",
     preferredNeedId: input.preferredNeedId,
+    selectedNeedId: input.selectedNeedId,
+    formalQuestion: input.formalQuestion,
     classification,
     protectionKind: input.protectionKind,
     changes:
@@ -2199,10 +2270,48 @@ export function createIsolatedMemoryPersist(): {
   return state;
 }
 
+export type D1ParsedCorrectionHolder = {
+  target_fact_id: string | null;
+  role_code: string | null;
+};
+
+export function createLightInterviewD1CandidateHook(
+  correctionHolder?: D1ParsedCorrectionHolder,
+) {
+  return {
+    canAcceptExistingAnswer,
+    projectGroundedWrites: projectLightInterviewGroundedWrites,
+    volunteeredWritesAllowed: volunteeredWritesAllowedForOrdinaryTurn,
+    mergeVolunteeredWrites: mergeLightInterviewVolunteeredWrites,
+    attachVolunteeredBindings: attachVolunteeredBindingsToAnswerSource,
+    parsedCorrectionTarget: () =>
+      correctionHolder?.target_fact_id && correctionHolder.role_code
+        ? {
+            target_fact_id: correctionHolder.target_fact_id,
+            role_code: correctionHolder.role_code,
+          }
+        : null,
+    needAllowedByCurrentGaps: lightInterviewNeedAllowedByCurrentGaps,
+    validateD1Correction: (
+      input: Parameters<typeof validateLightInterviewD1Correction>[0],
+    ) =>
+      validateLightInterviewD1Correction({
+        ...input,
+        target_fact_id:
+          input.target_fact_id ?? correctionHolder?.target_fact_id ?? null,
+        role_code_hint: input.role_code_hint ?? correctionHolder?.role_code ?? null,
+      }),
+  };
+}
+
 export function createLightSpecialPrimaryHook(input: {
   sourceTurnId: string;
   injectOutput?: LightSpecialModelInject;
   outputPatch?: Record<string, unknown>;
+  now?: string;
+  deliveryReadiness?: boolean;
+  volunteeredHolder?: { items: LightInterviewVolunteeredEvidenceItem[] };
+  correctionHolder?: D1ParsedCorrectionHolder;
   capture?: {
     request: LightSpecialInterviewRequest | null;
     binding: LightSpecialBindingSnapshot | null;
@@ -2214,7 +2323,7 @@ export function createLightSpecialPrimaryHook(input: {
     build_error: string | null;
   };
 }): PrimaryQaTestHook {
-  return (hookInput) => {
+  return async (hookInput) => {
     if (input.capture) input.capture.call_count += 1;
     const built = buildLightSpecialInterviewRequest({
       session: hookInput.session,
@@ -2225,7 +2334,39 @@ export function createLightSpecialPrimaryHook(input: {
         id: input.sourceTurnId,
         text: hookInput.user_statement,
       },
+      d1_volunteered_correction: input.deliveryReadiness === true,
     });
+    if (built.ok && input.deliveryReadiness) {
+      built.request.inquiry.catalog = built.request.inquiry.catalog.map((row) => ({
+        ...row,
+        fact_role_refs: compactLightInterviewCatalogRoleMapping(row.need_id),
+      }));
+    }
+    if (built.ok && input.deliveryReadiness) {
+      const inspected = await inspectLightInterviewDeliveryReadiness({
+        session: hookInput.session,
+        now: input.now ?? DI21_SYNTH_NOW,
+        persist_ok: true,
+        answered_source_turn_id: hookInput.init_only ? null : input.sourceTurnId,
+      });
+      if (
+        inspected.disposition === "continue_collecting" &&
+        inspected.can_send_another_ordinary_question
+      ) {
+        built.request.inquiry.can_ask = true;
+        built.request.inquiry.material_gaps = [...inspected.material_gap_need_ids];
+        built.request.inquiry.must_ask = inspected.material_gap_need_ids.length > 0;
+      } else if (
+        inspected.disposition === "ready_for_review" ||
+        inspected.disposition === "blocked" ||
+        (inspected.disposition === "continue_collecting" &&
+          !inspected.can_send_another_ordinary_question)
+      ) {
+        built.request.inquiry.can_ask = false;
+        built.request.inquiry.must_ask = false;
+        built.request.inquiry.material_gaps = [];
+      }
+    }
     if (!built.ok) {
       if (input.capture) {
         input.capture.build_error = `${built.status}:${built.reason}`;
@@ -2257,6 +2398,7 @@ export function createLightSpecialPrimaryHook(input: {
       hookInput.session,
       built.binding,
       hookInput.understanding,
+      input.deliveryReadiness === true,
     );
     if (!parsed.ok) {
       if (input.capture) {
@@ -2269,12 +2411,20 @@ export function createLightSpecialPrimaryHook(input: {
       }
       throw new Error(`light_special_${parsed.status}:${parsed.reason}`);
     }
+    if (input.volunteeredHolder) {
+      input.volunteeredHolder.items = [...(parsed.output.volunteered_evidence ?? [])];
+    }
+    if (input.correctionHolder) {
+      input.correctionHolder.target_fact_id = parsed.output.correction?.target_fact_id ?? null;
+      input.correctionHolder.role_code = parsed.output.correction?.role_code ?? null;
+    }
     const adapted = adaptLightSpecialInterviewOutput({
       parsed: parsed.output,
       request: built.request,
       session: hookInput.session,
       understanding: hookInput.understanding,
       binding: built.binding,
+      d1VolunteeredCorrection: input.deliveryReadiness === true,
     });
     if (!adapted.ok) {
       throw new Error(`light_special_${adapted.status}:${adapted.reason}`);
@@ -2401,6 +2551,7 @@ export async function captureLightSpecialOrdinary(input: {
     next: POJUSessionState,
     idempotency_key: string,
   ) => Promise<{ session: POJUSessionState; committed: boolean; error?: string }>;
+  deliveryReadiness?: boolean;
 }): Promise<LightSpecialCapturedRound> {
   const { runAdaptiveQuestionTurn } = await import(
     "../../lib/poju/decision-intake/adaptive-turn"
@@ -2415,6 +2566,11 @@ export async function captureLightSpecialOrdinary(input: {
     call_count: 0,
     build_error: null as string | null,
   };
+  const volunteeredHolder = { items: [] as LightInterviewVolunteeredEvidenceItem[] };
+  const correctionHolder: D1ParsedCorrectionHolder = {
+    target_fact_id: null,
+    role_code: null,
+  };
   let constructorError: string | null = null;
   let session: POJUSessionState | null = null;
   let plan: CapturedPrimaryRound["plan"] = null;
@@ -2426,6 +2582,8 @@ export async function captureLightSpecialOrdinary(input: {
   let answerSource: CapturedPrimaryRound["answer_source"] = null;
   let responseText: string | null = null;
   let suggestedReplies: unknown = null;
+  let askError: string | null = null;
+  let formalAskAudit: LightCapturedRound["formal_ask_audit"] = null;
   const persist = input.persist ?? memoryDcPersist;
   try {
     const inbound =
@@ -2451,8 +2609,19 @@ export async function captureLightSpecialOrdinary(input: {
           sourceTurnId: input.sourceTurnId,
           injectOutput: input.injectOutput,
           outputPatch: input.outputPatch,
+          now: input.now ?? DI21_SYNTH_NOW,
+          deliveryReadiness: input.deliveryReadiness === true,
+          volunteeredHolder,
+          correctionHolder,
           capture,
         }),
+        ...(input.deliveryReadiness === true
+          ? {
+              lightInterviewDeliveryPolicy: createLightInterviewDeliveryPolicyHook(),
+              lightInterviewVolunteeredEvidence: () => volunteeredHolder.items,
+              lightInterviewD1Candidate: createLightInterviewD1CandidateHook(correctionHolder),
+            }
+          : {}),
       },
     });
     session = turn.session;
@@ -2464,6 +2633,15 @@ export async function captureLightSpecialOrdinary(input: {
     authorizedQuestion = turn.authorized_question;
     responseText = turn.model_response_text ?? null;
     suggestedReplies = turn.suggested_replies ?? null;
+    askError = turn.ask_error ?? null;
+    formalAskAudit = turn.formal_ask_audit
+      ? {
+          stage: turn.formal_ask_audit.stage ?? null,
+          reason: turn.formal_ask_audit.reason ?? null,
+          status: turn.formal_ask_audit.status ?? null,
+          selected_need_id: turn.formal_ask_audit.selected_need_id ?? null,
+        }
+      : null;
     authorization = turn.authorized_question
       ? "authorized"
       : turn.outcome === "ask_authorization_rejected"
@@ -2515,11 +2693,14 @@ export async function captureLightSpecialOrdinary(input: {
     plan,
     answer_source: answerSource,
     authorized_question: authorizedQuestion,
-    selected_need_id: null,
-    eligible_need_count: 0,
+    selected_need_id: plan?.need_ids?.[0] ?? formalAskAudit?.selected_need_id ?? null,
+    eligible_need_count:
+      capture.request?.inquiry.catalog.filter((row) => row.formal_selection_eligible).length ?? 0,
     response_text: responseText,
     suggested_replies: suggestedReplies,
     business: businessFromSession(session, plan),
+    ask_error: askError,
+    formal_ask_audit: formalAskAudit,
   };
 }
 
@@ -2535,6 +2716,8 @@ export async function captureLightSpecialOpening(input: {
   outputPatch?: Record<string, unknown>;
   openingStash?: unknown;
   seedPersistFail?: boolean;
+  volunteeredPersistFail?: boolean;
+  deliveryReadiness?: boolean;
 }): Promise<LightSpecialCapturedRound> {
   const { bootstrapFreshSessionMainLoop, __setM1rPersistForTests } = await import(
     "../../lib/poju/decision-intake/fresh-session-bootstrap"
@@ -2775,8 +2958,17 @@ export async function captureLightSpecialOpening(input: {
           sourceTurnId: input.sourceTurnId,
           injectOutput: input.injectOutput,
           outputPatch: input.outputPatch,
+          now,
+          deliveryReadiness: input.deliveryReadiness === true,
+          volunteeredHolder: { items: [] },
           capture,
         }),
+        ...(input.deliveryReadiness === true
+          ? {
+              lightInterviewDeliveryPolicy: createLightInterviewDeliveryPolicyHook(),
+              lightInterviewD1Candidate: createLightInterviewD1CandidateHook(),
+            }
+          : {}),
       },
     });
     candidate = turn.session;
@@ -2839,15 +3031,170 @@ export async function captureLightSpecialOpening(input: {
 
   let nextStash = stash;
   let authoritative = inbound;
+  let openingVolunteeredFailed = false;
   if (decision.action === "accept" && candidate) {
-    authoritative = applyLightSpecialOpeningAcceptProtection({
-      session: restoreLightSpecialOpeningAuthoritativeMessages({
-        candidate,
+    if (input.deliveryReadiness === true) {
+      const light =
+        capture.light_output && typeof capture.light_output === "object"
+          ? (capture.light_output as { volunteered_evidence?: unknown; opening?: { disposition?: string } })
+          : null;
+      const openingUsable = light?.opening?.disposition === "usable" || light?.opening == null;
+      if (openingUsable && light?.volunteered_evidence != null) {
+        const parsedVolunteered = parseLightInterviewVolunteeredEvidence(
+          light.volunteered_evidence,
+          input.statement,
+        );
+        if (parsedVolunteered.ok && parsedVolunteered.items.length > 0) {
+          const applied = applyLightInterviewOpeningVolunteeredEvidence({
+            session: candidate,
+            statement: input.statement,
+            source_turn_id: input.sourceTurnId,
+            now,
+            items: parsedVolunteered.items,
+          });
+          if (input.volunteeredPersistFail) isolated.failNext = true;
+          const persisted = await isolated.persist(
+            candidate,
+            applied.session,
+            `opening_volunteered:${input.sourceTurnId}`,
+          );
+          if (!persisted.committed) {
+            openingVolunteeredFailed = true;
+            persistError = persistError ?? persisted.error ?? "opening_volunteered_persist_failed";
+            constructorError =
+              constructorError ?? "opening_volunteered_persist_failed";
+            candidate = null;
+            plan = null;
+            authorizedQuestion = null;
+          } else {
+            candidate = persisted.session;
+            if (plan) {
+              const inspected = await inspectLightInterviewDeliveryReadiness({
+                session: candidate,
+                now,
+                persist_ok: true,
+              });
+              const selected = plan.need_ids?.[0] ?? null;
+              const coveredRoles = new Set(
+                applied.accepted
+                  .filter((row) => row.item.certainty === "explicit")
+                  .map((row) => row.role_code),
+              );
+              const stillOpen =
+                selected != null &&
+                inspected.material_gap_need_ids.includes(selected) &&
+                inspected.can_send_another_ordinary_question &&
+                !d1NeedCoveredByRoles(selected, coveredRoles);
+              const adaptedAssessment =
+                capture.adapted &&
+                typeof capture.adapted === "object" &&
+                Array.isArray(
+                  (capture.adapted as { report_need_assessment?: unknown }).report_need_assessment,
+                )
+                  ? ((capture.adapted as { report_need_assessment: Array<{ need_id: string; status: string }> })
+                      .report_need_assessment)
+                  : [];
+              const assessment =
+                adaptedAssessment.length > 0
+                  ? adaptedAssessment
+                  : (candidate.decision_understanding?.report_need_assessment?.items ?? []);
+              const authorized = selected
+                ? decideOrdinaryFormalAskAuthorization({
+                    selected_need_id: selected,
+                    formal_question: plan.question_text,
+                    must_ask: inspected.material_gap_need_ids.length > 0,
+                    assessment:
+                      assessment as Parameters<
+                        typeof decideOrdinaryFormalAskAuthorization
+                      >[0]["assessment"],
+                    blueprint: candidate.decision_blueprint,
+                    dc: candidate.decision_context,
+                  })
+                : { authorize: false as const };
+              if (!stillOpen || !authorized.authorize) {
+                const selectedStatus =
+                  selected == null
+                    ? null
+                    : ((assessment as Array<{ need_id?: string; status?: string }>).find(
+                        (row) => row.need_id === selected,
+                      )?.status ?? null);
+                const userSourcePresent = (candidate.messages ?? []).some(
+                  (row) =>
+                    row.role === "user" &&
+                    row.client_id === input.sourceTurnId &&
+                    row.content.trim().length > 0,
+                );
+                const asrPresent = (candidate.intake_answer_sources ?? []).some(
+                  (row) => row.source_turn_id === input.sourceTurnId,
+                );
+                const diagnostic = {
+                  selected,
+                  accepted_roles: [...coveredRoles],
+                  material_gap_need_ids: inspected.material_gap_need_ids,
+                  can_send_another_ordinary_question:
+                    inspected.can_send_another_ordinary_question,
+                  assessment_selected_status: selectedStatus,
+                  user_source_present: userSourcePresent,
+                  asr_present: asrPresent,
+                  authorize: authorized.authorize,
+                  authorize_reason:
+                    authorized.authorize === false && "reason" in authorized
+                      ? authorized.reason
+                      : authorized.authorize === false
+                        ? "selected_missing"
+                        : null,
+                  dc_version: candidate.decision_context?.version ?? null,
+                  blueprint_version:
+                    candidate.decision_blueprint?.blueprint_version ?? null,
+                  report_information_needs_version: REPORT_INFORMATION_NEEDS_VERSION,
+                  inspect_disposition: inspected.disposition,
+                  inspect_blocked_reason: inspected.blocked_reason ?? null,
+                  selected_in_gaps:
+                    selected != null &&
+                    inspected.material_gap_need_ids.includes(selected),
+                  selected_covered_by_accepted_roles:
+                    selected != null && d1NeedCoveredByRoles(selected, coveredRoles),
+                };
+                openingVolunteeredFailed = true;
+                constructorError =
+                  constructorError ??
+                  `opening_pending_plan_revalidation_failed:${JSON.stringify(diagnostic)}`;
+                persistError = persistError ?? "opening_pending_plan_revalidation_failed";
+                candidate = null;
+                plan = null;
+                authorizedQuestion = null;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!openingVolunteeredFailed && candidate) {
+      authoritative = applyLightSpecialOpeningAcceptProtection({
+        session: restoreLightSpecialOpeningAuthoritativeMessages({
+          candidate,
+          inbound,
+        }),
+        source_turn_id: input.sourceTurnId,
+        now,
+      });
+    } else {
+      nextStash = recordLightSpecialOpeningReject(
+        stash,
+        inbound.session_id,
+        input.sourceTurnId,
+      );
+      authoritative = applyLightSpecialOpeningDiscard({
         inbound,
-      }),
-      source_turn_id: input.sourceTurnId,
-      now,
-    });
+        source_turn_id: input.sourceTurnId,
+        now,
+        protection_kind: "invalid_unusable",
+        discarded_statement: input.statement,
+      });
+      candidate = null;
+      plan = null;
+      authorizedQuestion = null;
+    }
   } else if (decision.action === "discard") {
     nextStash = recordLightSpecialOpeningReject(
       stash,
@@ -2882,11 +3229,14 @@ export async function captureLightSpecialOpening(input: {
     special_request: capture.request,
     binding: capture.binding,
     flow: capture.flow,
-    opening_decision: `${decision.action}:${decision.reason}`,
+    opening_decision: openingVolunteeredFailed
+      ? `reject:${constructorError ?? "opening_volunteered_failed"}`
+      : `${decision.action}:${decision.reason}`,
     persist_keys: isolated.keys,
     opening_stash: nextStash,
     light_output: capture.light_output,
-    adapted: decision.action === "accept" ? capture.adapted : null,
+    adapted:
+      decision.action === "accept" && !openingVolunteeredFailed ? capture.adapted : null,
     messages: capture.request
       ? [
           { role: "system", content: capture.instructions },
@@ -2896,22 +3246,801 @@ export async function captureLightSpecialOpening(input: {
     synthetic_content: capture.light_output ? JSON.stringify(capture.light_output) : "",
     request_body: null,
     call_count: capture.call_count,
-    parse_ok: decision.action === "accept" && Boolean(capture.adapted) && !constructorError,
+    parse_ok:
+      decision.action === "accept" &&
+      !openingVolunteeredFailed &&
+      Boolean(capture.adapted) &&
+      !constructorError,
     authorization_result: authorizedQuestion ? "authorized" : turnResult,
-    turn_result: decision.action === "accept" ? turnResult : decision.reason,
+    turn_result:
+      decision.action === "accept" && !openingVolunteeredFailed
+        ? turnResult
+        : openingVolunteeredFailed
+          ? constructorError ?? "opening_volunteered_failed"
+          : decision.reason,
     persist_error: persistError,
     answer_event: null,
-    constructor_error: decision.action === "accept" ? constructorError : constructorError,
+    constructor_error: constructorError,
     session: authoritative,
     plan,
     answer_source: null,
     authorized_question: authorizedQuestion,
-    selected_need_id: null,
+    selected_need_id: plan?.need_ids?.[0] ?? null,
     eligible_need_count: capture.request?.inquiry.catalog.filter((row) => row.formal_selection_eligible).length ?? 0,
-    response_text: decision.action === "accept" ? responseText : null,
-    suggested_replies: decision.action === "accept" ? suggestedReplies : null,
+    response_text:
+      decision.action === "accept" && !openingVolunteeredFailed ? responseText : null,
+    suggested_replies:
+      decision.action === "accept" && !openingVolunteeredFailed ? suggestedReplies : null,
     business: businessFromSession(authoritative, plan),
   };
+}
+
+export type D1SemanticAnswer = {
+  statement: string;
+  quote: string;
+  kind: "reality_fact" | "constraint";
+  certainty?: "explicit" | "estimated" | "unclear";
+  classification?: string;
+};
+
+const D1_ROLE_ANSWERS: Record<string, D1SemanticAnswer> = {
+  decision_question: {
+    statement:
+      "I need to decide whether to accept the Austin startup offer or stay at my current company.",
+    quote: "accept the Austin startup offer or stay at my current company",
+    kind: "reality_fact",
+  },
+  desired_outcome: {
+    statement:
+      "I want a path that supports long-term career development without taking an unnecessary risk.",
+    quote: "supports long-term career development without taking an unnecessary risk",
+    kind: "reality_fact",
+  },
+  option: {
+    statement:
+      "The real options are staying in my current product operations role or taking the Head of Product Operations offer in Austin.",
+    quote: "staying in my current product operations role or taking the Head of Product Operations offer",
+    kind: "reality_fact",
+  },
+  status_quo: {
+    statement:
+      "I currently manage product operations in Chicago at the same established software company.",
+    quote: "manage product operations in Chicago",
+    kind: "reality_fact",
+  },
+  hard_constraint: {
+    statement: "I cannot accept a move that leaves my household without a workable income plan.",
+    quote: "cannot accept a move that leaves my household without a workable income plan",
+    kind: "constraint",
+  },
+  irreversibility: {
+    statement:
+      "Leaving my current company would give up the possible Director path in the first half of 2027.",
+    quote: "give up the possible Director path in the first half of 2027",
+    kind: "reality_fact",
+  },
+  past_attempt: {
+    statement: "I have not yet tested either path with a written comparison of responsibilities.",
+    quote: "not yet tested either path with a written comparison of responsibilities",
+    kind: "reality_fact",
+  },
+  stakes: {
+    statement:
+      "A wrong choice could cost stable income and career development opportunities.",
+    quote: "cost stable income and career development opportunities",
+    kind: "reality_fact",
+  },
+  timing_window: {
+    statement: "I already received a written decision deadline.",
+    quote: "written decision deadline",
+    kind: "reality_fact",
+  },
+  unacceptable: {
+    statement: "I cannot accept relocating without real decision authority.",
+    quote: "relocating without real decision authority",
+    kind: "reality_fact",
+  },
+  risk_tolerance: {
+    statement:
+      "I can accept limited risk, but I cannot withstand a long interruption of income.",
+    quote: "cannot withstand a long interruption of income",
+    kind: "reality_fact",
+  },
+  goal_priority: {
+    statement: "Management growth matters more than a short-term salary increase.",
+    quote: "Management growth matters more than a short-term salary increase",
+    kind: "reality_fact",
+  },
+  exit_criterion: {
+    statement:
+      "If I cannot obtain actual management authority within the agreed period, I will reassess this path.",
+    quote: "cannot obtain actual management authority within the agreed period",
+    kind: "reality_fact",
+  },
+  validation_capacity: {
+    statement: "I can compare the written offer terms against my current role this week.",
+    quote: "compare the written offer terms against my current role this week",
+    kind: "reality_fact",
+  },
+  stakeholder: {
+    statement: "My household would be directly affected by a relocation to Austin.",
+    quote: "household would be directly affected by a relocation to Austin",
+    kind: "reality_fact",
+  },
+  job_offer: {
+    statement:
+      "The Austin offer is Head of Product Operations with a higher salary and broader responsibilities.",
+    quote: "Head of Product Operations with a higher salary and broader responsibilities",
+    kind: "reality_fact",
+  },
+};
+
+export function bareLightInterviewRole(roleCode: string): string {
+  const match = /^v1\/dir\/[^/]+\/role\/(.+)$/.exec(roleCode);
+  return match?.[1] ?? roleCode;
+}
+
+export function d1SemanticAnswerForRole(
+  roleCode: string,
+  override?: Partial<D1SemanticAnswer>,
+): D1SemanticAnswer {
+  const role = bareLightInterviewRole(roleCode);
+  const base = D1_ROLE_ANSWERS[role] ?? {
+    statement: `The current decision detail for ${role} is already specific to this offer choice.`,
+    quote: `specific to this offer choice`,
+    kind: role.includes("constraint") ? "constraint" : "reality_fact",
+  };
+  return { ...base, ...override };
+}
+
+export function d1PreferredNeedId(request: LightInterviewRequest): string | null {
+  return d1SelectNextNeedAfterTurn({
+    request,
+    authorizedNeedIds: request.last_question?.need_ids ?? [],
+    authorizedRoleCodes: request.last_question?.role_codes ?? [],
+    classification: "clear_answer",
+    changes: [],
+  }).selected_need_id;
+}
+
+export function d1NeedRoleCodes(needId: string): string[] {
+  const need = reportInformationNeedById(needId);
+  return (need?.fact_role_refs ?? []).map((row) => row.fact_role);
+}
+
+export function d1NeedDirIds(needId: string): string[] {
+  return [...(reportInformationNeedById(needId)?.dir_ids ?? [])];
+}
+
+function d1BareRoles(roleCodes: readonly string[]): string[] {
+  return roleCodes.map((role) => bareLightInterviewRole(role));
+}
+
+export function d1ExplicitAuthorizedRoles(input: {
+  authorizedRoleCodes: readonly string[];
+  classification: string;
+  changes: ReadonlyArray<Record<string, unknown>>;
+}): string[] {
+  if (input.classification !== "clear_answer" && input.classification !== "supplement") {
+    return [];
+  }
+  const authorizedRoles = new Set(d1BareRoles(input.authorizedRoleCodes));
+  const explicitRoles = new Set<string>();
+  for (const change of input.changes) {
+    const certainty = typeof change.certainty === "string" ? change.certainty : "";
+    const hint = typeof change.role_code_hint === "string" ? change.role_code_hint : "";
+    if (certainty !== "explicit" || !hint) continue;
+    const bare = bareLightInterviewRole(hint);
+    if (authorizedRoles.size > 0 && !authorizedRoles.has(bare)) continue;
+    explicitRoles.add(bare);
+  }
+  return [...explicitRoles];
+}
+
+export function d1NeedCoveredByRoles(
+  needId: string,
+  roles: ReadonlySet<string> | readonly string[],
+): boolean {
+  const covered = Array.isArray(roles) ? new Set(roles) : roles;
+  const needRoles = d1NeedRoleCodes(needId);
+  return needRoles.length > 0 && needRoles.every((role) => covered.has(role));
+}
+
+export function d1ExpectedResolvedNeedIds(input: {
+  authorizedNeedIds: readonly string[];
+  authorizedRoleCodes: readonly string[];
+  classification: string;
+  changes: ReadonlyArray<Record<string, unknown>>;
+}): string[] {
+  const explicitRoles = new Set(d1ExplicitAuthorizedRoles(input));
+  if (explicitRoles.size === 0) return [];
+  const resolved: string[] = [];
+  for (const needId of input.authorizedNeedIds) {
+    if (d1NeedCoveredByRoles(needId, explicitRoles)) resolved.push(needId);
+  }
+  for (const need of REPORT_INFORMATION_NEEDS) {
+    if (d1NeedCoveredByRoles(need.need_id, explicitRoles)) resolved.push(need.need_id);
+  }
+  return [...new Set(resolved)];
+}
+
+export function d1SelectCorrectionContinueNeed(input: {
+  request: LightInterviewRequest;
+  correctedRoleCode: string;
+}): {
+  selected_need_id: string | null;
+  remaining_gap_need_ids: string[];
+} {
+  const eligible = new Set(
+    input.request.inquiry.catalog
+      .filter((row) => row.formal_selection_eligible)
+      .map((row) => row.need_id),
+  );
+  const correctedRole = bareLightInterviewRole(input.correctedRoleCode);
+  const remaining = (input.request.inquiry.material_gaps ?? []).filter((needId) => {
+    if (!eligible.has(needId)) return false;
+    if (!input.request.inquiry.can_ask) return false;
+    return !d1NeedCoveredByRoles(needId, new Set([correctedRole]));
+  });
+  return {
+    selected_need_id: remaining[0] ?? null,
+    remaining_gap_need_ids: remaining,
+  };
+}
+
+export function d1SelectNextNeedAfterTurn(input: {
+  request: LightInterviewRequest;
+  authorizedNeedIds: readonly string[];
+  authorizedRoleCodes: readonly string[];
+  classification: string;
+  changes: ReadonlyArray<Record<string, unknown>>;
+  volunteeredEvidence?: ReadonlyArray<Record<string, unknown>>;
+  forceRepeatAnsweredNeed?: boolean;
+}): {
+  selected_need_id: string | null;
+  resolved_need_ids: string[];
+  remaining_gap_need_ids: string[];
+  ask_mode: "ask" | "no_ask";
+} {
+  const eligible = new Set(
+    input.request.inquiry.catalog
+      .filter((row) => row.formal_selection_eligible)
+      .map((row) => row.need_id),
+  );
+  const resolved = d1ExpectedResolvedNeedIds(input);
+  const resolvedRoles = new Set(d1ExplicitAuthorizedRoles(input));
+  for (const row of input.volunteeredEvidence ?? []) {
+    if (row.certainty !== "explicit") continue;
+    const role = typeof row.role_code === "string" ? bareLightInterviewRole(row.role_code) : "";
+    if (role) resolvedRoles.add(role);
+  }
+  const remaining = input.request.inquiry.material_gaps.filter((needId) => {
+    if (!eligible.has(needId)) return false;
+    if (input.forceRepeatAnsweredNeed) return true;
+    if (resolved.includes(needId)) return false;
+    return !d1NeedCoveredByRoles(needId, resolvedRoles);
+  });
+  if (input.forceRepeatAnsweredNeed) {
+    const repeated = input.authorizedNeedIds.find((needId) => eligible.has(needId)) ??
+      input.authorizedNeedIds[0] ??
+      null;
+    return {
+      selected_need_id: repeated,
+      resolved_need_ids: resolved,
+      remaining_gap_need_ids: remaining,
+      ask_mode: repeated ? "ask" : "no_ask",
+    };
+  }
+  const followUpSameNeed =
+    (input.classification === "vague_answer" ||
+      input.changes.some((row) => row.certainty === "estimated")) &&
+    input.authorizedNeedIds.some((needId) => eligible.has(needId));
+  if (followUpSameNeed) {
+    const same = input.authorizedNeedIds.find((needId) => eligible.has(needId)) ?? null;
+    return {
+      selected_need_id: same,
+      resolved_need_ids: resolved,
+      remaining_gap_need_ids: remaining,
+      ask_mode: same ? "ask" : "no_ask",
+    };
+  }
+  if (!input.request.inquiry.can_ask || remaining.length === 0) {
+    return {
+      selected_need_id: null,
+      resolved_need_ids: resolved,
+      remaining_gap_need_ids: remaining,
+      ask_mode: "no_ask",
+    };
+  }
+  return {
+    selected_need_id: remaining[0] ?? null,
+    resolved_need_ids: resolved,
+    remaining_gap_need_ids: remaining,
+    ask_mode: remaining[0] ? "ask" : "no_ask",
+  };
+}
+
+const D1_NEED_QUESTIONS: Record<
+  string,
+  { question: string; suggestions: Array<{ label: string; value: string }> }
+> = {
+  "need:dc:DIR-DEF-QUESTION": {
+    question: "Which decision are you actually trying to make between staying and taking the Austin offer?",
+    suggestions: [
+      { label: "Stay or leave", value: "I need to decide whether to stay or take the Austin offer." },
+      { label: "Role scope", value: "I need to decide whether the new role is worth the move." },
+      { label: "Timing", value: "I need to decide before the written offer deadline." },
+    ],
+  },
+  "need:dc:DIR-DEF-OUTCOME": {
+    question: "What result do you most want this decision to produce?",
+    suggestions: [
+      { label: "Career growth", value: "I want long-term career development without unnecessary risk." },
+      { label: "Stability", value: "I want to keep a stable path while I grow." },
+      { label: "Authority", value: "I want a role with real decision authority." },
+    ],
+  },
+  "need:dc:DIR-DEF-STAKES": {
+    question: "If this choice goes badly, what would you actually lose?",
+    suggestions: [
+      { label: "Income", value: "A wrong choice could cost stable income and career development opportunities." },
+      { label: "Stability", value: "I could lose the stable role I already have." },
+      { label: "Growth", value: "I could lose the chance to grow into management." },
+    ],
+  },
+  "need:dc:DIR-DEF-PRIORITIES": {
+    question: "Which goal matters more right now: management growth or a short-term pay increase?",
+    suggestions: [
+      { label: "Growth first", value: "Management growth matters more than a short-term salary increase." },
+      { label: "Pay first", value: "A short-term salary increase matters more right now." },
+      { label: "Balance", value: "I need both growth and pay to stay acceptable." },
+    ],
+  },
+  "need:dc:DIR-DEF-UNACCEPTABLE": {
+    question: "What outcome would be unacceptable if you relocated?",
+    suggestions: [
+      { label: "No authority", value: "I cannot accept relocating without real decision authority." },
+      { label: "Income break", value: "I cannot accept a long interruption of income." },
+      { label: "No growth", value: "I cannot accept a move that blocks management growth." },
+    ],
+  },
+  "need:dc:DIR-OPT-ON-TABLE": {
+    question: "Which real options are actually on the table right now?",
+    suggestions: [
+      { label: "Stay", value: "One option is staying in my current product operations role." },
+      { label: "Austin offer", value: "The other option is the Head of Product Operations offer in Austin." },
+      { label: "Both", value: "The real options are staying or taking the Austin offer." },
+    ],
+  },
+  "need:dc:DIR-STATUS-QUO": {
+    question: "What is your current work baseline if you stay?",
+    suggestions: [
+      { label: "Current role", value: "I currently manage product operations in Chicago." },
+      { label: "Tenure", value: "I have been at the same company for about six years." },
+      { label: "Possible promotion", value: "A Director path may appear in the first half of 2027." },
+    ],
+  },
+  "need:dc:DIR-OPT-CONSTRAINTS": {
+    question: "Which hard constraint cannot move for this choice?",
+    suggestions: [
+      { label: "Household income", value: "I cannot accept a move that leaves my household without a workable income plan." },
+      { label: "Relocation", value: "Relocation itself is a hard constraint for my household." },
+      { label: "Notice", value: "I cannot leave before the current review window ends." },
+    ],
+  },
+  "need:dc:DIR-OPT-IRREV": {
+    question: "What would become hard to reverse if you left the current company?",
+    suggestions: [
+      { label: "Director path", value: "Leaving would give up the possible Director path in the first half of 2027." },
+      { label: "Tenure", value: "Leaving would give up six years of internal standing." },
+      { label: "Return cost", value: "Returning later would be costly if the startup role fails." },
+    ],
+  },
+  "need:dc:DIR-PAST-ATTEMPTS": {
+    question: "What have you already tried in order to compare these two paths?",
+    suggestions: [
+      { label: "No comparison yet", value: "I have not yet tested either path with a written comparison of responsibilities." },
+      { label: "Talked internally", value: "I have only discussed the possible Director path informally." },
+      { label: "Read the offer", value: "I have read the written offer but not tested the new role." },
+    ],
+  },
+  "need:dc:DIR-TIMING-WINDOW": {
+    question: "What written deadline or timing window governs this decision?",
+    suggestions: [
+      { label: "Written deadline", value: "I already received a written decision deadline." },
+      { label: "Offer expiry", value: "The written offer expires on a stated date." },
+      { label: "No date yet", value: "I do not yet have a written deadline." },
+    ],
+  },
+  "need:dc:DIR-RISK-TOLERANCE": {
+    question: "How much downside can you actually tolerate if the new path fails?",
+    suggestions: [
+      { label: "Limited risk", value: "I can accept limited risk, but I cannot withstand a long interruption of income." },
+      { label: "Low tolerance", value: "I cannot tolerate a long income interruption." },
+      { label: "Some runway", value: "I can tolerate a short disruption if income recovers." },
+    ],
+  },
+  "need:dc:DIR-EXIT-CRITERIA": {
+    question: "What condition would make you reassess or leave this path?",
+    suggestions: [
+      { label: "No authority", value: "If I cannot obtain actual management authority within the agreed period, I will reassess this path." },
+      { label: "Income break", value: "If income is interrupted longer than agreed, I will reassess." },
+      { label: "Role shrinks", value: "If the role loses real decision authority, I will reassess." },
+    ],
+  },
+  "need:dc:DIR-VALIDATION-CAPACITY": {
+    question: "What can you check at low cost before locking this choice?",
+    suggestions: [
+      { label: "Compare terms", value: "I can compare the written offer terms against my current role this week." },
+      { label: "Ask scope", value: "I can ask for the written decision scope of the new role." },
+      { label: "Talk to household", value: "I can confirm the household income constraint this week." },
+    ],
+  },
+  "need:dc:DIR-STAKEHOLDERS": {
+    question: "Who would be directly affected by this choice?",
+    suggestions: [
+      { label: "Household", value: "My household would be directly affected by a relocation to Austin." },
+      { label: "Current team", value: "My current team would be affected if I leave." },
+      { label: "Both", value: "Both my household and current team would be affected." },
+    ],
+  },
+  "need:dc:DIR-JOB-OFFER": {
+    question: "What are the actual conditions of the Austin offer?",
+    suggestions: [
+      { label: "Role", value: "The Austin offer is Head of Product Operations with a higher salary and broader responsibilities." },
+      { label: "Relocation", value: "Accepting the offer would mean relocating to Austin." },
+      { label: "Scope", value: "The offer mentions broader responsibilities but not yet written authority." },
+    ],
+  },
+  "need:dc:05c-option-conflict": {
+    question: DI21_NEED_AUTH_CONFLICT_QUESTION,
+    suggestions: [
+      { label: "Location conflict", value: "Staying in Chicago conflicts with relocating for the Austin offer." },
+      { label: "Timing conflict", value: "The offer timing conflicts with the possible Director path next year." },
+      { label: "No conflict", value: "The two options do not currently conflict with each other." },
+    ],
+  },
+  "need:dc:04b-user-experience": {
+    question: "What have you already experienced while weighing these two paths?",
+    suggestions: [
+      { label: "No trial yet", value: "I have not yet tested either path in practice." },
+      { label: "Offer review", value: "I have only reviewed the written Austin offer so far." },
+      { label: "Internal talk", value: "I have only discussed the possible Director path informally." },
+    ],
+  },
+  "need:dc:06c-execution-experience": {
+    question: "What execution difficulty have you already run into on this decision?",
+    suggestions: [
+      { label: "No comparison", value: "I have not yet compared the written responsibilities of the two paths." },
+      { label: "Unclear scope", value: "I still do not have a written decision scope for the new role." },
+      { label: "Household open", value: "I have not yet confirmed the household income constraint." },
+    ],
+  },
+  "need:dc:DIR-REL-DYNAMICS": {
+    question: "What working relationship detail would change this stay-or-leave choice?",
+    suggestions: [
+      { label: "Manager path", value: "My current manager mentioned a possible Director path that is not confirmed." },
+      { label: "Team impact", value: "Leaving would change my current team's operating coverage." },
+      { label: "No extra detail", value: "I do not have another relationship constraint beyond the job choice itself." },
+    ],
+  },
+  "need:dc:07b-observed-interaction": {
+    question: "What interaction have you actually observed that affects this choice?",
+    suggestions: [
+      { label: "Manager mention", value: "My manager mentioned a possible Director opportunity without a formal confirmation." },
+      { label: "Offer process", value: "The Austin startup has already sent a written offer process." },
+      { label: "No other signal", value: "I have not observed another interaction that changes the choice." },
+    ],
+  },
+  "need:dc:DIR-BIZ-MODEL": {
+    question: "What business-model condition of the Austin startup would change this choice?",
+    suggestions: [
+      { label: "Startup risk", value: "The Austin role is at a technology startup rather than my current established company." },
+      { label: "Unknown model", value: "I do not yet know the startup's business-model durability." },
+      { label: "Salary tradeoff", value: "The higher salary is the main business-side difference I currently know." },
+    ],
+  },
+  "need:dc:DIR-LOCALE-MOVE": {
+    question: "What relocation condition would change whether you can take the Austin role?",
+    suggestions: [
+      { label: "Must relocate", value: "Accepting the offer would mean relocating from Chicago to Austin." },
+      { label: "Household move", value: "A move would affect my household as well as my current job." },
+      { label: "Stay local", value: "Staying would keep me in my current Chicago role." },
+    ],
+  },
+  "need:dc:DIR-EDU-PATH": {
+    question: "What learning or credential condition would change this choice?",
+    suggestions: [
+      { label: "No new credential", value: "Neither path currently requires a new credential from me." },
+      { label: "Role scope", value: "The new role mentions broader responsibilities without a stated credential requirement." },
+      { label: "Unknown", value: "I do not yet know whether either path requires additional training." },
+    ],
+  },
+};
+
+export function d1QuestionCopyForNeed(needId: string): {
+  question: string;
+  suggestions: Array<{ label: string; value: string }>;
+} {
+  return (
+    D1_NEED_QUESTIONS[needId] ?? {
+      question: "What still-missing detail would change this decision?",
+      suggestions: [
+        { label: "Known", value: "I can state that missing detail now." },
+        { label: "Partial", value: "I only know part of that detail." },
+        { label: "Unknown", value: "I do not know that detail yet." },
+      ],
+    }
+  );
+}
+
+export const D1_OPENING_VOLUNTEERED_CLAIMS: Array<{
+  role: string;
+  quote: string;
+}> = [
+  { role: "desired_outcome", quote: "supports my long-term career development" },
+  { role: "option", quote: "torn between staying where I am and taking the new opportunity" },
+  { role: "status_quo", quote: "currently manage product operations" },
+  {
+    role: "job_offer",
+    quote: "Head of Product Operations, with a higher salary and broader responsibilities",
+  },
+  { role: "irreversibility", quote: "leaving a relatively stable job" },
+];
+
+export const D1_RICH_OPENING_VOLUNTEERED_CLAIMS: Array<{
+  role: string;
+  quote: string;
+  kind?: "reality_fact" | "constraint";
+}> = [
+  ...D1_OPENING_VOLUNTEERED_CLAIMS,
+  {
+    role: "hard_constraint",
+    quote: "cannot accept a move that leaves my household without a workable income plan",
+    kind: "constraint",
+  },
+  {
+    role: "stakes",
+    quote: "lose stable income and the possible Director path",
+  },
+  { role: "timing_window", quote: "written offer expires in three weeks" },
+  {
+    role: "goal_priority",
+    quote: "Management growth matters more than a short-term salary increase",
+  },
+  {
+    role: "validation_capacity",
+    quote: "compare the written offer terms against my current role this week",
+  },
+  {
+    role: "stakeholder",
+    quote: "household would be directly affected by a relocation to Austin",
+  },
+];
+
+export const D1_RICH_LAST_GAP_CLAIMS = D1_RICH_OPENING_VOLUNTEERED_CLAIMS.filter(
+  (row) => row.role !== "validation_capacity",
+);
+
+export const D1_COMPLEX_OPENING_VOLUNTEERED_CLAIMS: Array<{
+  role: string;
+  quote: string;
+  kind?: "reality_fact" | "constraint";
+}> = [
+  {
+    role: "option",
+    quote: "staying, taking the clinic partnership, or relocating",
+  },
+  {
+    role: "stakes",
+    quote: "lose my savings",
+  },
+  {
+    role: "irreversibility",
+    quote: "cannot reverse the clinic contract",
+  },
+  {
+    role: "hard_constraint",
+    quote: "cannot absorb a move that leaves us without a workable income plan",
+    kind: "constraint",
+  },
+];
+
+export function d1OpeningVolunteeredEvidence(input: {
+  request: LightInterviewRequest;
+  statement: string;
+  claims?: ReadonlyArray<{
+    role: string;
+    quote: string;
+    kind?: "reality_fact" | "constraint";
+  }>;
+}): LightInterviewVolunteeredEvidenceItem[] {
+  const items: LightInterviewVolunteeredEvidenceItem[] = [];
+  const claimedQuotes = new Set<string>();
+  for (const claim of input.claims ?? D1_OPENING_VOLUNTEERED_CLAIMS) {
+    if (!input.statement.includes(claim.quote) || claimedQuotes.has(claim.quote)) continue;
+    const catalog = input.request.inquiry.catalog.find((row) => {
+      if (!row.formal_selection_eligible) return false;
+      const refs = row.fact_role_refs ?? compactLightInterviewCatalogRoleMapping(row.need_id);
+      return refs.some((ref) => ref.fact_role === claim.role);
+    });
+    if (!catalog) continue;
+    const offsets = quoteOffsetsAgainstTrimmed(input.statement, claim.quote);
+    items.push({
+      need_id: catalog.need_id,
+      role_code: claim.role,
+      kind: claim.kind ?? (claim.role.includes("constraint") ? "constraint" : "reality_fact"),
+      source_quote: claim.quote,
+      source_start: offsets.source_start,
+      source_end: offsets.source_end,
+      certainty: "explicit",
+      ...(claim.kind === "constraint" || claim.role.includes("constraint")
+        ? { constraint_category: "responsibility", rigidity: "hard" as const }
+        : {}),
+    });
+    claimedQuotes.add(claim.quote);
+  }
+  return items;
+}
+
+export function d1PickOpeningNeedId(
+  request: LightInterviewRequest,
+  coveredRoles: ReadonlySet<string> = new Set(),
+): string | null {
+  const eligible = new Set(
+    request.inquiry.catalog
+      .filter((row) => row.formal_selection_eligible)
+      .map((row) => row.need_id),
+  );
+  const remaining = request.inquiry.material_gaps.filter((needId) => {
+    if (!eligible.has(needId)) return false;
+    return !d1NeedCoveredByRoles(needId, coveredRoles);
+  });
+  return (
+    remaining[0] ??
+    request.inquiry.catalog.find((row) => row.formal_selection_eligible)?.need_id ??
+    null
+  );
+}
+
+export function d1LocatedChangesForRole(input: {
+  statement: string;
+  roleCode: string;
+  answer: D1SemanticAnswer;
+}): Array<Record<string, unknown>> {
+  const offsets = quoteOffsetsAgainstTrimmed(input.statement, input.answer.quote);
+  const role = input.roleCode;
+  if (input.answer.kind === "constraint" || bareLightInterviewRole(role).includes("constraint")) {
+    return [
+      {
+        kind: "constraint",
+        source_quote: input.answer.quote,
+        source_start: offsets.source_start,
+        source_end: offsets.source_end,
+        role_code_hint: role,
+        certainty: input.answer.certainty ?? "explicit",
+        text: input.answer.quote,
+        constraint_category: "responsibility",
+        rigidity: "hard",
+      },
+    ];
+  }
+  return [
+    {
+      kind: "reality_fact",
+      source_quote: input.answer.quote,
+      source_start: offsets.source_start,
+      source_end: offsets.source_end,
+      role_code_hint: role,
+      certainty: input.answer.certainty ?? "explicit",
+      text: input.answer.quote,
+    },
+  ];
+}
+
+export function d1BuildOpeningSyntheticTurn(input: {
+  request: LightInterviewRequest;
+  statement: string;
+  locale: string;
+  volunteeredOpening?: boolean;
+  claims?: ReadonlyArray<{
+    role: string;
+    quote: string;
+    kind?: "reality_fact" | "constraint";
+  }>;
+  questionOverride?: string | null;
+}): Record<string, unknown> {
+  const volunteered = input.volunteeredOpening
+    ? d1OpeningVolunteeredEvidence({
+        request: input.request,
+        statement: input.statement,
+        claims: input.claims,
+      })
+    : [];
+  const coveredRoles = new Set(
+    volunteered
+      .filter((row) => row.certainty === "explicit")
+      .map((row) => bareLightInterviewRole(row.role_code)),
+  );
+  const selectedNeedId = input.request.inquiry.can_ask
+    ? d1PickOpeningNeedId(input.request, coveredRoles)
+    : null;
+  const copy = selectedNeedId ? d1QuestionCopyForNeed(selectedNeedId) : null;
+  const output = syntheticLightSpecialOutput({
+    request: input.request,
+    statement: input.statement,
+    locale: input.locale,
+    askMode: selectedNeedId ? "ask" : "no_ask",
+    preferredNeedId: selectedNeedId,
+    selectedNeedId,
+    formalQuestion: input.questionOverride?.trim() || copy?.question || null,
+    changes: [],
+  });
+  if (volunteered.length > 0) output.volunteered_evidence = volunteered;
+  if (copy) {
+    output.suggestions = copy.suggestions;
+    if (output.next && typeof output.next === "object") {
+      (output.next as { question?: string }).question =
+        input.questionOverride?.trim() || copy.question;
+    }
+  }
+  return output;
+}
+
+export function d1AsciiJson(value: unknown): string {
+  return JSON.stringify(value).replace(/[\u007f-\uffff]/g, (ch) => {
+    return `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`;
+  });
+}
+
+export function d1BuildOrdinarySyntheticTurn(input: {
+  request: LightInterviewRequest;
+  statement: string;
+  locale: string;
+  classification: string;
+  protectionKind?: string;
+  changes: Array<Record<string, unknown>>;
+  authorizedNeedIds: readonly string[];
+  authorizedRoleCodes: readonly string[];
+  forceRepeatAnsweredNeed?: boolean;
+  unresolvedAspects?: string[];
+  volunteeredEvidence?: Array<Record<string, unknown>>;
+}): Record<string, unknown> {
+  const selection = d1SelectNextNeedAfterTurn({
+    request: input.request,
+    authorizedNeedIds: input.authorizedNeedIds,
+    authorizedRoleCodes: input.authorizedRoleCodes,
+    classification: input.classification,
+    changes: input.changes,
+    volunteeredEvidence: input.volunteeredEvidence,
+    forceRepeatAnsweredNeed: input.forceRepeatAnsweredNeed,
+  });
+  const copy = selection.selected_need_id
+    ? d1QuestionCopyForNeed(selection.selected_need_id)
+    : null;
+  const output = syntheticLightSpecialOutput({
+    request: input.request,
+    statement: input.statement,
+    locale: input.locale,
+    classification: input.classification,
+    protectionKind: input.protectionKind,
+    askMode: selection.ask_mode,
+    preferredNeedId: selection.selected_need_id,
+    selectedNeedId: selection.selected_need_id,
+    formalQuestion: copy?.question ?? null,
+    changes: input.changes,
+    unresolvedAspects: input.unresolvedAspects,
+  });
+  if (input.volunteeredEvidence && input.volunteeredEvidence.length > 0) {
+    output.volunteered_evidence = input.volunteeredEvidence;
+  }
+  if (copy) {
+    output.suggestions = copy.suggestions;
+    if (output.next && typeof output.next === "object") {
+      (output.next as { question?: string }).question = copy.question;
+    }
+  }
+  return output;
 }
 
 export { parseCapturedUser, fakeLunaResult };
