@@ -33,13 +33,18 @@ import type { LightInterviewVolunteeredEvidenceItem } from "./light-interview-ev
 import { applyAnswerEventToSessionDc } from "./apply-answer-to-dc";
 import {
   applyPrimaryQaToUnderstandingState,
+  emptyPrimaryProfileStub,
   generatePrimaryQaTurn,
+  primaryTransportFailurePartial,
   type PrimaryQaLunaCaller,
   type PrimaryQaModelOutput,
   type PrimaryQaResult,
   type PrimaryQaTestHook,
 } from "./primary-qa-model";
-import { generateLightInterviewPrimaryTurn } from "./light-interview-primary";
+import {
+  generateLightInterviewPrimaryTurn,
+  type LightInterviewPrimaryTurnResult,
+} from "./light-interview-primary";
 import type { LightSpecialCorrectionBinding } from "./light-interview-special";
 import {
   buildAdaptiveQuestionPlanFromPrimaryNeed,
@@ -949,7 +954,8 @@ export type AdaptiveTurnTestHooks = {
   primaryQaLunaCaller?: PrimaryQaLunaCaller;
   /**
    * @internal Test-only request-scoped E1 light Primary dependency.
-   * When present on an ordinary collecting turn or an init_only first ask,
+   * When present on an ordinary collecting turn, an init_only first ask, or a
+   * dedicated conflict-clarification / pending-answer / pending-control turn,
    * the existing Primary call site invokes generateLightInterviewPrimaryTurn
    * with this lunaCaller. Production omits this hook; uninjected turns keep
    * generatePrimaryQaTurn. Must never be set from client params, headers, or
@@ -1204,6 +1210,193 @@ function lightInterviewCandidateHooksComplete(
       hooks.lightInterviewDeliveryPolicy &&
       hooks.lightInterviewD1Candidate,
   );
+}
+
+type DedicatedLightInterviewFlow =
+  | "conflict_clarification"
+  | "pending_answer"
+  | "pending_control";
+
+function dedicatedPrimaryFailure(input: {
+  reason: string;
+  detail: string;
+  profile?: Extract<PrimaryQaResult, { ok: false }>["profile"];
+  call_meta?: Extract<PrimaryQaResult, { ok: false }>["call_meta"];
+  answer_interpretation_context?: Extract<
+    PrimaryQaResult,
+    { ok: false }
+  >["answer_interpretation_context"];
+}): Extract<PrimaryQaResult, { ok: false }> {
+  return {
+    ok: false,
+    reason: input.reason,
+    detail: input.detail,
+    primary_partial: primaryTransportFailurePartial(),
+    profile: input.profile ?? emptyPrimaryProfileStub(),
+    call_meta: input.call_meta ?? {
+      source: "openrouter",
+      provider: null,
+      model: null,
+      latency_ms: 0,
+      attempt_count: 1,
+      model_status: "model_failed",
+    },
+    answer_interpretation_context: input.answer_interpretation_context ?? null,
+  };
+}
+
+function dedicatedSpecialContext(
+  e1: LightInterviewPrimaryTurnResult,
+): Record<string, unknown> | null {
+  const special = e1.request?.special;
+  if (!special || typeof special !== "object") return null;
+  const context = special.context;
+  if (!context || typeof context !== "object" || Array.isArray(context)) {
+    return null;
+  }
+  return context as Record<string, unknown>;
+}
+
+function sameDedicatedIdSet(
+  left: readonly string[],
+  right: readonly string[],
+): boolean {
+  if (left.length !== right.length) return false;
+  const a = [...left].sort();
+  const b = [...right].sort();
+  return a.every((value, index) => value === b[index]);
+}
+
+function dedicatedLightInterviewIdentityOk(input: {
+  expectedFlow: DedicatedLightInterviewFlow;
+  session: POJUSessionState;
+  e1: LightInterviewPrimaryTurnResult;
+}): { ok: true } | { ok: false; detail: string } {
+  if (input.e1.flow !== input.expectedFlow) {
+    return { ok: false, detail: "light_interview_dedicated_flow_mismatch" };
+  }
+  const special = input.e1.request?.special;
+  if (!special || special.mode !== input.expectedFlow) {
+    return { ok: false, detail: "light_interview_dedicated_context_missing" };
+  }
+  const context = dedicatedSpecialContext(input.e1);
+  if (!context) {
+    return { ok: false, detail: "light_interview_dedicated_context_missing" };
+  }
+  if (input.expectedFlow === "conflict_clarification") {
+    const target =
+      input.session.decision_understanding?.last_sent_question
+        ?.conflict_clarification ?? null;
+    const conflictId =
+      typeof context.conflict_id === "string" ? context.conflict_id : "";
+    const factIds = Array.isArray(context.authorized_fact_ids)
+      ? context.authorized_fact_ids.filter(
+          (row): row is string => typeof row === "string",
+        )
+      : [];
+    if (
+      !target ||
+      conflictId !== target.conflict_id ||
+      !sameDedicatedIdSet(factIds, target.fact_ids)
+    ) {
+      return { ok: false, detail: "light_interview_dedicated_identity_mismatch" };
+    }
+    return { ok: true };
+  }
+  if (input.expectedFlow === "pending_answer") {
+    const itemId = typeof context.item_id === "string" ? context.item_id : "";
+    const sourceTurnId =
+      typeof context.source_turn_id === "string" ? context.source_turn_id : "";
+    const item = (
+      input.session.pending_answer_resolution?.unresolved_items ?? []
+    ).find((row) => row.item_id === itemId);
+    if (!item || item.source_turn_id !== sourceTurnId) {
+      return { ok: false, detail: "light_interview_dedicated_identity_mismatch" };
+    }
+    return { ok: true };
+  }
+  const itemId = typeof context.item_id === "string" ? context.item_id : "";
+  const controlKind =
+    typeof context.control_kind === "string" ? context.control_kind : "";
+  const item = (input.session.pending_intake_control?.items ?? []).find(
+    (row) => row.item_id === itemId,
+  );
+  if (!item || item.kind !== controlKind) {
+    return { ok: false, detail: "light_interview_dedicated_identity_mismatch" };
+  }
+  return { ok: true };
+}
+
+/**
+ * Dedicated Primary call. Uninjected turns keep generatePrimaryQaTurn.
+ * Injected but incomplete candidate deps fail closed with no E1 or old call.
+ * Complete deps call E1 once and reject flow/context identity mismatch.
+ * Dedicated byproducts are not consumed here.
+ */
+async function invokeDedicatedLightInterviewPrimary(input: {
+  session: POJUSessionState;
+  understanding: UnderstandingState;
+  statement: string;
+  source_turn_id: string;
+  locale?: string;
+  now: string;
+  signal?: AbortSignal;
+  plan: AdaptiveQuestionPlan | null;
+  legal_candidates: ReturnType<typeof buildLegalCandidatesForUnderstanding>;
+  test_hooks?: AdaptiveTurnTestHooks;
+  expectedFlow: DedicatedLightInterviewFlow;
+}): Promise<PrimaryQaResult> {
+  const e1Hook = input.test_hooks?.lightInterviewPrimaryE1;
+  if (!e1Hook) {
+    return generatePrimaryQaTurn({
+      session: input.session,
+      understanding: input.understanding,
+      plan: input.plan,
+      legal_candidate_ids: input.legal_candidates.map((row) => row.candidate_id),
+      legal_candidates: input.legal_candidates,
+      locale: input.locale,
+      init_only: false,
+      user_statement: input.statement,
+      source_turn_id: input.source_turn_id,
+      signal: input.signal,
+      testHook: input.test_hooks?.primaryQaModel,
+      testLunaCaller: input.test_hooks?.primaryQaLunaCaller,
+    });
+  }
+  if (!lightInterviewCandidateHooksComplete(input.test_hooks)) {
+    return dedicatedPrimaryFailure({
+      reason: "call_failed",
+      detail: "light_interview_candidate_incomplete",
+    });
+  }
+  const e1 = await generateLightInterviewPrimaryTurn({
+    session: input.session,
+    understanding: input.understanding,
+    user_statement: input.statement,
+    source_turn_id: input.source_turn_id,
+    locale:
+      input.locale?.trim() || input.session.locked_output_locale || "zh",
+    init_only: false,
+    now: input.now,
+    signal: input.signal,
+    lunaCaller: e1Hook.lunaCaller,
+  });
+  if (!e1.ok) return e1;
+  const identity = dedicatedLightInterviewIdentityOk({
+    expectedFlow: input.expectedFlow,
+    session: input.session,
+    e1,
+  });
+  if (!identity.ok) {
+    return dedicatedPrimaryFailure({
+      reason: "call_failed",
+      detail: identity.detail,
+      profile: e1.profile,
+      call_meta: e1.call_meta,
+      answer_interpretation_context: e1.answer_interpretation_context,
+    });
+  }
+  return e1;
 }
 
 function markPrimaryInvoked(scope: Di21PrimaryRequestScope): void {
@@ -2970,19 +3163,18 @@ async function runAdaptiveQuestionTurnInner(
         signal: input.signal,
         eligible: false,
       });
-      const primary = await generatePrimaryQaTurn({
+      const primary = await invokeDedicatedLightInterviewPrimary({
         session: current,
         understanding: understandingPre,
-        plan: liveNonClarificationPlan(current),
-        legal_candidate_ids: legalPre.map((c) => c.candidate_id),
-        legal_candidates: legalPre,
-        locale: input.locale,
-        init_only: false,
-        user_statement: statement,
+        statement,
         source_turn_id: input.source_turn_id,
+        locale: input.locale,
+        now: input.now,
         signal: input.signal,
-        testHook: input.test_hooks?.primaryQaModel,
-        testLunaCaller: input.test_hooks?.primaryQaLunaCaller,
+        plan: liveNonClarificationPlan(current),
+        legal_candidates: legalPre,
+        test_hooks: input.test_hooks,
+        expectedFlow: "conflict_clarification",
       });
       if (!primary.ok) {
         discardPrimaryOutput(primaryScope);
@@ -4737,31 +4929,41 @@ async function handlePendingAnswerResolutionTurn(input: {
     signal: input.signal,
     eligible: false,
   });
-  const primary = await generatePrimaryQaTurn({
+  const primary = await invokeDedicatedLightInterviewPrimary({
     session: current,
     understanding: understandingPre,
-    plan: liveNonClarificationPlan(current),
-    legal_candidate_ids: legalPre.map((c) => c.candidate_id),
-    legal_candidates: legalPre,
-    locale: input.locale,
-    init_only: false,
-    user_statement: input.statement,
+    statement: input.statement,
     source_turn_id: input.source_turn_id,
+    locale: input.locale,
+    now: input.now,
     signal: input.signal,
-    testHook: input.test_hooks?.primaryQaModel,
-    testLunaCaller: input.test_hooks?.primaryQaLunaCaller,
+    plan: liveNonClarificationPlan(current),
+    legal_candidates: legalPre,
+    test_hooks: input.test_hooks,
+    expectedFlow: "pending_answer",
   });
   if (!primary.ok) {
     // Fail-closed: preserve pending; do not bump unclear attempts; no regex fallback.
     // Audit records Primary failure stage only — not ordinary formal-ask rejection.
     discardPrimaryOutput(input.primaryScope);
+    const pendingFailureAudit = pendingAnswerPrimaryFailureAudit(primary, current);
+    const pendingIncompleteCandidate =
+      Boolean(input.test_hooks?.lightInterviewPrimaryE1) &&
+      !lightInterviewCandidateHooksComplete(input.test_hooks) &&
+      primary.reason === "call_failed" &&
+      primary.detail === "light_interview_candidate_incomplete";
     return pendingOrchestrationResult({
       session: current,
       pending,
       answer_event: null,
       persist_error: `pending_answer_resolution_primary_failed:${primary.reason}`,
       outcome: "planned",
-      formal_ask_audit: pendingAnswerPrimaryFailureAudit(primary, current),
+      formal_ask_audit: pendingIncompleteCandidate
+        ? {
+            ...pendingFailureAudit,
+            reason: "call_failed:light_interview_candidate_incomplete",
+          }
+        : pendingFailureAudit,
       primary_partial: primary.primary_partial,
     });
   }
@@ -5566,19 +5768,18 @@ async function handlePendingIntakeControlTurn(input: {
       signal: input.signal,
       eligible: false,
     });
-    const primary = await generatePrimaryQaTurn({
+    const primary = await invokeDedicatedLightInterviewPrimary({
       session: current,
       understanding: understandingPre,
-      plan: liveNonClarificationPlan(current),
-      legal_candidate_ids: legalPre.map((c) => c.candidate_id),
-      legal_candidates: legalPre,
-      locale: input.locale,
-      init_only: false,
-      user_statement: input.statement,
+      statement: input.statement,
       source_turn_id: input.source_turn_id,
+      locale: input.locale,
+      now: input.now,
       signal: input.signal,
-      testHook: input.test_hooks?.primaryQaModel,
-      testLunaCaller: input.test_hooks?.primaryQaLunaCaller,
+      plan: liveNonClarificationPlan(current),
+      legal_candidates: legalPre,
+      test_hooks: input.test_hooks,
+      expectedFlow: "pending_control",
     });
     if (!primary.ok) {
       discardPrimaryOutput(input.primaryScope);

@@ -19,7 +19,12 @@
  * E2-B first-round cases initialize a real empty authoritative session and
  * submit the first user message directly. They must not use
  * prepareLegalSentQuestion or captureLightSpecialOpening.
- * Synthetic JSON sits only at lunaCaller. No live OpenRouter.
+ * E2-D dedicated cases collect a real route precondition, then submit
+ * the dedicated answer through submitAuthoritativeChatTurn. Conflict setup
+ * reuses the approved B2 helper chain because the D1 route can write an open
+ * conflict and still fail ordinary plan authorization. Dedicated answers
+ * must not hand-write pending, conflict, last_sent_question, ASR, budget, or
+ * resolved state. Synthetic JSON sits only at lunaCaller. No live OpenRouter.
  */
 
 import "fake-indexeddb/auto";
@@ -64,9 +69,16 @@ import { understandingGateConfirmButtonLabel } from "../lib/poju/understanding-g
 import { d1ProvesReadyNoQuestion } from "../lib/poju/decision-intake/fresh-session-bootstrap";
 import { pivotChatCopy } from "../lib/poju/pivot-chat-copy";
 import {
+  finalizeClarificationClaimsForDurableCommit,
   runAdaptiveQuestionTurn,
   type AdaptiveTurnTestHooks,
 } from "../lib/poju/decision-intake/adaptive-turn";
+import {
+  bindConflictClarificationToPlan,
+  clarificationQuestionText,
+  sameFactIdMembership,
+} from "../lib/poju/decision-intake/conflict-clarification";
+import { REPORT_INFORMATION_NEEDS } from "../lib/poju/decision-intake/report-information-needs.v1";
 import type { AdaptiveTurnResult } from "../lib/poju/decision-intake/types";
 import type { LightInterviewRequest } from "../lib/poju/decision-intake/light-interview";
 import type { PrimaryQaLunaCaller } from "../lib/poju/decision-intake/primary-qa-model";
@@ -159,6 +171,7 @@ type CapturedRouteTurn = {
   e1_calls: number;
   old_primary_calls: number;
   last_e1_request: LightInterviewRequest | null;
+  last_e1_output: Record<string, unknown> | null;
   last_old_user: Record<string, unknown> | null;
 };
 
@@ -381,6 +394,7 @@ function createE1Caller(input: {
       throw err;
     }
     if (typeof input.rawContent === "string") {
+      input.capture.last_e1_output = null;
       return {
         content: input.rawContent,
         model: "offline-e1-stub",
@@ -390,7 +404,9 @@ function createE1Caller(input: {
       };
     }
     const statement = parsed.current_message?.text ?? "";
-    return fixture.fakeLunaResult(input.buildOutput(parsed, statement));
+    const output = input.buildOutput(parsed, statement);
+    input.capture.last_e1_output = isPlainObject(output) ? output : null;
+    return fixture.fakeLunaResult(output);
   };
 }
 
@@ -729,6 +745,7 @@ function emptyCapture(): CapturedRouteTurn {
     e1_calls: 0,
     old_primary_calls: 0,
     last_e1_request: null,
+    last_e1_output: null,
     last_old_user: null,
   };
 }
@@ -1915,6 +1932,1060 @@ function e3aHooks(
     }),
     capture,
   );
+}
+
+type E2DRouteState = {
+  session: POJUSessionState;
+  revision: number;
+};
+
+type E2DTurnPlan = {
+  classification: string;
+  protectionKind: string;
+  changes: Array<Record<string, unknown>>;
+  unresolvedAspects?: string[];
+  statement: string;
+};
+
+function e2dHooks(
+  capture: CapturedRouteTurn,
+  buildOutput: (request: LightInterviewRequest, statement: string) => unknown,
+): AdaptiveTurnTestHooks {
+  return {
+    lightInterviewPrimaryE1: {
+      lunaCaller: createE1Caller({ capture, buildOutput }),
+    },
+    primaryQaLunaCaller: createRejectingOldPrimaryCaller(capture),
+    lightInterviewDeliveryPolicy: createLightInterviewDeliveryPolicyHook(),
+    lightInterviewD1Candidate: fixture.createLightInterviewD1CandidateHook(),
+  };
+}
+
+function e2dIncompleteHooks(capture: CapturedRouteTurn): AdaptiveTurnTestHooks {
+  return {
+    lightInterviewPrimaryE1: {
+      lunaCaller: createE1Caller({
+        capture,
+        buildOutput: () => ({}),
+      }),
+    },
+    primaryQaLunaCaller: createRejectingOldPrimaryCaller(capture),
+  };
+}
+
+function e2dUninjectedHooks(capture: CapturedRouteTurn): AdaptiveTurnTestHooks {
+  return {
+    primaryQaLunaCaller: createOldPrimaryCaller(capture),
+  };
+}
+
+function e2dResetCapture(capture: CapturedRouteTurn): void {
+  capture.request_url = "";
+  capture.request_body = null;
+  capture.sse_frames = [];
+  capture.sse_collect = null;
+  capture.e1_calls = 0;
+  capture.old_primary_calls = 0;
+  capture.last_e1_request = null;
+  capture.last_e1_output = null;
+  capture.last_old_user = null;
+}
+
+function e2dLastRole(session: POJUSessionState): string {
+  const role = session.decision_understanding?.last_sent_question?.fact_role_codes?.[0];
+  if (!role) {
+    throw new Error("e2d_precondition_blocked:missing_last_sent_role");
+  }
+  return role;
+}
+
+function e2dLocatedChange(input: {
+  statement: string;
+  quote: string;
+  role: string;
+  certainty: string;
+}): Record<string, unknown> {
+  const offsets = fixture.quoteOffsetsAgainstTrimmed(input.statement, input.quote);
+  const bare = fixture.bareLightInterviewRole(input.role);
+  if (bare.includes("constraint")) {
+    return {
+      kind: "constraint",
+      source_quote: input.quote,
+      source_start: offsets.source_start,
+      source_end: offsets.source_end,
+      role_code_hint: input.role,
+      certainty: input.certainty,
+      text: input.quote,
+      constraint_category: "time",
+      rigidity: "hard",
+    };
+  }
+  return {
+    kind: "reality_fact",
+    source_quote: input.quote,
+    source_start: offsets.source_start,
+    source_end: offsets.source_end,
+    role_code_hint: input.role,
+    certainty: input.certainty,
+    text: input.quote,
+  };
+}
+
+function e2dOrdinaryOutput(input: {
+  request: LightInterviewRequest;
+  statement: string;
+  classification: string;
+  protectionKind: string;
+  changes: Array<Record<string, unknown>>;
+  unresolvedAspects?: string[];
+}): Record<string, unknown> {
+  return fixture.d1BuildOrdinarySyntheticTurn({
+    request: input.request,
+    statement: input.statement,
+    locale: "en",
+    classification: input.classification,
+    protectionKind: input.protectionKind,
+    changes: input.changes,
+    authorizedNeedIds: input.request.last_question?.need_ids ?? [],
+    authorizedRoleCodes: input.request.last_question?.role_codes ?? [],
+    unresolvedAspects: input.unresolvedAspects,
+  });
+}
+
+function e2dSpecialRequest(
+  request: LightInterviewRequest,
+): Parameters<Fixture["syntheticLightSpecialOutput"]>[0]["request"] {
+  return request as Parameters<Fixture["syntheticLightSpecialOutput"]>[0]["request"];
+}
+
+function e2dDedicatedStub(
+  request: LightInterviewRequest,
+  statement: string,
+): Record<string, unknown> {
+  const specialRequest = e2dSpecialRequest(request);
+  const special = specialRequest.special;
+  const context = (special?.context ?? {}) as Record<string, unknown>;
+  if (special?.mode === "conflict_clarification") {
+    const factIds = Array.isArray(context.authorized_fact_ids)
+      ? context.authorized_fact_ids.filter(
+          (row): row is string => typeof row === "string",
+        )
+      : [];
+    return fixture.syntheticLightSpecialOutput({
+      request: specialRequest,
+      statement,
+      locale: "en",
+      conflict_clarification_resolution: {
+        conflict_id: typeof context.conflict_id === "string" ? context.conflict_id : "",
+        resolution: "select_fact",
+        selected_fact_id: factIds[0] ?? null,
+        intent_certainty: "explicit",
+        evidence_summary: "user explicitly chose the first recorded statement",
+      },
+    });
+  }
+  if (special?.mode === "pending_answer") {
+    return fixture.syntheticLightSpecialOutput({
+      request: specialRequest,
+      statement,
+      locale: "en",
+      classification: "clear_answer",
+      protectionKind: "valid_answer",
+      pending_answer_resolution: {
+        item_id: typeof context.item_id === "string" ? context.item_id : "",
+        source_turn_id:
+          typeof context.source_turn_id === "string" ? context.source_turn_id : "",
+        resolution: "explicit",
+        role_code: null,
+        evidence_summary: "user confirmed the pending item as definite",
+      },
+    });
+  }
+  if (special?.mode === "pending_control") {
+    const phase = typeof context.phase === "string" ? context.phase : "";
+    if (phase === "awaiting_confirmation") {
+      return fixture.syntheticLightSpecialOutput({
+        request: specialRequest,
+        statement,
+        locale: "en",
+        classification: "clear_answer",
+        protectionKind: "valid_answer",
+        pending_control_resolution: {
+          control_id: typeof context.item_id === "string" ? context.item_id : "",
+          control_kind:
+            typeof context.control_kind === "string"
+              ? context.control_kind
+              : "goal_change",
+          resolution: "accept",
+          intent_certainty: "explicit",
+          evidence_summary: "user explicitly accepted the proposed goal",
+        },
+      });
+    }
+    const role = request.last_question?.role_codes?.[0];
+    return fixture.syntheticLightSpecialOutput({
+      request: specialRequest,
+      statement,
+      locale: "en",
+      classification: "clear_answer",
+      protectionKind: "valid_answer",
+      changes: role
+        ? [
+            e2dLocatedChange({
+              statement,
+              quote: statement,
+              role,
+              certainty: "explicit",
+            }),
+          ]
+        : [],
+    });
+  }
+  return e2dOrdinaryOutput({
+    request,
+    statement,
+    classification: "clear_answer",
+    protectionKind: "valid_answer",
+    changes: [],
+  });
+}
+
+type E2DPlanCurrent =
+  | E2DTurnPlan
+  | { kind: "dedicated" }
+  | { kind: "opening" }
+  | { kind: "goal_change"; statement: string; quote: string };
+
+function e2dOpeningOrPlannedOutput(input: {
+  request: LightInterviewRequest;
+  statement: string;
+  plan: E2DPlanCurrent;
+}): unknown {
+  if (input.request.init_only || input.plan.kind === "opening") {
+    return fixture.d1BuildOpeningSyntheticTurn({
+      request: input.request,
+      statement: input.statement,
+      locale: "en",
+      volunteeredOpening: false,
+    });
+  }
+  if (input.plan.kind === "dedicated") {
+    return e2dDedicatedStub(input.request, input.statement);
+  }
+  if (input.plan.kind === "goal_change") {
+    return fixture.syntheticLightSpecialOutput({
+      request: e2dSpecialRequest(input.request),
+      statement: input.statement,
+      locale: "en",
+      classification: "goal_change",
+      protectionKind: "valid_answer",
+      goal_change_target_quote: input.plan.quote,
+      askMode: "ask",
+      preferredNeedId:
+        input.request.inquiry.material_gaps[0] ??
+        input.request.last_question?.need_ids?.[0] ??
+        fixture.DI21_NEED_CONSTRAINTS,
+    });
+  }
+  return e2dOrdinaryOutput({
+    request: input.request,
+    statement: input.statement,
+    classification: input.plan.classification,
+    protectionKind: input.plan.protectionKind,
+    changes: input.plan.changes,
+    unresolvedAspects: input.plan.unresolvedAspects,
+  });
+}
+
+function e2dBlock(label: string, detail: Record<string, unknown>): never {
+  throw new Error(`${label}:${JSON.stringify(detail)}`);
+}
+
+function e2dOpenConflicts(session: POJUSessionState) {
+  return (session.decision_context?.conflicts ?? []).filter(
+    (row) => row.state === "open",
+  );
+}
+
+function e2dPendingActive(session: POJUSessionState): boolean {
+  const pending = session.pending_answer_resolution;
+  return Boolean(
+    pending &&
+      pending.status === "pending" &&
+      (pending.unresolved_items ?? []).length > 0,
+  );
+}
+
+function e2dControlActive(session: POJUSessionState): boolean {
+  const control = session.pending_intake_control;
+  return Boolean(
+    control &&
+      control.status === "pending" &&
+      (control.items ?? []).some(
+        (item) => item.status === "pending" || item.status === "uncertain",
+      ),
+  );
+}
+
+function e2dFactRecords(session: POJUSessionState) {
+  return {
+    facts: (session.decision_context?.reality_facts ?? []).map((row) => ({
+      fact_id: row.fact_id,
+      statement: row.statement,
+      source_turn_id: row.source_turn_id,
+      user_confirmed: row.user_confirmed ?? false,
+      status: row.status ?? null,
+    })),
+    constraints: (session.decision_context?.constraints ?? []).map((row) => ({
+      constraint_id: row.constraint_id,
+      statement: row.statement,
+      source_turn_id: row.source_turn_id,
+      user_confirmed: row.user_confirmed ?? false,
+      status: row.status ?? null,
+    })),
+  };
+}
+
+function e2dAsrRecords(session: POJUSessionState) {
+  return (session.intake_answer_sources ?? []).map((row) => ({
+    source_turn_id: row.source_turn_id,
+    raw_user_statement: row.raw_user_statement,
+  }));
+}
+
+function e2dHistoryRecords(session: POJUSessionState) {
+  return (session.messages ?? []).map((row) => ({
+    role: row.role,
+    client_id: row.client_id ?? null,
+    content: row.content,
+  }));
+}
+
+function e2dDedicatedIdentity(session: POJUSessionState) {
+  return {
+    open_conflicts: e2dOpenConflicts(session).map((row) => ({
+      conflict_id: row.conflict_id,
+      state: row.state,
+      fact_ids: [...row.fact_ids],
+    })),
+    last_sent_conflict:
+      session.decision_understanding?.last_sent_question?.conflict_clarification ??
+      null,
+    pending: session.pending_answer_resolution
+      ? {
+          status: session.pending_answer_resolution.status,
+          clarification_plan_id:
+            session.pending_answer_resolution.clarification_plan_id ?? null,
+          items: (session.pending_answer_resolution.unresolved_items ?? []).map(
+            (item) => ({
+              item_id: item.item_id,
+              source_turn_id: item.source_turn_id,
+            }),
+          ),
+        }
+      : null,
+    control: session.pending_intake_control
+      ? {
+          status: session.pending_intake_control.status,
+          clarification_plan_id:
+            session.pending_intake_control.clarification_plan_id ?? null,
+          items: (session.pending_intake_control.items ?? []).map((item) => ({
+            item_id: item.item_id,
+            kind: item.kind,
+            status: item.status,
+          })),
+        }
+      : null,
+  };
+}
+
+function e2dBudgetSnapshot(session: POJUSessionState) {
+  return {
+    asked: budgetAsked(session),
+    claims: [
+      ...(session.decision_understanding?.budget.clarification_claims ?? []),
+    ].map((row) => ({
+      plan_id: row.plan_id,
+      status: row.status,
+    })),
+  };
+}
+
+function e2dFailEvidence(session: POJUSessionState) {
+  const assistant = lastAssistant(session);
+  const audit = assistant?.meta?.di2_formal_ask_audit as
+    | { reason?: string | null }
+    | undefined;
+  return {
+    fail_copy: assistant?.content ?? null,
+    m1_fail_closed: assistant?.meta?.m1_fail_closed ?? null,
+    m1_outcome: assistant?.meta?.m1_outcome ?? null,
+    m1_ask_error: assistant?.meta?.m1_ask_error ?? null,
+    m1_persist_error: assistant?.meta?.m1_persist_error ?? null,
+    formal_ask_reason: audit?.reason ?? null,
+    protection: session.intake_protection ?? null,
+  };
+}
+
+function e2dObservableFailText(evidence: ReturnType<typeof e2dFailEvidence>): string {
+  return [
+    evidence.fail_copy,
+    evidence.m1_outcome,
+    evidence.m1_ask_error,
+    evidence.m1_persist_error,
+    evidence.formal_ask_reason,
+  ]
+    .filter((row): row is string => typeof row === "string" && row.length > 0)
+    .join(" ");
+}
+
+async function e2dStartCollecting(input: {
+  label: string;
+  capture: CapturedRouteTurn;
+}): Promise<E2DRouteState> {
+  const prepared = await prepareFreshAuthoritativeSession(input.label);
+  const first = await submitFreshFirst({
+    session: prepared.session,
+    revision: prepared.revision,
+    statement: fixture.MARCUS_PUBLIC_FIRST,
+    clientTurnId: `${input.label}_first`,
+    capture: input.capture,
+  });
+  assert.equal(first.ok, true, `${input.label}: opening must succeed`);
+  assert.equal(input.capture.e1_calls, 1, `${input.label}: opening must call E1 once`);
+  assert.equal(
+    input.capture.old_primary_calls,
+    0,
+    `${input.label}: opening must not call old Primary`,
+  );
+  assert.ok(
+    first.session.decision_understanding?.last_sent_question?.question_text,
+    `${input.label}: opening must send a real question`,
+  );
+  return { session: first.session, revision: first.session_revision };
+}
+
+async function e2dSubmitOrdinaryAnswer(input: {
+  label: string;
+  state: E2DRouteState;
+  statement: string;
+  clientTurnId: string;
+  capture: CapturedRouteTurn;
+}): Promise<E2DRouteState> {
+  const beforeE1 = input.capture.e1_calls;
+  const beforeOld = input.capture.old_primary_calls;
+  const result = await submitOrdinary({
+    prepared: {
+      session: input.state.session,
+      revision: input.state.revision,
+      pending: pendingFromSession(input.state.session),
+    },
+    statement: input.statement,
+    clientTurnId: input.clientTurnId,
+    capture: input.capture,
+  });
+  if (!result.ok) {
+    e2dBlock(`${input.label}_ordinary_submit_failed`, {
+      assistant: lastAssistant(result.session)?.content ?? null,
+      m1: lastAssistant(result.session)?.meta ?? null,
+    });
+  }
+  assert.equal(
+    input.capture.e1_calls,
+    beforeE1 + 1,
+    `${input.label}: ordinary precondition must call E1 once`,
+  );
+  assert.equal(
+    input.capture.old_primary_calls,
+    beforeOld,
+    `${input.label}: ordinary precondition must not call old Primary`,
+  );
+  return { session: result.session, revision: result.session_revision };
+}
+
+async function e2dAdvanceToFactRole(input: {
+  label: string;
+  state: E2DRouteState;
+  capture: CapturedRouteTurn;
+  plan: { current: E2DTurnPlan | { kind: "dedicated" } | { kind: "opening" } };
+}): Promise<E2DRouteState> {
+  let state = input.state;
+  for (let i = 0; i < 4; i += 1) {
+    const role = e2dLastRole(state.session);
+    if (!fixture.bareLightInterviewRole(role).includes("constraint")) {
+      return state;
+    }
+    const answer = ordinaryAnswerForPending(pendingFromSession(state.session));
+    input.plan.current = {
+      classification: "clear_answer",
+      protectionKind: "valid_answer",
+      changes: answer.changes,
+      statement: answer.statement,
+    };
+    state = await e2dSubmitOrdinaryAnswer({
+      label: `${input.label}_advance_${i + 1}`,
+      state,
+      statement: answer.statement,
+      clientTurnId: `${input.label}_advance_${i + 1}`,
+      capture: input.capture,
+    });
+  }
+  e2dBlock(`${input.label}_precondition_blocked`, {
+    reason: "no_fact_role_question",
+    role: state.session.decision_understanding?.last_sent_question?.fact_role_codes ?? [],
+  });
+}
+
+async function e2dBindClarificationCas(): Promise<void> {
+  const {
+    releaseClarificationClaimCas,
+    reserveClarificationClaimCas,
+  } = await import("../lib/poju/decision-intake/clarification-claim-cas");
+  const { bindClarificationCasApi } = await import(
+    "../lib/poju/decision-intake/clarification-cas-bridge"
+  );
+  bindClarificationCasApi({
+    reserveClarificationClaimCas,
+    releaseClarificationClaimCas,
+  });
+}
+
+async function prepareE2DConflictClarificationAuthority(label: string): Promise<{
+  session: POJUSessionState;
+  revision: number;
+  helper_calls: Record<string, number>;
+  conflict_id: string;
+  fact_ids: string[];
+}> {
+  // Route+D1 cannot legally send the conflict clarification: after the
+  // contradiction write, dedicated_flow clears material_gap_need_ids, ordinary
+  // need authorization fails, and bindConflictClarificationToPlan never runs.
+  // Astra-authorized fallback: reuse the existing B2 helper chain, then commit
+  // that real session into the authority store. Dedicated answer still goes
+  // through submitAuthoritativeChatTurn.
+  await e2dBindClarificationCas();
+  const record = await initializeAuthoritativeSession({
+    original_question: "Should I stay or take the offer?",
+    device_id: `dev_e2d_${label}`,
+  });
+  await fixture.setDi21DateClock(fixture.DI21_SYNTH_NOW);
+  const start = await fixture.buildAnswerSession({
+    sessionId: record.session_id,
+    locale: "en",
+    originalQuestion: "Should I stay or take the offer?",
+    lastQuestion: "Which options are actually available right now?",
+  });
+  const first = "I can stay at the current company.";
+  const write = await fixture.captureLightSpecialOrdinary({
+    label: `${label}_first`,
+    session: start,
+    statement: first,
+    sourceTurnId: `${label}_first`,
+    locale: "en",
+    injectOutput: ({ request }) =>
+      fixture.syntheticLightSpecialOutput({
+        request,
+        statement: first,
+        locale: "en",
+        changes: [
+          {
+            kind: "reality_fact",
+            source_quote: first,
+            role_code_hint: e2dLastRole(start),
+            certainty: "explicit",
+            text: first,
+          },
+        ],
+      }),
+  });
+  if (write.constructor_error || !write.session) {
+    e2dBlock(`${label}_helper_first_blocked`, {
+      constructor_error: write.constructor_error,
+      persist_error: write.persist_error ?? null,
+    });
+  }
+  const afterFirst = write.session;
+  const second = "I cannot stay; the only real option is the Austin offer.";
+  const contradicted = await fixture.captureLightSpecialOrdinary({
+    label: `${label}_second`,
+    session: afterFirst,
+    statement: second,
+    sourceTurnId: `${label}_second`,
+    locale: "en",
+    injectOutput: ({ request }) => {
+      const lastDirs = new Set(request.last_question?.dir_ids ?? []);
+      const associated = request.inquiry.catalog.find((row) => {
+        if (!row.formal_selection_eligible) return false;
+        const need = REPORT_INFORMATION_NEEDS.find((item) => item.need_id === row.need_id);
+        return (need?.dir_ids ?? []).some((dirId) => lastDirs.has(dirId));
+      });
+      return fixture.syntheticLightSpecialOutput({
+        request,
+        statement: second,
+        locale: "en",
+        classification: "contradiction",
+        protectionKind: "valid_answer",
+        askMode: "ask",
+        preferredNeedId: associated?.need_id ?? fixture.DI21_NEED_CONSTRAINTS,
+        changes: [
+          {
+            kind: "reality_fact",
+            source_quote: second,
+            role_code_hint: e2dLastRole(afterFirst),
+            certainty: "explicit",
+            text: second,
+          },
+        ],
+      });
+    },
+  });
+  if (contradicted.constructor_error || !contradicted.session) {
+    e2dBlock(`${label}_helper_second_blocked`, {
+      constructor_error: contradicted.constructor_error,
+      persist_error: contradicted.persist_error ?? null,
+    });
+  }
+  const conflictSession = contradicted.session;
+  const open = e2dOpenConflicts(conflictSession);
+  if (open.length < 1) {
+    e2dBlock(`${label}_helper_conflict_blocked`, {
+      reason: "real_open_conflict_missing",
+      conflicts: conflictSession.decision_context?.conflicts ?? [],
+    });
+  }
+  const conflict = open[0]!;
+  const conflictFacts = conflict.fact_ids
+    .map((id) =>
+      (conflictSession.decision_context?.reality_facts ?? []).find(
+        (row) => row.fact_id === id,
+      ),
+    )
+    .filter((row): row is NonNullable<typeof row> => Boolean(row));
+  const conflictDirs = new Set(
+    conflictFacts.flatMap((fact) => fact.related_dir_ids ?? []),
+  );
+  const plan = contradicted.plan;
+  const planDirs = plan?.dir_ids ?? [];
+  const dirMatch = planDirs.some((dirId) => conflictDirs.has(dirId));
+  if (!plan || !dirMatch) {
+    e2dBlock(`${label}_helper_plan_unmatched`, {
+      plan_need_ids: plan?.need_ids ?? [],
+      plan_dir_ids: planDirs,
+      conflict_dir_ids: [...conflictDirs],
+      persist_error: contradicted.persist_error ?? null,
+    });
+  }
+  const boundPlan = bindConflictClarificationToPlan(conflictSession, plan);
+  if (
+    boundPlan.conflict_clarification?.conflict_id !== conflict.conflict_id ||
+    !sameFactIdMembership(
+      boundPlan.conflict_clarification?.fact_ids ?? [],
+      conflict.fact_ids,
+    ) ||
+    boundPlan.collection_mode !== "clarification" ||
+    boundPlan.question_text !== clarificationQuestionText(conflictFacts)
+  ) {
+    e2dBlock(`${label}_helper_bind_blocked`, {
+      bound: boundPlan.conflict_clarification ?? null,
+      collection_mode: boundPlan.collection_mode,
+      question_text: boundPlan.question_text,
+    });
+  }
+  const attached = await fixture.attachLightSpecialAuthorizedSend({
+    round: {
+      session: conflictSession,
+      plan: boundPlan,
+      authorized_question: boundPlan.question_text,
+      response_text: contradicted.response_text,
+      suggested_replies: contradicted.suggested_replies,
+    },
+    turnId: `${label}_second`,
+    assistantTurnId: `${label}_asst_second`,
+    locale: "en",
+    now: fixture.DI21_SYNTH_NOW,
+  });
+  const sent =
+    attached.session.decision_understanding?.last_sent_question
+      ?.conflict_clarification ?? null;
+  if (!sent || sent.conflict_id !== conflict.conflict_id) {
+    e2dBlock(`${label}_helper_attach_blocked`, {
+      last_sent:
+        attached.session.decision_understanding?.last_sent_question ?? null,
+    });
+  }
+  const finalized = finalizeClarificationClaimsForDurableCommit(
+    attached.session,
+    fixture.DI21_SYNTH_NOW,
+  );
+  const confirmed = (
+    finalized.decision_understanding?.budget.clarification_claims ?? []
+  ).filter((row) => row.plan_id === boundPlan.plan_id && row.status === "confirmed");
+  if (confirmed.length !== 1) {
+    e2dBlock(`${label}_helper_claim_blocked`, {
+      claims: finalized.decision_understanding?.budget.clarification_claims ?? [],
+    });
+  }
+  const snapshot = {
+    ...finalized,
+    session_id: record.session_id,
+    session_revision: record.revision,
+  };
+  const seeded = await commitAuthoritativeSessionUpdate({
+    sessionId: record.session_id,
+    expectedRevision: record.revision,
+    expectedGeneration: record.session_generation,
+    snapshot,
+    last_committed_turn_id: `${label}_second`,
+  });
+  const helper_calls = {
+    first: write.call_count,
+    second: contradicted.call_count,
+  };
+  console.log(
+    `E2D_CONFLICT_HELPER ${JSON.stringify({
+      helper_calls,
+      conflict_id: conflict.conflict_id,
+      fact_ids: conflict.fact_ids,
+      plan_id: boundPlan.plan_id,
+      last_sent:
+        snapshot.decision_understanding?.last_sent_question?.conflict_clarification ??
+        null,
+      revision: seeded.revision,
+    })}`,
+  );
+  return {
+    session: { ...snapshot, session_revision: seeded.revision },
+    revision: seeded.revision,
+    helper_calls,
+    conflict_id: conflict.conflict_id,
+    fact_ids: [...conflict.fact_ids],
+  };
+}
+
+async function e2dSubmitDedicatedAnswer(input: {
+  label: string;
+  state: E2DRouteState;
+  statement: string;
+  clientTurnId: string;
+  capture: CapturedRouteTurn;
+  expectedRevision?: number;
+  signal?: AbortSignal;
+  allowZeroCalls?: boolean;
+  appendMessage?: boolean;
+}): Promise<{
+  result: Awaited<ReturnType<typeof submitOrdinary>> | null;
+  thrown: unknown;
+}> {
+  e2dResetCapture(input.capture);
+  let result: Awaited<ReturnType<typeof submitOrdinary>> | null = null;
+  let thrown: unknown = null;
+  try {
+    result = await submitOrdinary({
+      prepared: {
+        session: input.state.session,
+        revision: input.state.revision,
+        pending: pendingFromSession(input.state.session),
+      },
+      statement: input.statement,
+      clientTurnId: input.clientTurnId,
+      expectedRevision: input.expectedRevision,
+      signal: input.signal,
+      appendMessage: input.appendMessage,
+      capture: input.capture,
+    });
+  } catch (err) {
+    thrown = err;
+  }
+  console.log(
+    `${input.label} ${JSON.stringify({
+      e1_calls: input.capture.e1_calls,
+      old_primary_calls: input.capture.old_primary_calls,
+      thrown: thrown instanceof Error ? thrown.message : thrown,
+      result_ok: result?.ok ?? false,
+      sse_complete: input.capture.sse_frames.some((row) => row.type === "complete"),
+      last_e1_special:
+        (
+          input.capture.last_e1_request as
+            | (LightInterviewRequest & { special?: { mode?: string } })
+            | null
+        )?.special?.mode ?? null,
+      old_user_keys: input.capture.last_old_user
+        ? Object.keys(input.capture.last_old_user)
+        : [],
+    })}`,
+  );
+  if (
+    input.allowZeroCalls !== true &&
+    input.capture.e1_calls === 0 &&
+    input.capture.old_primary_calls === 0
+  ) {
+    e2dBlock(`${input.label}_dedicated_entry_blocked`, {
+      thrown: thrown instanceof Error ? thrown.message : thrown,
+      assistant: result ? lastAssistant(result.session)?.content ?? null : null,
+      pending: result?.session.pending_answer_resolution ?? input.state.session.pending_answer_resolution ?? null,
+      control: result?.session.pending_intake_control ?? input.state.session.pending_intake_control ?? null,
+      conflict:
+        input.state.session.decision_understanding?.last_sent_question
+          ?.conflict_clarification ?? null,
+    });
+  }
+  return { result, thrown };
+}
+
+type E2DSpecialView = LightInterviewRequest & {
+  special?: {
+    mode?: string;
+    context?: Record<string, unknown>;
+  };
+};
+
+function e2dSpecialView(capture: CapturedRouteTurn): E2DSpecialView | null {
+  return (capture.last_e1_request as E2DSpecialView | null) ?? null;
+}
+
+function e2dAsrForTurn(session: POJUSessionState, turnId: string) {
+  return (session.intake_answer_sources ?? []).find(
+    (row) => row.source_turn_id === turnId,
+  );
+}
+
+function assertE2DZeroReportSideEffects(
+  session: POJUSessionState,
+  label: string,
+): void {
+  assert.equal(confirmationEventCount(session), 0, `${label}: 0 confirmation events`);
+  assert.equal(
+    session.decision_context?.status ?? null,
+    "draft",
+    `${label}: 0 freeze, DC must stay draft`,
+  );
+  assert.equal(
+    (session.dc_freeze_receipts ?? []).length,
+    0,
+    `${label}: 0 freeze receipts`,
+  );
+  assert.equal(
+    (session.freeze_bound_report_jobs ?? []).length,
+    0,
+    `${label}: 0 report jobs`,
+  );
+  assert.equal(
+    session.pending_decision_report_job_id ?? null,
+    null,
+    `${label}: 0 pending report job`,
+  );
+  assert.equal(
+    session.main_delivery_done ?? false,
+    false,
+    `${label}: 0 billing/delivery completion`,
+  );
+}
+
+async function assertE2DDedicatedSuccess(input: {
+  label: string;
+  capture: CapturedRouteTurn;
+  before: POJUSessionState;
+  result: Awaited<ReturnType<typeof submitOrdinary>> | null;
+  thrown: unknown;
+  statement: string;
+  clientTurnId: string;
+  mode: "conflict_clarification" | "pending_answer" | "pending_control";
+}): Promise<POJUSessionState> {
+  assert.equal(input.thrown, null, `${input.label}: dedicated turn must not throw`);
+  assert.ok(input.result, `${input.label}: dedicated turn must return a route result`);
+  assertRealRoute(input.capture);
+  assert.equal(input.capture.e1_calls, 1, `${input.label}: E1 once`);
+  assert.equal(input.capture.old_primary_calls, 0, `${input.label}: old Primary zero`);
+  const request = e2dSpecialView(input.capture);
+  assert.ok(request, `${input.label}: E1 dedicated request required`);
+  assert.equal(request?.special?.mode, input.mode, `${input.label}: special.mode`);
+  assert.deepEqual(request?.inquiry.catalog ?? null, [], `${input.label}: catalog=[]`);
+  assert.deepEqual(
+    request?.inquiry.material_gaps ?? null,
+    [],
+    `${input.label}: material_gaps=[]`,
+  );
+  assert.equal(request?.inquiry.can_ask, false, `${input.label}: can_ask=false`);
+  assert.equal(request?.inquiry.must_ask, false, `${input.label}: must_ask=false`);
+  assert.equal(request?.current_message?.text, input.statement);
+  assert.equal(request?.current_message?.id, input.clientTurnId);
+  assert.ok(
+    Array.isArray(request?.history) && request!.history.length > 0,
+    `${input.label}: history must be present`,
+  );
+  const output = input.capture.last_e1_output;
+  assert.ok(output, `${input.label}: dedicated model output required`);
+  assert.equal(output?.next ?? null, null, `${input.label}: next=null`);
+  assert.deepEqual(output?.need_opinions ?? null, [], `${input.label}: need_opinions=[]`);
+  if (input.mode === "conflict_clarification") {
+    const sent =
+      input.before.decision_understanding?.last_sent_question?.conflict_clarification;
+    assert.equal(request?.special?.context?.conflict_id, sent?.conflict_id);
+    assert.deepEqual(
+      request?.special?.context?.authorized_fact_ids ?? null,
+      sent?.fact_ids ?? null,
+    );
+  }
+  if (input.mode === "pending_answer") {
+    const item = input.before.pending_answer_resolution?.unresolved_items?.[0];
+    assert.equal(request?.special?.context?.item_id, item?.item_id);
+    assert.equal(request?.special?.context?.source_turn_id, item?.source_turn_id);
+  }
+  if (input.mode === "pending_control") {
+    const item = input.before.pending_intake_control?.items?.[0];
+    assert.equal(request?.special?.context?.item_id, item?.item_id);
+    assert.equal(request?.special?.context?.control_kind, item?.kind);
+  }
+  const after = input.result!.session;
+  const asr = e2dAsrForTurn(after, input.clientTurnId);
+  assert.ok(asr, `${input.label}: dedicated ASR required`);
+  assert.equal(asr?.raw_user_statement, input.statement);
+  const server = await requireAuthoritativeSession(after.session_id);
+  assert.equal(server.revision, input.result!.session_revision);
+  assertE2DZeroReportSideEffects(after, input.label);
+  assert.equal(
+    input.capture.sse_frames.some((row) => row.type === "personal_analysis_pending"),
+    false,
+    `${input.label}: dedicated turn must not start PFA`,
+  );
+  return after;
+}
+
+async function e2dPreparePendingClarification(input: {
+  label: string;
+  capture: CapturedRouteTurn;
+  plan: { current: E2DTurnPlan | { kind: "dedicated" } | { kind: "opening" } | { kind: "goal_change"; statement: string; quote: string } };
+}): Promise<E2DRouteState> {
+  let state = await e2dStartCollecting({
+    label: input.label,
+    capture: input.capture,
+  });
+  const role = e2dLastRole(state.session);
+  const semantic = fixture.d1SemanticAnswerForRole(role);
+  const quote = semantic.quote;
+  const vagueStatement = `Maybe ${quote} is still the open point.`;
+  input.plan.current = {
+    classification: "vague_answer",
+    protectionKind: "valid_uncertain",
+    changes: [
+      e2dLocatedChange({
+        statement: vagueStatement,
+        quote,
+        role,
+        certainty: "unclear",
+      }),
+    ],
+    statement: vagueStatement,
+  };
+  state = await e2dSubmitOrdinaryAnswer({
+    label: `${input.label}_vague`,
+    state,
+    statement: vagueStatement,
+    clientTurnId: `${input.label}_vague`,
+    capture: input.capture,
+  });
+  const pendingItem =
+    state.session.pending_answer_resolution?.unresolved_items?.[0] ?? null;
+  const sentPlanId =
+    state.session.decision_understanding?.last_sent_question?.plan_id ?? null;
+  const clarificationPlanId =
+    state.session.pending_answer_resolution?.clarification_plan_id ?? null;
+  if (
+    !e2dPendingActive(state.session) ||
+    !pendingItem ||
+    !sentPlanId ||
+    !clarificationPlanId ||
+    sentPlanId !== clarificationPlanId ||
+    !state.session.decision_understanding?.last_sent_question?.question_text
+  ) {
+    e2dBlock(`${input.label}_precondition_blocked`, {
+      reason: "vague_answer_did_not_create_and_send_pending_clarification",
+      pending: state.session.pending_answer_resolution ?? null,
+      last_sent: state.session.decision_understanding?.last_sent_question ?? null,
+    });
+  }
+  return state;
+}
+
+async function e2dPrepareControlClarification(input: {
+  label: string;
+  capture: CapturedRouteTurn;
+  plan: { current: E2DTurnPlan | { kind: "dedicated" } | { kind: "opening" } | { kind: "goal_change"; statement: string; quote: string } };
+}): Promise<E2DRouteState> {
+  let state = await e2dStartCollecting({
+    label: input.label,
+    capture: input.capture,
+  });
+  const aspectStatement =
+    "The hard limit depends on something I still need to check.";
+  input.plan.current = {
+    classification: "partial_answer",
+    protectionKind: "valid_uncertain",
+    changes: [],
+    unresolvedAspects: ["the binding time limit is still unchecked"],
+    statement: aspectStatement,
+  };
+  state = await e2dSubmitOrdinaryAnswer({
+    label: `${input.label}_aspect`,
+    state,
+    statement: aspectStatement,
+    clientTurnId: `${input.label}_aspect`,
+    capture: input.capture,
+  });
+  const controlItem = state.session.pending_intake_control?.items?.[0] ?? null;
+  const sentPlanId =
+    state.session.decision_understanding?.last_sent_question?.plan_id ?? null;
+  const clarificationPlanId =
+    state.session.pending_intake_control?.clarification_plan_id ?? null;
+  if (
+    !e2dControlActive(state.session) ||
+    !controlItem ||
+    !sentPlanId ||
+    !clarificationPlanId ||
+    sentPlanId !== clarificationPlanId ||
+    !state.session.decision_understanding?.last_sent_question?.question_text
+  ) {
+    e2dBlock(`${input.label}_precondition_blocked`, {
+      reason: "unresolved_aspect_did_not_create_and_send_control_plan",
+      control: state.session.pending_intake_control ?? null,
+      last_sent: state.session.decision_understanding?.last_sent_question ?? null,
+    });
+  }
+  return state;
+}
+
+async function e2dPrepareGoalChangeControl(input: {
+  label: string;
+  capture: CapturedRouteTurn;
+  plan: { current: E2DTurnPlan | { kind: "dedicated" } | { kind: "opening" } | { kind: "goal_change"; statement: string; quote: string } };
+}): Promise<E2DRouteState> {
+  let state = await e2dStartCollecting({
+    label: input.label,
+    capture: input.capture,
+  });
+  const statement = "I want to change this decision to whether I should move to Austin now.";
+  const quote = "whether I should move to Austin now";
+  input.plan.current = { kind: "goal_change", statement, quote };
+  state = await e2dSubmitOrdinaryAnswer({
+    label: `${input.label}_goal`,
+    state,
+    statement,
+    clientTurnId: `${input.label}_goal`,
+    capture: input.capture,
+  });
+  const item = state.session.pending_intake_control?.items?.[0] ?? null;
+  if (
+    !e2dControlActive(state.session) ||
+    item?.kind !== "goal_change" ||
+    item.proposed_decision_target !== quote
+  ) {
+    e2dBlock(`${input.label}_precondition_blocked`, {
+      reason: "goal_change_did_not_queue_control",
+      control: state.session.pending_intake_control ?? null,
+      last_sent: state.session.decision_understanding?.last_sent_question ?? null,
+    });
+  }
+  return state;
 }
 
 function confirmationEventCount(session: POJUSessionState): number {
@@ -6424,6 +7495,1200 @@ async function main() {
         },
         persistStore,
       );
+    });
+
+    await check("e2d_conflict_clarification_route_must_use_e1_not_old_primary", async () => {
+      const capture = emptyCapture();
+      await withIsolatedRoute(
+        e2dHooks(capture, (request, statement) =>
+          e2dDedicatedStub(request, statement),
+        ),
+        capture,
+        async () => {
+          const prepared = await prepareE2DConflictClarificationAuthority(
+            "e2d_conflict",
+          );
+          const sent =
+            prepared.session.decision_understanding?.last_sent_question
+              ?.conflict_clarification ?? null;
+          if (
+            e2dOpenConflicts(prepared.session).length < 1 ||
+            !sent?.conflict_id ||
+            (sent.fact_ids ?? []).length < 2
+          ) {
+            e2dBlock("e2d_conflict_precondition_blocked", {
+              reason: "helper_did_not_bind_conflict_clarification",
+              open_conflicts: e2dOpenConflicts(prepared.session),
+              last_sent:
+                prepared.session.decision_understanding?.last_sent_question ??
+                null,
+              helper_calls: prepared.helper_calls,
+            });
+          }
+          console.log(
+            `E2D_CONFLICT_ROUTE_LEFTOVER ${JSON.stringify({
+              observation:
+                "actual_route_can_write_open_conflict_but_cannot_ordinary_plan_authorize_under_d1",
+              setup: "approved_b2_helper_chain",
+              conflict_id: prepared.conflict_id,
+              fact_ids: prepared.fact_ids,
+            })}`,
+          );
+          const beforeFacts = [
+            ...(prepared.session.decision_context?.reality_facts ?? []),
+          ].map((row) => row.fact_id);
+          const submitted = await e2dSubmitDedicatedAnswer({
+            label: "E2D_CONFLICT_CALLS",
+            state: {
+              session: prepared.session,
+              revision: prepared.revision,
+            },
+            statement: "The first statement is the accurate one.",
+            clientTurnId: "e2d_conflict_select",
+            capture,
+          });
+          const after = await assertE2DDedicatedSuccess({
+            label: "e2d_conflict_select",
+            capture,
+            before: prepared.session,
+            result: submitted.result,
+            thrown: submitted.thrown,
+            statement: "The first statement is the accurate one.",
+            clientTurnId: "e2d_conflict_select",
+            mode: "conflict_clarification",
+          });
+          const resolved = (after.decision_context?.conflicts ?? []).find(
+            (row) => row.conflict_id === sent!.conflict_id,
+          );
+          assert.equal(resolved?.state, "clarified");
+          assert.equal(
+            (resolved?.fact_ids ?? []).every((id) => beforeFacts.includes(id)),
+            true,
+          );
+          assert.equal(
+            beforeFacts.every((id) =>
+              (after.decision_context?.reality_facts ?? []).some(
+                (row) => row.fact_id === id,
+              ),
+            ),
+            true,
+          );
+        },
+      );
+    });
+
+    await check("e2d_pending_answer_route_must_use_e1_not_old_primary", async () => {
+      const capture = emptyCapture();
+      const plan: { current: E2DPlanCurrent } = { current: { kind: "opening" } };
+      await withIsolatedRoute(
+        e2dHooks(capture, (request, statement) =>
+          e2dOpeningOrPlannedOutput({
+            request,
+            statement,
+            plan: plan.current,
+          }),
+        ),
+        capture,
+        async () => {
+          const state = await e2dPreparePendingClarification({
+            label: "e2d_pending",
+            capture,
+            plan,
+          });
+          const item =
+            state.session.pending_answer_resolution?.unresolved_items?.[0] ?? null;
+          const originalAsr = e2dAsrForTurn(
+            state.session,
+            item?.source_turn_id ?? "",
+          );
+          plan.current = { kind: "dedicated" };
+          const submitted = await e2dSubmitDedicatedAnswer({
+            label: "E2D_PENDING_CALLS",
+            state,
+            statement: "Yes, that window is definite.",
+            clientTurnId: "e2d_pending_explicit",
+            capture,
+          });
+          const after = await assertE2DDedicatedSuccess({
+            label: "e2d_pending_explicit",
+            capture,
+            before: state.session,
+            result: submitted.result,
+            thrown: submitted.thrown,
+            statement: "Yes, that window is definite.",
+            clientTurnId: "e2d_pending_explicit",
+            mode: "pending_answer",
+          });
+          assert.equal(e2dPendingActive(after), false);
+          const kept = e2dAsrForTurn(after, item?.source_turn_id ?? "");
+          assert.equal(kept?.raw_user_statement, originalAsr?.raw_user_statement);
+          const boundFact = (after.decision_context?.reality_facts ?? []).find(
+            (row) => row.source_turn_id === item?.source_turn_id,
+          );
+          const boundConstraint = (after.decision_context?.constraints ?? []).find(
+            (row) => row.source_turn_id === item?.source_turn_id,
+          );
+          assert.ok(boundFact || boundConstraint, "pending bind must write the original item");
+          assert.equal(boundFact?.user_confirmed ?? boundConstraint?.user_confirmed, false);
+        },
+      );
+    });
+
+    await check("e2d_pending_control_route_must_use_e1_not_old_primary", async () => {
+      const capture = emptyCapture();
+      const plan: { current: E2DPlanCurrent } = { current: { kind: "opening" } };
+      await withIsolatedRoute(
+        e2dHooks(capture, (request, statement) =>
+          e2dOpeningOrPlannedOutput({
+            request,
+            statement,
+            plan: plan.current,
+          }),
+        ),
+        capture,
+        async () => {
+          const state = await e2dPrepareControlClarification({
+            label: "e2d_control",
+            capture,
+            plan,
+          });
+          const beforeFacts = factCount(state.session);
+          plan.current = { kind: "dedicated" };
+          const submitted = await e2dSubmitDedicatedAnswer({
+            label: "E2D_CONTROL_CALLS",
+            state,
+            statement: "The written offer expires in three weeks.",
+            clientTurnId: "e2d_control_substantial",
+            capture,
+          });
+          const after = await assertE2DDedicatedSuccess({
+            label: "e2d_control_substantial",
+            capture,
+            before: state.session,
+            result: submitted.result,
+            thrown: submitted.thrown,
+            statement: "The written offer expires in three weeks.",
+            clientTurnId: "e2d_control_substantial",
+            mode: "pending_control",
+          });
+          assert.ok(
+            factCount(after) > beforeFacts,
+            "substantial control clarification must write the corresponding evidence",
+          );
+        },
+      );
+    });
+
+    await check("e2d_conflict_ambiguous_does_not_resolve", async () => {
+      const capture = emptyCapture();
+      await withIsolatedRoute(
+        e2dHooks(capture, (request, statement) => {
+          const special = e2dSpecialRequest(request);
+          const context = (special.special?.context ?? {}) as Record<string, unknown>;
+          return fixture.syntheticLightSpecialOutput({
+            request: special,
+            statement,
+            locale: "en",
+            classification: "vague_answer",
+            protectionKind: "valid_uncertain",
+            conflict_clarification_resolution: {
+              conflict_id:
+                typeof context.conflict_id === "string" ? context.conflict_id : "",
+              resolution: "uncertain",
+              selected_fact_id: null,
+              intent_certainty: "ambiguous",
+              evidence_summary: "user did not choose a fact",
+            },
+          });
+        }),
+        capture,
+        async () => {
+          const prepared = await prepareE2DConflictClarificationAuthority(
+            "e2d_conflict_ambiguous",
+          );
+          const beforeFacts = factCount(prepared.session);
+          const submitted = await e2dSubmitDedicatedAnswer({
+            label: "E2D_CONFLICT_AMBIGUOUS",
+            state: { session: prepared.session, revision: prepared.revision },
+            statement: "I am still not sure which statement is accurate.",
+            clientTurnId: "e2d_conflict_ambiguous",
+            capture,
+          });
+          const after = await assertE2DDedicatedSuccess({
+            label: "e2d_conflict_ambiguous",
+            capture,
+            before: prepared.session,
+            result: submitted.result,
+            thrown: submitted.thrown,
+            statement: "I am still not sure which statement is accurate.",
+            clientTurnId: "e2d_conflict_ambiguous",
+            mode: "conflict_clarification",
+          });
+          assert.equal(e2dOpenConflicts(after).length >= 1, true);
+          assert.equal(factCount(after), beforeFacts);
+        },
+      );
+    });
+
+    await check("e2d_conflict_unauthorized_identity_does_not_resolve", async () => {
+      const capture = emptyCapture();
+      await withIsolatedRoute(
+        e2dHooks(capture, (request, statement) => {
+          const special = e2dSpecialRequest(request);
+          const context = (special.special?.context ?? {}) as Record<string, unknown>;
+          return fixture.syntheticLightSpecialOutput({
+            request: special,
+            statement,
+            locale: "en",
+            conflict_clarification_resolution: {
+              conflict_id:
+                typeof context.conflict_id === "string" ? context.conflict_id : "",
+              resolution: "select_fact",
+              selected_fact_id: "fact_not_authorized",
+              intent_certainty: "explicit",
+              evidence_summary: "selected an unauthorized fact",
+            },
+          });
+        }),
+        capture,
+        async () => {
+          const prepared = await prepareE2DConflictClarificationAuthority(
+            "e2d_conflict_unauth",
+          );
+          const beforeFacts = factCount(prepared.session);
+          const submitted = await e2dSubmitDedicatedAnswer({
+            label: "E2D_CONFLICT_UNAUTH",
+            state: { session: prepared.session, revision: prepared.revision },
+            statement: "Use a fact that was never in this conflict.",
+            clientTurnId: "e2d_conflict_unauth",
+            capture,
+          });
+          assert.equal(capture.e1_calls, 1);
+          assert.equal(capture.old_primary_calls, 0);
+          const after = submitted.result?.session ?? prepared.session;
+          const conflict = (after.decision_context?.conflicts ?? []).find(
+            (row) => row.conflict_id === prepared.conflict_id,
+          );
+          assert.equal(conflict?.state, "open");
+          assert.equal(factCount(after), beforeFacts);
+          assertE2DZeroReportSideEffects(after, "e2d_conflict_unauth");
+        },
+      );
+    });
+
+    await check("e2d_pending_unclear_keeps_item_without_known_fact", async () => {
+      const capture = emptyCapture();
+      const plan: { current: E2DPlanCurrent } = { current: { kind: "opening" } };
+      await withIsolatedRoute(
+        e2dHooks(capture, (request, statement) => {
+          if (plan.current.kind !== "dedicated") {
+            return e2dOpeningOrPlannedOutput({
+              request,
+              statement,
+              plan: plan.current,
+            });
+          }
+          const special = e2dSpecialRequest(request);
+          const context = (special.special?.context ?? {}) as Record<string, unknown>;
+          return fixture.syntheticLightSpecialOutput({
+            request: special,
+            statement,
+            locale: "en",
+            classification: "vague_answer",
+            protectionKind: "valid_uncertain",
+            pending_answer_resolution: {
+              item_id: typeof context.item_id === "string" ? context.item_id : "",
+              source_turn_id:
+                typeof context.source_turn_id === "string"
+                  ? context.source_turn_id
+                  : "",
+              resolution: "unclear",
+              role_code: null,
+              evidence_summary: "user did not clarify the pending item",
+            },
+          });
+        }),
+        capture,
+        async () => {
+          const state = await e2dPreparePendingClarification({
+            label: "e2d_pending_unclear",
+            capture,
+            plan,
+          });
+          const beforeFacts = factCount(state.session);
+          plan.current = { kind: "dedicated" };
+          const submitted = await e2dSubmitDedicatedAnswer({
+            label: "E2D_PENDING_UNCLEAR",
+            state,
+            statement: "I am still not sure.",
+            clientTurnId: "e2d_pending_unclear",
+            capture,
+          });
+          const after = await assertE2DDedicatedSuccess({
+            label: "e2d_pending_unclear",
+            capture,
+            before: state.session,
+            result: submitted.result,
+            thrown: submitted.thrown,
+            statement: "I am still not sure.",
+            clientTurnId: "e2d_pending_unclear",
+            mode: "pending_answer",
+          });
+          assert.equal(e2dPendingActive(after), true);
+          assert.equal(factCount(after), beforeFacts);
+        },
+      );
+    });
+
+    await check("e2d_pending_refuse_follows_original_refuse_rules", async () => {
+      const capture = emptyCapture();
+      const plan: { current: E2DPlanCurrent } = { current: { kind: "opening" } };
+      await withIsolatedRoute(
+        e2dHooks(capture, (request, statement) => {
+          if (plan.current.kind !== "dedicated") {
+            return e2dOpeningOrPlannedOutput({
+              request,
+              statement,
+              plan: plan.current,
+            });
+          }
+          const special = e2dSpecialRequest(request);
+          const context = (special.special?.context ?? {}) as Record<string, unknown>;
+          return fixture.syntheticLightSpecialOutput({
+            request: special,
+            statement,
+            locale: "en",
+            classification: "declined",
+            protectionKind: "valid_declined",
+            pending_answer_resolution: {
+              item_id: typeof context.item_id === "string" ? context.item_id : "",
+              source_turn_id:
+                typeof context.source_turn_id === "string"
+                  ? context.source_turn_id
+                  : "",
+              resolution: "refuse",
+              role_code: null,
+              evidence_summary: "user refused to clarify the pending item",
+            },
+          });
+        }),
+        capture,
+        async () => {
+          const state = await e2dPreparePendingClarification({
+            label: "e2d_pending_refuse",
+            capture,
+            plan,
+          });
+          const item =
+            state.session.pending_answer_resolution?.unresolved_items?.[0] ?? null;
+          const beforeFacts = factCount(state.session);
+          plan.current = { kind: "dedicated" };
+          const submitted = await e2dSubmitDedicatedAnswer({
+            label: "E2D_PENDING_REFUSE",
+            state,
+            statement: "I will not clarify that.",
+            clientTurnId: "e2d_pending_refuse",
+            capture,
+          });
+          const after = await assertE2DDedicatedSuccess({
+            label: "e2d_pending_refuse",
+            capture,
+            before: state.session,
+            result: submitted.result,
+            thrown: submitted.thrown,
+            statement: "I will not clarify that.",
+            clientTurnId: "e2d_pending_refuse",
+            mode: "pending_answer",
+          });
+          const refuseWrites = [
+            ...(after.decision_context?.reality_facts ?? []),
+            ...(after.decision_context?.constraints ?? []),
+          ].filter((row) => row.source_turn_id === "e2d_pending_refuse");
+          assert.equal(refuseWrites.length, 0);
+          assert.equal(factCount(after), beforeFacts);
+          const original = [
+            ...(after.decision_context?.reality_facts ?? []),
+            ...(after.decision_context?.constraints ?? []),
+          ].filter((row) => row.source_turn_id === item?.source_turn_id);
+          assert.equal(
+            original.every((row) => row.user_confirmed !== true),
+            true,
+          );
+        },
+      );
+    });
+
+    await check("e2d_control_goal_change_accept_applies_after_explicit_confirm", async () => {
+      const capture = emptyCapture();
+      const plan: { current: E2DPlanCurrent } = { current: { kind: "opening" } };
+      await withIsolatedRoute(
+        e2dHooks(capture, (request, statement) =>
+          e2dOpeningOrPlannedOutput({
+            request,
+            statement,
+            plan: plan.current,
+          }),
+        ),
+        capture,
+        async () => {
+          const state = await e2dPrepareGoalChangeControl({
+            label: "e2d_goal_accept",
+            capture,
+            plan,
+          });
+          const beforeQuestion =
+            state.session.decision_context?.definition?.decision_question ?? null;
+          const beforeBp = state.session.decision_blueprint?.blueprint_version ?? 0;
+          plan.current = { kind: "dedicated" };
+          const submitted = await e2dSubmitDedicatedAnswer({
+            label: "E2D_GOAL_ACCEPT",
+            state,
+            statement: "Yes, replace the decision with that new target.",
+            clientTurnId: "e2d_goal_accept",
+            capture,
+          });
+          const after = await assertE2DDedicatedSuccess({
+            label: "e2d_goal_accept",
+            capture,
+            before: state.session,
+            result: submitted.result,
+            thrown: submitted.thrown,
+            statement: "Yes, replace the decision with that new target.",
+            clientTurnId: "e2d_goal_accept",
+            mode: "pending_control",
+          });
+          assert.notEqual(
+            after.decision_context?.definition?.decision_question ?? null,
+            beforeQuestion,
+          );
+          assert.ok(
+            (after.decision_blueprint?.blueprint_version ?? 0) > beforeBp,
+          );
+          assert.equal(confirmationEventCount(after), 0);
+        },
+      );
+    });
+
+    await check("e2d_control_goal_change_decline_does_not_apply", async () => {
+      const capture = emptyCapture();
+      const plan: { current: E2DPlanCurrent } = { current: { kind: "opening" } };
+      await withIsolatedRoute(
+        e2dHooks(capture, (request, statement) => {
+          if (plan.current.kind !== "dedicated") {
+            return e2dOpeningOrPlannedOutput({
+              request,
+              statement,
+              plan: plan.current,
+            });
+          }
+          const special = e2dSpecialRequest(request);
+          const context = (special.special?.context ?? {}) as Record<string, unknown>;
+          return fixture.syntheticLightSpecialOutput({
+            request: special,
+            statement,
+            locale: "en",
+            classification: "clear_answer",
+            protectionKind: "valid_answer",
+            pending_control_resolution: {
+              control_id: typeof context.item_id === "string" ? context.item_id : "",
+              control_kind: "goal_change",
+              resolution: "decline",
+              intent_certainty: "explicit",
+              evidence_summary: "user declined the proposed goal",
+            },
+          });
+        }),
+        capture,
+        async () => {
+          const state = await e2dPrepareGoalChangeControl({
+            label: "e2d_goal_decline",
+            capture,
+            plan,
+          });
+          const beforeQuestion =
+            state.session.decision_context?.definition?.decision_question ?? null;
+          plan.current = { kind: "dedicated" };
+          const submitted = await e2dSubmitDedicatedAnswer({
+            label: "E2D_GOAL_DECLINE",
+            state,
+            statement: "Keep the original decision target.",
+            clientTurnId: "e2d_goal_decline",
+            capture,
+          });
+          const after = await assertE2DDedicatedSuccess({
+            label: "e2d_goal_decline",
+            capture,
+            before: state.session,
+            result: submitted.result,
+            thrown: submitted.thrown,
+            statement: "Keep the original decision target.",
+            clientTurnId: "e2d_goal_decline",
+            mode: "pending_control",
+          });
+          assert.equal(
+            after.decision_context?.definition?.decision_question ?? null,
+            beforeQuestion,
+          );
+        },
+      );
+    });
+
+    await check("e2d_control_goal_change_stale_identity_does_not_apply", async () => {
+      const capture = emptyCapture();
+      const plan: { current: E2DPlanCurrent } = { current: { kind: "opening" } };
+      await withIsolatedRoute(
+        e2dHooks(capture, (request, statement) => {
+          if (plan.current.kind !== "dedicated") {
+            return e2dOpeningOrPlannedOutput({
+              request,
+              statement,
+              plan: plan.current,
+            });
+          }
+          const special = e2dSpecialRequest(request);
+          return fixture.syntheticLightSpecialOutput({
+            request: special,
+            statement,
+            locale: "en",
+            classification: "clear_answer",
+            protectionKind: "valid_answer",
+            pending_control_resolution: {
+              control_id: "stale_control_id",
+              control_kind: "goal_change",
+              resolution: "accept",
+              intent_certainty: "explicit",
+              evidence_summary: "stale control identity",
+            },
+          });
+        }),
+        capture,
+        async () => {
+          const state = await e2dPrepareGoalChangeControl({
+            label: "e2d_goal_stale",
+            capture,
+            plan,
+          });
+          const beforeQuestion =
+            state.session.decision_context?.definition?.decision_question ?? null;
+          plan.current = { kind: "dedicated" };
+          const submitted = await e2dSubmitDedicatedAnswer({
+            label: "E2D_GOAL_STALE",
+            state,
+            statement: "Yes, replace the decision with that new target.",
+            clientTurnId: "e2d_goal_stale",
+            capture,
+          });
+          assert.equal(capture.e1_calls, 1);
+          assert.equal(capture.old_primary_calls, 0);
+          const after = submitted.result?.session ?? state.session;
+          assert.equal(
+            after.decision_context?.definition?.decision_question ?? null,
+            beforeQuestion,
+          );
+          assertE2DZeroReportSideEffects(after, "e2d_goal_stale");
+        },
+      );
+    });
+
+    await check("e2d_dedicated_illegal_json_has_no_ordinary_fallback", async () => {
+      const cases: Array<{
+        label: string;
+        setup: "conflict" | "pending" | "control";
+      }> = [
+        { label: "e2d_json_conflict", setup: "conflict" },
+        { label: "e2d_json_pending", setup: "pending" },
+        { label: "e2d_json_control", setup: "control" },
+      ];
+      for (const row of cases) {
+        const capture = emptyCapture();
+        const plan: { current: E2DPlanCurrent } = { current: { kind: "opening" } };
+        await withIsolatedRoute(
+          e2dHooks(capture, (request, statement) =>
+            e2dOpeningOrPlannedOutput({
+              request,
+              statement,
+              plan: plan.current,
+            }),
+          ),
+          capture,
+          async () => {
+            let state: E2DRouteState;
+            if (row.setup === "conflict") {
+              const prepared = await prepareE2DConflictClarificationAuthority(
+                row.label,
+              );
+              state = { session: prepared.session, revision: prepared.revision };
+            } else if (row.setup === "pending") {
+              state = await e2dPreparePendingClarification({
+                label: row.label,
+                capture,
+                plan,
+              });
+            } else {
+              state = await e2dPrepareControlClarification({
+                label: row.label,
+                capture,
+                plan,
+              });
+            }
+            const beforeFacts = factCount(state.session);
+            const beforeConflict = e2dOpenConflicts(state.session).length;
+            const beforePending = e2dPendingActive(state.session);
+            const beforeControl = e2dControlActive(state.session);
+            let submitted: Awaited<ReturnType<typeof e2dSubmitDedicatedAnswer>> | null =
+              null;
+            await runWithAuthoritativeChatTestHooks(
+              {
+                ...e2dHooks(capture, () => ({})),
+                lightInterviewPrimaryE1: {
+                  lunaCaller: createE1Caller({
+                    capture,
+                    rawContent: "{not-json",
+                    buildOutput: () => ({}),
+                  }),
+                },
+              },
+              async () => {
+                submitted = await e2dSubmitDedicatedAnswer({
+                  label: row.label.toUpperCase(),
+                  state,
+                  statement: "The first statement is the accurate one.",
+                  clientTurnId: `${row.label}_turn`,
+                  capture,
+                });
+              },
+            );
+            assert.ok(submitted, `${row.label}: dedicated illegal JSON must submit`);
+            assert.equal(capture.e1_calls, 1, `${row.label}: E1 once`);
+            assert.equal(capture.old_primary_calls, 0, `${row.label}: no old fallback`);
+            const after = submitted!.result?.session ?? state.session;
+            assert.equal(factCount(after), beforeFacts);
+            assert.equal(e2dOpenConflicts(after).length, beforeConflict);
+            assert.equal(e2dPendingActive(after), beforePending);
+            assert.equal(e2dControlActive(after), beforeControl);
+            assertE2DZeroReportSideEffects(after, row.label);
+          },
+        );
+      }
+    });
+
+    await check("e2d_dedicated_incomplete_deps_fail_closed", async () => {
+      const cases: Array<{
+        label: string;
+        setup: "conflict" | "pending" | "control";
+      }> = [
+        { label: "e2d_incomplete_conflict", setup: "conflict" },
+        { label: "e2d_incomplete_pending", setup: "pending" },
+        { label: "e2d_incomplete_control", setup: "control" },
+      ];
+      const ran: string[] = [];
+      const failures: Array<{ label: string; error: string }> = [];
+      for (const row of cases) {
+        const capture = emptyCapture();
+        const plan: { current: E2DPlanCurrent } = { current: { kind: "opening" } };
+        try {
+          await withIsolatedRoute(
+            e2dHooks(capture, (request, statement) =>
+              e2dOpeningOrPlannedOutput({
+                request,
+                statement,
+                plan: plan.current,
+              }),
+            ),
+            capture,
+            async () => {
+              let state: E2DRouteState;
+              if (row.setup === "conflict") {
+                const prepared = await prepareE2DConflictClarificationAuthority(
+                  row.label,
+                );
+                state = { session: prepared.session, revision: prepared.revision };
+              } else if (row.setup === "pending") {
+                state = await e2dPreparePendingClarification({
+                  label: row.label,
+                  capture,
+                  plan,
+                });
+              } else {
+                state = await e2dPrepareControlClarification({
+                  label: row.label,
+                  capture,
+                  plan,
+                });
+              }
+              const beforeSession = cloneJson(state.session);
+              assert.ok(
+                beforeSession.decision_context,
+                `${row.label}: before session must be the full local session`,
+              );
+              const beforeFacts = e2dFactRecords(beforeSession);
+              const beforeIdentity = e2dDedicatedIdentity(beforeSession);
+              const beforeAsr = e2dAsrRecords(beforeSession);
+              const beforeHistory = e2dHistoryRecords(beforeSession);
+              const beforeBudget = e2dBudgetSnapshot(beforeSession);
+              const beforeProtection = beforeSession.intake_protection ?? null;
+              let submitted: Awaited<
+                ReturnType<typeof e2dSubmitDedicatedAnswer>
+              > | null = null;
+              await runWithAuthoritativeChatTestHooks(
+                e2dIncompleteHooks(capture),
+                async () => {
+                  submitted = await e2dSubmitDedicatedAnswer({
+                    label: row.label.toUpperCase(),
+                    state,
+                    statement: "The first statement is the accurate one.",
+                    clientTurnId: `${row.label}_turn`,
+                    capture,
+                    allowZeroCalls: true,
+                  });
+                },
+              );
+              if (row.setup === "pending") {
+                const pendingAfter = submitted?.result?.session ?? null;
+                const pendingComplete =
+                  capture.sse_frames.find((frame) => frame.type === "complete") ??
+                  null;
+                let pendingServerRev: number | null = null;
+                let pendingServerCommitted: string | null = null;
+                try {
+                  const pendingServer = await requireAuthoritativeSession(
+                    state.session.session_id,
+                  );
+                  pendingServerRev = pendingServer.revision;
+                  pendingServerCommitted =
+                    pendingServer.last_committed_turn_id ?? null;
+                } catch (serverErr) {
+                  pendingServerRev = null;
+                  pendingServerCommitted =
+                    serverErr instanceof Error
+                      ? serverErr.message
+                      : String(serverErr);
+                }
+                console.log(
+                  `E2D_INCOMPLETE_PENDING_DIAG ${JSON.stringify({
+                    label: row.label,
+                    prep_pending_active: e2dPendingActive(beforeSession),
+                    prep_pending: beforeIdentity.pending,
+                    thrown:
+                      submitted?.thrown instanceof Error
+                        ? submitted.thrown.message
+                        : submitted?.thrown ?? null,
+                    result_ok: submitted?.result?.ok ?? false,
+                    facts_before: factCount(beforeSession),
+                    facts_after: pendingAfter ? factCount(pendingAfter) : null,
+                    identity_before: beforeIdentity,
+                    identity_after: pendingAfter
+                      ? e2dDedicatedIdentity(pendingAfter)
+                      : null,
+                    budget_before: beforeBudget,
+                    budget_after: pendingAfter
+                      ? e2dBudgetSnapshot(pendingAfter)
+                      : null,
+                    asr_before: beforeAsr.length,
+                    asr_after: pendingAfter
+                      ? e2dAsrRecords(pendingAfter).length
+                      : null,
+                    history_before: beforeHistory.length,
+                    history_after: pendingAfter
+                      ? e2dHistoryRecords(pendingAfter).length
+                      : null,
+                    fail_evidence: pendingAfter
+                      ? e2dFailEvidence(pendingAfter)
+                      : null,
+                    m1_reason: pendingAfter
+                      ? lastAssistant(pendingAfter)?.meta?.m1_ask_error ??
+                        lastAssistant(pendingAfter)?.meta?.m1_outcome ??
+                        null
+                      : null,
+                    sse_complete: pendingComplete?.type ?? null,
+                    sse_revision: pendingComplete?.session_revision ?? null,
+                    client_revision: submitted?.result?.session_revision ?? null,
+                    server_revision: pendingServerRev,
+                    last_committed_turn_id: pendingServerCommitted,
+                    after_pending_active: pendingAfter
+                      ? e2dPendingActive(pendingAfter)
+                      : null,
+                    e1_calls: capture.e1_calls,
+                    old_primary_calls: capture.old_primary_calls,
+                  })}`,
+                );
+              }
+              assert.equal(capture.e1_calls, 0, `${row.label}: incomplete E1 zero`);
+              assert.equal(
+                capture.old_primary_calls,
+                0,
+                `${row.label}: incomplete old zero`,
+              );
+              assert.equal(
+                submitted?.thrown ?? null,
+                null,
+                `${row.label}: incomplete dedicated turn must return a client result`,
+              );
+              assert.ok(
+                submitted?.result,
+                `${row.label}: incomplete dedicated turn must return the full local session`,
+              );
+              const result = submitted!.result!;
+              assert.equal(result.ok, true, `${row.label}: route result must be ok`);
+              const after = result.session;
+              assert.ok(
+                after.decision_context,
+                `${row.label}: returned session must be the full local session, not a privacy shell`,
+              );
+              assert.deepEqual(
+                e2dFactRecords(after),
+                beforeFacts,
+                `${row.label}: fact identity and content must stay unchanged`,
+              );
+              assert.deepEqual(
+                e2dDedicatedIdentity(after),
+                beforeIdentity,
+                `${row.label}: dedicated identity and unresolved state must stay unchanged`,
+              );
+              const afterAsr = e2dAsrRecords(after);
+              for (const rowAsr of beforeAsr) {
+                assert.deepEqual(
+                  afterAsr.find(
+                    (item) => item.source_turn_id === rowAsr.source_turn_id,
+                  ) ?? null,
+                  rowAsr,
+                  `${row.label}: original ASR ${rowAsr.source_turn_id} must stay`,
+                );
+              }
+              const afterHistory = e2dHistoryRecords(after);
+              assert.deepEqual(
+                afterHistory.slice(0, beforeHistory.length),
+                beforeHistory,
+                `${row.label}: original history must stay`,
+              );
+              assert.deepEqual(
+                e2dBudgetSnapshot(after),
+                beforeBudget,
+                `${row.label}: budget must stay unchanged`,
+              );
+              assertE2DZeroReportSideEffects(after, row.label);
+              if (row.setup === "conflict") {
+                assert.equal(e2dOpenConflicts(after).length >= 1, true);
+                assert.equal(
+                  after.decision_understanding?.last_sent_question
+                    ?.conflict_clarification?.conflict_id,
+                  beforeIdentity.last_sent_conflict?.conflict_id,
+                );
+              }
+              if (row.setup === "pending") {
+                assert.equal(e2dPendingActive(after), true);
+                const pendingAssistant = lastAssistant(after);
+                const audit = pendingAssistant?.meta?.di2_formal_ask_audit;
+                assert.equal(
+                  audit?.reason,
+                  "call_failed:light_interview_candidate_incomplete",
+                );
+                assert.equal(audit?.status, "not_required");
+                const pendingBody = pendingAssistant?.content ?? "";
+                assert.equal(
+                  pendingBody.includes("light_interview_candidate_incomplete"),
+                  false,
+                  `${row.label}: user-visible body must not contain internal incomplete code`,
+                );
+                assert.equal(
+                  pendingBody.includes("call_failed"),
+                  false,
+                  `${row.label}: user-visible body must not contain internal call_failed code`,
+                );
+              }
+              if (row.setup === "control") {
+                assert.equal(e2dControlActive(after), true);
+              }
+              const failEvidence = e2dFailEvidence(after);
+              const failText = e2dObservableFailText(failEvidence);
+              assert.equal(
+                failText.includes("light_interview_candidate_incomplete"),
+                true,
+                `${row.label}: incomplete deps must surface light_interview_candidate_incomplete`,
+              );
+              const complete = assertRealRoute(capture);
+              const server = await requireAuthoritativeSession(
+                state.session.session_id,
+              );
+              assert.equal(server.content_policy ?? "local_private", "local_private");
+              assert.equal(server.session_snapshot.decision_context ?? null, null);
+              assert.deepEqual(server.session_snapshot.messages ?? [], []);
+              assert.equal(
+                (server.session_snapshot.intake_answer_sources ?? []).length,
+                0,
+              );
+              assert.equal(server.revision, result.session_revision);
+              assert.equal(complete.session_revision, result.session_revision);
+              assert.equal(after.session_revision, result.session_revision);
+              assert.equal(
+                server.last_committed_turn_id,
+                `${row.label}_turn`,
+              );
+              assert.ok(
+                typeof server.snapshot_hash === "string" &&
+                  server.snapshot_hash.length > 0,
+                `${row.label}: server snapshot hash required`,
+              );
+              console.log(
+                `E2D_INCOMPLETE ${JSON.stringify({
+                  label: row.label,
+                  e1_calls: capture.e1_calls,
+                  old_primary_calls: capture.old_primary_calls,
+                  facts_before: factCount(beforeSession),
+                  facts_after: factCount(after),
+                  identity_before: beforeIdentity,
+                  identity_after: e2dDedicatedIdentity(after),
+                  budget_before: beforeBudget,
+                  budget_after: e2dBudgetSnapshot(after),
+                  fail_copy_present:
+                    failEvidence.fail_copy ===
+                    pivotChatCopy("en").answer_interpretation_failed,
+                  protection_before: beforeProtection,
+                  protection_after: failEvidence.protection,
+                  fail_evidence: failEvidence,
+                  client_revision: result.session_revision,
+                  server_revision: server.revision,
+                  last_committed_turn_id: server.last_committed_turn_id,
+                  snapshot_hash: server.snapshot_hash,
+                  sse_complete: complete.type,
+                })}`,
+              );
+            },
+          );
+          ran.push(row.label);
+        } catch (err) {
+          console.log(
+            `E2D_INCOMPLETE_CATCH ${JSON.stringify({
+              label: row.label,
+              message: err instanceof Error ? err.message : String(err),
+              stack: err instanceof Error ? err.stack ?? null : null,
+            })}`,
+          );
+          failures.push({
+            label: row.label,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      assert.deepEqual(
+        ran.concat(failures.map((row) => row.label)).sort(),
+        cases.map((row) => row.label).sort(),
+        "all three incomplete-deps cases must run",
+      );
+      assert.equal(ran.length, 3, `incomplete cases ran: ${ran.join(",")}`);
+      assert.deepEqual(failures, []);
+    });
+
+    await check("e2d_dedicated_uninjected_keeps_old_primary", async () => {
+      const cases: Array<{
+        label: string;
+        setup: "conflict" | "pending" | "control";
+        contextKey: string;
+      }> = [
+        {
+          label: "e2d_uninjected_conflict",
+          setup: "conflict",
+          contextKey: "conflict_clarification_context",
+        },
+        {
+          label: "e2d_uninjected_pending",
+          setup: "pending",
+          contextKey: "pending_answer_context",
+        },
+        {
+          label: "e2d_uninjected_control",
+          setup: "control",
+          contextKey: "pending_control_context",
+        },
+      ];
+      for (const row of cases) {
+        const capture = emptyCapture();
+        const plan: { current: E2DPlanCurrent } = { current: { kind: "opening" } };
+        await withIsolatedRoute(
+          e2dHooks(capture, (request, statement) =>
+            e2dOpeningOrPlannedOutput({
+              request,
+              statement,
+              plan: plan.current,
+            }),
+          ),
+          capture,
+          async () => {
+            let state: E2DRouteState;
+            if (row.setup === "conflict") {
+              const prepared = await prepareE2DConflictClarificationAuthority(
+                row.label,
+              );
+              state = { session: prepared.session, revision: prepared.revision };
+            } else if (row.setup === "pending") {
+              state = await e2dPreparePendingClarification({
+                label: row.label,
+                capture,
+                plan,
+              });
+            } else {
+              state = await e2dPrepareControlClarification({
+                label: row.label,
+                capture,
+                plan,
+              });
+            }
+            await runWithAuthoritativeChatTestHooks(
+              e2dUninjectedHooks(capture),
+              async () => {
+                await e2dSubmitDedicatedAnswer({
+                  label: row.label.toUpperCase(),
+                  state,
+                  statement: "The first statement is the accurate one.",
+                  clientTurnId: `${row.label}_turn`,
+                  capture,
+                });
+              },
+            );
+            assert.equal(capture.e1_calls, 0, `${row.label}: uninjected E1 zero`);
+            assert.equal(capture.old_primary_calls, 1, `${row.label}: old Primary reachable`);
+            assert.equal(
+              Object.prototype.hasOwnProperty.call(
+                capture.last_old_user ?? {},
+                row.contextKey,
+              ),
+              true,
+              `${row.label}: old request must carry ${row.contextKey}`,
+            );
+          },
+        );
+      }
+    });
+
+    await check("e2d_dedicated_replay_stale_cancel_have_zero_second_call", async () => {
+      const cases: Array<{
+        label: string;
+        setup: "conflict" | "pending" | "control";
+        statement: string;
+      }> = [
+        {
+          label: "e2d_life_conflict",
+          setup: "conflict",
+          statement: "The first statement is the accurate one.",
+        },
+        {
+          label: "e2d_life_pending",
+          setup: "pending",
+          statement: "Yes, that window is definite.",
+        },
+        {
+          label: "e2d_life_control",
+          setup: "control",
+          statement: "The written offer expires in three weeks.",
+        },
+      ];
+      for (const row of cases) {
+        const capture = emptyCapture();
+        const plan: { current: E2DPlanCurrent } = { current: { kind: "opening" } };
+        await withIsolatedRoute(
+          e2dHooks(capture, (request, statement) =>
+            row.setup === "conflict"
+              ? e2dDedicatedStub(request, statement)
+              : e2dOpeningOrPlannedOutput({
+                  request,
+                  statement,
+                  plan: plan.current,
+                }),
+          ),
+          capture,
+          async () => {
+            let state: E2DRouteState;
+            if (row.setup === "conflict") {
+              const prepared = await prepareE2DConflictClarificationAuthority(
+                row.label,
+              );
+              state = { session: prepared.session, revision: prepared.revision };
+            } else if (row.setup === "pending") {
+              state = await e2dPreparePendingClarification({
+                label: row.label,
+                capture,
+                plan,
+              });
+            } else {
+              state = await e2dPrepareControlClarification({
+                label: row.label,
+                capture,
+                plan,
+              });
+            }
+            if (row.setup !== "conflict") plan.current = { kind: "dedicated" };
+
+            const controller = new AbortController();
+            controller.abort();
+            await e2dSubmitDedicatedAnswer({
+              label: `${row.label}_CANCEL`,
+              state,
+              statement: row.statement,
+              clientTurnId: `${row.label}_cancel`,
+              capture,
+              signal: controller.signal,
+              allowZeroCalls: true,
+            });
+            assert.equal(capture.e1_calls, 0);
+            assert.equal(capture.old_primary_calls, 0);
+            const afterCancel = await requireAuthoritativeSession(
+              state.session.session_id,
+            );
+            assert.equal(afterCancel.revision, state.revision);
+
+            const stale = await e2dSubmitDedicatedAnswer({
+              label: `${row.label}_STALE`,
+              state,
+              statement: row.statement,
+              clientTurnId: `${row.label}_stale`,
+              capture,
+              expectedRevision: state.revision - 1,
+              allowZeroCalls: true,
+            });
+            assert.ok(stale.thrown instanceof ClientSessionAuthorityError);
+            assert.equal(
+              (stale.thrown as ClientSessionAuthorityError).body.code,
+              "session_revision_conflict",
+            );
+            assert.equal(capture.e1_calls, 0);
+            assert.equal(capture.old_primary_calls, 0);
+            const afterStale = await requireAuthoritativeSession(
+              state.session.session_id,
+            );
+            assert.equal(afterStale.revision, state.revision);
+
+            const first = await e2dSubmitDedicatedAnswer({
+              label: `${row.label}_FIRST`,
+              state,
+              statement: row.statement,
+              clientTurnId: `${row.label}_first`,
+              capture,
+            });
+            assert.equal(capture.e1_calls, 1);
+            assert.equal(capture.old_primary_calls, 0);
+            assert.ok(first.result);
+            const factsAfterFirst = factCount(first.result!.session);
+            const replay = await e2dSubmitDedicatedAnswer({
+              label: `${row.label}_REPLAY`,
+              state: {
+                session: first.result!.session,
+                revision: first.result!.session_revision,
+              },
+              statement: row.statement,
+              clientTurnId: `${row.label}_first`,
+              capture,
+              appendMessage: false,
+              allowZeroCalls: true,
+            });
+            assert.equal(capture.e1_calls, 0);
+            assert.equal(capture.old_primary_calls, 0);
+            assert.equal(
+              factCount(replay.result?.session ?? first.result!.session),
+              factsAfterFirst,
+            );
+          },
+        );
+      }
     });
 
     await check("e3a_uninjected_default_path_stays_isolated", async () => {
