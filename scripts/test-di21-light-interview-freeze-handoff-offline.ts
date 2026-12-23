@@ -5,8 +5,9 @@
  *
  * Genuine existing C special-interview collection, legal stop, original
  * evaluateDecisionSufficiency and DIR/NA/role authority. D2 adds latest-summary
- * click confirmation, legal promotion, and in-memory freeze. Does not generate
- * reports or call real models.
+ * click confirmation, legal promotion, and in-memory freeze. D3 checks that a
+ * real D2 freeze can be handed to the existing eight-page report input
+ * contracts. Does not generate reports or call real models.
  */
 
 import "fake-indexeddb/auto";
@@ -1401,6 +1402,11 @@ async function main(): Promise<void> {
   });
 
   await runD2Acceptance({
+    fixture,
+    refreshDecisionUnderstanding,
+  });
+
+  await runD3Acceptance({
     fixture,
     refreshDecisionUnderstanding,
   });
@@ -9425,6 +9431,54 @@ function createD2OfflineStore(session: POJUSessionState) {
   };
 }
 
+function createD3SharedRefStore(session: POJUSessionState) {
+  const state = {
+    current: d2Clone(session),
+    failNext: false,
+    commits: 0,
+  };
+  return {
+    state,
+    load: () => state.current,
+    persist: async (
+      _previous: POJUSessionState,
+      next: POJUSessionState,
+      _key: string,
+      expected?: {
+        context_id: string;
+        context_version: number;
+        session_revision?: number;
+        session_id?: string;
+        evidence_fingerprint?: string;
+      },
+    ) => {
+      if (state.failNext) {
+        state.failNext = false;
+        return { session: state.current, committed: false, error: "persist_failed" };
+      }
+      if (
+        expected &&
+        (state.current.decision_context?.context_id !== expected.context_id ||
+          state.current.decision_context?.version !== expected.context_version ||
+          (expected.session_revision != null &&
+            state.current.session_revision !== expected.session_revision) ||
+          (expected.session_id != null && state.current.session_id !== expected.session_id))
+      ) {
+        return { session: state.current, committed: false, error: "cas_mismatch" };
+      }
+      if (
+        expected?.evidence_fingerprint &&
+        d2AuthoritativeEvidenceFingerprint(state.current) !== expected.evidence_fingerprint
+      ) {
+        return { session: state.current, committed: false, error: "cas_mismatch" };
+      }
+      state.current = d2Clone(next);
+      state.commits += 1;
+      return { session: state.current, committed: true };
+    },
+  };
+}
+
 function d2DisplayedKeyDetailIds(review: {
   key_details: Array<{ display_text: string; evidence_ids: string[]; classifications: string[] }>;
 }): string[] {
@@ -13647,6 +13701,2330 @@ async function runD2Acceptance(input: {
   const blocked = branches.filter((row) => row.status === "BLOCKED");
   console.log(
     `D2_ACCEPTANCE_SUMMARY ${JSON.stringify({
+      branches,
+      failed: failed.map((row) => row.name),
+      blocked: blocked.map((row) => row.name),
+      missing_required: missingRequired,
+    })}`,
+  );
+  if (failed.length > 0 || blocked.length > 0 || missingRequired.length > 0) {
+    process.exitCode = 1;
+  }
+}
+
+type D3PrepareSuccess = {
+  ok: true;
+  snapshot: {
+    sessionId: string;
+    freezeId: string;
+    decisionContextVersion: number;
+    contentHash: string;
+    snapshotSchemaVersion: number;
+    reportSchemaVersion: string;
+    frozenAt: string;
+    decisionContext: NonNullable<POJUSessionState["decision_context"]>;
+    binding: { context_id: string; context_version: number; context_hash: string };
+  };
+  binding: {
+    sessionId: string;
+    freezeId: string;
+    decisionContextVersion: number;
+    contentHash: string;
+    snapshotSchemaVersion: number;
+    reportSchemaVersion: string;
+    contextId: string;
+  };
+  idempotency_key: string;
+};
+
+type D3PrepareFailure = { ok: false; reason: string };
+type D3PrepareResult = D3PrepareSuccess | D3PrepareFailure;
+type D3Handoff = ReturnType<
+  typeof import("../lib/poju/decision-intake/light-interview-freeze-handoff").createLightInterviewFreezeHandoff
+> & {
+  prepareReportHandoff?: () => Promise<D3PrepareResult>;
+};
+
+type D3Store = ReturnType<typeof createD2OfflineStore> | ReturnType<typeof createD3SharedRefStore>;
+
+function d3PrepareFn(handoff: D3Handoff): (() => Promise<D3PrepareResult>) | null {
+  return typeof handoff.prepareReportHandoff === "function"
+    ? () => handoff.prepareReportHandoff!()
+    : null;
+}
+
+function d3AuthoritySnap(store: D3Store) {
+  const session = store.load();
+  return {
+    commits: store.state.commits,
+    events: (session.confirmation_events ?? []).length,
+    versions: (session.decision_context_versions ?? []).length,
+    jobs: (session.freeze_bound_report_jobs ?? []).length,
+    status: session.decision_context?.status ?? null,
+    version: session.decision_context?.version ?? null,
+    hash: session.decision_context?.content_hash ?? null,
+    receipts: (session.dc_freeze_receipts ?? []).length,
+  };
+}
+
+function d3MatchingFinalVersions(session: POJUSessionState) {
+  const dc = session.decision_context;
+  if (!dc) return [];
+  return (session.decision_context_versions ?? []).filter(
+    (row) =>
+      row.context_id === dc.context_id &&
+      row.version === dc.version &&
+      row.status === "final",
+  );
+}
+
+function d3MissingPrepare(
+  detail: Record<string, unknown>,
+): { status: "FAIL"; detail: Record<string, unknown> } {
+  return {
+    status: "FAIL",
+    detail: { ...detail, reason: "prepare_report_handoff_missing" },
+  };
+}
+
+async function d3RealConfirmFreeze(input: {
+  session: POJUSessionState;
+  now: string;
+  store?: D3Store;
+  persist?: D3Store["persist"];
+  loadSession?: () => POJUSessionState | Promise<POJUSessionState>;
+}): Promise<
+  | {
+      ok: true;
+      store: D3Store;
+      handoff: D3Handoff;
+      built: Extract<
+        Awaited<ReturnType<D3Handoff["buildSummary"]>>,
+        { ok: true }
+      >;
+      confirmed: Extract<
+        Awaited<ReturnType<D3Handoff["confirmLatestSummary"]>>,
+        { ok: true }
+      >;
+      clickId: string;
+    }
+  | { ok: false; detail: unknown }
+> {
+  const handoffMod = await import("../lib/poju/decision-intake/light-interview-freeze-handoff");
+  const store = input.store ?? createD2OfflineStore(input.session);
+  const handoff = handoffMod.createLightInterviewFreezeHandoff({
+    session_id: input.session.session_id,
+    persist: input.persist ?? store.persist,
+    loadSession: input.loadSession ?? store.load,
+    nowIso: () => input.now,
+  }) as D3Handoff;
+  const built = await handoff.buildSummary(store.load());
+  if (!built.ok) return { ok: false, detail: { reason: "d3_summary_rejected", built } };
+  const clickId = handoff.nextClickActionId();
+  const confirmed = await handoff.confirmLatestSummary({
+    event: d2ConfirmEvent({
+      sessionId: input.session.session_id,
+      reviewId: built.review.review_id,
+      reviewRevision: built.review.review_revision,
+      actionId: clickId,
+      now: input.now,
+    }),
+  });
+  if (!confirmed.ok) {
+    return { ok: false, detail: { reason: "d3_d2_confirm_failed", confirmed } };
+  }
+  if (
+    confirmed.freeze.ok !== true ||
+    confirmed.freeze.skipped === true ||
+    confirmed.session.decision_context?.status !== "final"
+  ) {
+    return { ok: false, detail: { reason: "d3_d2_freeze_incomplete", confirmed } };
+  }
+  return { ok: true, store, handoff, built, confirmed, clickId };
+}
+
+async function d3LegacyPageFeeds(session: POJUSessionState) {
+  const { DECISION_PAGE_IDS } = await import("../lib/llm/pro/delivery/page-feed-matrix");
+  const {
+    pageReceivesDecisionContextFeed,
+    buildDecisionContextPageFeed,
+    formatDecisionContextSliceForPage,
+  } = await import("../lib/poju/decision-context/dc-page-feed");
+  const report = await import("../lib/poju/decision-intake/freeze-bound-report");
+  const versions = d3MatchingFinalVersions(session);
+  const frozen = versions[0] ?? session.decision_context;
+  if (!frozen) {
+    return { ok: false as const, reason: "d3_legacy_frozen_missing" };
+  }
+  const loaded = report.loadAuthoritativeFreeze(session, {
+    freezeId: report.freezeIdFromBinding({
+      context_id: frozen.context_id,
+      context_version: frozen.version,
+      context_hash: frozen.content_hash ?? "",
+    }),
+    expected_hash: frozen.content_hash ?? "",
+  });
+  report.verifyFrozenSnapshot(loaded.frozen, loaded.binding);
+  const snapshot = report.createFrozenReportSnapshot({
+    sessionId: session.session_id,
+    frozen: loaded.frozen,
+    binding: loaded.binding,
+  });
+  const binding = report.reportBindingFromSnapshot(snapshot);
+  const pages = DECISION_PAGE_IDS.map((pageId) => {
+    const receives = pageReceivesDecisionContextFeed(pageId);
+    return {
+      pageId,
+      receives,
+      feed: receives ? buildDecisionContextPageFeed(loaded.frozen, pageId) : null,
+      formatted: formatDecisionContextSliceForPage(loaded.frozen, pageId),
+    };
+  });
+  return {
+    ok: true as const,
+    freezeId: loaded.freezeId,
+    binding,
+    idempotency_key: report.buildReportIdempotencyKey({
+      sessionId: binding.sessionId,
+      freezeId: binding.freezeId,
+      reportSchemaVersion: binding.reportSchemaVersion,
+    }),
+    pages,
+    snapshot_dc: snapshot.decisionContext,
+  };
+}
+
+async function d3ComparePageFeeds(input: {
+  session: POJUSessionState;
+  snapshotDc: NonNullable<POJUSessionState["decision_context"]>;
+}) {
+  const legacy = await d3LegacyPageFeeds(input.session);
+  if (!legacy.ok) return { ok: false as const, reason: legacy.reason };
+  const { DECISION_PAGE_IDS } = await import("../lib/llm/pro/delivery/page-feed-matrix");
+  const {
+    pageReceivesDecisionContextFeed,
+    buildDecisionContextPageFeed,
+    formatDecisionContextSliceForPage,
+  } = await import("../lib/poju/decision-context/dc-page-feed");
+  const mismatches: unknown[] = [];
+  for (const pageId of DECISION_PAGE_IDS) {
+    const legacyPage = legacy.pages.find((row) => row.pageId === pageId);
+    const receives = pageReceivesDecisionContextFeed(pageId);
+    const feed = receives ? buildDecisionContextPageFeed(input.snapshotDc, pageId) : null;
+    const formatted = formatDecisionContextSliceForPage(input.snapshotDc, pageId);
+    if (
+      !legacyPage ||
+      legacyPage.receives !== receives ||
+      JSON.stringify(legacyPage.feed) !== JSON.stringify(feed) ||
+      legacyPage.formatted !== formatted
+    ) {
+      mismatches.push({
+        pageId,
+        legacy_receives: legacyPage?.receives ?? null,
+        d3_receives: receives,
+        formatted_equal: legacyPage?.formatted === formatted,
+      });
+    }
+  }
+  const formal = ["01", "02", "04", "05", "06", "08"];
+  const formalOk = formal.every((pageId) =>
+    legacy.pages.some((row) => row.pageId === pageId && row.receives && row.formatted.length > 0),
+  );
+  const appendixOk = ["03", "07"].every((pageId) =>
+    legacy.pages.some((row) => row.pageId === pageId && row.receives === false && row.formatted === ""),
+  );
+  return {
+    ok: mismatches.length === 0 && formalOk && appendixOk,
+    mismatches,
+    formal_ok: formalOk,
+    appendix_ok: appendixOk,
+    page_ids: [...DECISION_PAGE_IDS],
+    freezeId: legacy.freezeId,
+    binding: legacy.binding,
+  };
+}
+
+function d3SnapEqual(
+  before: ReturnType<typeof d3AuthoritySnap>,
+  after: ReturnType<typeof d3AuthoritySnap>,
+): boolean {
+  return JSON.stringify(before) === JSON.stringify(after);
+}
+
+function d3SnapshotOmitsChatAuthority(snapshot: D3PrepareSuccess["snapshot"]): boolean {
+  const snapshotKeys = Object.keys(snapshot);
+  const dcKeys = Object.keys(snapshot.decisionContext);
+  const forbidden = [
+    "messages",
+    "intake_answer_sources",
+    "confirmation_events",
+    "pfa",
+    "chart",
+    "decision_understanding",
+  ];
+  return (
+    forbidden.every((key) => !snapshotKeys.includes(key) && !dcKeys.includes(key)) &&
+    !("raw_user_statement" in snapshot) &&
+    !("messages" in snapshot.decisionContext)
+  );
+}
+
+async function d3ValidatePreparedSuccess(input: {
+  store: D3Store;
+  prepared: D3PrepareSuccess;
+  before: ReturnType<typeof d3AuthoritySnap>;
+  expectedEvents?: number | null;
+}): Promise<{ ok: true; detail: Record<string, unknown> } | { ok: false; detail: Record<string, unknown> }> {
+  const report = await import("../lib/poju/decision-intake/freeze-bound-report");
+  const session = input.store.load();
+  const after = d3AuthoritySnap(input.store);
+  const versions = d3MatchingFinalVersions(session);
+  const versionDc = versions[0] ?? null;
+  const currentDc = session.decision_context ?? null;
+  const pages = currentDc
+    ? await d3ComparePageFeeds({
+        session,
+        snapshotDc: input.prepared.snapshot.decisionContext,
+      })
+    : { ok: false as const, reason: "dc_missing_after_prepare" };
+  const expectedFreezeId =
+    currentDc != null ? `${currentDc.context_id}@v${currentDc.version}` : null;
+  const expectedKey =
+    currentDc != null
+      ? report.buildReportIdempotencyKey({
+          sessionId: session.session_id,
+          freezeId: expectedFreezeId ?? "",
+          reportSchemaVersion: report.M22_REPORT_SCHEMA_VERSION,
+        })
+      : null;
+  const detail = {
+    version_matches: versions.length,
+    snapshot_matches_version:
+      versionDc != null &&
+      JSON.stringify(input.prepared.snapshot.decisionContext) === JSON.stringify(versionDc),
+    snapshot_matches_current:
+      currentDc != null &&
+      JSON.stringify(input.prepared.snapshot.decisionContext) === JSON.stringify(currentDc),
+    version_matches_current:
+      versionDc != null && currentDc != null && JSON.stringify(versionDc) === JSON.stringify(currentDc),
+    binding: input.prepared.binding,
+    snapshot_binding: input.prepared.snapshot.binding,
+    idempotency_key: input.prepared.idempotency_key,
+    expected_key: expectedKey,
+    schema_ok:
+      input.prepared.binding.reportSchemaVersion === report.M22_REPORT_SCHEMA_VERSION &&
+      input.prepared.binding.snapshotSchemaVersion === report.M22_SNAPSHOT_SCHEMA_VERSION &&
+      input.prepared.snapshot.reportSchemaVersion === report.M22_REPORT_SCHEMA_VERSION &&
+      input.prepared.snapshot.snapshotSchemaVersion === report.M22_SNAPSHOT_SCHEMA_VERSION,
+    hash_ok:
+      currentDc != null &&
+      input.prepared.binding.contentHash === currentDc.content_hash &&
+      input.prepared.snapshot.contentHash === currentDc.content_hash &&
+      input.prepared.snapshot.binding.context_hash === currentDc.content_hash,
+    identity_ok:
+      currentDc != null &&
+      input.prepared.binding.sessionId === session.session_id &&
+      input.prepared.binding.freezeId === expectedFreezeId &&
+      input.prepared.binding.contextId === currentDc.context_id &&
+      input.prepared.binding.decisionContextVersion === currentDc.version &&
+      input.prepared.snapshot.sessionId === session.session_id &&
+      input.prepared.snapshot.freezeId === expectedFreezeId &&
+      JSON.stringify(input.prepared.binding) ===
+        JSON.stringify(report.reportBindingFromSnapshot(input.prepared.snapshot)) &&
+      JSON.stringify(input.prepared.snapshot.binding) ===
+        JSON.stringify({
+          context_id: currentDc.context_id,
+          context_version: currentDc.version,
+          context_hash: currentDc.content_hash,
+        }),
+    omits_chat_authority: d3SnapshotOmitsChatAuthority(input.prepared.snapshot),
+    live_asr_retained: (session.intake_answer_sources ?? []).length > 0,
+    live_events_retained: after.events === input.before.events && after.events > 0,
+    live_messages_retained: (session.messages ?? []).length > 0,
+    side_effects_unchanged: d3SnapEqual(input.before, after),
+    events: after.events,
+    pages,
+    before: input.before,
+    after,
+  };
+  if (versions.length !== 1) {
+    return { ok: false, detail: { ...detail, reason: "d3_matching_version_not_exactly_one" } };
+  }
+  if (input.expectedEvents != null && after.events !== input.expectedEvents) {
+    return { ok: false, detail: { ...detail, reason: "d3_event_count_mismatch" } };
+  }
+  if (
+    !detail.snapshot_matches_version ||
+    !detail.snapshot_matches_current ||
+    !detail.version_matches_current ||
+    !detail.schema_ok ||
+    !detail.hash_ok ||
+    !detail.identity_ok ||
+    !detail.omits_chat_authority ||
+    !detail.live_asr_retained ||
+    !detail.live_events_retained ||
+    !detail.live_messages_retained ||
+    !detail.side_effects_unchanged ||
+    input.prepared.idempotency_key !== expectedKey ||
+    !pages.ok
+  ) {
+    return { ok: false, detail: { ...detail, reason: "d3_handoff_inconsistent" } };
+  }
+  return { ok: true, detail };
+}
+
+function d3RejectCallOk(input: {
+  prepared: D3PrepareResult | null;
+  expectedReason: string;
+  before: ReturnType<typeof d3AuthoritySnap>;
+  after: ReturnType<typeof d3AuthoritySnap>;
+  beforeSession?: POJUSessionState;
+  afterSession?: POJUSessionState;
+}): boolean {
+  return (
+    input.prepared != null &&
+    input.prepared.ok === false &&
+    input.prepared.reason === input.expectedReason &&
+    d3SnapEqual(input.before, input.after) &&
+    (input.beforeSession == null ||
+      input.afterSession == null ||
+      JSON.stringify(input.beforeSession) === JSON.stringify(input.afterSession))
+  );
+}
+
+async function d3AssertRejectPrepare(input: {
+  handoff: D3Handoff;
+  store: D3Store;
+  expectedReason: string;
+}): Promise<
+  | {
+      ok: true;
+      prepared: D3PrepareFailure;
+      before: ReturnType<typeof d3AuthoritySnap>;
+      after: ReturnType<typeof d3AuthoritySnap>;
+    }
+  | { ok: false; detail: Record<string, unknown> }
+> {
+  const prepare = d3PrepareFn(input.handoff);
+  if (!prepare) {
+    return { ok: false, detail: { reason: "prepare_report_handoff_missing" } };
+  }
+  const beforeSession = d2Clone(input.store.load());
+  const before = d3AuthoritySnap(input.store);
+  const prepared = await prepare();
+  const after = d3AuthoritySnap(input.store);
+  const afterSession = input.store.load();
+  const reasonOk = !prepared.ok && prepared.reason === input.expectedReason;
+  if (
+    prepared.ok ||
+    !reasonOk ||
+    !d3SnapEqual(before, after) ||
+    JSON.stringify(beforeSession) !== JSON.stringify(afterSession)
+  ) {
+    return {
+      ok: false,
+      detail: {
+        prepared,
+        expected_reason: input.expectedReason,
+        before,
+        after,
+        session_unchanged: JSON.stringify(beforeSession) === JSON.stringify(afterSession),
+        reason: prepared.ok
+          ? "d3_reject_authorized"
+          : !reasonOk
+            ? "d3_reject_reason_mismatch"
+            : "d3_reject_wrote_state",
+      },
+    };
+  }
+  return { ok: true, prepared, before, after };
+}
+
+async function runD3Acceptance(input: {
+  fixture: typeof import("./fixtures/di21-light-interview");
+  refreshDecisionUnderstanding: typeof import("../lib/poju/decision-intake/understanding-state").refreshDecisionUnderstanding;
+}): Promise<void> {
+  const { inspectLightInterviewDeliveryReadiness } = await import(
+    "../lib/poju/decision-intake/light-interview-delivery-readiness"
+  );
+  const handoffMod = await import("../lib/poju/decision-intake/light-interview-freeze-handoff");
+  const branches: D2BranchResult[] = [];
+  const record = (row: D2BranchResult) => {
+    branches.push(row);
+    console.log(`D3_ACCEPT ${JSON.stringify(row)}`);
+  };
+  await input.fixture.enableDi21DateClock(input.fixture.DI21_SYNTH_NOW);
+  try {
+    const marcus = await collectD1FromBootstrap({
+      fixture: input.fixture,
+      refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+      inspect: inspectLightInterviewDeliveryReadiness,
+      sessionId: "sess_r3d3_marcus7",
+      volunteeredOpening: true,
+    });
+    const rich = await collectD1FromBootstrap({
+      fixture: input.fixture,
+      refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+      inspect: inspectLightInterviewDeliveryReadiness,
+      sessionId: "sess_r3d3_rich3",
+      volunteeredOpening: true,
+      statement: input.fixture.MARCUS_RICH_FIRST ?? input.fixture.MARCUS_PUBLIC_FIRST,
+      claims: input.fixture.D1_RICH_OPENING_VOLUNTEERED_CLAIMS,
+    });
+    const mixed = await collectD2OrdinaryVolunteeredStakesReady({
+      fixture: input.fixture,
+      refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+      inspect: inspectLightInterviewDeliveryReadiness,
+      sessionId: "sess_r3d3_mixed",
+    });
+
+    const d3SuccessAfterPrepare = async (inputSuccess: {
+      label: string;
+      session: POJUSessionState;
+      now: string;
+      expectedEvents: number | null;
+      extra?: (prepared: D3PrepareSuccess, store: D3Store) => Record<string, unknown> | null;
+    }) => {
+      const frozen = await d3RealConfirmFreeze({
+        session: inputSuccess.session,
+        now: inputSuccess.now,
+      });
+      if (!frozen.ok) return { status: "FAIL" as const, detail: frozen.detail };
+      const afterD2 = d3AuthoritySnap(frozen.store);
+      const versions = d3MatchingFinalVersions(frozen.store.load());
+      const legacy = await d3LegacyPageFeeds(frozen.store.load());
+      const precondition = {
+        label: inputSuccess.label,
+        d2_events: afterD2.events,
+        d2_status: afterD2.status,
+        d2_commits: afterD2.commits,
+        version_matches: versions.length,
+        freeze_binding: frozen.confirmed.freeze.ok ? frozen.confirmed.freeze.pack?.binding ?? null : null,
+        legacy_ok: legacy.ok,
+        legacy_freeze_id: legacy.ok ? legacy.freezeId : null,
+      };
+      if (versions.length !== 1) {
+        return { status: "FAIL" as const, detail: { ...precondition, reason: "d3_real_freeze_version_missing" } };
+      }
+      if (inputSuccess.expectedEvents != null && afterD2.events !== inputSuccess.expectedEvents) {
+        return { status: "FAIL" as const, detail: { ...precondition, reason: "d3_event_count_mismatch" } };
+      }
+      const prepare = d3PrepareFn(frozen.handoff);
+      if (!prepare) return d3MissingPrepare(precondition);
+      const beforePrepare = d3AuthoritySnap(frozen.store);
+      const prepared = await prepare();
+      if (!prepared.ok) {
+        return { status: "FAIL" as const, detail: { ...precondition, prepared, reason: "d3_handoff_rejected" } };
+      }
+      const validated = await d3ValidatePreparedSuccess({
+        store: frozen.store,
+        prepared,
+        before: beforePrepare,
+        expectedEvents: inputSuccess.expectedEvents,
+      });
+      const extra = inputSuccess.extra?.(prepared, frozen.store) ?? null;
+      if (!validated.ok || extra) {
+        return {
+          status: "FAIL" as const,
+          detail: {
+            ...precondition,
+            ...validated.detail,
+            extra,
+            reason: extra ? "d3_success_extra_failed" : validated.ok ? "d3_success_extra_failed" : validated.detail.reason,
+          },
+        };
+      }
+      return { status: "PASS" as const, detail: { ...precondition, ...validated.detail, extra } };
+    };
+
+    record(
+      await runD2Branch("d3_marcus7_report_handoff", async () =>
+        d3SuccessAfterPrepare({
+          label: "marcus7",
+          session: marcus.session,
+          now: marcus.now,
+          expectedEvents: 12,
+        }),
+      ),
+    );
+    record(
+      await runD2Branch("d3_rich3_report_handoff", async () =>
+        d3SuccessAfterPrepare({
+          label: "rich3",
+          session: rich.session,
+          now: rich.now,
+          expectedEvents: 11,
+        }),
+      ),
+    );
+
+    record(
+      await runD2Branch("d3_legal_supplement_report_handoff", async () => {
+        const supplemented = await d2RunLegalPastAttemptSupplement({
+          fixture: input.fixture,
+          handoffMod,
+          session: marcus.session,
+          now: marcus.now,
+          sourceTurnId: "sess_r3d3_supplement",
+        });
+        if (!supplemented.ok) return { status: "FAIL", detail: supplemented.detail };
+        const oldHandoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: supplemented.store.persist,
+          loadSession: supplemented.store.load,
+          nowIso: () => marcus.now,
+        }) as D3Handoff;
+        const oldBuilt = await oldHandoff.buildSummary(marcus.session);
+        const stalePrepare = d3PrepareFn(oldHandoff);
+        const beforeStale = d3AuthoritySnap(supplemented.store);
+        const staleResult = stalePrepare ? await stalePrepare() : null;
+        const afterStale = d3AuthoritySnap(supplemented.store);
+        const confirmed = await supplemented.handoff.confirmLatestSummary({
+          event: d2ConfirmEvent({
+            sessionId: marcus.session.session_id,
+            reviewId: supplemented.rebuilt.review.review_id,
+            reviewRevision: supplemented.rebuilt.review.review_revision,
+            actionId: supplemented.handoff.nextClickActionId(),
+            now: marcus.now,
+          }),
+        });
+        if (!confirmed.ok) return { status: "FAIL", detail: { reason: "d3_supplement_confirm_failed", confirmed } };
+        const locator = supplemented.asr.interpretation?.writes?.[0]?.locators?.[0];
+        const precondition = {
+          written_statement: supplemented.written.statement,
+          quote: supplemented.quote,
+          locator_quote: locator?.source_quote ?? null,
+          old_built_ok: oldBuilt.ok,
+          stale_prepare_missing: stalePrepare == null,
+          stale_prepare_ok: staleResult?.ok ?? null,
+          stale_before: beforeStale,
+          stale_after: afterStale,
+          events: (supplemented.store.load().confirmation_events ?? []).length,
+        };
+        const prepare = d3PrepareFn(supplemented.handoff as D3Handoff);
+        if (!prepare) return d3MissingPrepare(precondition);
+        if (
+          !staleResult ||
+          staleResult.ok ||
+          staleResult.reason !== "report_handoff_unconfirmed" ||
+          !d3SnapEqual(beforeStale, afterStale)
+        ) {
+          return { status: "FAIL", detail: { ...precondition, staleResult, reason: "old_summary_handoff_accepted" } };
+        }
+        const beforePrepare = d3AuthoritySnap(supplemented.store);
+        const prepared = await prepare();
+        if (!prepared.ok) return { status: "FAIL", detail: { ...precondition, prepared, reason: "d3_handoff_rejected" } };
+        const validated = await d3ValidatePreparedSuccess({
+          store: supplemented.store,
+          prepared,
+          before: beforePrepare,
+        });
+        const snapFact = prepared.snapshot.decisionContext.reality_facts.find(
+          (row) => row.fact_id === supplemented.written.fact_id,
+        );
+        const liveAsr = (supplemented.store.load().intake_answer_sources ?? []).find(
+          (row) => row.source_turn_id === "sess_r3d3_supplement",
+        );
+        const detail = {
+          ...precondition,
+          ...validated.detail,
+          snap_statement: snapFact?.statement ?? null,
+          snap_confirmed: snapFact?.user_confirmed ?? null,
+          snap_roles: snapFact?.fact_roles ?? [],
+          snap_source: snapFact?.source_turn_id ?? null,
+          asr_locator: liveAsr?.interpretation?.writes?.[0]?.locators?.[0]?.source_quote ?? null,
+        };
+        if (!validated.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: validated.detail.reason } };
+        }
+        if (
+          snapFact?.statement !== supplemented.quote ||
+          snapFact.user_confirmed !== true ||
+          snapFact.source_turn_id !== "sess_r3d3_supplement" ||
+          !(snapFact.fact_roles ?? []).includes("past_attempt") ||
+          liveAsr?.interpretation?.writes?.[0]?.locators?.[0]?.source_quote !== supplemented.quote
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "supplement_handoff_evidence_lost" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_legal_correction_report_handoff", async () => {
+        const openingOutcome = (marcus.session.decision_context?.reality_facts ?? []).find(
+          (row) => row.source_stage === "opening" && (row.fact_roles ?? []).includes("desired_outcome"),
+        );
+        if (!openingOutcome) return { status: "FAIL", detail: { reason: "opening_desired_outcome_missing" } };
+        const store = createD2OfflineStore(marcus.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        }) as D3Handoff;
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const began = await handoff.beginUpdate(store.load());
+        const statement = "Correction: I now want a path that keeps a stable income first.";
+        const quote = "keeps a stable income first";
+        const inbound = input.fixture.appendUserAuthoredMessage(store.load(), {
+          statement,
+          sourceTurnId: "sess_r3d3_corr_outcome",
+          timestamp: marcus.now,
+        });
+        const offsets = input.fixture.quoteOffsetsAgainstTrimmed(statement, quote);
+        const updated = began.ok
+          ? await handoff.completeUpdate({
+              session: inbound,
+              statement,
+              source_turn_id: "sess_r3d3_corr_outcome",
+              locale: "en",
+              operation_id: began.operation_id,
+              interpret: ({ request }) =>
+                input.fixture.syntheticLightSpecialOutput({
+                  request,
+                  statement,
+                  locale: "en",
+                  classification: "correction",
+                  protectionKind: "valid_correction",
+                  changes: [
+                    {
+                      kind: "reality_fact",
+                      source_quote: quote,
+                      source_start: offsets.source_start,
+                      source_end: offsets.source_end,
+                      role_code_hint: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+                      certainty: "explicit",
+                      text: quote,
+                    },
+                  ],
+                  correction: {
+                    target_fact_id: openingOutcome.fact_id,
+                    role_code: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+                  },
+                }),
+            })
+          : null;
+        const written = (store.load().decision_context?.reality_facts ?? []).find((row) =>
+          (row.corrects_fact_ids ?? []).includes(openingOutcome.fact_id),
+        );
+        const rebuilt = await handoff.buildSummary(store.load());
+        if (!began.ok || !updated?.ok || !written || !rebuilt.ok) {
+          return { status: "FAIL", detail: { reason: "d3_correction_rebuild_failed", written: Boolean(written) } };
+        }
+        const confirmed = await handoff.confirmLatestSummary({
+          event: d2ConfirmEvent({
+            sessionId: marcus.session.session_id,
+            reviewId: rebuilt.review.review_id,
+            reviewRevision: rebuilt.review.review_revision,
+            actionId: handoff.nextClickActionId(),
+            now: marcus.now,
+          }),
+        });
+        if (!confirmed.ok) return { status: "FAIL", detail: { reason: "d3_correction_confirm_failed", confirmed } };
+        const precondition = {
+          old_fact_id: openingOutcome.fact_id,
+          new_fact_id: written.fact_id,
+          events: (store.load().confirmation_events ?? []).length,
+        };
+        const prepare = d3PrepareFn(handoff);
+        if (!prepare) return d3MissingPrepare(precondition);
+        const beforePrepare = d3AuthoritySnap(store);
+        const prepared = await prepare();
+        if (!prepared.ok) return { status: "FAIL", detail: { ...precondition, prepared, reason: "d3_handoff_rejected" } };
+        const validated = await d3ValidatePreparedSuccess({
+          store,
+          prepared,
+          before: beforePrepare,
+        });
+        const oldFact = prepared.snapshot.decisionContext.reality_facts.find(
+          (row) => row.fact_id === openingOutcome.fact_id,
+        );
+        const newFact = prepared.snapshot.decisionContext.reality_facts.find(
+          (row) => row.fact_id === written.fact_id,
+        );
+        const detail = {
+          ...precondition,
+          ...validated.detail,
+          old_confirmed: oldFact?.user_confirmed ?? null,
+          old_status: oldFact?.status ?? null,
+          old_source: oldFact?.source_turn_id ?? null,
+          new_confirmed: newFact?.user_confirmed ?? null,
+          new_roles: newFact?.fact_roles ?? [],
+          new_source: newFact?.source_turn_id ?? null,
+          new_corrects: newFact?.corrects_fact_ids ?? [],
+        };
+        if (!validated.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: validated.detail.reason } };
+        }
+        if (
+          !oldFact ||
+          oldFact.user_confirmed === true ||
+          oldFact.status === "confirmed" ||
+          newFact?.user_confirmed !== true ||
+          newFact.source_turn_id !== "sess_r3d3_corr_outcome" ||
+          !(newFact.fact_roles ?? []).includes("desired_outcome") ||
+          JSON.stringify(newFact.corrects_fact_ids ?? []) !== JSON.stringify([openingOutcome.fact_id])
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "correction_handoff_identity_lost" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_estimate_unpromoted_report_handoff", async () => {
+        const supplemented = await d2RunLegalPastAttemptSupplement({
+          fixture: input.fixture,
+          handoffMod,
+          session: marcus.session,
+          now: marcus.now,
+          sourceTurnId: "sess_r3d3_estimate",
+          certainty: "estimated",
+        });
+        if (!supplemented.ok) return { status: "FAIL", detail: supplemented.detail };
+        const confirmed = await supplemented.handoff.confirmLatestSummary({
+          event: d2ConfirmEvent({
+            sessionId: marcus.session.session_id,
+            reviewId: supplemented.rebuilt.review.review_id,
+            reviewRevision: supplemented.rebuilt.review.review_revision,
+            actionId: supplemented.handoff.nextClickActionId(),
+            now: marcus.now,
+          }),
+        });
+        if (!confirmed.ok) return { status: "FAIL", detail: { reason: "d3_estimate_confirm_failed", confirmed } };
+        const estimate = (supplemented.store.load().decision_context?.reality_facts ?? []).find(
+          (row) => row.fact_id === supplemented.written.fact_id,
+        );
+        const precondition = {
+          estimate_status: estimate?.status ?? null,
+          estimate_level: estimate?.verification_level ?? null,
+          estimate_confirmed: estimate?.user_confirmed ?? null,
+        };
+        if (estimate?.verification_level !== "user_estimate" || estimate.user_confirmed === true) {
+          return { status: "FAIL", detail: { ...precondition, reason: "d3_estimate_precondition_failed" } };
+        }
+        const prepare = d3PrepareFn(supplemented.handoff as D3Handoff);
+        if (!prepare) return d3MissingPrepare(precondition);
+        const beforePrepare = d3AuthoritySnap(supplemented.store);
+        const prepared = await prepare();
+        if (!prepared.ok) return { status: "FAIL", detail: { ...precondition, prepared, reason: "d3_handoff_rejected" } };
+        const validated = await d3ValidatePreparedSuccess({
+          store: supplemented.store,
+          prepared,
+          before: beforePrepare,
+        });
+        const snap = prepared.snapshot.decisionContext.reality_facts.find(
+          (row) => row.fact_id === supplemented.written.fact_id,
+        );
+        const promoted = prepared.snapshot.decisionContext.reality_facts.filter(
+          (row) =>
+            row.verification_level === "user_estimate" &&
+            (row.status === "confirmed" || row.user_confirmed === true),
+        );
+        const page01 = await import("../lib/poju/decision-context/dc-page-feed").then((mod) =>
+          mod.buildDecisionContextPageFeed(prepared.snapshot.decisionContext, "01"),
+        );
+        const estimateInConfirmed = page01.confirmed_facts.some(
+          (row) => row.fact_id === supplemented.written.fact_id,
+        );
+        const estimateInUnverified = page01.unverified_or_estimate_facts.some(
+          (row) => row.fact_id === supplemented.written.fact_id,
+        );
+        const detail = {
+          ...precondition,
+          ...validated.detail,
+          snap_status: snap?.status ?? null,
+          snap_level: snap?.verification_level ?? null,
+          snap_source: snap?.source_turn_id ?? null,
+          snap_roles: snap?.fact_roles ?? [],
+          promoted: promoted.map((row) => row.fact_id),
+          estimate_in_confirmed: estimateInConfirmed,
+          estimate_in_unverified: estimateInUnverified,
+        };
+        if (!validated.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: validated.detail.reason } };
+        }
+        if (
+          snap?.status !== "unverified" ||
+          snap.verification_level !== "user_estimate" ||
+          snap.user_confirmed === true ||
+          snap.source_turn_id !== "sess_r3d3_estimate" ||
+          !(snap.fact_roles ?? []).includes("past_attempt") ||
+          promoted.length > 0 ||
+          estimateInConfirmed ||
+          !estimateInUnverified
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "estimate_promoted_in_handoff" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_mixed_timing_stakes_report_handoff", async () => {
+        if ("error" in mixed) return { status: "FAIL", detail: mixed };
+        const timing = (mixed.session.decision_context?.reality_facts ?? []).find(
+          (row) =>
+            row.source_turn_id === mixed.stakes_source_turn_id &&
+            (row.fact_roles ?? []).includes(TIMING_ROLE),
+        );
+        const stakes = (mixed.session.decision_context?.reality_facts ?? []).find(
+          (row) => row.fact_id === mixed.stakes_fact_id,
+        );
+        const frozen = await d3RealConfirmFreeze({ session: mixed.session, now: mixed.now });
+        if (!frozen.ok) return { status: "FAIL", detail: frozen.detail };
+        const precondition = {
+          timing_statement: timing?.statement ?? null,
+          stakes_statement: stakes?.statement ?? null,
+          timing_source: timing?.source_turn_id ?? null,
+          stakes_source: stakes?.source_turn_id ?? null,
+        };
+        if (timing?.statement !== "expires on March 15" || stakes?.statement !== STAKES_VOLUNTEERED_QUOTE) {
+          return { status: "FAIL", detail: { ...precondition, reason: "mixed_precondition_failed" } };
+        }
+        const prepare = d3PrepareFn(frozen.handoff);
+        if (!prepare) return d3MissingPrepare(precondition);
+        const beforePrepare = d3AuthoritySnap(frozen.store);
+        const prepared = await prepare();
+        if (!prepared.ok) return { status: "FAIL", detail: { ...precondition, prepared, reason: "d3_handoff_rejected" } };
+        const validated = await d3ValidatePreparedSuccess({
+          store: frozen.store,
+          prepared,
+          before: beforePrepare,
+        });
+        const snapTiming = prepared.snapshot.decisionContext.reality_facts.find((row) => row.fact_id === timing.fact_id);
+        const snapStakes = prepared.snapshot.decisionContext.reality_facts.find((row) => row.fact_id === stakes.fact_id);
+        const detail = {
+          ...precondition,
+          ...validated.detail,
+          snap_timing: snapTiming?.statement ?? null,
+          snap_stakes: snapStakes?.statement ?? null,
+          snap_timing_roles: snapTiming?.fact_roles ?? [],
+          snap_stakes_roles: snapStakes?.fact_roles ?? [],
+          snap_timing_source: snapTiming?.source_turn_id ?? null,
+          snap_stakes_source: snapStakes?.source_turn_id ?? null,
+        };
+        if (!validated.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: validated.detail.reason } };
+        }
+        if (
+          snapTiming?.statement !== "expires on March 15" ||
+          snapStakes?.statement !== STAKES_VOLUNTEERED_QUOTE ||
+          !(snapTiming.fact_roles ?? []).includes(TIMING_ROLE) ||
+          !(snapStakes.fact_roles ?? []).includes("stakes") ||
+          snapTiming.source_turn_id !== mixed.stakes_source_turn_id ||
+          snapStakes.source_turn_id !== mixed.stakes_source_turn_id
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "mixed_handoff_bodies_lost" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_repeat_prepare_same_binding", async () => {
+        const frozen = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        if (!frozen.ok) return { status: "FAIL", detail: frozen.detail };
+        const afterD2 = d3AuthoritySnap(frozen.store);
+        const prepare = d3PrepareFn(frozen.handoff);
+        if (!prepare) return d3MissingPrepare(afterD2);
+        const first = await prepare();
+        const second = await prepare();
+        if (!first.ok || !second.ok) {
+          return { status: "FAIL", detail: { first, second, reason: "repeat_prepare_not_idempotent" } };
+        }
+        const firstValidated = await d3ValidatePreparedSuccess({
+          store: frozen.store,
+          prepared: first,
+          before: afterD2,
+          expectedEvents: 12,
+        });
+        const secondValidated = await d3ValidatePreparedSuccess({
+          store: frozen.store,
+          prepared: second,
+          before: afterD2,
+          expectedEvents: 12,
+        });
+        const after = d3AuthoritySnap(frozen.store);
+        const detail = { firstValidated, secondValidated, afterD2, after };
+        if (
+          !firstValidated.ok ||
+          !secondValidated.ok ||
+          JSON.stringify(first.binding) !== JSON.stringify(second.binding) ||
+          JSON.stringify(first.snapshot.decisionContext) !== JSON.stringify(second.snapshot.decisionContext) ||
+          first.idempotency_key !== second.idempotency_key ||
+          !d3SnapEqual(after, afterD2)
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "repeat_prepare_not_idempotent" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_concurrent_prepare_immutable", async () => {
+        const frozen = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        if (!frozen.ok) return { status: "FAIL", detail: frozen.detail };
+        const afterD2 = d3AuthoritySnap(frozen.store);
+        const prepare = d3PrepareFn(frozen.handoff);
+        if (!prepare) return d3MissingPrepare(afterD2);
+        const [left, right] = await Promise.all([prepare(), prepare()]);
+        if (!left.ok || !right.ok) {
+          return { status: "FAIL", detail: { left, right, reason: "concurrent_prepare_diverged" } };
+        }
+        const leftValidated = await d3ValidatePreparedSuccess({
+          store: frozen.store,
+          prepared: left,
+          before: afterD2,
+          expectedEvents: 12,
+        });
+        const rightValidated = await d3ValidatePreparedSuccess({
+          store: frozen.store,
+          prepared: right,
+          before: afterD2,
+          expectedEvents: 12,
+        });
+        const after = d3AuthoritySnap(frozen.store);
+        const detail = { leftValidated, rightValidated, afterD2, after };
+        if (
+          !leftValidated.ok ||
+          !rightValidated.ok ||
+          JSON.stringify(left.binding) !== JSON.stringify(right.binding) ||
+          JSON.stringify(left.snapshot.decisionContext) !== JSON.stringify(right.snapshot.decisionContext) ||
+          left.idempotency_key !== right.idempotency_key ||
+          !d3SnapEqual(after, afterD2)
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "concurrent_prepare_diverged" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    const d3RejectAfter = async (inputReject: {
+      setup: () => Promise<
+        | {
+            ok: true;
+            handoff: D3Handoff;
+            store: D3Store;
+            expectedReason: string;
+            precondition: Record<string, unknown>;
+          }
+        | { ok: false; detail: unknown }
+      >;
+    }) => {
+      const setup = await inputReject.setup();
+      if (!setup.ok) return { status: "FAIL" as const, detail: setup.detail };
+      const rejected = await d3AssertRejectPrepare({
+        handoff: setup.handoff,
+        store: setup.store,
+        expectedReason: setup.expectedReason,
+      });
+      if (!rejected.ok) {
+        return { status: "FAIL" as const, detail: { ...setup.precondition, ...rejected.detail } };
+      }
+      return {
+        status: "PASS" as const,
+        detail: {
+          ...setup.precondition,
+          prepared_ok: false,
+          prepared_reason: rejected.prepared.reason,
+          before: rejected.before,
+          after: rejected.after,
+        },
+      };
+    };
+
+    record(
+      await runD2Branch("d3_unclicked_handoff_rejected", async () =>
+        d3RejectAfter({
+          setup: async () => {
+            const store = createD2OfflineStore(marcus.session);
+            const handoff = handoffMod.createLightInterviewFreezeHandoff({
+              session_id: marcus.session.session_id,
+              persist: store.persist,
+              loadSession: store.load,
+              nowIso: () => marcus.now,
+            }) as D3Handoff;
+            const built = await handoff.buildSummary(store.load());
+            if (!built.ok) return { ok: false, detail: built };
+            return {
+              ok: true,
+              handoff,
+              store,
+              expectedReason: "report_handoff_unconfirmed",
+              precondition: { built_ok: true, events: (store.load().confirmation_events ?? []).length },
+            };
+          },
+        }),
+      ),
+    );
+
+    record(
+      await runD2Branch("d3_natural_language_handoff_rejected", async () =>
+        d3RejectAfter({
+          setup: async () => {
+            const store = createD2OfflineStore(marcus.session);
+            const handoff = handoffMod.createLightInterviewFreezeHandoff({
+              session_id: marcus.session.session_id,
+              persist: store.persist,
+              loadSession: store.load,
+              nowIso: () => marcus.now,
+            }) as D3Handoff;
+            const built = await handoff.buildSummary(store.load());
+            if (!built.ok) return { ok: false, detail: built };
+            const rejected = handoff.rejectNaturalLanguageConfirm(store.load(), "Confirm and generate the report");
+            return {
+              ok: true,
+              handoff,
+              store,
+              expectedReason: "report_handoff_unconfirmed",
+              precondition: { nl_reason: rejected.reason, events: rejected.confirmation_event_count },
+            };
+          },
+        }),
+      ),
+    );
+
+    record(
+      await runD2Branch("d3_stale_or_foreign_handoff_rejected", async () => {
+        const frozen = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        if (!frozen.ok) return { status: "FAIL", detail: frozen.detail };
+        const foreign = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: frozen.store.persist,
+          loadSession: frozen.store.load,
+          nowIso: () => marcus.now,
+        }) as D3Handoff;
+        const foreignRejected = await d3AssertRejectPrepare({
+          handoff: foreign,
+          store: frozen.store,
+          expectedReason: "report_handoff_unconfirmed",
+        });
+        if (!foreignRejected.ok) {
+          return { status: "FAIL", detail: { ...foreignRejected.detail, reason: "foreign_controller_handoff_accepted" } };
+        }
+        const staleStore = createD2OfflineStore(marcus.session);
+        const staleHandoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: staleStore.persist,
+          loadSession: staleStore.load,
+          nowIso: () => marcus.now,
+        }) as D3Handoff;
+        const staleBuilt = await staleHandoff.buildSummary(staleStore.load());
+        if (!staleBuilt.ok) return { status: "FAIL", detail: staleBuilt };
+        const staleRejected = await d3AssertRejectPrepare({
+          handoff: staleHandoff,
+          store: staleStore,
+          expectedReason: "report_handoff_unconfirmed",
+        });
+        if (!staleRejected.ok) {
+          return { status: "FAIL", detail: { ...staleRejected.detail, reason: "old_summary_handoff_accepted" } };
+        }
+        const actionStore = createD2OfflineStore(marcus.session);
+        const actionHandoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: actionStore.persist,
+          loadSession: actionStore.load,
+          nowIso: () => marcus.now,
+        }) as D3Handoff;
+        const actionBuilt = await actionHandoff.buildSummary(actionStore.load());
+        if (!actionBuilt.ok) return { status: "FAIL", detail: actionBuilt };
+        const issuedStale = actionHandoff.nextClickActionId();
+        const reviewMod = await import("../lib/poju/decision-intake/light-interview-final-review");
+        const refs = reviewMod.buildFinalReviewEditReferences({
+          session: actionBuilt.session,
+          review: actionBuilt.review,
+          d1Authenticated: true,
+        });
+        const pastAttemptRefs = refs.filter(
+          (row) =>
+            row.kind === "open_need" &&
+            row.dir_id === "DIR-PAST-ATTEMPTS" &&
+            row.fact_role === "past_attempt" &&
+            row.role_code === "v1/dir/DIR-PAST-ATTEMPTS/role/past_attempt" &&
+            row.need_id === "need:dc:DIR-PAST-ATTEMPTS",
+        );
+        if (pastAttemptRefs.length !== 1) {
+          return { status: "FAIL", detail: { reason: "past_attempt_open_need_missing", refs } };
+        }
+        const began = await actionHandoff.beginUpdate(actionStore.load());
+        if (!began.ok) return { status: "FAIL", detail: { reason: "stale_action_begin_rejected", began } };
+        const statement =
+          "I reviewed the written Austin offer and asked my manager for a written promotion timeline.";
+        const quote = "reviewed the written Austin offer";
+        const inbound = input.fixture.appendUserAuthoredMessage(actionStore.load(), {
+          statement,
+          sourceTurnId: "sess_r3d3_stale_action",
+          timestamp: marcus.now,
+        });
+        const offsets = input.fixture.quoteOffsetsAgainstTrimmed(statement, quote);
+        const updated = await actionHandoff.completeUpdate({
+          session: inbound,
+          statement,
+          source_turn_id: "sess_r3d3_stale_action",
+          locale: "en",
+          operation_id: began.operation_id,
+          interpret: ({ request }) =>
+            input.fixture.syntheticLightSpecialOutput({
+              request,
+              statement,
+              locale: "en",
+              classification: "supplement",
+              askMode: "no_ask",
+              changes: [
+                {
+                  kind: "reality_fact",
+                  source_quote: quote,
+                  source_start: offsets.source_start,
+                  source_end: offsets.source_end,
+                  role_code_hint: pastAttemptRefs[0]!.role_code,
+                  certainty: "explicit",
+                  text: quote,
+                },
+              ],
+            }),
+        });
+        const rebuilt = await actionHandoff.buildSummary(actionStore.load());
+        if (!updated.ok || !rebuilt.ok) {
+          return {
+            status: "FAIL",
+            detail: {
+              reason: "stale_action_rebuild_failed",
+              updated_ok: updated.ok,
+              rebuilt_ok: rebuilt.ok,
+            },
+          };
+        }
+        if (
+          rebuilt.review.review_id === actionBuilt.review.review_id &&
+          rebuilt.review.review_revision === actionBuilt.review.review_revision
+        ) {
+          return {
+            status: "FAIL",
+            detail: {
+              reason: "stale_action_review_unchanged",
+              old_review_id: actionBuilt.review.review_id,
+              old_revision: actionBuilt.review.review_revision,
+            },
+          };
+        }
+        const staleConfirm = await actionHandoff.confirmLatestSummary({
+          event: d2ConfirmEvent({
+            sessionId: marcus.session.session_id,
+            reviewId: rebuilt.review.review_id,
+            reviewRevision: rebuilt.review.review_revision,
+            actionId: issuedStale,
+            now: marcus.now,
+          }),
+        });
+        if (staleConfirm.ok || staleConfirm.reason !== "confirm_action_id_unissued") {
+          return {
+            status: "FAIL",
+            detail: { staleConfirm, issuedStale, reason: "stale_action_confirm_accepted" },
+          };
+        }
+        const staleActionRejected = await d3AssertRejectPrepare({
+          handoff: actionHandoff,
+          store: actionStore,
+          expectedReason: "report_handoff_unconfirmed",
+        });
+        if (!staleActionRejected.ok) {
+          return {
+            status: "FAIL",
+            detail: { ...staleActionRejected.detail, reason: "stale_action_handoff_accepted" },
+          };
+        }
+        return {
+          status: "PASS",
+          detail: {
+            foreign: foreignRejected,
+            old_summary: staleRejected,
+            stale_action: {
+              issued: issuedStale,
+              old_review_id: actionBuilt.review.review_id,
+              new_review_id: rebuilt.review.review_id,
+              old_revision: actionBuilt.review.review_revision,
+              new_revision: rebuilt.review.review_revision,
+              confirm_reason: staleConfirm.reason,
+              ...staleActionRejected,
+            },
+          },
+        };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_cas_or_receipt_failure_handoff_rejected", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        store.state.failNext = true;
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        }) as D3Handoff;
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const confirmed = await handoff.confirmLatestSummary({
+          event: d2ConfirmEvent({
+            sessionId: marcus.session.session_id,
+            reviewId: built.review.review_id,
+            reviewRevision: built.review.review_revision,
+            actionId: handoff.nextClickActionId(),
+            now: marcus.now,
+          }),
+        });
+        if (confirmed.ok || confirmed.reason !== "persist_failed") {
+          return {
+            status: "FAIL",
+            detail: {
+              confirm_ok: confirmed.ok,
+              confirm_reason: confirmed.ok ? null : confirmed.reason,
+              reason: "cas_failure_handoff_accepted",
+            },
+          };
+        }
+        const casRejected = await d3AssertRejectPrepare({
+          handoff,
+          store,
+          expectedReason: "report_handoff_unconfirmed",
+        });
+        if (!casRejected.ok) {
+          return { status: "FAIL", detail: { ...casRejected.detail, reason: "cas_failure_handoff_accepted" } };
+        }
+        const receiptStore = createD2OfflineStore(marcus.session);
+        const receiptPersist = async (
+          previous: POJUSessionState,
+          next: POJUSessionState,
+          key: string,
+          expected?: { context_id: string; context_version: number; session_revision?: number },
+        ) => {
+          if (next.decision_context) next.decision_context.content_hash = "tampered_freeze_hash";
+          return receiptStore.persist(previous, next, key, expected);
+        };
+        const receiptHandoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: receiptPersist,
+          loadSession: receiptStore.load,
+          nowIso: () => marcus.now,
+        }) as D3Handoff;
+        const receiptBuilt = await receiptHandoff.buildSummary(receiptStore.load());
+        const receiptConfirmed = receiptBuilt.ok
+          ? await receiptHandoff.confirmLatestSummary({
+              event: d2ConfirmEvent({
+                sessionId: marcus.session.session_id,
+                reviewId: receiptBuilt.review.review_id,
+                reviewRevision: receiptBuilt.review.review_revision,
+                actionId: receiptHandoff.nextClickActionId(),
+                now: marcus.now,
+              }),
+            })
+          : null;
+        if (
+          !receiptBuilt.ok ||
+          !receiptConfirmed ||
+          receiptConfirmed.ok ||
+          receiptConfirmed.reason !== "persist_receipt_hash_mismatch"
+        ) {
+          return {
+            status: "FAIL",
+            detail: {
+              receipt_built_ok: receiptBuilt.ok,
+              receipt_confirm_ok: receiptConfirmed?.ok ?? false,
+              receipt_confirm_reason: receiptConfirmed && !receiptConfirmed.ok ? receiptConfirmed.reason : null,
+              reason: "receipt_mismatch_handoff_accepted",
+            },
+          };
+        }
+        const receiptRejected = await d3AssertRejectPrepare({
+          handoff: receiptHandoff,
+          store: receiptStore,
+          expectedReason: "persist_uncertain",
+        });
+        if (!receiptRejected.ok) {
+          return { status: "FAIL", detail: { ...receiptRejected.detail, reason: "receipt_mismatch_handoff_accepted" } };
+        }
+        return {
+          status: "PASS",
+          detail: {
+            cas: casRejected,
+            receipt: receiptRejected,
+            receipt_confirm_reason: receiptConfirmed.reason,
+          },
+        };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_injected_foreign_final_session_rejected", async () => {
+        const owner = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        const foreign = await d3RealConfirmFreeze({ session: rich.session, now: rich.now });
+        if (!owner.ok) return { status: "FAIL", detail: owner.detail };
+        if (!foreign.ok) return { status: "FAIL", detail: foreign.detail };
+        owner.store.state.current = d2Clone(foreign.store.load());
+        const injected = owner.store.load();
+        if (injected.session_id !== rich.session.session_id || injected.decision_context?.status !== "final") {
+          return {
+            status: "FAIL",
+            detail: {
+              injected_session: injected.session_id,
+              injected_status: injected.decision_context?.status ?? null,
+              reason: "foreign_inject_precondition_failed",
+            },
+          };
+        }
+        const rejected = await d3AssertRejectPrepare({
+          handoff: owner.handoff,
+          store: owner.store,
+          expectedReason: "session_mismatch",
+        });
+        if (!rejected.ok) {
+          return { status: "FAIL", detail: { ...rejected.detail, reason: "foreign_final_session_accepted" } };
+        }
+        return { status: "PASS", detail: rejected };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_draft_or_superseded_handoff_rejected", async () => {
+        const frozen = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        if (!frozen.ok) return { status: "FAIL", detail: frozen.detail };
+        const live = frozen.store.load();
+        if (!live.decision_context) return { status: "FAIL", detail: { reason: "dc_missing_after_freeze" } };
+        live.decision_context.status = "superseded";
+        frozen.store.state.current = live;
+        const supersededRejected = await d3AssertRejectPrepare({
+          handoff: frozen.handoff,
+          store: frozen.store,
+          expectedReason: "dc_superseded",
+        });
+        if (!supersededRejected.ok) {
+          return { status: "FAIL", detail: { ...supersededRejected.detail, reason: "superseded_handoff_accepted" } };
+        }
+        const draftFrozen = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        if (!draftFrozen.ok) return { status: "FAIL", detail: draftFrozen.detail };
+        const draftLive = draftFrozen.store.load();
+        if (!draftLive.decision_context) return { status: "FAIL", detail: { reason: "dc_missing_after_freeze" } };
+        draftLive.decision_context.status = "draft";
+        draftFrozen.store.state.current = draftLive;
+        const draftRejected = await d3AssertRejectPrepare({
+          handoff: draftFrozen.handoff,
+          store: draftFrozen.store,
+          expectedReason: "dc_not_final",
+        });
+        if (!draftRejected.ok) {
+          return { status: "FAIL", detail: { ...draftRejected.detail, reason: "draft_handoff_accepted" } };
+        }
+        return { status: "PASS", detail: { superseded: supersededRejected, draft: draftRejected } };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_missing_freeze_version_rejected", async () => {
+        const frozen = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        if (!frozen.ok) return { status: "FAIL", detail: frozen.detail };
+        const live = frozen.store.load();
+        const currentFinal = live.decision_context?.status === "final";
+        live.decision_context_versions = [];
+        frozen.store.state.current = live;
+        if (!currentFinal || (frozen.store.load().decision_context_versions ?? []).length !== 0) {
+          return { status: "FAIL", detail: { current_final: currentFinal, reason: "missing_version_precondition_failed" } };
+        }
+        const rejected = await d3AssertRejectPrepare({
+          handoff: frozen.handoff,
+          store: frozen.store,
+          expectedReason: "freeze_version_missing",
+        });
+        if (!rejected.ok) {
+          return { status: "FAIL", detail: { ...rejected.detail, reason: "missing_version_fell_back_to_current_final" } };
+        }
+        return { status: "PASS", detail: rejected };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_duplicate_freeze_version_rejected", async () => {
+        const frozen = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        if (!frozen.ok) return { status: "FAIL", detail: frozen.detail };
+        const live = frozen.store.load();
+        const match = d3MatchingFinalVersions(live)[0];
+        if (!match) return { status: "FAIL", detail: { reason: "d3_real_freeze_version_missing" } };
+        live.decision_context_versions = [...(live.decision_context_versions ?? []), d2Clone(match)];
+        frozen.store.state.current = live;
+        const rejected = await d3AssertRejectPrepare({
+          handoff: frozen.handoff,
+          store: frozen.store,
+          expectedReason: "freeze_version_duplicate",
+        });
+        if (!rejected.ok) {
+          return { status: "FAIL", detail: { ...rejected.detail, reason: "duplicate_version_accepted" } };
+        }
+        return { status: "PASS", detail: rejected };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_binding_identity_mismatch_rejected", async () => {
+        const frozen = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        if (!frozen.ok) return { status: "FAIL", detail: frozen.detail };
+        const live = frozen.store.load();
+        if (!live.decision_context) return { status: "FAIL", detail: { reason: "dc_missing_after_freeze" } };
+        live.decision_context.content_hash = `${live.decision_context.content_hash}-mismatch`;
+        frozen.store.state.current = live;
+        const hashRejected = await d3AssertRejectPrepare({
+          handoff: frozen.handoff,
+          store: frozen.store,
+          expectedReason: "freeze_hash_mismatch",
+        });
+        if (!hashRejected.ok) {
+          return { status: "FAIL", detail: { ...hashRejected.detail, reason: "hash_mismatch_accepted" } };
+        }
+        const contextFrozen = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        const versionFrozen = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        if (!contextFrozen.ok) return { status: "FAIL", detail: contextFrozen.detail };
+        if (!versionFrozen.ok) return { status: "FAIL", detail: versionFrozen.detail };
+        const contextLive = contextFrozen.store.load();
+        const versionLive = versionFrozen.store.load();
+        if (!contextLive.decision_context || !versionLive.decision_context) {
+          return { status: "FAIL", detail: { reason: "dc_missing_after_freeze" } };
+        }
+        contextLive.decision_context.context_id = `${contextLive.decision_context.context_id}-mismatch`;
+        versionLive.decision_context.version = (versionLive.decision_context.version ?? 0) + 1;
+        contextFrozen.store.state.current = contextLive;
+        versionFrozen.store.state.current = versionLive;
+        const contextRejected = await d3AssertRejectPrepare({
+          handoff: contextFrozen.handoff,
+          store: contextFrozen.store,
+          expectedReason: "freeze_context_mismatch",
+        });
+        if (!contextRejected.ok) {
+          return { status: "FAIL", detail: { ...contextRejected.detail, reason: "context_mismatch_accepted" } };
+        }
+        const versionRejected = await d3AssertRejectPrepare({
+          handoff: versionFrozen.handoff,
+          store: versionFrozen.store,
+          expectedReason: "freeze_version_mismatch",
+        });
+        if (!versionRejected.ok) {
+          return { status: "FAIL", detail: { ...versionRejected.detail, reason: "version_mismatch_accepted" } };
+        }
+        return {
+          status: "PASS",
+          detail: { hash: hashRejected, context: contextRejected, version: versionRejected },
+        };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_version_snapshot_fact_body_only_rejected", async () => {
+        const frozen = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        if (!frozen.ok) return { status: "FAIL", detail: frozen.detail };
+        const live = frozen.store.load();
+        const version = d3MatchingFinalVersions(live)[0];
+        const fact = version?.reality_facts[0];
+        if (!version || !fact) return { status: "FAIL", detail: { reason: "version_fact_missing" } };
+        const originalHash = version.content_hash;
+        fact.statement = `${fact.statement} version-fact-body`;
+        version.content_hash = originalHash;
+        frozen.store.state.current = live;
+        const rejected = await d3AssertRejectPrepare({
+          handoff: frozen.handoff,
+          store: frozen.store,
+          expectedReason: "freeze_snapshot_mismatch",
+        });
+        if (!rejected.ok) {
+          return { status: "FAIL", detail: { ...rejected.detail, mutated: fact.statement, reason: "version_fact_body_accepted" } };
+        }
+        return { status: "PASS", detail: { ...rejected, hash_kept: originalHash } };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_version_snapshot_constraint_body_only_rejected", async () => {
+        const frozen = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        if (!frozen.ok) return { status: "FAIL", detail: frozen.detail };
+        const live = frozen.store.load();
+        const version = d3MatchingFinalVersions(live)[0];
+        const constraint = version?.constraints[0];
+        if (!version || !constraint) return { status: "FAIL", detail: { reason: "version_constraint_missing" } };
+        const originalHash = version.content_hash;
+        constraint.statement = `${constraint.statement} version-constraint-body`;
+        version.content_hash = originalHash;
+        frozen.store.state.current = live;
+        const rejected = await d3AssertRejectPrepare({
+          handoff: frozen.handoff,
+          store: frozen.store,
+          expectedReason: "freeze_snapshot_mismatch",
+        });
+        if (!rejected.ok) {
+          return {
+            status: "FAIL",
+            detail: { ...rejected.detail, mutated: constraint.statement, reason: "version_constraint_body_accepted" },
+          };
+        }
+        return { status: "PASS", detail: { ...rejected, hash_kept: originalHash } };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_event_or_asr_locator_only_rejected", async () => {
+        const frozen = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        if (!frozen.ok) return { status: "FAIL", detail: frozen.detail };
+        const live = frozen.store.load();
+        const versionBefore = live.decision_context?.version ?? null;
+        const hashBefore = live.decision_context?.content_hash ?? null;
+        const locator = (live.intake_answer_sources ?? [])
+          .flatMap((row) => row.interpretation?.writes ?? [])
+          .flatMap((write) => write.locators ?? [])[0];
+        if (!locator || typeof locator.located_start !== "number") {
+          return { status: "FAIL", detail: { reason: "asr_locator_missing" } };
+        }
+        locator.located_start += 1;
+        frozen.store.state.current = live;
+        if (
+          frozen.store.load().decision_context?.version !== versionBefore ||
+          frozen.store.load().decision_context?.content_hash !== hashBefore
+        ) {
+          return { status: "FAIL", detail: { reason: "asr_locator_mutated_dc_identity" } };
+        }
+        const asrRejected = await d3AssertRejectPrepare({
+          handoff: frozen.handoff,
+          store: frozen.store,
+          expectedReason: "asr_source_mismatch",
+        });
+        if (!asrRejected.ok) {
+          return { status: "FAIL", detail: { ...asrRejected.detail, reason: "asr_locator_change_accepted" } };
+        }
+        const eventFrozen = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        if (!eventFrozen.ok) return { status: "FAIL", detail: eventFrozen.detail };
+        const eventLive = eventFrozen.store.load();
+        const firstEvent = (eventLive.confirmation_events ?? [])[0];
+        if (!firstEvent) return { status: "FAIL", detail: { reason: "confirmation_event_missing" } };
+        const eventVersionBefore = eventLive.decision_context?.version ?? null;
+        const eventHashBefore = eventLive.decision_context?.content_hash ?? null;
+        firstEvent.confirmed_at = "1970-01-01T00:00:00.000Z";
+        eventFrozen.store.state.current = eventLive;
+        if (
+          eventFrozen.store.load().decision_context?.version !== eventVersionBefore ||
+          eventFrozen.store.load().decision_context?.content_hash !== eventHashBefore
+        ) {
+          return { status: "FAIL", detail: { reason: "confirmation_event_mutated_dc_identity" } };
+        }
+        const eventRejected = await d3AssertRejectPrepare({
+          handoff: eventFrozen.handoff,
+          store: eventFrozen.store,
+          expectedReason: "confirmation_events_mismatch",
+        });
+        if (!eventRejected.ok) {
+          return { status: "FAIL", detail: { ...eventRejected.detail, reason: "confirmation_event_change_accepted" } };
+        }
+        return { status: "PASS", detail: { asr: asrRejected, event: eventRejected } };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_mutated_d2_success_object_preserves_handoff", async () => {
+        const frozen = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        if (!frozen.ok) return { status: "FAIL", detail: frozen.detail };
+        const beforeSession = d2Clone(frozen.store.load());
+        const before = d3AuthoritySnap(frozen.store);
+        const returnedBefore = d2Clone(frozen.confirmed);
+        if (frozen.confirmed.session.decision_context) {
+          frozen.confirmed.session.decision_context.status = "draft";
+        }
+        const firstEvent = frozen.confirmed.confirmation_events[0];
+        if (firstEvent) firstEvent.confirmed_at = "1970-01-01T00:00:00.000Z";
+        const afterMutationSession = d2Clone(frozen.store.load());
+        const afterMutation = d3AuthoritySnap(frozen.store);
+        const prepare = d3PrepareFn(frozen.handoff);
+        if (!prepare) return d3MissingPrepare({ mutated_return_status: frozen.confirmed.session.decision_context?.status ?? null });
+        const prepared = await prepare();
+        if (!prepared.ok) return { status: "FAIL", detail: { prepared, reason: "d3_handoff_rejected" } };
+        const validated = await d3ValidatePreparedSuccess({
+          store: frozen.store,
+          prepared,
+          before,
+        });
+        const after = d3AuthoritySnap(frozen.store);
+        const detail = {
+          returned_mutated: JSON.stringify(returnedBefore) !== JSON.stringify(frozen.confirmed),
+          live_unchanged_after_mutation: JSON.stringify(beforeSession) === JSON.stringify(afterMutationSession),
+          counters_unchanged: d3SnapEqual(before, afterMutation) && d3SnapEqual(before, after),
+          live_status: frozen.store.load().decision_context?.status ?? null,
+          validated,
+        };
+        if (
+          !detail.returned_mutated ||
+          !detail.live_unchanged_after_mutation ||
+          !detail.counters_unchanged ||
+          after.status !== "final" ||
+          !validated.ok
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "mutated_d2_success_changed_authority" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_snapshot_nested_mutation_preserves_handoff", async () => {
+        const frozen = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        if (!frozen.ok) return { status: "FAIL", detail: frozen.detail };
+        const beforeSession = d2Clone(frozen.store.load());
+        const before = d3AuthoritySnap(frozen.store);
+        const prepare = d3PrepareFn(frozen.handoff);
+        if (!prepare) return d3MissingPrepare(before);
+        const first = await prepare();
+        if (!first.ok) return { status: "FAIL", detail: { first, reason: "d3_handoff_rejected" } };
+        const firstValidated = await d3ValidatePreparedSuccess({
+          store: frozen.store,
+          prepared: first,
+          before,
+        });
+        if (!firstValidated.ok) {
+          return { status: "FAIL", detail: { ...firstValidated.detail, reason: firstValidated.detail.reason } };
+        }
+        const firstBeforeMutation = d2Clone(first);
+        try {
+          first.snapshot.decisionContext.reality_facts[0]!.statement = "mutated nested snapshot";
+        } catch {
+          // Frozen snapshots may throw; authority must remain unchanged either way.
+        }
+        try {
+          (first as { idempotency_key: string }).idempotency_key = "mutated-idempotency-key";
+        } catch {
+          // Outer success object may be frozen.
+        }
+        try {
+          (first.binding as { contentHash: string }).contentHash = "mutated-content-hash";
+        } catch {
+          // Independent binding may be frozen.
+        }
+        try {
+          (first.binding as { freezeId: string }).freezeId = "mutated-freeze-id";
+        } catch {
+          // Independent binding may be frozen.
+        }
+        const firstAfterMutationEqual = JSON.stringify(firstBeforeMutation) === JSON.stringify(first);
+        const second = await prepare();
+        if (!second.ok) return { status: "FAIL", detail: { second, reason: "d3_handoff_rejected" } };
+        const secondValidated = await d3ValidatePreparedSuccess({
+          store: frozen.store,
+          prepared: second,
+          before,
+        });
+        const after = d3AuthoritySnap(frozen.store);
+        const detail = {
+          first_unchanged_after_mutation: firstAfterMutationEqual,
+          second_matches_original:
+            JSON.stringify(second.binding) === JSON.stringify(firstBeforeMutation.binding) &&
+            JSON.stringify(second.snapshot.decisionContext) ===
+              JSON.stringify(firstBeforeMutation.snapshot.decisionContext) &&
+            second.idempotency_key === firstBeforeMutation.idempotency_key,
+          live_unchanged: JSON.stringify(beforeSession) === JSON.stringify(frozen.store.load()),
+          counters_unchanged: d3SnapEqual(before, after),
+          firstValidated,
+          secondValidated,
+        };
+        if (
+          !secondValidated.ok ||
+          !detail.first_unchanged_after_mutation ||
+          !detail.second_matches_original ||
+          !detail.live_unchanged ||
+          !detail.counters_unchanged
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "snapshot_mutation_changed_authority" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_load_session_failure_rejected", async () => {
+        let failLoad = false;
+        const store = createD2OfflineStore(marcus.session);
+        const frozen = await d3RealConfirmFreeze({
+          session: marcus.session,
+          now: marcus.now,
+          store,
+          persist: store.persist,
+          loadSession: () => {
+            if (failLoad) throw new Error("d3_load_session_failed");
+            return store.load();
+          },
+        });
+        if (!frozen.ok) return { status: "FAIL", detail: frozen.detail };
+        failLoad = true;
+        const rejected = await d3AssertRejectPrepare({
+          handoff: frozen.handoff,
+          store,
+          expectedReason: "report_handoff_load_failed:d3_load_session_failed",
+        });
+        failLoad = false;
+        if (!rejected.ok) {
+          return { status: "FAIL", detail: { ...rejected.detail, reason: "load_failure_handoff_accepted" } };
+        }
+        return { status: "PASS", detail: rejected };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_page_feed_legacy_contract", async () => {
+        const frozen = await d3RealConfirmFreeze({ session: marcus.session, now: marcus.now });
+        if (!frozen.ok) return { status: "FAIL", detail: frozen.detail };
+        const legacy = await d3LegacyPageFeeds(frozen.store.load());
+        const { DECISION_PAGE_IDS } = await import("../lib/llm/pro/delivery/page-feed-matrix");
+        const precondition = {
+          page_ids: [...DECISION_PAGE_IDS],
+          legacy_ok: legacy.ok,
+          legacy_pages: legacy.ok
+            ? legacy.pages.map((row) => ({
+                pageId: row.pageId,
+                receives: row.receives,
+                formatted_len: row.formatted.length,
+              }))
+            : null,
+        };
+        if (!legacy.ok || DECISION_PAGE_IDS.length !== 8) {
+          return { status: "FAIL", detail: { ...precondition, reason: "legacy_page_contract_unavailable" } };
+        }
+        const prepare = d3PrepareFn(frozen.handoff);
+        if (!prepare) return d3MissingPrepare(precondition);
+        const beforePrepare = d3AuthoritySnap(frozen.store);
+        const prepared = await prepare();
+        if (!prepared.ok) return { status: "FAIL", detail: { ...precondition, prepared, reason: "d3_handoff_rejected" } };
+        const validated = await d3ValidatePreparedSuccess({
+          store: frozen.store,
+          prepared,
+          before: beforePrepare,
+        });
+        if (!validated.ok) {
+          return { status: "FAIL", detail: { ...precondition, ...validated.detail, reason: validated.detail.reason } };
+        }
+        return { status: "PASS", detail: { ...precondition, ...validated.detail } };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_post_persist_user_message_body_handoff_rejected", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        const draft = d2Clone(marcus.session);
+        let mutation: Record<string, unknown> | null = null;
+        const persist = async (
+          previous: POJUSessionState,
+          next: POJUSessionState,
+          key: string,
+          expected?: {
+            context_id: string;
+            context_version: number;
+            session_revision?: number;
+            session_id?: string;
+            evidence_fingerprint?: string;
+          },
+        ) => {
+          const result = await store.persist(previous, next, key, expected);
+          if (!result.committed || mutation) return result;
+          const live = store.state.current;
+          const target = (live.messages ?? []).find(
+            (row) => row.role === "user" && !row.is_rejected && String(row.content ?? "").trim().length > 0,
+          );
+          if (!target) {
+            mutation = { reason: "valid_user_message_missing" };
+            return result;
+          }
+          const before = {
+            message_id: target.client_id ?? null,
+            message_body: String(target.content ?? ""),
+            asr: JSON.stringify(live.intake_answer_sources ?? []),
+            events: JSON.stringify(live.confirmation_events ?? []),
+            dc: JSON.stringify(live.decision_context ?? null),
+            versions: JSON.stringify(live.decision_context_versions ?? []),
+            hash: live.decision_context?.content_hash ?? null,
+            version: live.decision_context?.version ?? null,
+            status: live.decision_context?.status ?? null,
+          };
+          target.content = `${before.message_body} post-persist-body-mutation`;
+          const afterLive = store.state.current;
+          const afterTarget = (afterLive.messages ?? []).find(
+            (row) => row.role === "user" && (row.client_id ?? null) === before.message_id,
+          );
+          mutation = {
+            ...before,
+            mutated_body: afterTarget?.content ?? null,
+            asr_unchanged: JSON.stringify(afterLive.intake_answer_sources ?? []) === before.asr,
+            events_unchanged: JSON.stringify(afterLive.confirmation_events ?? []) === before.events,
+            dc_unchanged: JSON.stringify(afterLive.decision_context ?? null) === before.dc,
+            versions_unchanged: JSON.stringify(afterLive.decision_context_versions ?? []) === before.versions,
+            hash_unchanged: (afterLive.decision_context?.content_hash ?? null) === before.hash,
+            version_unchanged: (afterLive.decision_context?.version ?? null) === before.version,
+            status_final: afterLive.decision_context?.status === "final",
+            message_id_kept: (afterTarget?.client_id ?? null) === before.message_id,
+          };
+          return result;
+        };
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        }) as D3Handoff;
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const confirmed = await handoff.confirmLatestSummary({
+          event: d2ConfirmEvent({
+            sessionId: marcus.session.session_id,
+            reviewId: built.review.review_id,
+            reviewRevision: built.review.review_revision,
+            actionId: handoff.nextClickActionId(),
+            now: marcus.now,
+          }),
+        });
+        if (!mutation || mutation.reason === "valid_user_message_missing") {
+          return { status: "FAIL", detail: { mutation, draft_status: draft.decision_context?.status ?? null, reason: "post_persist_message_precondition_failed" } };
+        }
+        if (
+          mutation.asr_unchanged !== true ||
+          mutation.events_unchanged !== true ||
+          mutation.dc_unchanged !== true ||
+          mutation.versions_unchanged !== true ||
+          mutation.hash_unchanged !== true ||
+          mutation.version_unchanged !== true ||
+          mutation.status_final !== true ||
+          mutation.message_id_kept !== true ||
+          mutation.mutated_body === mutation.message_body
+        ) {
+          return { status: "FAIL", detail: { mutation, reason: "post_persist_message_precondition_failed" } };
+        }
+        const prepare = d3PrepareFn(handoff);
+        if (!prepare) {
+          return d3MissingPrepare({
+            confirm_ok: confirmed.ok,
+            confirm_reason: confirmed.ok ? null : confirmed.reason,
+            mutation,
+          });
+        }
+        const beforePrepare = d3AuthoritySnap(store);
+        const prepared = await prepare();
+        const afterPrepare = d3AuthoritySnap(store);
+        const live = store.load();
+        const detail = {
+          confirm_ok: confirmed.ok,
+          confirm_reason: confirmed.ok ? null : confirmed.reason,
+          prepared_ok: prepared.ok,
+          prepared_reason: prepared.ok ? null : prepared.reason,
+          live_status: live.decision_context?.status ?? null,
+          live_hash: live.decision_context?.content_hash ?? null,
+          mutation,
+          beforePrepare,
+          afterPrepare,
+        };
+        if (prepared.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "post_persist_message_body_handoff_accepted" } };
+        }
+        if (live.decision_context?.status !== "final") {
+          return { status: "FAIL", detail: { ...detail, reason: "post_persist_message_final_lost" } };
+        }
+        if (!d3SnapEqual(beforePrepare, afterPrepare)) {
+          return { status: "FAIL", detail: { ...detail, reason: "post_persist_message_handoff_wrote_state" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_shared_load_ref_d2_success_mutation_preserves_handoff", async () => {
+        const store = createD3SharedRefStore(marcus.session);
+        const frozen = await d3RealConfirmFreeze({
+          session: marcus.session,
+          now: marcus.now,
+          store,
+          persist: store.persist,
+          loadSession: store.load,
+        });
+        if (!frozen.ok) return { status: "FAIL", detail: frozen.detail };
+        const loaded = store.load();
+        const sharedLoad = store.load();
+        if (loaded !== sharedLoad) {
+          return { status: "FAIL", detail: { reason: "shared_load_ref_precondition_failed" } };
+        }
+        const beforeSession = d2Clone(store.load());
+        const before = d3AuthoritySnap(store);
+        const eventsBefore = d2Clone(store.load().confirmation_events ?? []);
+        const firstEvent = frozen.confirmed.confirmation_events[0];
+        if (!firstEvent) return { status: "FAIL", detail: { reason: "confirmation_event_missing" } };
+        firstEvent.confirmed_at = "1970-01-01T00:00:00.000Z";
+        if (frozen.confirmed.session.confirmation_events?.[0]) {
+          frozen.confirmed.session.confirmation_events[0].confirmed_at = "1970-01-01T00:00:00.000Z";
+        }
+        const eventsAfterMutation = d2Clone(store.load().confirmation_events ?? []);
+        const afterMutation = d3AuthoritySnap(store);
+        const prepare = d3PrepareFn(frozen.handoff);
+        if (!prepare) return d3MissingPrepare(before);
+        const prepared = await prepare();
+        if (!prepared.ok) {
+          return {
+            status: "FAIL",
+            detail: {
+              prepared,
+              events_before: eventsBefore,
+              events_after_mutation: eventsAfterMutation,
+              reason: "shared_ref_mutation_blocked_handoff",
+            },
+          };
+        }
+        const validated = await d3ValidatePreparedSuccess({
+          store,
+          prepared,
+          before,
+        });
+        const detail = {
+          shared_ref: loaded === sharedLoad,
+          returned_event_mutated: firstEvent.confirmed_at === "1970-01-01T00:00:00.000Z",
+          authority_events_unchanged: JSON.stringify(eventsBefore) === JSON.stringify(eventsAfterMutation),
+          live_unchanged_after_mutation: JSON.stringify(beforeSession) === JSON.stringify(d2Clone(store.load())),
+          counters_unchanged: d3SnapEqual(before, afterMutation),
+          validated,
+        };
+        if (
+          !detail.returned_event_mutated ||
+          !detail.authority_events_unchanged ||
+          !detail.live_unchanged_after_mutation ||
+          !detail.counters_unchanged ||
+          !validated.ok
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "shared_ref_d2_success_changed_authority" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_prepare_load_wait_old_draft_rebuild_rejected", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        const draft = d2Clone(marcus.session);
+        let pauseFirstD3Load = false;
+        let waitEntered = false;
+        let pausedLoadCount = 0;
+        let releaseWait: (() => void) | null = null;
+        const loadSession = async () => {
+          if (pauseFirstD3Load) {
+            pauseFirstD3Load = false;
+            pausedLoadCount += 1;
+            waitEntered = true;
+            console.log(
+              `D3_PREPARE_WAIT_ENTERED ${JSON.stringify({
+                wait_entered: true,
+                paused_load_count: pausedLoadCount,
+              })}`,
+            );
+            await new Promise<void>((resolve) => {
+              releaseWait = resolve;
+            });
+          }
+          return store.load();
+        };
+        const frozen = await d3RealConfirmFreeze({
+          session: marcus.session,
+          now: marcus.now,
+          store,
+          persist: store.persist,
+          loadSession,
+        });
+        if (!frozen.ok) return { status: "FAIL", detail: frozen.detail };
+        if (draft.decision_context?.status !== "draft") {
+          return { status: "FAIL", detail: { reason: "old_draft_precondition_failed", status: draft.decision_context?.status ?? null } };
+        }
+        const prepare = d3PrepareFn(frozen.handoff);
+        if (!prepare) return d3MissingPrepare({ draft_status: draft.decision_context.status });
+        const before = d3AuthoritySnap(store);
+        pauseFirstD3Load = true;
+        const preparePromise = prepare();
+        const waitStarted = Date.now();
+        while (!waitEntered && Date.now() - waitStarted < 5_000) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+        if (!waitEntered || !releaseWait) {
+          pauseFirstD3Load = false;
+          releaseWait?.();
+          await preparePromise;
+          return {
+            status: "FAIL",
+            detail: {
+              reason: "load_session_wait_not_entered",
+              wait_entered: waitEntered,
+              paused_load_count: pausedLoadCount,
+            },
+          };
+        }
+        const rebuilt = await frozen.handoff.buildSummary(draft);
+        const reconsumed = await frozen.handoff.confirmLatestSummary({
+          event: d2ConfirmEvent({
+            sessionId: marcus.session.session_id,
+            reviewId: frozen.built.review.review_id,
+            reviewRevision: frozen.built.review.review_revision,
+            actionId: frozen.clickId,
+            now: marcus.now,
+          }),
+        });
+        releaseWait();
+        const prepared = await preparePromise;
+        const after = d3AuthoritySnap(store);
+        const detail = {
+          rebuilt_ok: rebuilt.ok,
+          rebuilt_reason: rebuilt.ok ? null : rebuilt.reason,
+          reconsumed_ok: reconsumed.ok,
+          reconsumed_reason: reconsumed.ok ? null : reconsumed.reason,
+          prepared_ok: prepared.ok,
+          prepared_reason: prepared.ok ? null : prepared.reason,
+          before,
+          after,
+        };
+        if (rebuilt.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "old_draft_rebuild_cleared_or_reopened" } };
+        }
+        if (reconsumed.ok || reconsumed.reason !== "confirm_already_consumed") {
+          return { status: "FAIL", detail: { ...detail, reason: "confirm_consume_semantics_lost" } };
+        }
+        if (!prepared.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "wait_rebuild_lost_handoff_authority" } };
+        }
+        const validated = await d3ValidatePreparedSuccess({
+          store,
+          prepared,
+          before,
+        });
+        if (!validated.ok || !d3SnapEqual(before, after)) {
+          return { status: "FAIL", detail: { ...detail, validated, reason: "wait_rebuild_changed_authority" } };
+        }
+        return { status: "PASS", detail: { ...detail, validated } };
+      }),
+    );
+
+    record(
+      await runD2Branch("d3_delayed_old_draft_rebuild_after_confirm_rejected", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        const draft = d2Clone(marcus.session);
+        let pauseNextLoad = false;
+        let waitEntered = false;
+        let pausedLoadCount = 0;
+        let capturedDraft: POJUSessionState | null = null;
+        let releaseWait: (() => void) | null = null;
+        const loadSession = async () => {
+          if (pauseNextLoad) {
+            pauseNextLoad = false;
+            pausedLoadCount += 1;
+            capturedDraft = d2Clone(draft);
+            waitEntered = true;
+            console.log(
+              `D3_DELAYED_REBUILD_WAIT_ENTERED ${JSON.stringify({
+                wait_entered: true,
+                paused_load_count: pausedLoadCount,
+                captured_status: capturedDraft.decision_context?.status ?? null,
+              })}`,
+            );
+            await new Promise<void>((resolve) => {
+              releaseWait = resolve;
+            });
+            return d2Clone(capturedDraft);
+          }
+          return store.load();
+        };
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession,
+          nowIso: () => marcus.now,
+        }) as D3Handoff;
+        if (draft.decision_context?.status !== "draft") {
+          return { status: "FAIL", detail: { reason: "old_draft_precondition_failed", status: draft.decision_context?.status ?? null } };
+        }
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const clickId = handoff.nextClickActionId();
+        pauseNextLoad = true;
+        const rebuildPromise = handoff.buildSummary();
+        const waitStarted = Date.now();
+        while (!waitEntered && Date.now() - waitStarted < 5_000) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+        if (!waitEntered || !releaseWait || !capturedDraft) {
+          pauseNextLoad = false;
+          releaseWait?.();
+          const rebuiltEarly = await rebuildPromise;
+          return {
+            status: "FAIL",
+            detail: {
+              reason: "load_session_wait_not_entered",
+              wait_entered: waitEntered,
+              paused_load_count: pausedLoadCount,
+              rebuiltEarly,
+            },
+          };
+        }
+        const confirmed = await handoff.confirmLatestSummary({
+          event: d2ConfirmEvent({
+            sessionId: marcus.session.session_id,
+            reviewId: built.review.review_id,
+            reviewRevision: built.review.review_revision,
+            actionId: clickId,
+            now: marcus.now,
+          }),
+        });
+        const afterConfirm = d3AuthoritySnap(store);
+        const confirmBinding =
+          confirmed.ok && confirmed.freeze.ok ? confirmed.freeze.pack?.binding ?? null : null;
+        releaseWait();
+        const rebuilt = await rebuildPromise;
+        const afterRebuild = d3AuthoritySnap(store);
+        if (!confirmed.ok) {
+          return {
+            status: "FAIL",
+            detail: {
+              confirmed,
+              rebuilt_ok: rebuilt.ok,
+              afterConfirm,
+              reason: "legal_confirm_failed_before_delayed_rebuild",
+            },
+          };
+        }
+        if (
+          confirmed.freeze.ok !== true ||
+          confirmed.freeze.skipped === true ||
+          confirmed.session.decision_context?.status !== "final" ||
+          afterConfirm.events !== 12 ||
+          afterConfirm.commits !== 1 ||
+          afterConfirm.status !== "final"
+        ) {
+          return {
+            status: "FAIL",
+            detail: {
+              confirm_ok: confirmed.ok,
+              freeze_ok: confirmed.freeze.ok,
+              events: afterConfirm.events,
+              commits: afterConfirm.commits,
+              status: afterConfirm.status,
+              reason: "legal_confirm_precondition_failed",
+            },
+          };
+        }
+        const reconsumed = await handoff.confirmLatestSummary({
+          event: d2ConfirmEvent({
+            sessionId: marcus.session.session_id,
+            reviewId: built.review.review_id,
+            reviewRevision: built.review.review_revision,
+            actionId: clickId,
+            now: marcus.now,
+          }),
+        });
+        const prepare = d3PrepareFn(handoff);
+        if (!prepare) {
+          return d3MissingPrepare({
+            rebuilt_ok: rebuilt.ok,
+            events: afterConfirm.events,
+            commits: afterConfirm.commits,
+          });
+        }
+        const prepared = await prepare();
+        const afterPrepare = d3AuthoritySnap(store);
+        const live = store.load();
+        const detail = {
+          captured_status: capturedDraft.decision_context?.status ?? null,
+          confirm_ok: confirmed.ok,
+          events: afterConfirm.events,
+          commits: afterConfirm.commits,
+          rebuilt_ok: rebuilt.ok,
+          rebuilt_reason: rebuilt.ok ? null : rebuilt.reason,
+          reconsumed_ok: reconsumed.ok,
+          reconsumed_reason: reconsumed.ok ? null : reconsumed.reason,
+          prepared_ok: prepared.ok,
+          prepared_reason: prepared.ok ? null : prepared.reason,
+          confirm_binding: confirmBinding,
+          afterConfirm,
+          afterRebuild,
+          afterPrepare,
+          live_hash: live.decision_context?.content_hash ?? null,
+          live_version: live.decision_context?.version ?? null,
+        };
+        if (rebuilt.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "delayed_rebuild_overwrote_confirmed_state" } };
+        }
+        if (reconsumed.ok || reconsumed.reason !== "confirm_already_consumed") {
+          return { status: "FAIL", detail: { ...detail, reason: "confirm_consume_semantics_lost" } };
+        }
+        if (!prepared.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "delayed_rebuild_lost_handoff_authority" } };
+        }
+        const validated = await d3ValidatePreparedSuccess({
+          store,
+          prepared,
+          before: afterConfirm,
+          expectedEvents: 12,
+        });
+        if (
+          !validated.ok ||
+          !d3SnapEqual(afterConfirm, afterRebuild) ||
+          !d3SnapEqual(afterConfirm, afterPrepare) ||
+          JSON.stringify(prepared.binding) !==
+            JSON.stringify({
+              sessionId: marcus.session.session_id,
+              freezeId: `${live.decision_context?.context_id}@v${live.decision_context?.version}`,
+              decisionContextVersion: live.decision_context?.version,
+              contentHash: live.decision_context?.content_hash,
+              snapshotSchemaVersion: prepared.binding.snapshotSchemaVersion,
+              reportSchemaVersion: prepared.binding.reportSchemaVersion,
+              contextId: live.decision_context?.context_id,
+            }) ||
+          (confirmBinding != null &&
+            (confirmBinding.context_id !== live.decision_context?.context_id ||
+              confirmBinding.context_version !== live.decision_context?.version ||
+              confirmBinding.context_hash !== live.decision_context?.content_hash))
+        ) {
+          return { status: "FAIL", detail: { ...detail, validated, reason: "delayed_rebuild_changed_freeze_identity" } };
+        }
+        return { status: "PASS", detail: { ...detail, validated } };
+      }),
+    );
+  } finally {
+    await input.fixture.restoreDi21DateClock();
+  }
+
+  const required = [
+    "d3_marcus7_report_handoff",
+    "d3_rich3_report_handoff",
+    "d3_legal_supplement_report_handoff",
+    "d3_legal_correction_report_handoff",
+    "d3_estimate_unpromoted_report_handoff",
+    "d3_mixed_timing_stakes_report_handoff",
+    "d3_repeat_prepare_same_binding",
+    "d3_concurrent_prepare_immutable",
+    "d3_unclicked_handoff_rejected",
+    "d3_natural_language_handoff_rejected",
+    "d3_stale_or_foreign_handoff_rejected",
+    "d3_cas_or_receipt_failure_handoff_rejected",
+    "d3_injected_foreign_final_session_rejected",
+    "d3_draft_or_superseded_handoff_rejected",
+    "d3_missing_freeze_version_rejected",
+    "d3_duplicate_freeze_version_rejected",
+    "d3_binding_identity_mismatch_rejected",
+    "d3_version_snapshot_fact_body_only_rejected",
+    "d3_version_snapshot_constraint_body_only_rejected",
+    "d3_event_or_asr_locator_only_rejected",
+    "d3_mutated_d2_success_object_preserves_handoff",
+    "d3_snapshot_nested_mutation_preserves_handoff",
+    "d3_load_session_failure_rejected",
+    "d3_page_feed_legacy_contract",
+    "d3_post_persist_user_message_body_handoff_rejected",
+    "d3_shared_load_ref_d2_success_mutation_preserves_handoff",
+    "d3_prepare_load_wait_old_draft_rebuild_rejected",
+    "d3_delayed_old_draft_rebuild_after_confirm_rejected",
+  ];
+  const missingRequired = required.filter((name) => !branches.some((row) => row.name === name));
+  const failed = branches.filter((row) => row.status === "FAIL");
+  const blocked = branches.filter((row) => row.status === "BLOCKED");
+  console.log(
+    `D3_ACCEPTANCE_SUMMARY ${JSON.stringify({
       branches,
       failed: failed.map((row) => row.name),
       blocked: blocked.map((row) => row.name),

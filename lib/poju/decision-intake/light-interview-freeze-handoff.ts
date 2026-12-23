@@ -1,8 +1,10 @@
 /**
- * DI21 R3-D2 — latest-summary click confirmation, legal promotion, and in-memory freeze.
+ * DI21 R3-D2/D3 — latest-summary click confirmation, legal promotion, in-memory
+ * freeze, and freeze-bound report handoff.
  *
  * Wraps the existing C final-review controller, confirmation-event authority, and
- * sufficiency freeze wire. Does not invent a fact ledger, call models, generate
+ * sufficiency freeze wire. D3 hands a real D2 freeze to the existing report
+ * snapshot interfaces. Does not invent a fact ledger, call models, generate
  * reports, or persist to production storage. Production barrels must not import this.
  */
 
@@ -23,8 +25,27 @@ import {
   type FreezeWireResult,
 } from "@/lib/poju/decision-context/production-freeze-wire";
 import { evaluateDecisionSufficiency } from "@/lib/poju/decision-context/stop-criteria";
-import type { Constraint, DecisionContext, RealityFact } from "@/lib/poju/decision-context/types";
+import type {
+  Constraint,
+  DecisionContext,
+  DecisionContextBinding,
+  RealityFact,
+} from "@/lib/poju/decision-context/types";
 import type { POJUSessionState } from "@/lib/poju/types";
+import {
+  M22_REPORT_SCHEMA_VERSION,
+  M22_SNAPSHOT_SCHEMA_VERSION,
+  FreezeBoundReportError,
+  buildReportIdempotencyKey,
+  createFrozenReportSnapshot,
+  deepFreezeValue,
+  freezeIdFromBinding,
+  loadAuthoritativeFreeze,
+  reportBindingFromSnapshot,
+  verifyFrozenSnapshot,
+  type FrozenReportSnapshot,
+  type ReportBinding,
+} from "./freeze-bound-report";
 import { resolveAwaitingConflictClarificationTarget } from "./conflict-clarification-primary";
 import {
   evaluateDesiredOutcomeGate,
@@ -123,6 +144,30 @@ export type D2ConfirmSuccess = {
   promoted_constraint_ids: string[];
   sufficiency: ReturnType<typeof evaluateDecisionSufficiency>;
   freeze: FreezeWireResult;
+};
+
+export type D3ReportHandoffSuccess = {
+  ok: true;
+  snapshot: FrozenReportSnapshot;
+  binding: ReportBinding;
+  idempotency_key: string;
+};
+
+export type D3ReportHandoffFailure = {
+  ok: false;
+  reason: string;
+};
+
+export type D3ReportHandoffResult = D3ReportHandoffSuccess | D3ReportHandoffFailure;
+
+type D3HandoffAuthority = {
+  session_id: string;
+  review_id: string;
+  review_revision: number;
+  confirmation_action_id: string;
+  binding: DecisionContextBinding;
+  expected_freeze: POJUSessionState;
+  evidence_fingerprint: string;
 };
 
 function cloneJson<T>(value: T): T {
@@ -999,7 +1044,25 @@ function freezeReceiptMismatch(
   ) {
     return "persist_receipt_asr_mismatch";
   }
+  if (
+    JSON.stringify(effectiveUserMessageSources(actual)) !==
+    JSON.stringify(effectiveUserMessageSources(expected))
+  ) {
+    return "persist_receipt_user_message_mismatch";
+  }
   return null;
+}
+
+function effectiveUserMessageSources(session: POJUSessionState): Array<{
+  id: string | null;
+  text: string;
+}> {
+  return (session.messages ?? [])
+    .filter((message) => message.role === "user" && !message.is_rejected)
+    .map((message) => ({
+      id: typeof message.client_id === "string" ? message.client_id : null,
+      text: String(message.content ?? ""),
+    }));
 }
 
 function promoteLegalTargets(input: {
@@ -1083,6 +1146,7 @@ export function createLightInterviewFreezeHandoff(input: {
   let confirmSucceeded = false;
   let persistUncertain = false;
   let clickSeq = 0;
+  let handoffAuthority: D3HandoffAuthority | null = null;
   const instanceNonce = `i${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
   const issuedClicks = new Map<
     string,
@@ -1107,7 +1171,18 @@ export function createLightInterviewFreezeHandoff(input: {
     reviewController = makeController();
     boundSnapshot = null;
     confirmSucceeded = false;
+    handoffAuthority = null;
     invalidateIssuedClicks();
+  };
+
+  const rejectIfConfirmLifecycleBlocksSummary = (
+    session: POJUSessionState,
+  ): D2HandoffFailure | null => {
+    if (confirmInFlight) return fail("confirm_in_flight", session);
+    if (confirmSucceeded || persistUncertain) {
+      return fail("confirm_already_consumed", session);
+    }
+    return null;
   };
 
   const buildSummary = async (
@@ -1117,8 +1192,17 @@ export function createLightInterviewFreezeHandoff(input: {
       const loaded = refreshLoadedSession(await input.loadSession(), nowIso());
       return fail("confirm_in_flight", loaded);
     }
+    if (confirmSucceeded || persistUncertain) {
+      const loaded = refreshLoadedSession(
+        sessionInput ?? (await input.loadSession()),
+        nowIso(),
+      );
+      return fail("confirm_already_consumed", loaded);
+    }
     const loadedRaw = sessionInput ?? (await input.loadSession());
     const loaded = refreshLoadedSession(loadedRaw, nowIso());
+    const blockedAfterLoad = rejectIfConfirmLifecycleBlocksSummary(loaded);
+    if (blockedAfterLoad) return blockedAfterLoad;
     if (loaded.session_id !== input.session_id) {
       return fail("session_mismatch", loaded);
     }
@@ -1126,12 +1210,18 @@ export function createLightInterviewFreezeHandoff(input: {
       session: loaded,
       now: nowIso(),
     });
+    const blockedAfterEligibility = rejectIfConfirmLifecycleBlocksSummary(loaded);
+    if (blockedAfterEligibility) return blockedAfterEligibility;
     if (!eligible.ok) {
       boundSnapshot = null;
       invalidateIssuedClicks();
       return fail(eligible.reason, loaded, eligible.readiness);
     }
     const built = await reviewController.buildFinalReviewD1Authenticated(loaded);
+    const blockedAfterBuild = rejectIfConfirmLifecycleBlocksSummary(
+      built.ok ? built.session : loaded,
+    );
+    if (blockedAfterBuild) return blockedAfterBuild;
     if (!built.ok) {
       boundSnapshot = null;
       invalidateIssuedClicks();
@@ -1139,7 +1229,6 @@ export function createLightInterviewFreezeHandoff(input: {
     }
     const snapshot = snapshotFromReview(built.session, built.review);
     boundSnapshot = cloneJson(snapshot);
-    confirmSucceeded = false;
     invalidateIssuedClicks();
     return {
       ok: true,
@@ -1154,6 +1243,10 @@ export function createLightInterviewFreezeHandoff(input: {
     if (confirmInFlight) {
       const loaded = refreshLoadedSession(session, nowIso());
       return fail("confirm_in_flight", loaded);
+    }
+    if (confirmSucceeded || persistUncertain) {
+      const loaded = refreshLoadedSession(session, nowIso());
+      return fail("confirm_already_consumed", loaded);
     }
     boundSnapshot = null;
     invalidateIssuedClicks();
@@ -1176,6 +1269,9 @@ export function createLightInterviewFreezeHandoff(input: {
   }) => {
     if (confirmInFlight) {
       return fail("confirm_in_flight", args.session);
+    }
+    if (confirmSucceeded || persistUncertain) {
+      return fail("confirm_already_consumed", args.session);
     }
     const completed = await reviewController.completeFinalReviewUpdate({
       ...args,
@@ -1513,23 +1609,158 @@ export function createLightInterviewFreezeHandoff(input: {
           reloadedMismatch,
         });
       }
+      const confirmationBaseline = cloneJson(expectedFreeze);
+      confirmationBaseline.session_revision = reloaded.session_revision;
       confirmSucceeded = true;
       boundSnapshot = null;
       invalidateIssuedClicks();
       clickSeq += 1;
+      handoffAuthority = {
+        session_id: confirmationBaseline.session_id,
+        review_id: review.review_id,
+        review_revision: review.review_revision,
+        confirmation_action_id: clickActionId,
+        binding: cloneJson(frozen.pack.binding),
+        expected_freeze: confirmationBaseline,
+        evidence_fingerprint: d2AuthoritativeEvidenceFingerprint(confirmationBaseline),
+      };
       return {
         ok: true,
         session: cloneJson(reloaded),
         review: { ...cloneJson(review), confirmable: false },
-        confirmation_events: reloaded.confirmation_events ?? events,
-        promoted_fact_ids: promoted.promoted_fact_ids,
-        promoted_constraint_ids: promoted.promoted_constraint_ids,
-        sufficiency,
-        freeze: frozen,
+        confirmation_events: cloneJson(reloaded.confirmation_events ?? events),
+        promoted_fact_ids: [...promoted.promoted_fact_ids],
+        promoted_constraint_ids: [...promoted.promoted_constraint_ids],
+        sufficiency: cloneJson(sufficiency),
+        freeze: cloneJson(frozen),
       };
     } finally {
       if (cConsumed && !confirmSucceeded) recoverAfterFailedConfirm();
       confirmInFlight = false;
+    }
+  };
+
+  const prepareReportHandoff = async (): Promise<D3ReportHandoffResult> => {
+    const failHandoff = (reason: string): D3ReportHandoffFailure => ({ ok: false, reason });
+    if (confirmInFlight) return failHandoff("confirm_in_flight");
+    if (persistUncertain) return failHandoff("persist_uncertain");
+    if (!confirmSucceeded || !handoffAuthority) return failHandoff("report_handoff_unconfirmed");
+    const authority = handoffAuthority;
+    let loaded: POJUSessionState;
+    try {
+      loaded = await input.loadSession();
+    } catch (err) {
+      return failHandoff(
+        err instanceof Error ? `report_handoff_load_failed:${err.message}` : "report_handoff_load_failed",
+      );
+    }
+    if (confirmInFlight) return failHandoff("confirm_in_flight");
+    if (persistUncertain) return failHandoff("persist_uncertain");
+    if (!confirmSucceeded || !handoffAuthority) return failHandoff("report_handoff_unconfirmed");
+    if (handoffAuthority !== authority) return failHandoff("report_handoff_authority_mismatch");
+    if (loaded.session_id !== authority.session_id || loaded.session_id !== input.session_id) {
+      return failHandoff("session_mismatch");
+    }
+    const dc = loaded.decision_context;
+    if (!dc) return failHandoff("dc_missing");
+    if (dc.status === "superseded") return failHandoff("dc_superseded");
+    if (dc.status !== "final") return failHandoff("dc_not_final");
+    if (dc.context_id !== authority.binding.context_id) return failHandoff("freeze_context_mismatch");
+    if (dc.version !== authority.binding.context_version) return failHandoff("freeze_version_mismatch");
+    if ((dc.content_hash ?? null) !== authority.binding.context_hash) {
+      return failHandoff("freeze_hash_mismatch");
+    }
+    if (computeContentHash(dc) !== authority.binding.context_hash) {
+      return failHandoff("freeze_hash_mismatch");
+    }
+    const matchingVersions = (loaded.decision_context_versions ?? []).filter(
+      (row) =>
+        row.context_id === authority.binding.context_id &&
+        row.version === authority.binding.context_version,
+    );
+    if (matchingVersions.length === 0) return failHandoff("freeze_version_missing");
+    if (matchingVersions.length !== 1) return failHandoff("freeze_version_duplicate");
+    const version = matchingVersions[0]!;
+    if (version.status !== "final") return failHandoff("freeze_version_not_final");
+    if ((version.content_hash ?? null) !== authority.binding.context_hash) {
+      return failHandoff("freeze_hash_mismatch");
+    }
+    if (computeContentHash(version) !== authority.binding.context_hash) {
+      return failHandoff("freeze_snapshot_mismatch");
+    }
+    const receiptMismatch = freezeReceiptMismatch(authority.expected_freeze, loaded);
+    if (receiptMismatch) {
+      if (receiptMismatch === "persist_receipt_events_mismatch") {
+        return failHandoff("confirmation_events_mismatch");
+      }
+      if (receiptMismatch === "persist_receipt_asr_mismatch") {
+        return failHandoff("asr_source_mismatch");
+      }
+      if (receiptMismatch === "persist_receipt_user_message_mismatch") {
+        return failHandoff("user_message_source_mismatch");
+      }
+      return failHandoff(receiptMismatch);
+    }
+    const loadedBaseline = cloneJson(authority.expected_freeze);
+    loadedBaseline.session_revision = loaded.session_revision;
+    if (d2AuthoritativeEvidenceFingerprint(loaded) !== authority.evidence_fingerprint) {
+      return failHandoff("evidence_fingerprint_mismatch");
+    }
+    if (
+      d2AuthoritativeEvidenceFingerprint(loadedBaseline) !== authority.evidence_fingerprint
+    ) {
+      return failHandoff("evidence_fingerprint_mismatch");
+    }
+    if (
+      JSON.stringify(loaded.confirmation_events ?? []) !==
+      JSON.stringify(authority.expected_freeze.confirmation_events ?? [])
+    ) {
+      return failHandoff("confirmation_events_mismatch");
+    }
+    try {
+      const expectedBinding = cloneJson(authority.binding);
+      const freezeLoaded = loadAuthoritativeFreeze(loaded, {
+        freezeId: freezeIdFromBinding(expectedBinding),
+        expected_hash: expectedBinding.context_hash,
+      });
+      verifyFrozenSnapshot(freezeLoaded.frozen, expectedBinding);
+      const snapshot = createFrozenReportSnapshot({
+        sessionId: loaded.session_id,
+        frozen: freezeLoaded.frozen,
+        binding: expectedBinding,
+      });
+      const binding = reportBindingFromSnapshot(snapshot);
+      const idempotency_key = buildReportIdempotencyKey({
+        sessionId: binding.sessionId,
+        freezeId: binding.freezeId,
+        reportSchemaVersion: binding.reportSchemaVersion,
+      });
+      if (
+        binding.sessionId !== authority.session_id ||
+        binding.freezeId !== freezeIdFromBinding(expectedBinding) ||
+        binding.decisionContextVersion !== expectedBinding.context_version ||
+        binding.contentHash !== expectedBinding.context_hash ||
+        binding.contextId !== expectedBinding.context_id ||
+        binding.reportSchemaVersion !== M22_REPORT_SCHEMA_VERSION ||
+        binding.snapshotSchemaVersion !== M22_SNAPSHOT_SCHEMA_VERSION ||
+        idempotency_key !==
+          buildReportIdempotencyKey({
+            sessionId: authority.session_id,
+            freezeId: freezeIdFromBinding(expectedBinding),
+            reportSchemaVersion: M22_REPORT_SCHEMA_VERSION,
+          })
+      ) {
+        return failHandoff("report_binding_mismatch");
+      }
+      return deepFreezeValue({
+        ok: true as const,
+        snapshot,
+        binding,
+        idempotency_key,
+      });
+    } catch (err) {
+      if (err instanceof FreezeBoundReportError) return failHandoff(err.code);
+      return failHandoff(err instanceof Error ? err.message : "report_handoff_failed");
     }
   };
 
@@ -1538,6 +1769,7 @@ export function createLightInterviewFreezeHandoff(input: {
     beginUpdate,
     completeUpdate,
     confirmLatestSummary,
+    prepareReportHandoff,
     currentReview: currentBoundReview,
     currentSnapshot: () => (boundSnapshot ? cloneJson(boundSnapshot) : null),
     rejectNaturalLanguageConfirm: (session: POJUSessionState, statement: string) => ({
