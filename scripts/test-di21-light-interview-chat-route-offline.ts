@@ -78,7 +78,11 @@ import {
   clarificationQuestionText,
   sameFactIdMembership,
 } from "../lib/poju/decision-intake/conflict-clarification";
-import { REPORT_INFORMATION_NEEDS } from "../lib/poju/decision-intake/report-information-needs.v1";
+import {
+  REPORT_INFORMATION_NEEDS,
+  reportInformationNeedById,
+} from "../lib/poju/decision-intake/report-information-needs.v1";
+import { evaluatePrimaryNeedStructuralEligibility } from "../lib/poju/decision-intake/report-need-primary-contract";
 import type { AdaptiveTurnResult } from "../lib/poju/decision-intake/types";
 import type { LightInterviewRequest } from "../lib/poju/decision-intake/light-interview";
 import type { PrimaryQaLunaCaller } from "../lib/poju/decision-intake/primary-qa-model";
@@ -154,6 +158,7 @@ const BASE_DEFAULT_BOOTSTRAP_PERSIST = `  const key = \`dc_seed:m1r:\${current.s
 const STAKES_NEED = "need:dc:DIR-DEF-STAKES";
 const TIMING_NEED = "need:dc:DIR-TIMING-WINDOW";
 const OUTCOME_NEED = "need:dc:DIR-DEF-OUTCOME";
+const PRIORITIES_NEED = "need:dc:DIR-DEF-PRIORITIES";
 const PAST_ATTEMPTS_NEED = "need:dc:DIR-PAST-ATTEMPTS";
 const ILLEGAL_NEED = "need:dc:NOT-A-REAL-NEED";
 const STAKES_ROLE = "stakes";
@@ -730,6 +735,42 @@ function wrapMemoryStoreWithIntakeCasOutage(input: {
       ) {
         input.hits.count += 1;
         throw new SessionPersistenceUnavailableError("e3a_injected_store_outage");
+      }
+      return inner.compareAndSetDetailed(sessionId, expectedRevision, next, opts);
+    },
+  };
+}
+
+function wrapMemoryStoreWithIntakeCasOutageLive(input: {
+  armed: { current: boolean };
+  sessionId: { current: string };
+  expectedRevision: { current: number };
+  turnId: string;
+  log: Array<Record<string, unknown>>;
+  hits: { count: number };
+}): SessionAuthorityStore {
+  const inner = createMemorySessionAuthorityStore();
+  return {
+    get: (sessionId) => inner.get(sessionId),
+    createNx: (record) => inner.createNx(record),
+    compareAndSet: (sessionId, expectedRevision, next, opts) =>
+      inner.compareAndSet(sessionId, expectedRevision, next, opts),
+    compareAndSetDetailed: async (sessionId, expectedRevision, next, opts) => {
+      input.log.push({
+        sessionId,
+        expectedRevision,
+        intakeCommit: opts?.intakeCommit === true,
+        last_committed_turn_id: next.last_committed_turn_id,
+      });
+      if (
+        input.armed.current &&
+        sessionId === input.sessionId.current &&
+        expectedRevision === input.expectedRevision.current &&
+        opts?.intakeCommit === true &&
+        next.last_committed_turn_id === input.turnId
+      ) {
+        input.hits.count += 1;
+        throw new SessionPersistenceUnavailableError("e2d_fu_injected_store_outage");
       }
       return inner.compareAndSetDetailed(sessionId, expectedRevision, next, opts);
     },
@@ -2401,6 +2442,777 @@ async function e2dSubmitOrdinaryAnswer(input: {
     `${input.label}: ordinary precondition must not call old Primary`,
   );
   return { session: result.session, revision: result.session_revision };
+}
+
+type E2DFuPolicyEvent = {
+  phase: "pre_primary_refresh" | "post_dc_rejudge" | "pre_ask_authorization";
+  answered_source_turn_id: string | null;
+  persist_ok: boolean;
+  disposition: string | null;
+  continue_ordinary_ask: boolean | null;
+  stop_ordinary_ask: boolean | null;
+  material_gap_need_ids: string[];
+  open_conflict_ids: string[];
+  next_question_plan: ReturnType<typeof e2dFuPlanSnap>;
+  adaptive_ask_plan: ReturnType<typeof e2dFuPlanSnap>;
+};
+
+function e2dFuPlanSnap(
+  plan:
+    | POJUSessionState["adaptive_ask_plan"]
+    | NonNullable<POJUSessionState["decision_understanding"]>["next_question_plan"]
+    | null
+    | undefined,
+) {
+  if (!plan) return null;
+  return {
+    plan_id: plan.plan_id,
+    dir_ids: [...(plan.dir_ids ?? [])],
+    need_ids: [...(plan.need_ids ?? [])],
+    fact_role_codes: [...(plan.fact_role_codes ?? [])],
+    collection_mode: plan.collection_mode ?? null,
+    question_text: plan.question_text ?? null,
+    conflict_clarification: plan.conflict_clarification ?? null,
+  };
+}
+
+function e2dFuLastSentSnap(session: POJUSessionState) {
+  const last = session.decision_understanding?.last_sent_question ?? null;
+  if (!last) return null;
+  return {
+    plan_id: last.plan_id,
+    question_text: last.question_text,
+    need_ids: [...(last.need_ids ?? [])],
+    dir_ids: [...(last.dir_ids ?? [])],
+    fact_role_codes: [...(last.fact_role_codes ?? [])],
+    turn_id: last.turn_id,
+    conflict_clarification: last.conflict_clarification ?? null,
+  };
+}
+
+function e2dFuFactSnap(session: POJUSessionState) {
+  return (session.decision_context?.reality_facts ?? []).map((row) => ({
+    fact_id: row.fact_id,
+    statement: row.statement,
+    source_turn_id: row.source_turn_id,
+    fact_roles: [...(row.fact_roles ?? [])],
+    related_dir_ids: [...(row.related_dir_ids ?? [])],
+    status: row.status ?? null,
+    verification_level: row.verification_level ?? null,
+    user_confirmed: row.user_confirmed ?? false,
+  }));
+}
+
+function e2dFuDesiredOutcomeFact(session: POJUSessionState) {
+  return (
+    (session.decision_context?.reality_facts ?? []).find((fact) =>
+      (fact.fact_roles ?? []).some(
+        (role) => fixture.bareLightInterviewRole(role) === "desired_outcome",
+      ),
+    ) ?? null
+  );
+}
+
+async function e2dFuDiagnoseE2BOpeningSample(): Promise<Record<string, unknown>> {
+  const capture = emptyCapture();
+  try {
+    let evidence: Record<string, unknown> = {};
+    await withIsolatedRoute(
+      d1Hooks(
+        openingE1Caller({
+          capture,
+          volunteeredOpening: true,
+          estimatedRoles: ["desired_outcome"],
+          selectedNeedId: OUTCOME_NEED,
+        }),
+        capture,
+      ),
+      capture,
+      async () => {
+        const prepared = await prepareFreshAuthoritativeSession("e2d_fu_e2b_sample");
+        const result = await submitFreshFirst({
+          session: prepared.session,
+          revision: prepared.revision,
+          statement: fixture.MARCUS_PUBLIC_FIRST,
+          clientTurnId: "e2d_fu_e2b_sample_first",
+          capture,
+        });
+        const estimate = e2dFuDesiredOutcomeFact(result.session);
+        evidence = {
+          ok: result.ok,
+          e1_calls: capture.e1_calls,
+          old_primary_calls: capture.old_primary_calls,
+          asked: budgetAsked(result.session),
+          last_sent: e2dFuLastSentSnap(result.session),
+          estimate: estimate
+            ? {
+                fact_id: estimate.fact_id,
+                statement: estimate.statement,
+                verification_level: estimate.verification_level ?? null,
+                status: estimate.status ?? null,
+                user_confirmed: estimate.user_confirmed ?? false,
+                related_dir_ids: [...(estimate.related_dir_ids ?? [])],
+              }
+            : null,
+          assistant: lastAssistant(result.session)?.content ?? null,
+        };
+      },
+    );
+    return evidence;
+  } catch (err) {
+    return {
+      thrown: err instanceof Error ? err.message : String(err),
+      e1_calls: capture.e1_calls,
+      old_primary_calls: capture.old_primary_calls,
+    };
+  }
+}
+
+const E2D_FU_OPENING_STATEMENT =
+  "I'm deciding whether to stay in Chicago or accept the Austin offer. I think my only acceptable outcome is staying in Chicago, but I'm not certain yet.";
+const E2D_FU_OPENING_QUOTE = "my only acceptable outcome is staying in Chicago";
+const E2D_FU_CONTRADICTION_STATEMENT =
+  "My only acceptable outcome is relocating to Austin. That conflicts with what I said earlier, and I haven't resolved the conflict.";
+const E2D_FU_CONTRADICTION_QUOTE = "My only acceptable outcome is relocating to Austin.";
+const E2D_FU_DEDICATED_STATEMENT = "The first statement is the accurate one.";
+
+function e2dFuCandidateHooks(
+  capture: CapturedRouteTurn,
+  policyEvents?: E2DFuPolicyEvent[],
+): AdaptiveTurnTestHooks {
+  const innerPolicy = createLightInterviewDeliveryPolicyHook();
+  return {
+    lightInterviewPrimaryE1: {
+      lunaCaller: createE1Caller({
+        capture,
+        buildOutput: (request, statement) => {
+          const special = (
+            request as LightInterviewRequest & {
+              special?: { mode?: string };
+            }
+          ).special;
+          if (special?.mode) {
+            return e2dDedicatedStub(request, statement);
+          }
+          if (request.init_only) {
+            const output = fixture.d1BuildOpeningSyntheticTurn({
+              request,
+              statement,
+              locale: "en",
+              volunteeredOpening: true,
+              claims: [
+                {
+                  role: "desired_outcome",
+                  quote: E2D_FU_OPENING_QUOTE,
+                },
+              ],
+            });
+            if (Array.isArray(output.volunteered_evidence)) {
+              output.volunteered_evidence = (
+                output.volunteered_evidence as Array<Record<string, unknown>>
+              ).map((row) =>
+                String(row.role_code ?? "") === "desired_outcome"
+                  ? { ...row, certainty: "estimated" }
+                  : row,
+              );
+            }
+            const copy = fixture.d1QuestionCopyForNeed(OUTCOME_NEED);
+            const next =
+              output.next && typeof output.next === "object"
+                ? (output.next as Record<string, unknown>)
+                : {
+                    need_id: OUTCOME_NEED,
+                    question: copy.question,
+                    reason: "synthetic selected need remains material",
+                  };
+            next.need_id = OUTCOME_NEED;
+            next.question = copy.question;
+            output.next = next;
+            output.suggestions = copy.suggestions;
+            output.need_opinions = [
+              {
+                need_id: OUTCOME_NEED,
+                status: "relevant_now",
+                rationale: "synthetic selected need remains material",
+              },
+            ];
+            return output;
+          }
+          const role = request.last_question?.role_codes?.[0] ?? "";
+          return e2dOrdinaryOutput({
+            request,
+            statement,
+            classification: "contradiction",
+            protectionKind: "valid_answer",
+            changes: role
+              ? [
+                  e2dLocatedChange({
+                    statement,
+                    quote: E2D_FU_CONTRADICTION_QUOTE,
+                    role,
+                    certainty: "explicit",
+                  }),
+                ]
+              : [],
+          });
+        },
+      }),
+    },
+    primaryQaLunaCaller: createRejectingOldPrimaryCaller(capture),
+    lightInterviewDeliveryPolicy: async (input) => {
+      const result = await innerPolicy(input);
+      policyEvents?.push({
+        phase: input.phase,
+        answered_source_turn_id: input.answered_source_turn_id,
+        persist_ok: input.persist_ok,
+        disposition: result?.disposition ?? null,
+        continue_ordinary_ask: result?.continue_ordinary_ask ?? null,
+        stop_ordinary_ask: result?.stop_ordinary_ask ?? null,
+        material_gap_need_ids: [...(result?.material_gap_need_ids ?? [])],
+        open_conflict_ids: e2dOpenConflicts(input.session).map(
+          (row) => row.conflict_id,
+        ),
+        next_question_plan: e2dFuPlanSnap(
+          input.session.decision_understanding?.next_question_plan,
+        ),
+        adaptive_ask_plan: e2dFuPlanSnap(input.session.adaptive_ask_plan),
+      });
+      return result;
+    },
+    lightInterviewD1Candidate: fixture.createLightInterviewD1CandidateHook(),
+  };
+}
+
+function e2dFuClaimRows(session: POJUSessionState) {
+  return [...(session.decision_understanding?.budget.clarification_claims ?? [])];
+}
+
+function e2dFuClaimIdentitySnap(
+  session: POJUSessionState | null | undefined,
+  planId?: string,
+) {
+  const rows = [...(session?.decision_understanding?.budget.clarification_claims ?? [])].map((row) => ({
+    plan_id: row.plan_id,
+    status: row.status,
+    claimed_at: row.claimed_at ?? null,
+    confirmed_at: row.confirmed_at ?? null,
+    released_at: row.released_at ?? null,
+    send_event_id: row.send_event_id ?? null,
+    boundary_reason: row.boundary_reason ?? null,
+  }));
+  if (!planId) return rows;
+  return rows.filter((row) => row.plan_id === planId);
+}
+
+function e2dFuOwnershipBudgetSnap(session: POJUSessionState | null | undefined) {
+  const budget = session?.decision_understanding?.budget ?? null;
+  if (!budget) return null;
+  return {
+    session_asked_count: budget.session_asked_count,
+    remaining_hard_budget: budget.remaining_hard_budget,
+    depth_by_dir: { ...(budget.depth_by_dir ?? {}) },
+    ineffective_plan_ids: [...(budget.ineffective_plan_ids ?? [])],
+  };
+}
+
+function e2dFuBudgetEventSnap(session: POJUSessionState | null | undefined) {
+  const budget = session?.decision_understanding?.budget ?? null;
+  if (!budget) return null;
+  return {
+    session_asked_count: budget.session_asked_count,
+    hard_budget_limit: budget.hard_budget_limit,
+    remaining_hard_budget: budget.remaining_hard_budget,
+    clarification_rounds: budget.clarification_rounds ?? null,
+    clarification_allowance: budget.clarification_allowance ?? null,
+    core_counted_source_turn_ids: [...(budget.core_counted_source_turn_ids ?? [])],
+    core_counted_answer_event_ids: [
+      ...(budget.core_counted_answer_event_ids ?? []),
+    ],
+    ineffective_plan_ids: [...(budget.ineffective_plan_ids ?? [])],
+    claims: [...(budget.clarification_claims ?? [])].map((row) => ({
+      plan_id: row.plan_id,
+      status: row.status,
+      send_event_id: row.send_event_id ?? null,
+    })),
+  };
+}
+
+function e2dFuSelectedFactId(
+  conflict: { resolution?: string | null } | null | undefined,
+): string | null {
+  const raw = conflict?.resolution?.trim() ?? "";
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { selected_fact_id?: unknown };
+    return typeof parsed.selected_fact_id === "string"
+      ? parsed.selected_fact_id
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function e2dFuUploadedAsrIds(capture: CapturedRouteTurn): string[] {
+  const session = capture.request_body?.session;
+  if (!session || typeof session !== "object") return [];
+  const sources = (session as { intake_answer_sources?: unknown })
+    .intake_answer_sources;
+  if (!Array.isArray(sources)) return [];
+  return sources
+    .map((row) =>
+      row && typeof row === "object" && "source_turn_id" in row
+        ? String((row as { source_turn_id?: unknown }).source_turn_id ?? "")
+        : "",
+    )
+    .filter((id) => id.length > 0);
+}
+
+function e2dFuAsrSnap(session: POJUSessionState | null | undefined) {
+  return (session?.intake_answer_sources ?? []).map((row) => ({
+    source_turn_id: row.source_turn_id,
+    turn_kind: row.turn_kind ?? null,
+    classification: row.interpretation?.classification ?? null,
+    authorized_need_ids: [...(row.authorized_need_ids ?? [])],
+    authorized_role_codes: [...(row.authorized_role_codes ?? [])],
+    sent_question_id: row.sent_question_id ?? null,
+  }));
+}
+
+async function assertE2DFuPrivacyShell(
+  sessionId: string,
+  label: string,
+): Promise<void> {
+  const server = await requireAuthoritativeSession(sessionId);
+  assert.equal(
+    server.content_policy ?? "local_private",
+    "local_private",
+    `${label}: server content_policy`,
+  );
+  assert.equal(
+    server.session_snapshot.decision_understanding ?? null,
+    null,
+    `${label}: privacy shell must not store DU`,
+  );
+  assert.equal(
+    server.session_snapshot.decision_context ?? null,
+    null,
+    `${label}: privacy shell must not store DC`,
+  );
+  assert.deepEqual(
+    server.session_snapshot.messages ?? [],
+    [],
+    `${label}: privacy shell must not store messages`,
+  );
+  assert.equal(
+    (server.session_snapshot.intake_answer_sources ?? []).length,
+    0,
+    `${label}: privacy shell must not store ASR`,
+  );
+}
+
+function e2dFuOpeningBlocked(input: {
+  opening: Awaited<ReturnType<typeof submitFreshFirst>>;
+  capture: CapturedRouteTurn;
+  estimate: ReturnType<typeof e2dFuDesiredOutcomeFact>;
+  openingAsr: ReturnType<typeof e2dAsrForTurn>;
+  openingTurn: string;
+}): boolean {
+  const openingBindings = [...(input.openingAsr?.volunteered_bindings ?? [])];
+  const openingSent = e2dFuLastSentSnap(input.opening.session);
+  return (
+    !input.opening.ok ||
+    input.capture.e1_calls !== 1 ||
+    input.capture.old_primary_calls !== 0 ||
+    !input.estimate ||
+    input.estimate.verification_level !== "user_estimate" ||
+    input.estimate.status !== "unverified" ||
+    input.estimate.user_confirmed === true ||
+    !(input.estimate.related_dir_ids ?? []).includes("DIR-DEF-OUTCOME") ||
+    !input.openingAsr ||
+    input.openingAsr.raw_user_statement !== E2D_FU_OPENING_STATEMENT ||
+    input.openingAsr.turn_kind !== "opening" ||
+    openingBindings.length < 1 ||
+    !openingBindings.some(
+      (row) =>
+        fixture.bareLightInterviewRole(row.role_code) === "desired_outcome" &&
+        row.source_quote === E2D_FU_OPENING_QUOTE,
+    ) ||
+    openingSent?.need_ids[0] !== OUTCOME_NEED ||
+    !(openingSent?.dir_ids ?? []).includes("DIR-DEF-OUTCOME") ||
+    !(openingSent?.fact_role_codes ?? []).some(
+      (role) => fixture.bareLightInterviewRole(role) === "desired_outcome",
+    ) ||
+    budgetAsked(input.opening.session) !== 1 ||
+    e2dOpenConflicts(input.opening.session).length !== 0
+  );
+}
+
+async function e2dFuOpenEstimate(input: {
+  label: string;
+  capture: CapturedRouteTurn;
+  openingTurn: string;
+}): Promise<{
+  opening: Awaited<ReturnType<typeof submitFreshFirst>>;
+  estimate: NonNullable<ReturnType<typeof e2dFuDesiredOutcomeFact>>;
+  openingAsr: NonNullable<ReturnType<typeof e2dAsrForTurn>>;
+  openingSent: NonNullable<ReturnType<typeof e2dFuLastSentSnap>>;
+  openingEvidence: Record<string, unknown>;
+}> {
+  const prepared = await prepareFreshAuthoritativeSession(
+    input.label,
+    E2D_FU_OPENING_STATEMENT,
+  );
+  const opening = await submitFreshFirst({
+    session: prepared.session,
+    revision: prepared.revision,
+    statement: E2D_FU_OPENING_STATEMENT,
+    clientTurnId: input.openingTurn,
+    capture: input.capture,
+  });
+  const openingAsr = e2dAsrForTurn(opening.session, input.openingTurn);
+  const openingBindings = [...(openingAsr?.volunteered_bindings ?? [])];
+  const estimate = e2dFuDesiredOutcomeFact(opening.session);
+  const openingSent = e2dFuLastSentSnap(opening.session);
+  const openingEvidence = {
+    ok: opening.ok,
+    e1_calls: input.capture.e1_calls,
+    old_primary_calls: input.capture.old_primary_calls,
+    asked: budgetAsked(opening.session),
+    last_sent: openingSent,
+    estimate: estimate
+      ? {
+          fact_id: estimate.fact_id,
+          statement: estimate.statement,
+          source_turn_id: estimate.source_turn_id,
+          verification_level: estimate.verification_level ?? null,
+          status: estimate.status ?? null,
+          user_confirmed: estimate.user_confirmed ?? false,
+          fact_roles: [...(estimate.fact_roles ?? [])],
+          related_dir_ids: [...(estimate.related_dir_ids ?? [])],
+        }
+      : null,
+    asr: openingAsr
+      ? {
+          source_turn_id: openingAsr.source_turn_id,
+          raw_user_statement: openingAsr.raw_user_statement,
+          turn_kind: openingAsr.turn_kind ?? null,
+          volunteered_bindings: openingBindings,
+        }
+      : null,
+    open_conflicts: e2dOpenConflicts(opening.session),
+    assistant: lastAssistant(opening.session)?.content ?? null,
+  };
+  console.log(`E2D_FU_OPENING ${JSON.stringify(openingEvidence)}`);
+  if (
+    e2dFuOpeningBlocked({
+      opening,
+      capture: input.capture,
+      estimate,
+      openingAsr,
+      openingTurn: input.openingTurn,
+    })
+  ) {
+    const e2bSample = await e2dFuDiagnoseE2BOpeningSample();
+    e2dBlock("e2d_fu_conflict_precondition_blocked", {
+      reason: "opening_estimate_or_formal_ask_precondition_failed",
+      opening: openingEvidence,
+      e2b_sample: e2bSample,
+    });
+  }
+  return {
+    opening,
+    estimate: estimate!,
+    openingAsr: openingAsr!,
+    openingSent: openingSent!,
+    openingEvidence,
+  };
+}
+
+async function e2dFuSubmitContradiction(input: {
+  opening: Awaited<ReturnType<typeof submitFreshFirst>>;
+  statement?: string;
+  clientTurnId: string;
+  capture: CapturedRouteTurn;
+  session?: POJUSessionState;
+  expectedRevision?: number;
+  signal?: AbortSignal;
+  appendMessage?: boolean;
+}): Promise<Awaited<ReturnType<typeof submitOrdinary>>> {
+  const session = input.session ?? input.opening.session;
+  return submitOrdinary({
+    prepared: {
+      session,
+      revision: input.opening.session_revision,
+      pending: pendingFromSession(session),
+    },
+    statement: input.statement ?? E2D_FU_CONTRADICTION_STATEMENT,
+    clientTurnId: input.clientTurnId,
+    expectedRevision: input.expectedRevision,
+    signal: input.signal,
+    appendMessage: input.appendMessage,
+    capture: input.capture,
+  });
+}
+
+function e2dFuInspectContradiction(input: {
+  contradicted: Awaited<ReturnType<typeof submitOrdinary>>;
+  capture: CapturedRouteTurn;
+  beforeE1: number;
+  beforeOld: number;
+  estimate: NonNullable<ReturnType<typeof e2dFuDesiredOutcomeFact>>;
+  openingTurn: string;
+  contradictionTurn: string;
+}) {
+  const contradictionAsr = e2dAsrForTurn(
+    input.contradicted.session,
+    input.contradictionTurn,
+  );
+  const estimateAfter = (
+    input.contradicted.session.decision_context?.reality_facts ?? []
+  ).find((row) => row.fact_id === input.estimate.fact_id);
+  const newFact = (
+    input.contradicted.session.decision_context?.reality_facts ?? []
+  ).find((row) => row.source_turn_id === input.contradictionTurn);
+  const open = e2dOpenConflicts(input.contradicted.session);
+  const conflict = open[0] ?? null;
+  const contradictionEvidence = {
+    ok: input.contradicted.ok,
+    e1_calls: input.capture.e1_calls - input.beforeE1,
+    old_primary_calls: input.capture.old_primary_calls - input.beforeOld,
+    request_last_question: input.capture.last_e1_request?.last_question ?? null,
+    asr: contradictionAsr
+      ? {
+          source_turn_id: contradictionAsr.source_turn_id,
+          raw_user_statement: contradictionAsr.raw_user_statement,
+          classification:
+            contradictionAsr.interpretation?.classification ?? null,
+          authorized_need_ids: contradictionAsr.authorized_need_ids ?? [],
+          authorized_role_codes: contradictionAsr.authorized_role_codes ?? [],
+        }
+      : null,
+    estimate_after: estimateAfter
+      ? {
+          fact_id: estimateAfter.fact_id,
+          statement: estimateAfter.statement,
+          source_turn_id: estimateAfter.source_turn_id,
+          verification_level: estimateAfter.verification_level ?? null,
+          status: estimateAfter.status ?? null,
+        }
+      : null,
+    new_fact: newFact
+      ? {
+          fact_id: newFact.fact_id,
+          statement: newFact.statement,
+          source_turn_id: newFact.source_turn_id,
+          fact_roles: [...(newFact.fact_roles ?? [])],
+          related_dir_ids: [...(newFact.related_dir_ids ?? [])],
+        }
+      : null,
+    open_conflicts: open.map((row) => ({
+      conflict_id: row.conflict_id,
+      fact_ids: [...row.fact_ids],
+      state: row.state,
+    })),
+    last_sent: e2dFuLastSentSnap(input.contradicted.session),
+    assistant: lastAssistant(input.contradicted.session)?.content ?? null,
+    output_correction:
+      input.capture.last_e1_output?.correction ??
+      input.capture.last_e1_output?.conflict_clarification_resolution ??
+      null,
+  };
+  const contradictionBlocked =
+    !input.contradicted.ok ||
+    input.capture.e1_calls !== input.beforeE1 + 1 ||
+    input.capture.old_primary_calls !== input.beforeOld ||
+    !contradictionAsr ||
+    contradictionAsr.raw_user_statement !== E2D_FU_CONTRADICTION_STATEMENT ||
+    contradictionAsr.interpretation?.classification !== "contradiction" ||
+    !(contradictionAsr.authorized_need_ids ?? []).includes(OUTCOME_NEED) ||
+    !(contradictionAsr.authorized_role_codes ?? []).some(
+      (role) => fixture.bareLightInterviewRole(role) === "desired_outcome",
+    ) ||
+    input.capture.last_e1_request?.last_question?.need_ids?.[0] !==
+      OUTCOME_NEED ||
+    !estimateAfter ||
+    estimateAfter.statement !== input.estimate.statement ||
+    estimateAfter.source_turn_id !== input.openingTurn ||
+    !newFact ||
+    newFact.source_turn_id === estimateAfter.source_turn_id ||
+    !(newFact.related_dir_ids ?? []).includes("DIR-DEF-OUTCOME") ||
+    !(newFact.fact_roles ?? []).some(
+      (role) => fixture.bareLightInterviewRole(role) === "desired_outcome",
+    ) ||
+    !conflict ||
+    conflict.fact_ids.length < 2 ||
+    !conflict.fact_ids.includes(estimateAfter.fact_id) ||
+    !conflict.fact_ids.includes(newFact.fact_id) ||
+    input.capture.last_e1_output?.correction != null ||
+    input.capture.last_e1_output?.conflict_clarification_resolution != null;
+  return {
+    contradictionAsr,
+    estimateAfter,
+    newFact,
+    open,
+    conflict,
+    contradictionEvidence,
+    contradictionBlocked,
+  };
+}
+
+function assertE2DFuRound2Send(input: {
+  label: string;
+  openingSent: NonNullable<ReturnType<typeof e2dFuLastSentSnap>>;
+  contradicted: Awaited<ReturnType<typeof submitOrdinary>>;
+  conflict: NonNullable<ReturnType<typeof e2dOpenConflicts>[number]>;
+  estimate: NonNullable<ReturnType<typeof e2dFuDesiredOutcomeFact>>;
+  newFact: NonNullable<
+    POJUSessionState["decision_context"]
+  >["reality_facts"][number];
+}): void {
+  const assistant = lastAssistant(input.contradicted.session);
+  const sent =
+    input.contradicted.session.decision_understanding?.last_sent_question ??
+    null;
+  const claims = e2dFuClaimRows(input.contradicted.session);
+  const confirmed = claims.filter(
+    (row) => row.plan_id === sent?.plan_id && row.status === "confirmed",
+  );
+  assert.equal(
+    Boolean(sent?.conflict_clarification?.conflict_id),
+    true,
+    `${input.label}: ordinary route must actually send conflict clarification after a legal open conflict`,
+  );
+  assert.notEqual(
+    sent?.plan_id,
+    input.openingSent.plan_id,
+    `${input.label}: clarification must be a new plan, not the opening outcome ask`,
+  );
+  assert.equal(
+    sent?.conflict_clarification?.conflict_id,
+    input.conflict.conflict_id,
+  );
+  assert.equal(
+    sameFactIdMembership(
+      sent?.conflict_clarification?.fact_ids ?? [],
+      input.conflict.fact_ids,
+    ),
+    true,
+  );
+  assert.equal(
+    assistant?.meta?.di2_authorized_ask_displayed,
+    true,
+    `${input.label}: final guard must display the conflict clarification ask`,
+  );
+  assert.equal(assistant?.meta?.di2_authorized_ask_plan_id, sent?.plan_id);
+  assert.equal(
+    Boolean(assistant?.content?.includes(sent?.question_text ?? "")),
+    true,
+    `${input.label}: assistant must display the real clarification question`,
+  );
+  assert.equal(
+    Boolean(sent?.question_text?.includes(input.estimate.statement)),
+    true,
+    `${input.label}: clarification question must include the opening estimate statement`,
+  );
+  assert.equal(
+    Boolean(sent?.question_text?.includes(input.newFact.statement)),
+    true,
+    `${input.label}: clarification question must include the contradiction statement`,
+  );
+  assert.equal(
+    budgetAsked(input.contradicted.session),
+    2,
+    `${input.label}: asked must advance 1→2`,
+  );
+  assert.equal(
+    confirmed.length,
+    1,
+    `${input.label}: unique confirmed clarification claim required`,
+  );
+  assert.equal(
+    confirmed[0]?.send_event_id,
+    assistant?.client_id,
+    `${input.label}: confirmed claim send event must match the real assistant message`,
+  );
+}
+
+function e2dFuClarificationWasSent(session: POJUSessionState): boolean {
+  const sent = session.decision_understanding?.last_sent_question ?? null;
+  const assistant = lastAssistant(session);
+  return Boolean(
+    sent?.conflict_clarification?.conflict_id &&
+      assistant?.meta?.di2_authorized_ask_displayed === true &&
+      assistant?.content?.includes(sent.question_text ?? ""),
+  );
+}
+
+async function e2dFuObserveLegalClarificationPlanId(
+  label: string,
+): Promise<string> {
+  const capture = emptyCapture();
+  let planId = "";
+  await withIsolatedRoute(e2dFuCandidateHooks(capture), capture, async () => {
+    const opened = await e2dFuOpenEstimate({
+      label: `${label}_observe`,
+      capture,
+      openingTurn: `${label}_observe_open`,
+    });
+    const beforeE1 = capture.e1_calls;
+    const beforeOld = capture.old_primary_calls;
+    const contradicted = await e2dFuSubmitContradiction({
+      opening: opened.opening,
+      clientTurnId: `${label}_observe_contradiction`,
+      capture,
+    });
+    const inspected = e2dFuInspectContradiction({
+      contradicted,
+      capture,
+      beforeE1,
+      beforeOld,
+      estimate: opened.estimate,
+      openingTurn: `${label}_observe_open`,
+      contradictionTurn: `${label}_observe_contradiction`,
+    });
+    if (inspected.contradictionBlocked) {
+      e2dBlock("e2d_fu_conflict_precondition_blocked", {
+        reason: "observe_legal_clarification_plan_failed",
+        contradiction: inspected.contradictionEvidence,
+      });
+    }
+    const sent =
+      contradicted.session.decision_understanding?.last_sent_question ?? null;
+    if (!sent?.plan_id || !sent.conflict_clarification) {
+      e2dBlock("e2d_fu_conflict_precondition_blocked", {
+        reason: "observe_legal_clarification_plan_missing",
+        last_sent: e2dFuLastSentSnap(contradicted.session),
+      });
+    }
+    planId = sent!.plan_id;
+  });
+  return planId;
+}
+
+function e2dFuWithBudgetPatch(
+  session: POJUSessionState,
+  patch: (
+    budget: NonNullable<
+      POJUSessionState["decision_understanding"]
+    >["budget"],
+  ) => NonNullable<POJUSessionState["decision_understanding"]>["budget"],
+): POJUSessionState {
+  const understanding = session.decision_understanding;
+  if (!understanding?.budget) {
+    e2dBlock("e2d_fu_conflict_precondition_blocked", {
+      reason: "opening_working_session_missing_budget",
+    });
+  }
+  return {
+    ...session,
+    decision_understanding: {
+      ...understanding!,
+      budget: patch(understanding!.budget),
+    },
+  };
 }
 
 async function e2dAdvanceToFactRole(input: {
@@ -8690,6 +9502,1629 @@ async function main() {
         );
       }
     });
+
+    await check("e2d_fu_ordinary_route_conflict_must_send_clarification", async () => {
+      const openingTurn = "e2d_fu_conflict_open";
+      const contradictionTurn = "e2d_fu_conflict_contradiction";
+      const dedicatedTurn = "e2d_fu_conflict_select";
+      const capture = emptyCapture();
+      const policyEvents: E2DFuPolicyEvent[] = [];
+      await withIsolatedRoute(
+        e2dFuCandidateHooks(capture, policyEvents),
+        capture,
+        async () => {
+          const opened = await e2dFuOpenEstimate({
+            label: "e2d_fu_conflict",
+            capture,
+            openingTurn,
+          });
+          const beforeContradiction = cloneJson(opened.opening.session);
+          const beforeE1 = capture.e1_calls;
+          const beforeOld = capture.old_primary_calls;
+          const contradicted = await e2dFuSubmitContradiction({
+            opening: opened.opening,
+            clientTurnId: contradictionTurn,
+            capture,
+          });
+          const inspected = e2dFuInspectContradiction({
+            contradicted,
+            capture,
+            beforeE1,
+            beforeOld,
+            estimate: opened.estimate,
+            openingTurn,
+            contradictionTurn,
+          });
+          console.log(
+            `E2D_FU_CONTRADICTION ${JSON.stringify(inspected.contradictionEvidence)}`,
+          );
+          if (inspected.contradictionBlocked) {
+            e2dBlock("e2d_fu_conflict_precondition_blocked", {
+              reason: "contradiction_did_not_open_legal_two_fact_conflict",
+              opening: opened.openingEvidence,
+              contradiction: inspected.contradictionEvidence,
+              facts_before: e2dFuFactSnap(beforeContradiction),
+              facts_after: e2dFuFactSnap(contradicted.session),
+            });
+          }
+          const turnEvents = policyEvents.filter(
+            (row) => row.answered_source_turn_id === contradictionTurn,
+          );
+          const postDc = turnEvents.filter((row) => row.phase === "post_dc_rejudge");
+          const preAsk = turnEvents.filter(
+            (row) => row.phase === "pre_ask_authorization",
+          );
+          const planForBind =
+            contradicted.session.adaptive_ask_plan ??
+            contradicted.session.decision_understanding?.next_question_plan ??
+            null;
+          const bindReplay = planForBind
+            ? bindConflictClarificationToPlan(contradicted.session, {
+                ...planForBind,
+                conflict_clarification: null,
+              })
+            : null;
+          const assistant = lastAssistant(contradicted.session);
+          const sent =
+            contradicted.session.decision_understanding?.last_sent_question ??
+            null;
+          const claims = e2dBudgetSnapshot(contradicted.session).claims;
+          const diag = {
+            opening: opened.openingEvidence,
+            contradiction: inspected.contradictionEvidence,
+            post_dc_rejudge: postDc,
+            planFromState: {
+              seam: "missing",
+              note: "planFromState is not a test hook; pre_ask session plan is only a proxy",
+              pre_ask_proxy_next_question_plan:
+                preAsk.at(-1)?.next_question_plan ?? null,
+              pre_ask_proxy_adaptive_ask_plan:
+                preAsk.at(-1)?.adaptive_ask_plan ?? null,
+            },
+            bindConflictClarificationToPlan: {
+              seam: "replay_only",
+              note: "runtime bind is not hooked; this is a test-side replay of the exported binder and is not send evidence",
+              observed_plan: e2dFuPlanSnap(planForBind),
+              replay: e2dFuPlanSnap(bindReplay),
+            },
+            pre_ask_authorization: preAsk,
+            final_guard: {
+              last_sent: e2dFuLastSentSnap(contradicted.session),
+              authorized_ask_displayed:
+                assistant?.meta?.di2_authorized_ask_displayed ?? null,
+              authorized_ask_plan_id:
+                assistant?.meta?.di2_authorized_ask_plan_id ?? null,
+              formal_ask_audit: assistant?.meta?.di2_formal_ask_audit ?? null,
+              assistant: assistant?.content ?? null,
+              m1_outcome: assistant?.meta?.m1_outcome ?? null,
+              m1_ask_error: assistant?.meta?.m1_ask_error ?? null,
+            },
+            claim: e2dBudgetSnapshot(contradicted.session),
+            policy_events: turnEvents,
+          };
+          console.log(`E2D_FU_CONFLICT_TURN ${JSON.stringify(diag)}`);
+          assert.equal(
+            Boolean(sent?.conflict_clarification?.conflict_id),
+            true,
+            "e2d_fu: ordinary route must actually send conflict clarification after a legal open conflict",
+          );
+          assert.notEqual(
+            sent?.plan_id,
+            opened.openingSent.plan_id,
+            "e2d_fu: clarification must be a new plan, not the opening outcome ask",
+          );
+          assert.equal(
+            sent?.conflict_clarification?.conflict_id,
+            inspected.conflict!.conflict_id,
+          );
+          assert.equal(
+            sameFactIdMembership(
+              sent?.conflict_clarification?.fact_ids ?? [],
+              inspected.conflict!.fact_ids,
+            ),
+            true,
+          );
+          assert.equal(
+            assistant?.meta?.di2_authorized_ask_displayed,
+            true,
+            "e2d_fu: final guard must display the conflict clarification ask",
+          );
+          assert.equal(
+            assistant?.meta?.di2_authorized_ask_plan_id,
+            sent?.plan_id,
+          );
+          assert.equal(
+            Boolean(assistant?.content?.includes(sent?.question_text ?? "")),
+            true,
+            "e2d_fu: assistant must display the real clarification question",
+          );
+          assert.equal(
+            claims.some(
+              (row) =>
+                row.plan_id === sent?.plan_id && row.status === "confirmed",
+            ),
+            true,
+            "e2d_fu: durable clarification claim must match the sent plan",
+          );
+          assertE2DFuRound2Send({
+            label: "e2d_fu",
+            openingSent: opened.openingSent,
+            contradicted,
+            conflict: inspected.conflict!,
+            estimate: inspected.estimateAfter!,
+            newFact: inspected.newFact!,
+          });
+          await assertE2DFuPrivacyShell(
+            contradicted.session.session_id,
+            "e2d_fu_round2",
+          );
+          const dedicated = await e2dSubmitDedicatedAnswer({
+            label: "E2D_FU_CONFLICT_SELECT",
+            state: {
+              session: contradicted.session,
+              revision: contradicted.session_revision,
+            },
+            statement: E2D_FU_DEDICATED_STATEMENT,
+            clientTurnId: dedicatedTurn,
+            capture,
+          });
+          const after = await assertE2DDedicatedSuccess({
+            label: "e2d_fu_conflict_select",
+            capture,
+            before: contradicted.session,
+            result: dedicated.result,
+            thrown: dedicated.thrown,
+            statement: E2D_FU_DEDICATED_STATEMENT,
+            clientTurnId: dedicatedTurn,
+            mode: "conflict_clarification",
+          });
+          const resolved = (after.decision_context?.conflicts ?? []).find(
+            (row) => row.conflict_id === inspected.conflict!.conflict_id,
+          );
+          assert.equal(resolved?.state, "clarified");
+          assert.equal(resolved?.user_confirmation, true);
+          assert.equal(
+            (after.intake_answer_sources ?? []).some(
+              (row) => row.source_turn_id === openingTurn,
+            ),
+            true,
+          );
+          assert.equal(
+            (after.intake_answer_sources ?? []).some(
+              (row) => row.source_turn_id === contradictionTurn,
+            ),
+            true,
+          );
+          assert.equal(
+            (after.intake_answer_sources ?? []).some(
+              (row) => row.source_turn_id === dedicatedTurn,
+            ),
+            true,
+          );
+          const estimateAfterSelect = (
+            after.decision_context?.reality_facts ?? []
+          ).find((row) => row.fact_id === opened.estimate.fact_id);
+          assert.equal(Boolean(estimateAfterSelect), true);
+          assert.equal(
+            estimateAfterSelect?.verification_level,
+            "user_estimate",
+          );
+          assert.equal(
+            (after.decision_context?.reality_facts ?? []).some(
+              (row) => row.fact_id === inspected.newFact!.fact_id,
+            ),
+            true,
+          );
+          const thirdAssistant = lastAssistant(after);
+          const thirdSent =
+            after.decision_understanding?.last_sent_question ?? null;
+          const round2Claim = e2dFuClaimRows(contradicted.session).find(
+            (row) =>
+              row.plan_id ===
+                contradicted.session.decision_understanding?.last_sent_question
+                  ?.plan_id && row.status === "confirmed",
+          );
+          const remainingBefore =
+            contradicted.session.decision_understanding?.budget
+              .remaining_hard_budget ?? null;
+          const remainingAfter =
+            after.decision_understanding?.budget.remaining_hard_budget ?? null;
+          const clarificationRoundsAfter =
+            after.decision_understanding?.budget.clarification_rounds ?? null;
+          const round3Readiness = await inspectLightInterviewDeliveryReadiness({
+            session: after,
+            now: fixture.DI21_SYNTH_NOW,
+            persist_ok: true,
+          });
+          const prioritiesNeed = reportInformationNeedById(PRIORITIES_NEED);
+          const prioritiesEligibility = evaluatePrimaryNeedStructuralEligibility({
+            need_id: PRIORITIES_NEED,
+            blueprint: after.decision_blueprint,
+            dc: after.decision_context,
+          });
+          const selectedFactId = e2dFuSelectedFactId(resolved);
+          const firstClarificationFactId =
+            sent?.conflict_clarification?.fact_ids?.[0] ?? null;
+          console.log(
+            `E2D_FU_ROUND3_ASK ${JSON.stringify({
+              asked_before: budgetAsked(contradicted.session),
+              asked_after: budgetAsked(after),
+              remaining_before: remainingBefore,
+              remaining_after: remainingAfter,
+              clarification_rounds_after: clarificationRoundsAfter,
+              last_sent: e2dFuLastSentSnap(after),
+              plan_id: thirdSent?.plan_id ?? null,
+              authorized_ask_displayed:
+                thirdAssistant?.meta?.di2_authorized_ask_displayed ?? null,
+              authorized_ask_plan_id:
+                thirdAssistant?.meta?.di2_authorized_ask_plan_id ?? null,
+              assistant: thirdAssistant?.content ?? null,
+              claims: e2dFuClaimRows(after).map((row) => ({
+                plan_id: row.plan_id,
+                status: row.status,
+                send_event_id: row.send_event_id ?? null,
+              })),
+              selected_fact_id: selectedFactId,
+              first_clarification_fact_id: firstClarificationFactId,
+              priorities_need: prioritiesNeed
+                ? {
+                    need_id: prioritiesNeed.need_id,
+                    dir_ids: [...prioritiesNeed.dir_ids],
+                    fact_role_refs: [...prioritiesNeed.fact_role_refs],
+                  }
+                : null,
+              priorities_eligibility: prioritiesEligibility,
+              readiness_missing: round3Readiness.missing,
+              readiness_material_gaps: round3Readiness.material_gap_need_ids,
+              asr: e2dFuAsrSnap(after),
+              budget: e2dFuBudgetEventSnap(after),
+              last_answer_event_id:
+                after.decision_understanding?.last_answer_event_id ?? null,
+              last_answer_classification:
+                after.last_answer_event?.classification ?? null,
+              e1_calls: capture.e1_calls,
+              old_primary_calls: capture.old_primary_calls,
+              dedicated_ok: dedicated.result?.ok ?? false,
+              dedicated_thrown:
+                dedicated.thrown instanceof Error
+                  ? dedicated.thrown.message
+                  : dedicated.thrown,
+            })}`,
+          );
+          assert.equal(resolved?.state, "clarified");
+          assert.equal(resolved?.user_confirmation, true);
+          assert.equal(selectedFactId, firstClarificationFactId);
+          assert.equal(Boolean(selectedFactId), true);
+          assert.equal(
+            (after.decision_context?.reality_facts ?? []).some(
+              (row) => row.fact_id === selectedFactId,
+            ),
+            true,
+            "e2d_fu_conflict_select: selected fact identity must remain in DC",
+          );
+          assert.equal(
+            estimateAfterSelect?.verification_level,
+            "user_estimate",
+            "e2d_fu_conflict_select: original estimate must not be upgraded",
+          );
+          assert.equal(estimateAfterSelect?.user_confirmed === true, false);
+          assert.equal(budgetAsked(contradicted.session), 2);
+          assert.equal(remainingBefore, 13);
+          assert.equal(
+            contradicted.session.decision_understanding?.budget
+              .clarification_rounds ?? null,
+            1,
+          );
+          assert.ok(round2Claim, "e2d_fu_conflict_select: round-2 confirmed claim required");
+          assert.equal(Boolean(thirdSent?.plan_id), true);
+          assert.notEqual(thirdSent?.plan_id, opened.openingSent.plan_id);
+          assert.notEqual(
+            thirdSent?.plan_id,
+            contradicted.session.decision_understanding?.last_sent_question
+              ?.plan_id,
+          );
+          assert.equal(thirdSent?.conflict_clarification ?? null, null);
+          assert.equal(
+            (thirdSent?.need_ids ?? []).includes(PRIORITIES_NEED),
+            true,
+            "e2d_fu_conflict_select: third ordinary ask must target DIR-DEF-PRIORITIES",
+          );
+          assert.equal(
+            (thirdSent?.dir_ids ?? []).includes("DIR-DEF-PRIORITIES"),
+            true,
+          );
+          assert.equal(
+            (thirdSent?.fact_role_codes ?? []).some(
+              (role) => fixture.bareLightInterviewRole(role) === "goal_priority",
+            ),
+            true,
+          );
+          assert.equal(thirdSent?.turn_id, dedicatedTurn);
+          assert.ok(prioritiesNeed, "DIR-DEF-PRIORITIES must exist in report-need SSOT");
+          assert.equal(prioritiesNeed?.need_id, PRIORITIES_NEED);
+          assert.equal(
+            (prioritiesNeed?.dir_ids ?? []).includes("DIR-DEF-PRIORITIES"),
+            true,
+          );
+          assert.equal(
+            (prioritiesNeed?.fact_role_refs ?? []).some(
+              (row) =>
+                row.dir_id === "DIR-DEF-PRIORITIES" &&
+                row.fact_role === "goal_priority",
+            ),
+            true,
+          );
+          assert.equal(prioritiesEligibility.eligible, true);
+          assert.equal(
+            (after.decision_blueprint?.dir_ids ?? []).includes(
+              "DIR-DEF-PRIORITIES",
+            ),
+            true,
+          );
+          assert.equal(
+            (after.decision_context?.reality_facts ?? []).some((row) =>
+              (row.fact_roles ?? []).some(
+                (role) =>
+                  fixture.bareLightInterviewRole(role) === "goal_priority",
+              ),
+            ),
+            false,
+            "e2d_fu_conflict_select: goal_priority must still be uncollected on DC",
+          );
+          assert.equal(
+            (after.decision_context?.dirs ?? []).find(
+              (row) => row.dir_id === "DIR-DEF-PRIORITIES",
+            )?.current_state === "known",
+            false,
+          );
+          assert.equal(
+            round3Readiness.missing.some(
+              (row) =>
+                row.dir_id === "DIR-DEF-PRIORITIES" &&
+                row.role_code === "goal_priority",
+            ) ||
+              round3Readiness.material_gap_need_ids.includes(PRIORITIES_NEED),
+            true,
+            "e2d_fu_conflict_select: readiness SSOT must still treat goal_priority as an applicable uncollected need",
+          );
+          assert.equal(thirdAssistant?.meta?.di2_authorized_ask_displayed, true);
+          assert.equal(
+            thirdAssistant?.meta?.di2_authorized_ask_plan_id,
+            thirdSent?.plan_id,
+          );
+          assert.equal(
+            Boolean(thirdAssistant?.content?.includes(thirdSent?.question_text ?? "")),
+            true,
+            "e2d_fu_conflict_select: assistant must display the new ordinary question",
+          );
+          assert.equal(budgetAsked(after), 3);
+          assert.equal(remainingAfter, 12);
+          assert.equal(clarificationRoundsAfter, 1);
+          const round3Claim = e2dFuClaimRows(after).find(
+            (row) => row.plan_id === round2Claim!.plan_id,
+          );
+          assert.equal(round3Claim?.plan_id, round2Claim?.plan_id);
+          assert.equal(round3Claim?.status, round2Claim?.status);
+          assert.equal(
+            round3Claim?.send_event_id ?? null,
+            round2Claim?.send_event_id ?? null,
+          );
+          assert.equal(
+            e2dFuClaimRows(after).filter((row) => row.status === "confirmed")
+              .length,
+            1,
+          );
+          assert.equal(capture.e1_calls, 1);
+          assert.equal(capture.old_primary_calls, 0);
+          assert.equal(e2dOpenConflicts(after).length, 0);
+          assert.equal(
+            Boolean(
+              after.decision_understanding?.last_sent_question
+                ?.conflict_clarification,
+            ),
+            false,
+          );
+          assertE2DZeroReportSideEffects(after, "e2d_fu_conflict_select");
+          await assertE2DFuPrivacyShell(
+            after.session_id,
+            "e2d_fu_round3",
+          );
+        },
+      );
+    });
+
+    await check("e2d_fu_conflict_concurrent_same_revision_at_most_one_commit", async () => {
+      const capture = emptyCapture();
+      await withIsolatedRoute(e2dFuCandidateHooks(capture), capture, async () => {
+        const opened = await e2dFuOpenEstimate({
+          label: "e2d_fu_conc",
+          capture,
+          openingTurn: "e2d_fu_conc_open",
+        });
+        const before = await requireAuthoritativeSession(
+          opened.opening.session.session_id,
+        );
+        const askedBefore = budgetAsked(opened.opening.session);
+        const settled = await Promise.allSettled([
+          e2dFuSubmitContradiction({
+            opening: opened.opening,
+            clientTurnId: "e2d_fu_conc_a",
+            capture,
+          }),
+          e2dFuSubmitContradiction({
+            opening: opened.opening,
+            clientTurnId: "e2d_fu_conc_b",
+            capture,
+          }),
+        ]);
+        const fulfilled = settled.filter(
+          (row) => row.status === "fulfilled",
+        ) as Array<
+          PromiseFulfilledResult<Awaited<ReturnType<typeof submitOrdinary>>>
+        >;
+        const server = await requireAuthoritativeSession(
+          opened.opening.session.session_id,
+        );
+        assert.equal(
+          fulfilled.length <= 1,
+          true,
+          "e2d_fu_conc: same revision must commit at most one request",
+        );
+        assert.ok(fulfilled.length === 1, "e2d_fu_conc: one request must commit");
+        assert.equal(server.revision, before.revision + 1);
+        assert.ok(
+          server.last_committed_turn_id === "e2d_fu_conc_a" ||
+            server.last_committed_turn_id === "e2d_fu_conc_b",
+        );
+        const winner = fulfilled[0]!.value;
+        assert.equal(winner.session_revision, server.revision);
+        const winnerFacts = winner.session.decision_context?.reality_facts ?? [];
+        const winnerEstimate = winnerFacts.find(
+          (row) => row.fact_id === opened.estimate.fact_id,
+        );
+        const winnerNewFact = winnerFacts.find(
+          (row) => row.source_turn_id === server.last_committed_turn_id,
+        );
+        assert.ok(winnerEstimate);
+        assert.ok(winnerNewFact);
+        assertE2DFuRound2Send({
+          label: "e2d_fu_conc",
+          openingSent: opened.openingSent,
+          contradicted: winner,
+          conflict: e2dOpenConflicts(winner.session)[0]!,
+          estimate: winnerEstimate!,
+          newFact: winnerNewFact!,
+        });
+        assert.equal(budgetAsked(winner.session), askedBefore + 1);
+        await assertE2DFuPrivacyShell(
+          winner.session.session_id,
+          "e2d_fu_conc",
+        );
+        console.log(
+          `E2D_FU_CONC ${JSON.stringify({
+            fulfilled: fulfilled.length,
+            rejected: settled.length - fulfilled.length,
+            revision: server.revision,
+            turn: server.last_committed_turn_id,
+            asked: budgetAsked(winner.session),
+          })}`,
+        );
+      });
+    });
+
+    await check("e2d_fu_conflict_cas_fail_cancel_replay_do_not_publish", async () => {
+      const persistCapture = emptyCapture();
+      const persistArmed = { current: false };
+      const persistSessionId = { current: "" };
+      const persistCasLog: Array<Record<string, unknown>> = [];
+      const persistHits = { count: 0 };
+      const persistRevision = { current: 0 };
+      const persistStore = wrapMemoryStoreWithIntakeCasOutageLive({
+        armed: persistArmed,
+        sessionId: persistSessionId,
+        expectedRevision: persistRevision,
+        turnId: "e2d_fu_cas_contradiction",
+        log: persistCasLog,
+        hits: persistHits,
+      });
+      await withIsolatedRoute(
+        e2dFuCandidateHooks(persistCapture),
+        persistCapture,
+        async () => {
+          const opened = await e2dFuOpenEstimate({
+            label: "e2d_fu_cas",
+            capture: persistCapture,
+            openingTurn: "e2d_fu_cas_open",
+          });
+          persistSessionId.current = opened.opening.session.session_id;
+          persistRevision.current = opened.opening.session_revision;
+          const before = await requireAuthoritativeSession(
+            opened.opening.session.session_id,
+          );
+          persistArmed.current = true;
+          persistCapture.sse_frames = [];
+          let thrown: unknown = null;
+          try {
+            await e2dFuSubmitContradiction({
+              opening: opened.opening,
+              clientTurnId: "e2d_fu_cas_contradiction",
+              capture: persistCapture,
+            });
+          } catch (err) {
+            thrown = err;
+          }
+          const server = await requireAuthoritativeSession(
+            opened.opening.session.session_id,
+          );
+          assert.equal(persistHits.count, 1);
+          assert.ok(thrown instanceof ClientSessionAuthorityError);
+          assert.equal(
+            (thrown as ClientSessionAuthorityError).body.code,
+            "server_persistence_unavailable",
+          );
+          assert.equal(
+            persistCapture.sse_frames.some((row) => row.type === "complete"),
+            false,
+          );
+          assert.equal(server.revision, before.revision);
+          assert.equal(
+            server.last_committed_turn_id,
+            before.last_committed_turn_id,
+          );
+          await assertE2DFuPrivacyShell(
+            opened.opening.session.session_id,
+            "e2d_fu_cas",
+          );
+        },
+        persistStore,
+      );
+
+      const cancelCapture = emptyCapture();
+      await withIsolatedRoute(
+        e2dFuCandidateHooks(cancelCapture),
+        cancelCapture,
+        async () => {
+          const opened = await e2dFuOpenEstimate({
+            label: "e2d_fu_cancel",
+            capture: cancelCapture,
+            openingTurn: "e2d_fu_cancel_open",
+          });
+          const before = await requireAuthoritativeSession(
+            opened.opening.session.session_id,
+          );
+          cancelCapture.sse_frames = [];
+          const controller = new AbortController();
+          controller.abort();
+          let thrown: unknown = null;
+          try {
+            await e2dFuSubmitContradiction({
+              opening: opened.opening,
+              clientTurnId: "e2d_fu_cancel_contradiction",
+              capture: cancelCapture,
+              signal: controller.signal,
+            });
+          } catch (err) {
+            thrown = err;
+          }
+          const server = await requireAuthoritativeSession(
+            opened.opening.session.session_id,
+          );
+          assert.ok(thrown instanceof Error);
+          assert.equal(
+            thrown.name === "AbortError" || /abort/i.test(thrown.message),
+            true,
+          );
+          assert.equal(
+            cancelCapture.sse_frames.some((row) => row.type === "complete"),
+            false,
+          );
+          assert.equal(server.revision, before.revision);
+          assert.equal(
+            server.last_committed_turn_id,
+            before.last_committed_turn_id,
+          );
+        },
+      );
+
+      const midCapture = emptyCapture();
+      const midController = new AbortController();
+      await withIsolatedRoute(
+        e2dFuCandidateHooks(midCapture),
+        midCapture,
+        async () => {
+          const opened = await e2dFuOpenEstimate({
+            label: "e2d_fu_mid_cancel",
+            capture: midCapture,
+            openingTurn: "e2d_fu_mid_open",
+          });
+          const before = await requireAuthoritativeSession(
+            opened.opening.session.session_id,
+          );
+          midCapture.sse_frames = [];
+          let thrown: unknown = null;
+          await runWithAuthoritativeChatTestHooks(
+            {
+              ...e2dFuCandidateHooks(midCapture),
+              lightInterviewPrimaryE1: {
+                lunaCaller: createE1Caller({
+                  capture: midCapture,
+                  midAbort: midController,
+                  buildOutput: () => ({}),
+                }),
+              },
+            },
+            async () => {
+              try {
+                await e2dFuSubmitContradiction({
+                  opening: opened.opening,
+                  clientTurnId: "e2d_fu_mid_contradiction",
+                  capture: midCapture,
+                  signal: midController.signal,
+                });
+              } catch (err) {
+                thrown = err;
+              }
+            },
+          );
+          const server = await requireAuthoritativeSession(
+            opened.opening.session.session_id,
+          );
+          assert.ok(thrown instanceof Error);
+          assert.equal(midController.signal.aborted, true);
+          assert.equal(
+            midCapture.sse_frames.some((row) => row.type === "complete"),
+            false,
+          );
+          assert.equal(server.revision, before.revision);
+          assert.equal(
+            server.last_committed_turn_id,
+            before.last_committed_turn_id,
+          );
+        },
+      );
+
+      const replayCapture = emptyCapture();
+      await withIsolatedRoute(
+        e2dFuCandidateHooks(replayCapture),
+        replayCapture,
+        async () => {
+          const opened = await e2dFuOpenEstimate({
+            label: "e2d_fu_replay",
+            capture: replayCapture,
+            openingTurn: "e2d_fu_replay_open",
+          });
+          const contradicted = await e2dFuSubmitContradiction({
+            opening: opened.opening,
+            clientTurnId: "e2d_fu_replay_contradiction",
+            capture: replayCapture,
+          });
+          const asked = budgetAsked(contradicted.session);
+          const claims = e2dFuClaimRows(contradicted.session);
+          const asrCount = (contradicted.session.intake_answer_sources ?? [])
+            .length;
+          const e1AfterSend = replayCapture.e1_calls;
+          const replay = await e2dFuSubmitContradiction({
+            opening: {
+              ...opened.opening,
+              session: contradicted.session,
+              session_revision: contradicted.session_revision,
+            },
+            session: contradicted.session,
+            clientTurnId: "e2d_fu_replay_contradiction",
+            capture: replayCapture,
+            appendMessage: false,
+          });
+          assert.equal(replay.turn_idempotent, true);
+          assert.equal(replayCapture.e1_calls, e1AfterSend);
+          assert.equal(budgetAsked(replay.session), asked);
+          assert.deepEqual(e2dFuClaimRows(replay.session), claims);
+          assert.equal(
+            (replay.session.intake_answer_sources ?? []).length,
+            asrCount,
+          );
+          const server = await requireAuthoritativeSession(
+            replay.session.session_id,
+          );
+          assert.equal(server.revision, contradicted.session_revision);
+          assert.equal(
+            server.last_committed_turn_id,
+            "e2d_fu_replay_contradiction",
+          );
+        },
+      );
+    });
+
+    await check("e2d_fu_conflict_reject_existing_claim_budget_identity_source", async () => {
+      const observedPlanId = await e2dFuObserveLegalClarificationPlanId(
+        "e2d_fu_reject",
+      );
+
+      const runReject = async (input: {
+        label: string;
+        tamper: (session: POJUSessionState) => POJUSessionState;
+        extra?: (ctx: {
+          opened: Awaited<ReturnType<typeof e2dFuOpenEstimate>>;
+          tampered: POJUSessionState;
+          capture: CapturedRouteTurn;
+          contradicted: Awaited<ReturnType<typeof submitOrdinary>> | null;
+          thrown: unknown;
+          resultSession: POJUSessionState | null;
+        }) => Promise<void> | void;
+      }) => {
+        const capture = emptyCapture();
+        await withIsolatedRoute(e2dFuCandidateHooks(capture), capture, async () => {
+          const opened = await e2dFuOpenEstimate({
+            label: input.label,
+            capture,
+            openingTurn: `${input.label}_open`,
+          });
+          const before = await requireAuthoritativeSession(
+            opened.opening.session.session_id,
+          );
+          const originalAsked = budgetAsked(opened.opening.session);
+          const originalClaims = e2dFuClaimRows(opened.opening.session).map(
+            (row) => ({
+              plan_id: row.plan_id,
+              status: row.status,
+              send_event_id: row.send_event_id ?? null,
+            }),
+          );
+          const originalLastSent = e2dFuLastSentSnap(opened.opening.session);
+          const tampered = input.tamper(cloneJson(opened.opening.session));
+          const askedBefore = budgetAsked(tampered);
+          const tamperedClaims = e2dFuClaimRows(tampered).map((row) => ({
+            plan_id: row.plan_id,
+            status: row.status,
+            send_event_id: row.send_event_id ?? null,
+          }));
+          const tamperedLastSent = e2dFuLastSentSnap(tampered);
+          let contradicted: Awaited<ReturnType<typeof submitOrdinary>> | null =
+            null;
+          let thrown: unknown = null;
+          try {
+            contradicted = await e2dFuSubmitContradiction({
+              opening: opened.opening,
+              session: tampered,
+              clientTurnId: `${input.label}_contradiction`,
+              capture,
+            });
+          } catch (err) {
+            thrown = err;
+          }
+          const server = await requireAuthoritativeSession(
+            opened.opening.session.session_id,
+          );
+          const resultSession = contradicted?.session ?? null;
+          const askedAfter = resultSession ? budgetAsked(resultSession) : null;
+          const sentClarification = resultSession
+            ? e2dFuClarificationWasSent(resultSession)
+            : false;
+          const resultAssistant = resultSession
+            ? lastAssistant(resultSession)
+            : null;
+          console.log(
+            `E2D_FU_REJECT ${JSON.stringify({
+              label: input.label,
+              sent_clarification: sentClarification,
+              original_asked: originalAsked,
+              asked_before: askedBefore,
+              asked_after: askedAfter,
+              original_last_sent: originalLastSent,
+              tampered_last_sent: tamperedLastSent,
+              last_sent: resultSession
+                ? e2dFuLastSentSnap(resultSession)
+                : null,
+              original_claims: originalClaims,
+              tampered_claims: tamperedClaims,
+              claims: resultSession
+                ? e2dFuClaimRows(resultSession).map((row) => ({
+                    plan_id: row.plan_id,
+                    status: row.status,
+                    send_event_id: row.send_event_id ?? null,
+                  }))
+                : [],
+              assistant: resultAssistant?.content ?? null,
+              authorized_ask_displayed:
+                resultAssistant?.meta?.di2_authorized_ask_displayed ?? null,
+              thrown: thrown instanceof Error ? thrown.message : thrown,
+              authority_revision_before: before.revision,
+              authority_revision_after: server.revision,
+              last_committed_turn_id_before: before.last_committed_turn_id,
+              last_committed_turn_id_after: server.last_committed_turn_id,
+              e1_calls: capture.e1_calls,
+              old_primary_calls: capture.old_primary_calls,
+            })}`,
+          );
+          assert.equal(
+            sentClarification,
+            false,
+            `${input.label}: illegal condition must not publish conflict clarification`,
+          );
+          if (resultSession) {
+            assert.equal(
+              resultAssistant?.meta?.di2_authorized_ask_displayed === true &&
+                Boolean(
+                  resultAssistant?.content?.includes(
+                    resultSession.decision_understanding?.last_sent_question
+                      ?.question_text ?? "",
+                  ) &&
+                    resultSession.decision_understanding?.last_sent_question
+                      ?.conflict_clarification,
+                ),
+              false,
+            );
+            assert.equal(
+              askedAfter,
+              askedBefore,
+              `${input.label}: rejected send must keep the tampered asked count`,
+            );
+          }
+          if (server.revision === before.revision) {
+            assert.equal(
+              server.last_committed_turn_id,
+              before.last_committed_turn_id,
+            );
+          } else if (resultSession) {
+            assert.equal(e2dFuClarificationWasSent(resultSession), false);
+            assert.equal(
+              askedAfter,
+              askedBefore,
+              `${input.label}: rejected send must keep the tampered asked count`,
+            );
+          } else {
+            e2dBlock("e2d_fu_conflict_precondition_blocked", {
+              reason: "reject_threw_after_authority_advanced",
+              label: input.label,
+              thrown: thrown instanceof Error ? thrown.message : thrown,
+              revision: server.revision,
+            });
+          }
+          await assertE2DFuPrivacyShell(
+            opened.opening.session.session_id,
+            input.label,
+          );
+          if (input.extra) {
+            await input.extra({
+              opened,
+              tampered,
+              capture,
+              contradicted,
+              thrown,
+              resultSession,
+            });
+          }
+        });
+      };
+
+      const rejectFailures: Array<{ label: string; error: string }> = [];
+      const rejectCases: Array<{
+        label: string;
+        tamper: (session: POJUSessionState) => POJUSessionState;
+        extra?: (ctx: {
+          opened: Awaited<ReturnType<typeof e2dFuOpenEstimate>>;
+          tampered: POJUSessionState;
+          capture: CapturedRouteTurn;
+          contradicted: Awaited<ReturnType<typeof submitOrdinary>> | null;
+          thrown: unknown;
+          resultSession: POJUSessionState | null;
+        }) => Promise<void> | void;
+      }> = [
+        {
+          label: "e2d_fu_reject_claimed",
+          tamper: (session) =>
+            e2dFuWithBudgetPatch(session, (budget) => ({
+              ...budget,
+              clarification_claims: [
+                ...(budget.clarification_claims ?? []),
+                {
+                  plan_id: observedPlanId,
+                  status: "claimed",
+                  claimed_at: fixture.DI21_SYNTH_NOW,
+                },
+              ],
+            })),
+        },
+        {
+          label: "e2d_fu_reject_confirmed",
+          tamper: (session) =>
+            e2dFuWithBudgetPatch(session, (budget) => ({
+              ...budget,
+              clarification_claims: [
+                ...(budget.clarification_claims ?? []),
+                {
+                  plan_id: observedPlanId,
+                  status: "confirmed",
+                  claimed_at: fixture.DI21_SYNTH_NOW,
+                  confirmed_at: fixture.DI21_SYNTH_NOW,
+                  send_event_id: "e2d_fu_foreign_send",
+                },
+              ],
+            })),
+        },
+        {
+          label: "e2d_fu_reject_allowance",
+          tamper: (session) =>
+            e2dFuWithBudgetPatch(session, (budget) => {
+              const allowance = budget.clarification_allowance ?? 3;
+              return {
+                ...budget,
+                clarification_claims: Array.from(
+                  { length: allowance },
+                  (_, i) => ({
+                    plan_id: `e2d_fu_allowance_${i}`,
+                    status: "confirmed" as const,
+                    claimed_at: fixture.DI21_SYNTH_NOW,
+                    confirmed_at: fixture.DI21_SYNTH_NOW,
+                    send_event_id: `e2d_fu_allowance_send_${i}`,
+                  }),
+                ),
+              };
+            }),
+        },
+        {
+          label: "e2d_fu_reject_hard_budget",
+          tamper: (session) =>
+            e2dFuWithBudgetPatch(session, (budget) => ({
+              ...budget,
+              session_asked_count: budget.hard_budget_limit,
+            })),
+        },
+        {
+          label: "e2d_fu_reject_missing_source",
+          tamper: (session) => {
+            const openingSources = (session.intake_answer_sources ?? []).filter(
+              (row) => row.turn_kind === "opening",
+            );
+            if (openingSources.length !== 1) {
+              e2dBlock("e2d_fu_conflict_precondition_blocked", {
+                reason: "missing_source_opening_asr_not_unique",
+                asr: e2dFuAsrSnap(session),
+              });
+            }
+            const openingAsr = openingSources[0]!;
+            const openingBindings = [...(openingAsr.volunteered_bindings ?? [])];
+            if (
+              openingAsr.raw_user_statement !== E2D_FU_OPENING_STATEMENT ||
+              openingBindings.length < 1 ||
+              !openingBindings.some(
+                (row) =>
+                  fixture.bareLightInterviewRole(row.role_code) ===
+                    "desired_outcome" &&
+                  row.source_quote === E2D_FU_OPENING_QUOTE,
+              )
+            ) {
+              e2dBlock("e2d_fu_conflict_precondition_blocked", {
+                reason: "missing_source_opening_asr_illegal",
+                asr: e2dFuAsrSnap(session),
+              });
+            }
+            return {
+              ...session,
+              intake_answer_sources: (session.intake_answer_sources ?? []).filter(
+                (row) => row.source_turn_id !== openingAsr.source_turn_id,
+              ),
+            };
+          },
+          extra: async (ctx) => {
+            const openingTurn = `${"e2d_fu_reject_missing_source"}_open`;
+            const contradictionTurn = `${"e2d_fu_reject_missing_source"}_contradiction`;
+            const uploadedIds = e2dFuUploadedAsrIds(ctx.capture);
+            const server = await requireAuthoritativeSession(
+              ctx.opened.opening.session.session_id,
+            );
+            const resultAsr = e2dFuAsrSnap(ctx.resultSession);
+            const recoveredOpening = (ctx.resultSession?.intake_answer_sources ??
+              []).some((row) => row.source_turn_id === openingTurn);
+            console.log(
+              `E2D_FU_MISSING_SOURCE ${JSON.stringify({
+                opening_asr_before_tamper: e2dFuAsrSnap(
+                  ctx.opened.opening.session,
+                ),
+                tampered_asr: e2dFuAsrSnap(ctx.tampered),
+                uploaded_asr_ids: uploadedIds,
+                server_shell_asr:
+                  server.session_snapshot.intake_answer_sources ?? [],
+                result_asr: resultAsr,
+                recovered_opening_asr: recoveredOpening,
+                open_conflicts: ctx.resultSession
+                  ? e2dOpenConflicts(ctx.resultSession).map((row) => ({
+                      conflict_id: row.conflict_id,
+                      fact_ids: [...row.fact_ids],
+                      state: row.state,
+                    }))
+                  : [],
+                last_sent: ctx.resultSession
+                  ? e2dFuLastSentSnap(ctx.resultSession)
+                  : null,
+                asked: ctx.resultSession ? budgetAsked(ctx.resultSession) : null,
+                claims: ctx.resultSession
+                  ? e2dFuClaimRows(ctx.resultSession)
+                  : [],
+                thrown:
+                  ctx.thrown instanceof Error
+                    ? ctx.thrown.message
+                    : ctx.thrown,
+                ok: ctx.contradicted?.ok ?? false,
+              })}`,
+            );
+            if (recoveredOpening) {
+              throw new Error(
+                "e2d_fu_reject_missing_source: opening ASR reappeared after deletion; stop and inspect recovery before changing the negative",
+              );
+            }
+            assert.equal(ctx.thrown, null);
+            assert.ok(ctx.contradicted, "missing_source must return a route result");
+            assert.equal(ctx.contradicted?.ok, true);
+            assert.ok(ctx.resultSession, "missing_source must return a session");
+            assert.equal(
+              (ctx.opened.opening.session.intake_answer_sources ?? []).some(
+                (row) => row.source_turn_id === openingTurn,
+              ),
+              true,
+            );
+            assert.equal(
+              (ctx.tampered.intake_answer_sources ?? []).some(
+                (row) => row.source_turn_id === openingTurn,
+              ),
+              false,
+            );
+            assert.equal(uploadedIds.includes(openingTurn), false);
+            assert.deepEqual(
+              server.session_snapshot.intake_answer_sources ?? [],
+              [],
+            );
+            assert.equal(
+              (ctx.resultSession?.intake_answer_sources ?? []).some(
+                (row) => row.source_turn_id === openingTurn,
+              ),
+              false,
+            );
+            assert.equal(
+              (ctx.resultSession?.intake_answer_sources ?? []).some(
+                (row) => row.source_turn_id === contradictionTurn,
+              ),
+              true,
+              "missing_source: current contradiction ASR may exist and must not stand in for the deleted opening source",
+            );
+            assert.equal(e2dOpenConflicts(ctx.resultSession!).length >= 1, true);
+            assert.equal(e2dFuClarificationWasSent(ctx.resultSession!), false);
+            assert.equal(budgetAsked(ctx.resultSession!), 1);
+            assert.equal(e2dFuClaimRows(ctx.resultSession!).length, 0);
+            assert.equal(
+              Boolean(
+                ctx.resultSession?.decision_understanding?.last_sent_question
+                  ?.conflict_clarification,
+              ),
+              false,
+            );
+            assert.equal(
+              ctx.resultSession?.decision_understanding?.last_sent_question
+                ?.plan_id ?? null,
+              ctx.opened.openingSent.plan_id,
+              "missing_source: last_sent must remain the opening plan, not a conflict clarification",
+            );
+          },
+        },
+        {
+          label: "e2d_fu_reject_opening_locator",
+          tamper: (session) => {
+            const openingSources = (session.intake_answer_sources ?? []).filter(
+              (row) => row.turn_kind === "opening",
+            );
+            if (openingSources.length !== 1) {
+              e2dBlock("e2d_fu_conflict_precondition_blocked", {
+                reason: "opening_locator_asr_not_unique",
+                asr: e2dFuAsrSnap(session),
+              });
+            }
+            const openingAsr = openingSources[0]!;
+            const bindings = [...(openingAsr.volunteered_bindings ?? [])];
+            const targetIndex = bindings.findIndex(
+              (row) =>
+                fixture.bareLightInterviewRole(row.role_code) ===
+                  "desired_outcome" &&
+                row.source_quote === E2D_FU_OPENING_QUOTE,
+            );
+            if (targetIndex < 0) {
+              e2dBlock("e2d_fu_conflict_precondition_blocked", {
+                reason: "opening_locator_binding_missing",
+                asr: e2dFuAsrSnap(session),
+              });
+            }
+            const original = bindings[targetIndex]!;
+            const raw = openingAsr.raw_user_statement;
+            let nextStart = original.source_start;
+            let nextEnd = original.source_end + 1;
+            if (nextEnd > raw.length || raw.slice(nextStart, nextEnd) === original.source_quote) {
+              nextStart = original.source_start > 0 ? original.source_start - 1 : original.source_start;
+              nextEnd = original.source_end;
+            }
+            if (
+              nextStart === original.source_start &&
+              nextEnd === original.source_end
+            ) {
+              e2dBlock("e2d_fu_conflict_precondition_blocked", {
+                reason: "opening_locator_could_not_corrupt",
+              });
+            }
+            if (raw.slice(nextStart, nextEnd) === original.source_quote) {
+              e2dBlock("e2d_fu_conflict_precondition_blocked", {
+                reason: "opening_locator_corruption_still_matches_quote",
+              });
+            }
+            const nextBindings = bindings.map((row, index) =>
+              index === targetIndex
+                ? { ...row, source_start: nextStart, source_end: nextEnd }
+                : row,
+            );
+            return {
+              ...session,
+              intake_answer_sources: (session.intake_answer_sources ?? []).map(
+                (row) =>
+                  row.source_turn_id === openingAsr.source_turn_id
+                    ? { ...row, volunteered_bindings: nextBindings }
+                    : row,
+              ),
+            };
+          },
+          extra: async (ctx) => {
+            const openingTurn = "e2d_fu_reject_opening_locator_open";
+            const resultAsr = (ctx.resultSession?.intake_answer_sources ?? []).find(
+              (row) => row.source_turn_id === openingTurn,
+            );
+            const tamperedAsr = (ctx.tampered.intake_answer_sources ?? []).find(
+              (row) => row.source_turn_id === openingTurn,
+            );
+            const originalAsr = (
+              ctx.opened.opening.session.intake_answer_sources ?? []
+            ).find((row) => row.source_turn_id === openingTurn);
+            console.log(
+              `E2D_FU_OPENING_LOCATOR ${JSON.stringify({
+                original_binding:
+                  originalAsr?.volunteered_bindings?.find(
+                    (row) =>
+                      fixture.bareLightInterviewRole(row.role_code) ===
+                      "desired_outcome",
+                  ) ?? null,
+                tampered_binding:
+                  tamperedAsr?.volunteered_bindings?.find(
+                    (row) =>
+                      fixture.bareLightInterviewRole(row.role_code) ===
+                      "desired_outcome",
+                  ) ?? null,
+                result_binding:
+                  resultAsr?.volunteered_bindings?.find(
+                    (row) =>
+                      fixture.bareLightInterviewRole(row.role_code) ===
+                      "desired_outcome",
+                  ) ?? null,
+                uploaded_asr_ids: e2dFuUploadedAsrIds(ctx.capture),
+                open_conflicts: ctx.resultSession
+                  ? e2dOpenConflicts(ctx.resultSession).map((row) => ({
+                      conflict_id: row.conflict_id,
+                      fact_ids: [...row.fact_ids],
+                      state: row.state,
+                    }))
+                  : [],
+                last_sent: ctx.resultSession
+                  ? e2dFuLastSentSnap(ctx.resultSession)
+                  : null,
+                asked: ctx.resultSession ? budgetAsked(ctx.resultSession) : null,
+                thrown:
+                  ctx.thrown instanceof Error
+                    ? ctx.thrown.message
+                    : ctx.thrown,
+                ok: ctx.contradicted?.ok ?? false,
+              })}`,
+            );
+            assert.equal(ctx.thrown, null);
+            assert.ok(ctx.contradicted);
+            assert.equal(ctx.contradicted?.ok, true);
+            assert.ok(ctx.resultSession);
+            const originalBinding = originalAsr?.volunteered_bindings?.find(
+              (row) =>
+                fixture.bareLightInterviewRole(row.role_code) ===
+                  "desired_outcome" &&
+                row.source_quote === E2D_FU_OPENING_QUOTE,
+            );
+            const tamperedBinding = tamperedAsr?.volunteered_bindings?.find(
+              (row) =>
+                fixture.bareLightInterviewRole(row.role_code) ===
+                  "desired_outcome" &&
+                row.source_quote === E2D_FU_OPENING_QUOTE,
+            );
+            assert.ok(originalBinding);
+            assert.ok(tamperedBinding);
+            assert.equal(tamperedBinding?.source_quote, originalBinding?.source_quote);
+            assert.equal(tamperedBinding?.need_id, originalBinding?.need_id);
+            assert.equal(tamperedBinding?.dir_id, originalBinding?.dir_id);
+            assert.equal(tamperedBinding?.role_code, originalBinding?.role_code);
+            assert.notEqual(
+              `${tamperedBinding?.source_start}:${tamperedBinding?.source_end}`,
+              `${originalBinding?.source_start}:${originalBinding?.source_end}`,
+            );
+            assert.equal(
+              tamperedAsr?.raw_user_statement,
+              originalAsr?.raw_user_statement,
+            );
+            assert.equal(
+              e2dFuDesiredOutcomeFact(ctx.tampered)?.fact_id,
+              ctx.opened.estimate.fact_id,
+            );
+            assert.equal(e2dOpenConflicts(ctx.resultSession!).length >= 1, true);
+            assert.equal(e2dFuClarificationWasSent(ctx.resultSession!), false);
+            assert.equal(budgetAsked(ctx.resultSession!), 1);
+            assert.equal(e2dFuClaimRows(ctx.resultSession!).length, 0);
+            assert.equal(
+              Boolean(
+                ctx.resultSession?.decision_understanding?.last_sent_question
+                  ?.conflict_clarification,
+              ),
+              false,
+            );
+          },
+        },
+        {
+          label: "e2d_fu_reject_dir_mismatch",
+          tamper: (session) => {
+            const facts = session.decision_context?.reality_facts ?? [];
+            const estimate = e2dFuDesiredOutcomeFact(session);
+            if (!estimate || !session.decision_context) {
+              e2dBlock("e2d_fu_conflict_precondition_blocked", {
+                reason: "dir_mismatch_missing_estimate",
+              });
+            }
+            return {
+              ...session,
+              decision_context: {
+                ...session.decision_context!,
+                reality_facts: facts.map((row) =>
+                  row.fact_id === estimate!.fact_id
+                    ? { ...row, related_dir_ids: ["DIR-DEF-STAKES"] }
+                    : row,
+                ),
+              },
+            };
+          },
+        },
+        {
+          label: "e2d_fu_reject_role_mismatch",
+          tamper: (session) => {
+            const facts = session.decision_context?.reality_facts ?? [];
+            const estimate = e2dFuDesiredOutcomeFact(session);
+            if (!estimate || !session.decision_context) {
+              e2dBlock("e2d_fu_conflict_precondition_blocked", {
+                reason: "role_mismatch_missing_estimate",
+              });
+            }
+            return {
+              ...session,
+              decision_context: {
+                ...session.decision_context!,
+                reality_facts: facts.map((row) =>
+                  row.fact_id === estimate!.fact_id
+                    ? { ...row, fact_roles: ["stakes"] }
+                    : row,
+                ),
+              },
+            };
+          },
+        },
+      ];
+      for (const row of rejectCases) {
+        try {
+          await runReject(row);
+        } catch (err) {
+          const error = err instanceof Error ? err.message : String(err);
+          rejectFailures.push({ label: row.label, error });
+          console.log(
+            `E2D_FU_REJECT_FAIL ${JSON.stringify({
+              label: row.label,
+              error,
+            })}`,
+          );
+        }
+      }
+      if (rejectFailures.length > 0) {
+        console.log(
+          `E2D_FU_REJECT_AGGREGATE ${JSON.stringify(rejectFailures)}`,
+        );
+        throw new Error(
+          `e2d_fu_reject_aggregate:${JSON.stringify(rejectFailures)}`,
+        );
+      }
+    });
+
+    await check("e2d_fu_conflict_reject_claimed_and_missing_source", async () => {
+      const observedPlanId = await e2dFuObserveLegalClarificationPlanId(
+        "e2d_fu_claimed_missing",
+      );
+      const openingTurn = "e2d_fu_claimed_missing_open";
+      const contradictionTurn = "e2d_fu_claimed_missing_contradiction";
+      const capture = emptyCapture();
+      await withIsolatedRoute(e2dFuCandidateHooks(capture), capture, async () => {
+        const opened = await e2dFuOpenEstimate({
+          label: "e2d_fu_claimed_missing",
+          capture,
+          openingTurn,
+        });
+        const openingAsr = e2dAsrForTurn(opened.opening.session, openingTurn);
+        if (
+          !openingAsr ||
+          openingAsr.turn_kind !== "opening" ||
+          openingAsr.raw_user_statement !== E2D_FU_OPENING_STATEMENT
+        ) {
+          e2dBlock("e2d_fu_conflict_precondition_blocked", {
+            reason: "claimed_missing_opening_asr_illegal",
+            asr: e2dFuAsrSnap(opened.opening.session),
+          });
+        }
+        const originalClaims = e2dFuClaimIdentitySnap(opened.opening.session);
+        if (originalClaims.length !== 0) {
+          e2dBlock("e2d_fu_conflict_precondition_blocked", {
+            reason: "claimed_missing_opening_already_had_claims",
+            claims: originalClaims,
+          });
+        }
+        const withoutOpeningAsr: POJUSessionState = {
+          ...cloneJson(opened.opening.session),
+          intake_answer_sources: (
+            opened.opening.session.intake_answer_sources ?? []
+          ).filter((row) => row.source_turn_id !== openingTurn),
+        };
+        const tampered = e2dFuWithBudgetPatch(withoutOpeningAsr, (budget) => ({
+          ...budget,
+          clarification_claims: [
+            ...(budget.clarification_claims ?? []),
+            {
+              plan_id: observedPlanId,
+              status: "claimed",
+              claimed_at: fixture.DI21_SYNTH_NOW,
+            },
+          ],
+        }));
+        const submittedClaim = e2dFuClaimIdentitySnap(tampered, observedPlanId);
+        const submittedBudget = e2dFuOwnershipBudgetSnap(tampered);
+        const submittedAsrIds = (tampered.intake_answer_sources ?? []).map(
+          (row) => row.source_turn_id,
+        );
+        if (
+          submittedClaim.length !== 1 ||
+          submittedClaim[0]?.status !== "claimed" ||
+          submittedClaim[0]?.claimed_at !== fixture.DI21_SYNTH_NOW ||
+          submittedAsrIds.includes(openingTurn) ||
+          !submittedBudget
+        ) {
+          e2dBlock("e2d_fu_conflict_precondition_blocked", {
+            reason: "claimed_missing_combination_not_submitted",
+            submitted_claim: submittedClaim,
+            submitted_asr_ids: submittedAsrIds,
+            submitted_budget: submittedBudget,
+          });
+        }
+        const before = await requireAuthoritativeSession(
+          opened.opening.session.session_id,
+        );
+        const beforeE1 = capture.e1_calls;
+        const beforeOld = capture.old_primary_calls;
+        let contradicted: Awaited<ReturnType<typeof submitOrdinary>> | null =
+          null;
+        let thrown: unknown = null;
+        try {
+          contradicted = await e2dFuSubmitContradiction({
+            opening: opened.opening,
+            session: tampered,
+            clientTurnId: contradictionTurn,
+            capture,
+          });
+        } catch (err) {
+          thrown = err;
+        }
+        const resultSession = contradicted?.session ?? null;
+        const uploadedSession = capture.request_body?.session as
+          | POJUSessionState
+          | undefined;
+        const uploadedClaim = e2dFuClaimIdentitySnap(
+          uploadedSession ?? null,
+          observedPlanId,
+        );
+        const uploadedBudget = e2dFuOwnershipBudgetSnap(uploadedSession ?? null);
+        const uploadedAsrIds = e2dFuUploadedAsrIds(capture);
+        const afterClaim = e2dFuClaimIdentitySnap(resultSession, observedPlanId);
+        const afterBudget = e2dFuOwnershipBudgetSnap(resultSession);
+        const assistant = resultSession ? lastAssistant(resultSession) : null;
+        const inspected = resultSession
+          ? e2dFuInspectContradiction({
+              contradicted: contradicted!,
+              capture,
+              beforeE1,
+              beforeOld,
+              estimate: opened.estimate,
+              openingTurn,
+              contradictionTurn,
+            })
+          : null;
+        const server = await requireAuthoritativeSession(
+          opened.opening.session.session_id,
+        );
+        console.log(
+          `E2D_FU_CLAIMED_MISSING_SOURCE ${JSON.stringify({
+            observed_plan_id: observedPlanId,
+            submitted_claim: submittedClaim,
+            submitted_budget: submittedBudget,
+            submitted_asr_ids: submittedAsrIds,
+            uploaded_claim: uploadedClaim,
+            uploaded_budget: uploadedBudget,
+            uploaded_asr_ids: uploadedAsrIds,
+            after_claim: afterClaim,
+            after_all_claims: e2dFuClaimIdentitySnap(resultSession),
+            after_budget: afterBudget,
+            last_sent: resultSession ? e2dFuLastSentSnap(resultSession) : null,
+            sent_clarification: resultSession
+              ? e2dFuClarificationWasSent(resultSession)
+              : false,
+            open_conflicts: resultSession
+              ? e2dOpenConflicts(resultSession).map((row) => ({
+                  conflict_id: row.conflict_id,
+                  fact_ids: [...row.fact_ids],
+                  state: row.state,
+                }))
+              : [],
+            contradiction: inspected?.contradictionEvidence ?? null,
+            assistant: assistant?.content ?? null,
+            authorized_ask_displayed:
+              assistant?.meta?.di2_authorized_ask_displayed ?? null,
+            authorized_ask_plan_id:
+              assistant?.meta?.di2_authorized_ask_plan_id ?? null,
+            m1_outcome: assistant?.meta?.m1_outcome ?? null,
+            m1_ask_error: assistant?.meta?.m1_ask_error ?? null,
+            thrown: thrown instanceof Error ? thrown.message : thrown,
+            ok: contradicted?.ok ?? false,
+            e1_calls: capture.e1_calls - beforeE1,
+            old_primary_calls: capture.old_primary_calls - beforeOld,
+            authority_revision_before: before.revision,
+            authority_revision_after: server.revision,
+            last_committed_turn_id_after: server.last_committed_turn_id,
+            server_shell_asr: server.session_snapshot.intake_answer_sources ?? [],
+          })}`,
+        );
+        assert.equal(thrown, null, "claimed+missing_source POST must complete");
+        assert.ok(contradicted, "claimed+missing_source must return a route result");
+        assert.equal(contradicted?.ok, true);
+        assert.ok(resultSession, "claimed+missing_source must return a session");
+        assertRealRoute(capture);
+        assert.equal(capture.e1_calls, beforeE1 + 1);
+        assert.equal(capture.old_primary_calls, beforeOld);
+        assert.equal(uploadedAsrIds.includes(openingTurn), false);
+        assert.deepEqual(uploadedClaim, submittedClaim);
+        assert.deepEqual(uploadedBudget, submittedBudget);
+        assert.equal(
+          (resultSession?.intake_answer_sources ?? []).some(
+            (row) => row.source_turn_id === openingTurn,
+          ),
+          false,
+        );
+        assert.equal(
+          inspected?.contradictionBlocked ?? true,
+          false,
+          "claimed+missing_source must still form a real open two-fact conflict",
+        );
+        assert.equal(e2dOpenConflicts(resultSession!).length >= 1, true);
+        assert.equal(
+          (e2dOpenConflicts(resultSession!)[0]?.state ?? null),
+          "open",
+        );
+        assert.equal(e2dFuClarificationWasSent(resultSession!), false);
+        assert.equal(
+          Boolean(
+            resultSession?.decision_understanding?.last_sent_question
+              ?.conflict_clarification,
+          ),
+          false,
+        );
+        assert.equal(
+          assistant?.meta?.di2_authorized_ask_displayed === true &&
+            Boolean(
+              resultSession?.decision_understanding?.last_sent_question
+                ?.conflict_clarification,
+            ),
+          false,
+        );
+        assert.deepEqual(
+          afterClaim,
+          submittedClaim,
+          "claimed+missing_source must keep the external claim identity/time/status",
+        );
+        assert.equal(afterClaim[0]?.status, "claimed");
+        assert.equal(afterClaim[0]?.claimed_at, fixture.DI21_SYNTH_NOW);
+        assert.equal(afterClaim[0]?.released_at ?? null, null);
+        assert.equal(afterClaim[0]?.confirmed_at ?? null, null);
+        assert.equal(
+          e2dFuClaimIdentitySnap(resultSession).some(
+            (row) =>
+              row.plan_id === observedPlanId && row.status === "confirmed",
+          ),
+          false,
+          "claimed+missing_source must not acquire the external claim",
+        );
+        assert.deepEqual(
+          afterBudget,
+          submittedBudget,
+          "claimed+missing_source must not refund asked/remaining/DIR depth/ineffective IDs",
+        );
+        assert.equal(
+          afterBudget?.session_asked_count,
+          submittedBudget?.session_asked_count,
+        );
+        assert.equal(
+          afterBudget?.remaining_hard_budget,
+          submittedBudget?.remaining_hard_budget,
+        );
+        assert.deepEqual(
+          afterBudget?.depth_by_dir ?? null,
+          submittedBudget?.depth_by_dir ?? null,
+        );
+        assert.deepEqual(
+          afterBudget?.ineffective_plan_ids ?? null,
+          submittedBudget?.ineffective_plan_ids ?? null,
+        );
+        await assertE2DFuPrivacyShell(
+          opened.opening.session.session_id,
+          "e2d_fu_claimed_missing",
+        );
+      });
+    });
+
+    await check("e2d_fu_uninjected_keeps_old_primary_without_e1", async () => {
+      const capture = emptyCapture();
+      await withIsolatedRoute(
+        {
+          primaryQaLunaCaller: createOldPrimaryCaller(capture),
+        },
+        capture,
+        async () => {
+          const prepared = await prepareFreshAuthoritativeSession(
+            "e2d_fu_uninjected",
+            E2D_FU_OPENING_STATEMENT,
+          );
+          const opening = await submitFreshFirst({
+            session: prepared.session,
+            revision: prepared.revision,
+            statement: E2D_FU_OPENING_STATEMENT,
+            clientTurnId: "e2d_fu_uninjected_open",
+            capture,
+          });
+          assert.equal(capture.e1_calls, 0);
+          assert.equal(capture.old_primary_calls, 1);
+          assert.ok(capture.last_old_user);
+          assert.equal(opening.ok, true);
+          assert.ok(
+            opening.session.decision_understanding?.last_sent_question
+              ?.question_text,
+            "e2d_fu_uninjected: old path must actually send a first question",
+          );
+          await submitOrdinary({
+            prepared: {
+              session: opening.session,
+              revision: opening.session_revision,
+              pending: pendingFromSession(opening.session),
+            },
+            statement: E2D_FU_CONTRADICTION_STATEMENT,
+            clientTurnId: "e2d_fu_uninjected_second",
+            capture,
+          });
+          assert.equal(capture.e1_calls, 0);
+          assert.equal(capture.old_primary_calls, 2);
+          console.log(
+            `E2D_FU_UNINJECTED ${JSON.stringify({
+              e1_calls: capture.e1_calls,
+              old_primary_calls: capture.old_primary_calls,
+            })}`,
+          );
+        },
+      );
+    });
+
 
     await check("e3a_uninjected_default_path_stays_isolated", async () => {
       const capture = emptyCapture();

@@ -39,6 +39,7 @@ import {
   toAuthoritativeEnvelope,
 } from "@/lib/poju/session-authority/lifecycle";
 import {
+  SERVER_SESSION_CONTENT_POLICY,
   applyServerOwnedSessionFields,
   sessionHasLocalPrivateContent,
 } from "@/lib/poju/session-authority/privacy-boundary";
@@ -281,6 +282,24 @@ async function executeAuthoritativeChatTurnTimed(
       null,
   });
 
+  // Request-scoped only. HTTP body cannot grant this; legacy_full / shell-with-DU
+  // / missing local content stay on the original clarification CAS path.
+  const localPrivateTurn =
+    record.content_policy === SERVER_SESSION_CONTENT_POLICY &&
+    record.session_snapshot.decision_understanding == null &&
+    sessionHasLocalPrivateContent(boundSession) &&
+    boundSession.session_id === sessionId &&
+    incoming.client_turn_id.trim().length > 0 &&
+    Number.isFinite(record.session_generation) &&
+    Number.isFinite(record.revision)
+      ? {
+          session_id: sessionId,
+          session_generation: record.session_generation,
+          start_revision: record.revision,
+          incoming_turn_id: incoming.client_turn_id,
+        }
+      : undefined;
+
   // Server-only route: normal dynamic `@/` import (webpack rewrites). Bind the
   // reserve/release API for agent so it does not re-import CAS (client graphs
   // cannot safely follow CAS → lifecycle → node:crypto).
@@ -361,6 +380,7 @@ async function executeAuthoritativeChatTurnTimed(
                     profile: profileInputs.profile,
                   },
                   __testOnlyM1Hooks: getAuthoritativeChatTestHooks(),
+                  __authoritativeLocalPrivateTurn: localPrivateTurn,
                 }),
               ),
             ),

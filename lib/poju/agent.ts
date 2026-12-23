@@ -28,6 +28,12 @@ import { stampDecisionUnderstandingBoxOnLastUser } from "@/lib/poju/decision-int
 import { yieldToBrowserPaint } from "@/lib/utils/yield-to-paint";
 import type { AssistantHistoryAttestation, POJUAction, POJUSessionState, POJUMessage, ToolSuggestionPayload } from "@/lib/poju/types";
 import { provenanceForKind } from "@/lib/poju/decision-intake/conversation-provenance";
+import {
+  findValidatedVolunteeredBinding,
+  validateLightInterviewD1CorrectionInheritance,
+} from "@/lib/poju/decision-intake/light-interview-evidence";
+import { reportInformationNeedById } from "@/lib/poju/decision-intake/report-information-needs.v1";
+import type { RealityFact } from "@/lib/poju/decision-context/types";
 import { pivotChatCopy } from "@/lib/poju/pivot-chat-copy";
 import { checkRuleViolation, getRuleRejectionMessage } from "@/lib/poju/rules";
 import {
@@ -186,6 +192,16 @@ export interface HandleInput {
    * early-return / success finalization can be asserted offline without live HMAC.
    */
   __testOnlyCollectingFinalizeSign?: CollectingAssistantSigner;
+  /**
+   * @internal Bound only by authoritative chat after a real local_private
+   * record is loaded and validated. Never copied from the HTTP body.
+   */
+  __authoritativeLocalPrivateTurn?: {
+    session_id: string;
+    session_generation: number;
+    start_revision: number;
+    incoming_turn_id: string;
+  };
 }
 
 export type ActionUpdateInput = {
@@ -272,6 +288,372 @@ function lightInterviewCompleteCandidate(
       hooks.lightInterviewDeliveryPolicy &&
       hooks.lightInterviewD1Candidate,
   );
+}
+
+function sameSortedFactIds(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const left = [...a].sort();
+  const right = [...b].sort();
+  return left.every((id, index) => id === right[index]);
+}
+
+function clarificationClaimHeld(
+  session: POJUSessionState,
+  planId: string,
+): boolean {
+  const claim = session.decision_understanding?.budget?.clarification_claims?.find(
+    (row) => row.plan_id === planId,
+  );
+  return claim?.status === "claimed" || claim?.status === "confirmed";
+}
+
+function bareConflictFactRole(role: string): string {
+  const match = /^v1\/dir\/([^/]+)\/role\/([^/]+)$/.exec(role.trim());
+  return match?.[2] ?? role.trim();
+}
+
+function conflictFactRoleMatches(
+  code: string,
+  dirId: string,
+  role: string,
+): boolean {
+  const bare = bareConflictFactRole(role);
+  return (
+    code === bare ||
+    code === role ||
+    code === `v1/dir/${dirId}/role/${bare}`
+  );
+}
+
+function uniqueUnrejectedUserMessage(
+  session: POJUSessionState,
+  sourceTurnId: string,
+): { ok: true; content: string } | { ok: false } {
+  const matches = (session.messages ?? []).filter(
+    (row) => row.role === "user" && row.client_id === sourceTurnId,
+  );
+  if (matches.length !== 1) return { ok: false };
+  const message = matches[0]!;
+  if (message.is_rejected === true) return { ok: false };
+  const content = message.content.trim();
+  if (!content) return { ok: false };
+  return { ok: true, content };
+}
+
+function uniqueAnswerSourceRecord(
+  session: POJUSessionState,
+  sourceTurnId: string,
+) {
+  const matches = (session.intake_answer_sources ?? []).filter(
+    (row) => row.source_turn_id === sourceTurnId,
+  );
+  if (matches.length !== 1) return null;
+  return matches[0]!;
+}
+
+function conflictFactHasVolunteeredBinding(
+  session: POJUSessionState,
+  fact: RealityFact,
+  dirId: string,
+  role: string,
+): boolean {
+  const sourceTurnId = fact.source_turn_id?.trim() ?? "";
+  const binding = findValidatedVolunteeredBinding({
+    session,
+    source_turn_id: sourceTurnId,
+    dir_id: dirId,
+    role,
+    statement: fact.statement,
+    fact,
+  });
+  if (!binding) return false;
+  if (binding.source_turn_id !== sourceTurnId) return false;
+  if (binding.dir_id !== dirId) return false;
+  if (bareConflictFactRole(binding.role_code) !== bareConflictFactRole(role)) {
+    return false;
+  }
+  if (binding.source_quote !== fact.statement) return false;
+  const need = reportInformationNeedById(binding.need_id);
+  if (!need) return false;
+  if (
+    !need.fact_role_refs.some(
+      (row) =>
+        row.dir_id === dirId &&
+        row.fact_role === bareConflictFactRole(role),
+    )
+  ) {
+    return false;
+  }
+  const asr = uniqueAnswerSourceRecord(session, sourceTurnId);
+  if (!asr) return false;
+  const start = binding.source_start;
+  const end = binding.source_end;
+  if (!Number.isInteger(start) || !Number.isInteger(end)) return false;
+  if (
+    start < 0 ||
+    end > asr.raw_user_statement.length ||
+    start >= end ||
+    asr.raw_user_statement.slice(start, end) !== binding.source_quote
+  ) {
+    return false;
+  }
+  const opening =
+    fact.source_stage === "opening" || asr.turn_kind === "opening";
+  if (opening && binding.origin !== "opening") return false;
+  if (!opening && binding.origin !== "ordinary_volunteered") return false;
+  return true;
+}
+
+function conflictFactHasFormalAnswerSource(
+  session: POJUSessionState,
+  fact: RealityFact,
+  dirId: string,
+  role: string,
+): boolean {
+  const sourceTurnId = fact.source_turn_id?.trim() ?? "";
+  const asr = uniqueAnswerSourceRecord(session, sourceTurnId);
+  if (!asr) return false;
+  if (asr.turn_kind === "opening") return false;
+  if (fact.source_stage === "opening") return false;
+  const sentId = asr.sent_question_id.trim();
+  const sentText = asr.sent_question_text.trim();
+  if (!sentId || !sentText) return false;
+  if (!(asr.authorized_dir_ids ?? []).includes(dirId)) return false;
+  if (
+    !(asr.authorized_role_codes ?? []).some((code) =>
+      conflictFactRoleMatches(code, dirId, role),
+    )
+  ) {
+    return false;
+  }
+  const authorizedNeeds = asr.authorized_need_ids ?? [];
+  if (authorizedNeeds.length === 0) return false;
+  const needOk = authorizedNeeds.some((needId) => {
+    const need = reportInformationNeedById(needId);
+    if (!need) return false;
+    return need.fact_role_refs.some(
+      (row) =>
+        row.dir_id === dirId &&
+        row.fact_role === bareConflictFactRole(role),
+    );
+  });
+  if (!needOk) return false;
+  const priorAsk = (session.messages ?? []).find(
+    (row) =>
+      row.role === "assistant" &&
+      row.is_rejected !== true &&
+      (row.meta?.di2_authorized_ask_plan_id === sentId ||
+        (typeof row.content === "string" && row.content.includes(sentText))),
+  );
+  if (!priorAsk) return false;
+  if (
+    priorAsk.meta?.di2_authorized_ask_plan_id &&
+    priorAsk.meta.di2_authorized_ask_plan_id !== sentId
+  ) {
+    return false;
+  }
+  if (!priorAsk.content.includes(sentText)) return false;
+  const writes = (asr.interpretation?.writes ?? []).filter(
+    (write) =>
+      write.kind === "reality_fact" &&
+      write.dir_id === dirId &&
+      bareConflictFactRole(write.fact_role) === bareConflictFactRole(role) &&
+      write.verification_level === fact.verification_level,
+  );
+  if (writes.length !== 1) return false;
+  const locators = writes[0]!.locators.filter(
+    (locator) =>
+      locator.source_turn_id === sourceTurnId &&
+      locator.statement_basis === "raw_user_statement" &&
+      locator.source_quote === fact.statement &&
+      Number.isInteger(locator.located_start) &&
+      Number.isInteger(locator.located_end),
+  );
+  if (locators.length !== 1) return false;
+  const locator = locators[0]!;
+  const start = locator.located_start!;
+  const end = locator.located_end!;
+  const raw = asr.raw_user_statement;
+  if (
+    start < 0 ||
+    end > raw.length ||
+    start >= end ||
+    raw.slice(start, end) !== fact.statement
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function conflictClarificationFactHasValidatedSource(input: {
+  session: POJUSessionState;
+  fact: RealityFact;
+  planDirs: Set<string>;
+}): boolean {
+  const dc = input.session.decision_context;
+  if (!dc) return false;
+  const sameId = (dc.reality_facts ?? []).filter(
+    (row) => row.fact_id === input.fact.fact_id,
+  );
+  if (sameId.length !== 1) return false;
+  const sourceTurnId = input.fact.source_turn_id?.trim() ?? "";
+  if (!sourceTurnId) return false;
+  const user = uniqueUnrejectedUserMessage(input.session, sourceTurnId);
+  if (!user.ok) return false;
+  const asr = uniqueAnswerSourceRecord(input.session, sourceTurnId);
+  if (!asr) return false;
+  if (asr.raw_user_statement.trim() !== user.content) return false;
+  const dirs = (input.fact.related_dir_ids ?? []).filter((dirId) =>
+    input.planDirs.has(dirId),
+  );
+  const roles = [...(input.fact.fact_roles ?? [])].map(bareConflictFactRole);
+  if (dirs.length === 0 || roles.length === 0) return false;
+  const pairs = dirs.flatMap((dirId) =>
+    roles
+      .filter((role) =>
+        (input.fact.fact_roles ?? []).some(
+          (code) => bareConflictFactRole(code) === role,
+        ),
+      )
+      .map((role) => ({ dirId, role })),
+  );
+  if (pairs.length === 0) return false;
+  const isCorrection = (input.fact.corrects_fact_ids ?? []).length > 0;
+  const opening =
+    input.fact.source_stage === "opening" || asr.turn_kind === "opening";
+  const volunteeredBindingPresent = (asr.volunteered_bindings ?? []).some(
+    (binding) =>
+      binding.source_turn_id === sourceTurnId &&
+      binding.source_quote === input.fact.statement,
+  );
+  for (const pair of pairs) {
+    if (isCorrection) {
+      const inherited = validateLightInterviewD1CorrectionInheritance({
+        session: input.session,
+        fact: input.fact,
+        dir_id: pair.dirId,
+        role: pair.role,
+      });
+      if (inherited.ok) return true;
+      continue;
+    }
+    if (opening || volunteeredBindingPresent) {
+      if (
+        conflictFactHasVolunteeredBinding(
+          input.session,
+          input.fact,
+          pair.dirId,
+          pair.role,
+        )
+      ) {
+        return true;
+      }
+      continue;
+    }
+    if (
+      conflictFactHasFormalAnswerSource(
+        input.session,
+        input.fact,
+        pair.dirId,
+        pair.role,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+type LocalPrivateConflictClarificationPathInput = {
+  authority: HandleInput["__authoritativeLocalPrivateTurn"];
+  candidateComplete: boolean;
+  keepClarificationAsk: boolean;
+  session: POJUSessionState;
+  turnId: string;
+  plan: {
+    plan_id: string;
+    question_text: string;
+    dir_ids: string[];
+    conflict_clarification?: { conflict_id: string; fact_ids: string[] } | null;
+  };
+  turnPlan:
+    | {
+        plan_id: string;
+        conflict_clarification?: { conflict_id: string; fact_ids: string[] } | null;
+      }
+    | null
+    | undefined;
+  authorizedQuestion: string | null | undefined;
+};
+
+function localPrivateConflictClarificationIsCandidatePath(
+  input: LocalPrivateConflictClarificationPathInput,
+): boolean {
+  const authority = input.authority;
+  if (!authority) return false;
+  if (!input.candidateComplete) return false;
+  if (input.keepClarificationAsk) return false;
+  if (!Number.isFinite(authority.session_generation)) return false;
+  if (!Number.isFinite(authority.start_revision)) return false;
+  if (authority.session_id !== input.session.session_id) return false;
+  if (authority.incoming_turn_id !== input.turnId) return false;
+  if (!input.session.decision_understanding?.budget) return false;
+  if (!input.turnPlan || input.turnPlan.plan_id !== input.plan.plan_id) {
+    return false;
+  }
+  const target = input.plan.conflict_clarification;
+  const turnTarget = input.turnPlan.conflict_clarification;
+  if (!target || !turnTarget) return false;
+  if (target.conflict_id !== turnTarget.conflict_id) return false;
+  if (!sameSortedFactIds(target.fact_ids, turnTarget.fact_ids)) return false;
+  const question = input.plan.question_text.trim();
+  if (!question) return false;
+  if ((input.authorizedQuestion ?? "").trim() !== question) return false;
+  const dc = input.session.decision_context;
+  if (!dc) return false;
+  const conflict = (dc.conflicts ?? []).find(
+    (row) => row.conflict_id === target.conflict_id,
+  );
+  if (!conflict || conflict.state !== "open") return false;
+  if (!sameSortedFactIds(conflict.fact_ids, target.fact_ids)) return false;
+  if (target.fact_ids.length < 2) return false;
+  if (new Set(target.fact_ids).size !== target.fact_ids.length) return false;
+  const planDirs = new Set(input.plan.dir_ids ?? []);
+  if (planDirs.size === 0) return false;
+  for (const factId of target.fact_ids) {
+    const matches = dc.reality_facts.filter((row) => row.fact_id === factId);
+    if (matches.length !== 1) return false;
+    const fact = matches[0]!;
+    if (!fact?.statement?.trim()) return false;
+    if (!question.includes(fact.statement)) return false;
+    const factDirs = fact.related_dir_ids ?? [];
+    if (!factDirs.some((dirId) => planDirs.has(dirId))) return false;
+  }
+  return true;
+}
+
+function localPrivateConflictClarificationMayClaimOnWorkingSession(
+  input: LocalPrivateConflictClarificationPathInput,
+): boolean {
+  if (!localPrivateConflictClarificationIsCandidatePath(input)) return false;
+  const dc = input.session.decision_context;
+  const target = input.plan.conflict_clarification;
+  if (!dc || !target) return false;
+  const planDirs = new Set(input.plan.dir_ids ?? []);
+  for (const factId of target.fact_ids) {
+    const fact = dc.reality_facts.find((row) => row.fact_id === factId);
+    if (!fact) return false;
+    if (
+      !conflictClarificationFactHasValidatedSource({
+        session: input.session,
+        fact,
+        planDirs,
+      })
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function cloneSessionJson(session: POJUSessionState): POJUSessionState {
@@ -2223,6 +2605,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           plan.plan_id &&
         sessionOut.decision_understanding?.readiness.can_ask !== false;
       let skipGuard = false;
+      let localPrivateWorkingClaim = false;
       if (alreadySentPlan) {
         // Idempotent re-present — fall through to shared finalizer (no early return).
         // Displayed text is this plan's question_text; bind that same plan_id.
@@ -2266,52 +2649,30 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         skipGuard = true;
       }
       if (!skipGuard && classifyCollectionMode(plan) === "clarification") {
-        const reserved = await reserveClarificationClaimCas({
+        const localPrivatePathInput = {
+          authority: input.__authoritativeLocalPrivateTurn,
+          candidateComplete,
+          keepClarificationAsk,
           session: sessionOut,
-          plan_id: plan.plan_id,
-          now: nowIso,
-        });
-        if (!reserved.ok || !reserved.reservation) {
-          // Reserve failed / foreign hold — do not durable-release another's claim.
-          const released = releaseAuthorizedQuestionClaim(
-            reserved.session,
-            plan.plan_id,
-            nowIso,
+          turnId,
+          plan,
+          turnPlan: m1CollectingTurn.plan,
+          authorizedQuestion: m1CollectingTurn.authorized_question,
+        };
+        const localPrivateCandidatePath =
+          localPrivateConflictClarificationIsCandidatePath(localPrivatePathInput);
+        localPrivateWorkingClaim =
+          localPrivateCandidatePath &&
+          localPrivateConflictClarificationMayClaimOnWorkingSession(
+            localPrivatePathInput,
           );
-          if (keepClarificationAsk) {
-            // Pending-bind / intake-control must still present + attach the
-            // clarification even when clarification CAS cannot reserve.
-            finalContent = plan.question_text;
-            const attached = guardAndAttachAuthorizedQuestion(
-              released,
-              plan,
-              turnId,
-              nowIso,
-            );
-            authorizedAskDisplayed = true;
-            displayedAskPlanId = plan.plan_id;
-            naturalReplyDisplayed = false;
-            primaryPartialForMeta = {
-              ...(primaryPartialForMeta ?? {
-                model: "model_success" as const,
-                natural_response: "validated" as const,
-                understanding: "validated" as const,
-                question_preferences: "not_required" as const,
-                post_dc_candidate_validation: "not_required" as const,
-                formal_ask: "authorized" as const,
-              }),
-              formal_ask: "authorized",
-            };
-            sessionOut = {
-              ...(attached.attached ? attached.session : released),
-              adaptive_ask_plan: plan,
-              messages: [
-                ...messagesWithUser,
-                { ...assistantMessage, content: finalContent },
-              ],
-            };
-            skipGuard = true;
-          } else {
+        if (localPrivateCandidatePath) {
+          // Privacy shell has no DU. Claim on the working Session only; the
+          // outer authoritative CAS remains the unique publish point.
+          if (
+            !localPrivateWorkingClaim ||
+            clarificationClaimHeld(sessionOut, plan.plan_id)
+          ) {
             if (candidateComplete) {
               finalContent =
                 m1DisplayNaturalText ||
@@ -2334,7 +2695,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             authorizedAskDisplayed = false;
             displayedAskPlanId = null;
             sessionOut = {
-              ...released,
+              ...sessionOut,
               adaptive_ask_plan: null,
               messages: [
                 ...messagesWithUser,
@@ -2342,10 +2703,128 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
               ],
             };
             skipGuard = true;
+          } else {
+            sessionForGuard = sessionOut;
           }
         } else {
-          clarificationReservation = reserved.reservation;
-          sessionForGuard = reserved.session;
+          const reserved = await reserveClarificationClaimCas({
+            session: sessionOut,
+            plan_id: plan.plan_id,
+            now: nowIso,
+          });
+          if (!reserved.ok || !reserved.reservation) {
+            // Reserve failed / foreign hold — do not durable-release another's claim.
+            const released = releaseAuthorizedQuestionClaim(
+              reserved.session,
+              plan.plan_id,
+              nowIso,
+            );
+            if (keepClarificationAsk) {
+              // Pending-bind / intake-control must still present + attach the
+              // clarification even when clarification CAS cannot reserve.
+              finalContent = plan.question_text;
+              const attached = guardAndAttachAuthorizedQuestion(
+                released,
+                plan,
+                turnId,
+                nowIso,
+              );
+              authorizedAskDisplayed = true;
+              displayedAskPlanId = plan.plan_id;
+              naturalReplyDisplayed = false;
+              primaryPartialForMeta = {
+                ...(primaryPartialForMeta ?? {
+                  model: "model_success" as const,
+                  natural_response: "validated" as const,
+                  understanding: "validated" as const,
+                  question_preferences: "not_required" as const,
+                  post_dc_candidate_validation: "not_required" as const,
+                  formal_ask: "authorized" as const,
+                }),
+                formal_ask: "authorized",
+              };
+              sessionOut = {
+                ...(attached.attached ? attached.session : released),
+                adaptive_ask_plan: plan,
+                messages: [
+                  ...messagesWithUser,
+                  { ...assistantMessage, content: finalContent },
+                ],
+              };
+              skipGuard = true;
+            } else {
+              if (candidateComplete) {
+                finalContent =
+                  m1DisplayNaturalText ||
+                  m1NaturalReplyText ||
+                  pivotChatCopy(
+                    m1CollectingTurn.session.locked_output_locale ||
+                      sessionForLlm.locked_output_locale ||
+                      "zh",
+                  ).planner_blocked_no_ask;
+                naturalReplyDisplayed = Boolean(m1NaturalReplyText);
+              } else {
+                const summary =
+                  m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
+                  "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
+                finalContent = `【理解确认】${summary}
+
+如果以上理解正确，请回复确认；如需补充，请直接说明。`;
+                naturalReplyDisplayed = false;
+              }
+              authorizedAskDisplayed = false;
+              displayedAskPlanId = null;
+              sessionOut = {
+                ...released,
+                adaptive_ask_plan: null,
+                messages: [
+                  ...messagesWithUser,
+                  { ...assistantMessage, content: finalContent },
+                ],
+              };
+              skipGuard = true;
+            }
+          } else {
+            clarificationReservation = reserved.reservation;
+            sessionForGuard = reserved.session;
+          }
+        }
+      }
+      if (!skipGuard) {
+        if (
+          localPrivateWorkingClaim &&
+          clarificationClaimHeld(sessionForGuard, plan.plan_id)
+        ) {
+          if (candidateComplete) {
+            finalContent =
+              m1DisplayNaturalText ||
+              m1NaturalReplyText ||
+              pivotChatCopy(
+                m1CollectingTurn.session.locked_output_locale ||
+                  sessionForLlm.locked_output_locale ||
+                  "zh",
+              ).planner_blocked_no_ask;
+            naturalReplyDisplayed = Boolean(m1NaturalReplyText);
+          } else {
+            const summary =
+              m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
+              "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
+            finalContent = `【理解确认】${summary}
+
+如果以上理解正确，请回复确认；如需补充，请直接说明。`;
+            naturalReplyDisplayed = false;
+          }
+          authorizedAskDisplayed = false;
+          displayedAskPlanId = null;
+          sessionOut = {
+            ...sessionForGuard,
+            adaptive_ask_plan: null,
+            messages: [
+              ...messagesWithUser,
+              { ...assistantMessage, content: finalContent },
+            ],
+          };
+          skipGuard = true;
         }
       }
       if (!skipGuard) {
@@ -3122,41 +3601,122 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       };
       reserveBlocked = true;
     } else if (classifyCollectionMode(plan) === "clarification") {
-      const reserved = await reserveClarificationClaimCas({
+      const localPrivatePathInput = {
+        authority: input.__authoritativeLocalPrivateTurn,
+        candidateComplete,
+        keepClarificationAsk: false,
         session: preGuard,
-        plan_id: plan.plan_id,
-        now: nowIso,
-      });
-      if (!reserved.ok || !reserved.reservation) {
-        // Reserve failed / foreign hold — do not durable-release another's claim.
-        const released = releaseAuthorizedQuestionClaim(
-          reserved.session,
-          plan.plan_id,
-          nowIso,
+        turnId,
+        plan,
+        turnPlan: m1CollectingTurn.plan,
+        authorizedQuestion: m1CollectingTurn.authorized_question,
+      };
+      const localPrivateCandidatePath =
+        localPrivateConflictClarificationIsCandidatePath(localPrivatePathInput);
+      const localPrivateWorkingClaim =
+        localPrivateCandidatePath &&
+        localPrivateConflictClarificationMayClaimOnWorkingSession(
+          localPrivatePathInput,
         );
-        if (candidateComplete) {
-          finalContent =
-            m1DisplayNaturalText ||
-            m1NaturalReplyText ||
-            pivotChatCopy(sessionOutputLocale).planner_blocked_no_ask;
-        } else {
-          const summary =
-            m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
-            "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
-          finalContent = `【理解确认】${summary}
+      if (localPrivateCandidatePath) {
+        if (
+          !localPrivateWorkingClaim ||
+          clarificationClaimHeld(preGuard, plan.plan_id)
+        ) {
+          if (candidateComplete) {
+            finalContent =
+              m1DisplayNaturalText ||
+              m1NaturalReplyText ||
+              pivotChatCopy(sessionOutputLocale).planner_blocked_no_ask;
+          } else {
+            const summary =
+              m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
+              "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
+            finalContent = `【理解确认】${summary}
 
 如果以上理解正确，请回复确认；如需补充，请直接说明。`;
+          }
+          sessionOut = {
+            ...preGuard,
+            adaptive_ask_plan: null,
+            messages: [...messagesWithUser, { ...outboundAssistant, content: finalContent }],
+          };
+          reserveBlocked = true;
+        } else {
+          sessionForGuard = preGuard;
         }
-        sessionOut = {
-          ...released,
-          adaptive_ask_plan: null,
-          messages: [...messagesWithUser, { ...outboundAssistant, content: finalContent }],
-        };
-        reserveBlocked = true;
       } else {
-        clarificationReservation = reserved.reservation;
-        sessionForGuard = reserved.session;
+        const reserved = await reserveClarificationClaimCas({
+          session: preGuard,
+          plan_id: plan.plan_id,
+          now: nowIso,
+        });
+        if (!reserved.ok || !reserved.reservation) {
+          // Reserve failed / foreign hold — do not durable-release another's claim.
+          const released = releaseAuthorizedQuestionClaim(
+            reserved.session,
+            plan.plan_id,
+            nowIso,
+          );
+          if (candidateComplete) {
+            finalContent =
+              m1DisplayNaturalText ||
+              m1NaturalReplyText ||
+              pivotChatCopy(sessionOutputLocale).planner_blocked_no_ask;
+          } else {
+            const summary =
+              m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
+              "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
+            finalContent = `【理解确认】${summary}
+
+如果以上理解正确，请回复确认；如需补充，请直接说明。`;
+          }
+          sessionOut = {
+            ...released,
+            adaptive_ask_plan: null,
+            messages: [...messagesWithUser, { ...outboundAssistant, content: finalContent }],
+          };
+          reserveBlocked = true;
+        } else {
+          clarificationReservation = reserved.reservation;
+          sessionForGuard = reserved.session;
+        }
       }
+    }
+    if (
+      !reserveBlocked &&
+      classifyCollectionMode(plan) === "clarification" &&
+      localPrivateConflictClarificationMayClaimOnWorkingSession({
+        authority: input.__authoritativeLocalPrivateTurn,
+        candidateComplete,
+        keepClarificationAsk: false,
+        session: sessionForGuard,
+        turnId,
+        plan,
+        turnPlan: m1CollectingTurn.plan,
+        authorizedQuestion: m1CollectingTurn.authorized_question,
+      }) &&
+      clarificationClaimHeld(sessionForGuard, plan.plan_id)
+    ) {
+      if (candidateComplete) {
+        finalContent =
+          m1DisplayNaturalText ||
+          m1NaturalReplyText ||
+          pivotChatCopy(sessionOutputLocale).planner_blocked_no_ask;
+      } else {
+        const summary =
+          m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
+          "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
+        finalContent = `【理解确认】${summary}
+
+如果以上理解正确，请回复确认；如需补充，请直接说明。`;
+      }
+      sessionOut = {
+        ...sessionForGuard,
+        adaptive_ask_plan: null,
+        messages: [...messagesWithUser, { ...outboundAssistant, content: finalContent }],
+      };
+      reserveBlocked = true;
     }
     if (!reserveBlocked) {
       const guarded = guardAndAttachAuthorizedQuestion(
