@@ -36,6 +36,8 @@ import { POST as postChat } from "../app/api/poju/chat/route";
 import {
   createMemorySessionAuthorityStore,
   runWithSessionAuthorityStore,
+  SessionPersistenceUnavailableError,
+  type SessionAuthorityStore,
 } from "../lib/poju/session-authority/store";
 import {
   commitAuthoritativeSessionUpdate,
@@ -53,6 +55,12 @@ import {
   createLightInterviewDeliveryPolicyHook,
   inspectLightInterviewDeliveryReadiness,
 } from "../lib/poju/decision-intake/light-interview-delivery-readiness";
+import {
+  createLightInterviewFreezeHandoff,
+  inspectD2SummaryEligibility,
+} from "../lib/poju/decision-intake/light-interview-freeze-handoff";
+import { deliveryConfirmButtonLabel } from "../lib/poju/delivery-confirm-reply";
+import { understandingGateConfirmButtonLabel } from "../lib/poju/understanding-gate-reply";
 import { d1ProvesReadyNoQuestion } from "../lib/poju/decision-intake/fresh-session-bootstrap";
 import { pivotChatCopy } from "../lib/poju/pivot-chat-copy";
 import {
@@ -78,6 +86,7 @@ import {
   runWithPersonalFeatureAnalysisBridgeAsync,
   type PersonalFeatureAnalysisBridge,
 } from "../lib/poju/decision-intake/personal-feature-analysis-bridge";
+import { persistDcLifecycleChange } from "../lib/poju/decision-context/production-dc-lifecycle";
 import { shunshiParamsFromBirthInfo } from "../lib/profile/birth-info-utils";
 import type { UserProfile } from "../lib/profile/types";
 
@@ -663,15 +672,52 @@ async function withIsolatedRoute<T>(
   hooks: AdaptiveTurnTestHooks,
   capture: CapturedRouteTurn,
   fn: () => Promise<T>,
+  store: SessionAuthorityStore = createMemorySessionAuthorityStore(),
 ): Promise<T> {
   const restoreFetch = installChatFetchProbe(capture);
   try {
-    return await runWithSessionAuthorityStore(createMemorySessionAuthorityStore(), () =>
+    return await runWithSessionAuthorityStore(store, () =>
       runWithAuthoritativeChatTestHooks(hooks, fn),
     );
   } finally {
     restoreFetch();
   }
+}
+
+function wrapMemoryStoreWithIntakeCasOutage(input: {
+  armed: { current: boolean };
+  sessionId: { current: string };
+  expectedRevision: number;
+  turnId: string;
+  log: Array<Record<string, unknown>>;
+  hits: { count: number };
+}): SessionAuthorityStore {
+  const inner = createMemorySessionAuthorityStore();
+  return {
+    get: (sessionId) => inner.get(sessionId),
+    createNx: (record) => inner.createNx(record),
+    compareAndSet: (sessionId, expectedRevision, next, opts) =>
+      inner.compareAndSet(sessionId, expectedRevision, next, opts),
+    compareAndSetDetailed: async (sessionId, expectedRevision, next, opts) => {
+      input.log.push({
+        sessionId,
+        expectedRevision,
+        intakeCommit: opts?.intakeCommit === true,
+        last_committed_turn_id: next.last_committed_turn_id,
+      });
+      if (
+        input.armed.current &&
+        sessionId === input.sessionId.current &&
+        expectedRevision === input.expectedRevision &&
+        opts?.intakeCommit === true &&
+        next.last_committed_turn_id === input.turnId
+      ) {
+        input.hits.count += 1;
+        throw new SessionPersistenceUnavailableError("e3a_injected_store_outage");
+      }
+      return inner.compareAndSetDetailed(sessionId, expectedRevision, next, opts);
+    },
+  };
 }
 
 function emptyCapture(): CapturedRouteTurn {
@@ -849,6 +895,33 @@ function presentFactRoles(session: POJUSessionState): Set<string> {
     if (constraint.category) roles.add("hard_constraint");
   }
   return roles;
+}
+
+function e3aBareRole(role: string): string {
+  return fixture.bareLightInterviewRole(role);
+}
+
+function e3aRoleFilled(session: POJUSessionState, role: string): boolean {
+  const present = presentFactRoles(session);
+  const bare = e3aBareRole(role);
+  if (present.has(role) || present.has(bare)) return true;
+  for (const item of present) {
+    if (e3aBareRole(item) === bare) return true;
+  }
+  return false;
+}
+
+function e3aBareRoleList(roles: readonly string[]): string[] {
+  return [...new Set(roles.map((role) => e3aBareRole(role)))].sort();
+}
+
+function e3aRoundStringList(
+  round: Record<string, unknown>,
+  key: string,
+): string[] {
+  const value = round[key];
+  if (!Array.isArray(value)) return [];
+  return value.filter((role): role is string => typeof role === "string");
 }
 
 function assertOpeningVolunteeredBindings(input: {
@@ -1762,6 +1835,602 @@ function assertExactObservedKick(input: {
     input.expectedCaller,
     `${input.label}: forwarded PFA caller must match the installed substitute by reference`,
   );
+}
+
+const E3A_OLD_CONFIRM_PROMPT = "如果以上理解正确，请回复确认";
+const E3A_MISLEADING_READY = [
+  "当前关键信息已足够",
+  "可以生成报告",
+  "信息已经充分",
+];
+
+type E3AOpeningSpec = {
+  statement: string;
+  volunteeredOpening: boolean;
+  claims?: ReadonlyArray<{
+    role: string;
+    quote: string;
+    kind?: "reality_fact" | "constraint";
+  }>;
+};
+
+type E3ATrajectory = {
+  session: POJUSessionState;
+  revision: number;
+  questions: number;
+  answers: number;
+  e1_calls: number;
+  old_primary_calls: number;
+  lastTurnId: string;
+  lastStatement: string;
+  planIds: string[];
+  rounds: Array<Record<string, unknown>>;
+};
+
+function e3aOpeningOrOrdinaryOutput(input: {
+  request: LightInterviewRequest;
+  statement: string;
+  opening: E3AOpeningSpec;
+}): unknown {
+  if (input.request.init_only) {
+    return fixture.d1BuildOpeningSyntheticTurn({
+      request: input.request,
+      statement: input.statement,
+      locale: "en",
+      volunteeredOpening: input.opening.volunteeredOpening,
+      claims: input.opening.claims,
+    });
+  }
+  const pendingNeed = input.request.last_question?.need_ids ?? [];
+  const pendingRole = input.request.last_question?.role_codes ?? [];
+  const answer = ordinaryAnswerForPending(
+    {
+      need_ids: pendingNeed,
+      fact_role_codes: pendingRole,
+      question_text: input.request.last_question?.text ?? "",
+    },
+    input.statement,
+  );
+  return fixture.d1BuildOrdinarySyntheticTurn({
+    request: input.request,
+    statement: input.statement,
+    locale: "en",
+    classification: "clear_answer",
+    protectionKind: "valid_answer",
+    changes: answer.changes,
+    authorizedNeedIds: pendingNeed,
+    authorizedRoleCodes: pendingRole,
+  });
+}
+
+function e3aHooks(
+  opening: E3AOpeningSpec,
+  capture: CapturedRouteTurn,
+): AdaptiveTurnTestHooks {
+  return d1Hooks(
+    createE1Caller({
+      capture,
+      buildOutput: (request, statement) =>
+        e3aOpeningOrOrdinaryOutput({ request, statement, opening }),
+    }),
+    capture,
+  );
+}
+
+function confirmationEventCount(session: POJUSessionState): number {
+  return (session.confirmation_events ?? []).length;
+}
+
+function promotedFactCount(session: POJUSessionState): number {
+  const facts = session.decision_context?.reality_facts ?? [];
+  const constraints = session.decision_context?.constraints ?? [];
+  return (
+    facts.filter((row) => row.user_confirmed === true || row.status === "confirmed")
+      .length +
+    constraints.filter(
+      (row) => row.user_confirmed === true || row.status === "confirmed",
+    ).length
+  );
+}
+
+function assertZeroE3ASideEffects(
+  session: POJUSessionState,
+  capture: CapturedRouteTurn,
+  label: string,
+): void {
+  assert.equal(confirmationEventCount(session), 0, `${label}: 0 confirmation events`);
+  assert.equal(promotedFactCount(session), 0, `${label}: 0 fact promotions`);
+  assert.equal(
+    session.decision_context?.status ?? null,
+    "draft",
+    `${label}: 0 freeze, DC must stay draft`,
+  );
+  assert.equal(
+    (session.dc_freeze_receipts ?? []).length,
+    0,
+    `${label}: 0 freeze receipts`,
+  );
+  assert.equal(
+    (session.freeze_bound_report_jobs ?? []).length,
+    0,
+    `${label}: 0 report jobs`,
+  );
+  assert.equal(
+    session.pending_decision_report_job_id ?? null,
+    null,
+    `${label}: 0 pending report job`,
+  );
+  assert.equal(
+    session.main_delivery_done ?? false,
+    false,
+    `${label}: 0 billing/delivery completion`,
+  );
+  assert.equal(capture.old_primary_calls, 0, `${label}: 0 old Primary`);
+  const assistant = lastAssistant(session);
+  assert.notEqual(
+    assistant?.meta?.m21_confirm_freeze,
+    true,
+    `${label}: assistant must not mark confirm/freeze`,
+  );
+}
+
+function assistantHasOldConfirmPrompt(session: POJUSessionState): boolean {
+  const text = lastAssistant(session)?.content ?? "";
+  return (
+    text.includes(E3A_OLD_CONFIRM_PROMPT) ||
+    E3A_MISLEADING_READY.some((marker) => text.includes(marker))
+  );
+}
+
+async function inspectE3ARound(input: {
+  session: POJUSessionState;
+  revision: number;
+  label: string;
+}): Promise<{
+  readiness: Awaited<ReturnType<typeof inspectLightInterviewDeliveryReadiness>>;
+  d2: Awaited<ReturnType<typeof inspectD2SummaryEligibility>>;
+  persistCalls: number;
+  summary:
+    | Awaited<
+        ReturnType<
+          ReturnType<typeof createLightInterviewFreezeHandoff>["buildSummary"]
+        >
+      >
+    | null;
+}> {
+  assert.equal(
+    input.session.session_revision,
+    input.revision,
+    `${input.label}: D2 must bind the real completed revision`,
+  );
+  assert.ok(
+    input.session.decision_context,
+    `${input.label}: D2 must read the full local session, not a privacy shell`,
+  );
+  const readiness = await inspectLightInterviewDeliveryReadiness({
+    session: cloneJson(input.session),
+    now: fixture.DI21_SYNTH_NOW,
+    persist_ok: true,
+  });
+  const d2 = await inspectD2SummaryEligibility({
+    session: cloneJson(input.session),
+    now: fixture.DI21_SYNTH_NOW,
+  });
+  let persistCalls = 0;
+  const latest = {
+    session: cloneJson(input.session),
+    revision: input.revision,
+  };
+  const handoff = createLightInterviewFreezeHandoff({
+    session_id: input.session.session_id,
+    nowIso: () => fixture.DI21_SYNTH_NOW,
+    loadSession: () => {
+      assert.equal(latest.session.session_id, input.session.session_id);
+      assert.equal(latest.session.session_revision, latest.revision);
+      assert.ok(
+        latest.session.decision_context,
+        `${input.label}: loadSession must not use the server privacy shell`,
+      );
+      return cloneJson(latest.session);
+    },
+    persist: async (previous) => {
+      persistCalls += 1;
+      return {
+        session: previous,
+        committed: false,
+        error: "e3a_summary_must_not_persist",
+      };
+    },
+  });
+  const summary = await handoff.buildSummary();
+  return { readiness, d2, persistCalls, summary };
+}
+
+async function runE3ACollectingTrajectory(input: {
+  label: string;
+  opening: E3AOpeningSpec;
+  capture: CapturedRouteTurn;
+  maxAnswers: number;
+}): Promise<E3ATrajectory> {
+  const prepared = await prepareFreshAuthoritativeSession(
+    input.label,
+    input.opening.statement,
+  );
+  assertFreshSessionHasNoInterviewState(prepared.session, input.label);
+  assert.equal(
+    Boolean((prepared.session as { profile?: unknown }).profile),
+    false,
+    `${input.label}: must not inject a hidden profile`,
+  );
+  const firstTurnId = `${input.label}_first`;
+  const first = await submitFreshFirst({
+    session: prepared.session,
+    revision: prepared.revision,
+    statement: input.opening.statement,
+    clientTurnId: firstTurnId,
+    capture: input.capture,
+  });
+  assert.equal(first.ok, true);
+  assert.equal(Boolean(input.capture.request_body?.profile), false);
+  const firstAsked = assertFormalOpeningAsk({
+    session: first.session,
+    capture: input.capture,
+    sourceTurnId: firstTurnId,
+    beforeRevision: prepared.revision,
+    resultRevision: first.session_revision,
+  });
+  const planIds = [first.session.decision_understanding!.last_sent_question!.plan_id];
+  const seenRoles = new Set(firstAsked.fact_role_codes);
+  let session = first.session;
+  let revision = first.session_revision;
+  let questions = 1;
+  let answers = 0;
+  let lastTurnId = firstTurnId;
+  let lastStatement = input.opening.statement;
+  const rounds: Array<Record<string, unknown>> = [];
+  const firstInspect = await inspectE3ARound({
+    session,
+    revision,
+    label: `${input.label}_r0`,
+  });
+  rounds.push({
+    turn: firstTurnId,
+    revision,
+    asked_need_ids: firstAsked.need_ids,
+    asked_roles: firstAsked.fact_role_codes,
+    consumed_roles: [],
+    disposition: firstInspect.readiness.disposition,
+    missing: firstInspect.readiness.missing.length,
+    missing_roles: firstInspect.readiness.missing.map((row) => row.role_code),
+    d2_ok: firstInspect.d2.ok,
+    persist_calls: firstInspect.persistCalls,
+  });
+  assert.equal(
+    firstInspect.summary?.ok ?? false,
+    false,
+    `${input.label}: opening must not build a confirmable summary`,
+  );
+
+  while (answers < input.maxAnswers) {
+    const pendingQuestion =
+      session.decision_understanding?.last_sent_question?.question_text ?? "";
+    if (!pendingQuestion) break;
+    const inspected = await inspectLightInterviewDeliveryReadiness({
+      session: cloneJson(session),
+      now: fixture.DI21_SYNTH_NOW,
+      persist_ok: true,
+    });
+    if (inspected.disposition === "dedicated_flow") {
+      throw new Error(
+        `${input.label}: dedicated_flow blocked E3-A trajectory ${JSON.stringify({
+          revision,
+          missing: inspected.missing,
+          blocked_reason: inspected.blocked_reason ?? null,
+        })}`,
+      );
+    }
+    if (
+      inspected.disposition === "ready_for_review" ||
+      inspected.disposition === "blocked"
+    ) {
+      break;
+    }
+    const pending = pendingFromSession(session);
+    const answer = ordinaryAnswerForPending(pending);
+    const beforeFacts = factCount(session);
+    const beforeAsr = (session.intake_answer_sources ?? []).map(
+      (row) => row.source_turn_id,
+    );
+    const beforePlan = session.decision_understanding!.last_sent_question!;
+    const turnId = `${input.label}_a${answers + 1}`;
+    const beforeE1 = input.capture.e1_calls;
+    const next = await submitOrdinary({
+      prepared: { session, revision, pending },
+      statement: answer.statement,
+      clientTurnId: turnId,
+      capture: input.capture,
+    });
+    assert.equal(next.ok, true);
+    assert.equal(input.capture.e1_calls, beforeE1 + 1);
+    assert.equal(input.capture.old_primary_calls, 0);
+    assert.equal(Boolean(input.capture.request_body?.profile), false);
+    const asr = (next.session.intake_answer_sources ?? []).find(
+      (row) => row.source_turn_id === turnId,
+    );
+    assert.ok(asr, `${input.label}: answer ${turnId} must write ASR`);
+    assert.equal(asr?.sent_question_text, beforePlan.question_text);
+    assert.deepEqual(asr?.authorized_need_ids ?? [], beforePlan.need_ids ?? []);
+    assert.ok(factCount(next.session) >= beforeFacts);
+    for (const prior of beforeAsr) {
+      assert.equal(
+        (next.session.intake_answer_sources ?? []).some(
+          (row) => row.source_turn_id === prior,
+        ),
+        true,
+        `${input.label}: original ASR ${prior} must be preserved`,
+      );
+    }
+    const sent = next.session.decision_understanding?.last_sent_question;
+    if (sent?.plan_id && sent.plan_id !== beforePlan.plan_id) {
+      assert.equal(
+        planIds.includes(sent.plan_id),
+        false,
+        `${input.label}: a plan may be consumed only once`,
+      );
+      planIds.push(sent.plan_id);
+      questions += 1;
+      const nextRoles = sent.fact_role_codes ?? [];
+      const covered = presentFactRoles(next.session);
+      assert.equal(
+        nextRoles.some((role) => covered.has(role) && seenRoles.has(role)),
+        false,
+        `${input.label}: answered roles must not be re-asked`,
+      );
+      for (const role of nextRoles) seenRoles.add(role);
+      assert.equal((lastAssistant(next.session)?.options ?? []).length, 3);
+    }
+    session = next.session;
+    revision = next.session_revision;
+    answers += 1;
+    lastTurnId = turnId;
+    lastStatement = answer.statement;
+    const roundInspect = await inspectE3ARound({
+      session,
+      revision,
+      label: `${input.label}_r${answers}`,
+    });
+    if (roundInspect.readiness.disposition === "continue_collecting") {
+      assert.ok(
+        session.decision_understanding?.last_sent_question?.plan_id,
+        `${input.label}: an unanswered sent question must keep the live last_sent_question pointer`,
+      );
+    }
+    if (questions === 7 && answers === 6) {
+      assert.ok(
+        session.decision_understanding?.last_sent_question?.question_text,
+        `${input.label}: the seventh question may still accept an answer after it is sent`,
+      );
+    }
+    rounds.push({
+      turn: turnId,
+      revision,
+      asked_need_ids: sent?.need_ids ?? [],
+      asked_roles: sent?.fact_role_codes ?? [],
+      answered_roles: beforePlan.fact_role_codes ?? [],
+      consumed_roles: asr?.authorized_role_codes ?? [],
+      disposition: roundInspect.readiness.disposition,
+      missing: roundInspect.readiness.missing.length,
+      missing_roles: roundInspect.readiness.missing.map((row) => row.role_code),
+      last_sent_plan_id:
+        session.decision_understanding?.last_sent_question?.plan_id ?? null,
+      d2_ok: roundInspect.d2.ok,
+      persist_calls: roundInspect.persistCalls,
+      e1_calls: input.capture.e1_calls,
+    });
+    assertZeroE3ASideEffects(session, input.capture, `${input.label}_r${answers}`);
+  }
+
+  return {
+    session,
+    revision,
+    questions,
+    answers,
+    e1_calls: input.capture.e1_calls,
+    old_primary_calls: input.capture.old_primary_calls,
+    lastTurnId,
+    lastStatement,
+    planIds,
+    rounds,
+  };
+}
+
+async function assertE3AReadySummary(input: {
+  trajectory: E3ATrajectory;
+  capture: CapturedRouteTurn;
+  label: string;
+}): Promise<void> {
+  const inspected = await inspectE3ARound({
+    session: input.trajectory.session,
+    revision: input.trajectory.revision,
+    label: input.label,
+  });
+  assert.equal(inspected.readiness.disposition, "ready_for_review");
+  assert.deepEqual(inspected.readiness.missing, []);
+  assert.equal(inspected.d2.ok, true);
+  assert.equal(inspected.summary?.ok, true);
+  assert.equal(inspected.persistCalls, 0, `${input.label}: summary build must not persist`);
+  if (!inspected.summary || !inspected.summary.ok) {
+    throw new Error(`${input.label}: D2 summary must succeed on the real ready session`);
+  }
+  const review = inspected.summary.review;
+  assert.ok(review.decision_question?.trim(), `${input.label}: summary must keep the real question`);
+  assert.ok(review.desired_outcome?.trim(), `${input.label}: summary must keep the real desired outcome`);
+  assert.ok(review.key_details.length > 0, `${input.label}: summary must keep key details`);
+  assert.ok(review.evidence_refs.length > 0, `${input.label}: summary must keep evidence IDs`);
+  for (const ref of review.evidence_refs) {
+    assert.ok(ref.id, `${input.label}: evidence ref must have an id`);
+    assert.ok(ref.statement.trim(), `${input.label}: evidence ref must keep a source statement`);
+  }
+  const quotes = (input.trajectory.session.intake_answer_sources ?? []).flatMap(
+    (row) => [
+      ...(row.volunteered_bindings ?? []).map((binding) => binding.source_quote),
+      row.raw_user_statement,
+    ],
+  );
+  assert.ok(
+    quotes.some((quote) => Boolean(quote && quote.trim())),
+    `${input.label}: summary evidence must remain traceable to source quotes`,
+  );
+  const estimated = (input.trajectory.session.decision_context?.reality_facts ?? []).some(
+    (row) => row.verification_level === "user_estimate",
+  );
+  const unknown = (input.trajectory.session.decision_context?.reality_facts ?? []).some(
+    (row) => row.status === "unknown" || row.status === "declined",
+  );
+  if (estimated || unknown) {
+    assert.ok(
+      review.information_boundaries.length > 0,
+      `${input.label}: estimate/unknown facts must remain bounded`,
+    );
+  }
+  assert.equal(
+    (input.trajectory.session.intake_answer_sources ?? []).length > 0,
+    true,
+    `${input.label}: original ASR must remain`,
+  );
+  assertCandidateTerminalConsumed({
+    session: input.trajectory.session,
+    lastTurnId: input.trajectory.lastTurnId,
+    label: input.label,
+  });
+  assert.equal(
+    assistantHasOldConfirmPrompt(input.trajectory.session),
+    false,
+    `${input.label}: ready candidate must not ask the user to reply confirm`,
+  );
+  const assistantText = lastAssistant(input.trajectory.session)?.content ?? "";
+  assert.ok(
+    assistantText.includes(review.decision_question!.trim()),
+    `${input.label}: ready candidate must display the actual D2 question projection`,
+  );
+  assert.ok(
+    review.key_details.some(
+      (detail) =>
+        Boolean(detail.display_text.trim()) &&
+        assistantText.includes(detail.display_text.trim()),
+    ),
+    `${input.label}: ready candidate must display actual D2 key details`,
+  );
+  for (const ref of review.evidence_refs) {
+    assert.equal(
+      assistantText.includes(`${ref.id}:`),
+      false,
+      `${input.label}: user summary must not display internal evidence IDs`,
+    );
+  }
+  assert.notEqual(
+    input.trajectory.session.agent_v2?.current_phase,
+    "awaiting_confirmation",
+    `${input.label}: ready candidate must wait for summary without old confirm phase`,
+  );
+  const outer = await requireAuthoritativeSession(
+    input.trajectory.session.session_id,
+  );
+  assert.equal(outer.revision, input.trajectory.revision);
+  assert.equal(
+    outer.last_committed_turn_id,
+    input.trajectory.lastTurnId,
+    `${input.label}: outer authority must bind the real stopping turn`,
+  );
+  assertZeroE3ASideEffects(
+    input.trajectory.session,
+    input.capture,
+    input.label,
+  );
+}
+
+function assertCandidateTerminalConsumed(input: {
+  session: POJUSessionState;
+  lastTurnId: string;
+  label: string;
+}): void {
+  const asrMatches = (input.session.intake_answer_sources ?? []).filter(
+    (row) => row.source_turn_id === input.lastTurnId,
+  );
+  assert.equal(
+    asrMatches.length,
+    1,
+    `${input.label}: terminal turn must keep a unique ordinary ASR`,
+  );
+  assert.equal(asrMatches[0]?.turn_kind, "ordinary_answer");
+  assert.equal(
+    input.session.decision_understanding?.last_sent_question ?? null,
+    null,
+    `${input.label}: consumed last question activity pointer must be cleared`,
+  );
+  assert.equal(
+    input.session.decision_understanding?.next_question_plan ?? null,
+    null,
+    `${input.label}: terminal output must not keep an old pending plan`,
+  );
+  assert.equal(
+    input.session.adaptive_ask_plan ?? null,
+    null,
+    `${input.label}: terminal output must not keep an old adaptive plan`,
+  );
+}
+
+async function rebuildE3AReadyMarcus(
+  label: string,
+  capture: CapturedRouteTurn,
+): Promise<E3ATrajectory> {
+  const trajectory = await runE3ACollectingTrajectory({
+    label,
+    opening: {
+      statement: fixture.MARCUS_PUBLIC_FIRST,
+      volunteeredOpening: true,
+    },
+    capture,
+    maxAnswers: 8,
+  });
+  const inspected = await inspectE3ARound({
+    session: trajectory.session,
+    revision: trajectory.revision,
+    label,
+  });
+  assert.equal(inspected.readiness.disposition, "ready_for_review");
+  assert.equal(inspected.d2.ok, true);
+  assert.equal(inspected.summary?.ok, true);
+  return trajectory;
+}
+
+async function submitE3AFollowup(input: {
+  session: POJUSessionState;
+  revision: number;
+  statement: string;
+  clientTurnId: string;
+  capture: CapturedRouteTurn;
+  expectedRevision?: number;
+  signal?: AbortSignal;
+  appendMessage?: boolean;
+}) {
+  return submitOrdinary({
+    prepared: {
+      session: cloneJson(input.session),
+      revision: input.revision,
+      pending: {
+        need_ids: [],
+        fact_role_codes: [],
+        question_text: "",
+      },
+    },
+    statement: input.statement,
+    clientTurnId: input.clientTurnId,
+    expectedRevision: input.expectedRevision,
+    signal: input.signal,
+    appendMessage: input.appendMessage,
+    capture: input.capture,
+  });
 }
 
 function historyIdentity(session: POJUSessionState): Array<{
@@ -5083,6 +5752,714 @@ async function main() {
           })}`,
         );
       });
+    });
+
+    await check("e3a_marcus_public_collects_to_ready_and_builds_d2_summary", async () => {
+      const capture = emptyCapture();
+      await withIsolatedRoute(
+        e3aHooks(
+          {
+            statement: fixture.MARCUS_PUBLIC_FIRST,
+            volunteeredOpening: true,
+          },
+          capture,
+        ),
+        capture,
+        async () => {
+          const trajectory = await runE3ACollectingTrajectory({
+            label: "e3a_marcus",
+            opening: {
+              statement: fixture.MARCUS_PUBLIC_FIRST,
+              volunteeredOpening: true,
+            },
+            capture,
+            maxAnswers: 8,
+          });
+          assert.equal(trajectory.questions, 7);
+          assert.equal(trajectory.answers, 7);
+          assert.equal(trajectory.e1_calls, 8);
+          assert.equal(trajectory.old_primary_calls, 0);
+          const bindings = assertOpeningVolunteeredBindings({
+            session: trajectory.session,
+            sourceTurnId: "e3a_marcus_first",
+            statement: fixture.MARCUS_PUBLIC_FIRST,
+            minCount: 3,
+          });
+          assert.ok(bindings.length >= 3);
+          await assertE3AReadySummary({
+            trajectory,
+            capture,
+            label: "e3a_marcus",
+          });
+          console.log(
+            `E3A_MARCUS ${JSON.stringify({
+              questions: trajectory.questions,
+              answers: trajectory.answers,
+              e1_calls: trajectory.e1_calls,
+              revision: trajectory.revision,
+              rounds: trajectory.rounds,
+            })}`,
+          );
+        },
+      );
+    });
+
+    await check("e3a_rich_opening_stops_early_and_builds_d2_summary", async () => {
+      const capture = emptyCapture();
+      const opening: E3AOpeningSpec = {
+        statement: fixture.MARCUS_RICH_FIRST,
+        volunteeredOpening: true,
+        claims: fixture.D1_RICH_OPENING_VOLUNTEERED_CLAIMS,
+      };
+      await withIsolatedRoute(e3aHooks(opening, capture), capture, async () => {
+        const trajectory = await runE3ACollectingTrajectory({
+          label: "e3a_rich",
+          opening,
+          capture,
+          maxAnswers: 8,
+        });
+        assert.equal(trajectory.questions, 3);
+        assert.equal(trajectory.answers, 3);
+        assert.equal(trajectory.e1_calls, 4);
+        assert.equal(trajectory.old_primary_calls, 0);
+        await assertE3AReadySummary({
+          trajectory,
+          capture,
+          label: "e3a_rich",
+        });
+        console.log(
+          `E3A_RICH ${JSON.stringify({
+            questions: trajectory.questions,
+            answers: trajectory.answers,
+            e1_calls: trajectory.e1_calls,
+            revision: trajectory.revision,
+            rounds: trajectory.rounds,
+          })}`,
+        );
+      });
+    });
+
+    await check("e3a_single_fact_budget_blocks_without_summary", async () => {
+      const capture = emptyCapture();
+      const opening: E3AOpeningSpec = {
+        statement: fixture.MARCUS_PUBLIC_FIRST,
+        volunteeredOpening: false,
+      };
+      await withIsolatedRoute(e3aHooks(opening, capture), capture, async () => {
+        const trajectory = await runE3ACollectingTrajectory({
+          label: "e3a_single_fact",
+          opening,
+          capture,
+          maxAnswers: 8,
+        });
+        assert.equal(trajectory.questions, 7);
+        assert.equal(trajectory.answers, 7);
+        const inspected = await inspectE3ARound({
+          session: trajectory.session,
+          revision: trajectory.revision,
+          label: "e3a_single_fact",
+        });
+        assert.equal(inspected.readiness.disposition, "blocked");
+        assert.equal(inspected.readiness.blocked_reason, "budget_exhausted");
+        assert.equal(inspected.readiness.missing.length, 3);
+        assert.deepEqual(
+          [
+            ...new Set(
+              inspected.readiness.missing.map((row) =>
+                fixture.bareLightInterviewRole(row.role_code),
+              ),
+            ),
+          ].sort(),
+          ["exit_criterion", "goal_priority", "risk_tolerance"],
+        );
+        assertCandidateTerminalConsumed({
+          session: trajectory.session,
+          lastTurnId: trajectory.lastTurnId,
+          label: "e3a_single_fact",
+        });
+        console.log(
+          `E3A_SINGLE_FACT_MISSING ${JSON.stringify({
+            missing: inspected.readiness.missing,
+            rounds: trajectory.rounds,
+            can_ask:
+              trajectory.session.decision_understanding?.readiness.can_ask ?? null,
+          })}`,
+        );
+        assert.equal(inspected.d2.ok, false);
+        assert.equal(inspected.summary?.ok ?? false, false);
+        assert.equal(
+          inspected.readiness.can_send_another_ordinary_question,
+          false,
+          "budget block must not allow an eighth question",
+        );
+        assert.equal(budgetAsked(trajectory.session), 7);
+        assert.equal(
+          assistantHasOldConfirmPrompt(trajectory.session),
+          false,
+          "blocked candidate must not present a confirmable summary",
+        );
+        assertZeroE3ASideEffects(
+          trajectory.session,
+          capture,
+          "e3a_single_fact",
+        );
+        const blockedE1 = capture.e1_calls;
+        const beforeBudget = budgetAsked(trajectory.session);
+        const beforeFacts = factCount(trajectory.session);
+        const blockedFollowup = await submitE3AFollowup({
+          session: trajectory.session,
+          revision: trajectory.revision,
+          statement: "yes",
+          clientTurnId: "e3a_single_fact_blocked_yes",
+          capture,
+        });
+        const blockedOuter = await requireAuthoritativeSession(
+          trajectory.session.session_id,
+        );
+        assert.equal(blockedFollowup.ok, true);
+        assert.equal(blockedOuter.revision, blockedFollowup.session_revision);
+        assert.equal(
+          blockedOuter.last_committed_turn_id,
+          "e3a_single_fact_blocked_yes",
+        );
+        assert.equal(capture.e1_calls, blockedE1);
+        assert.equal(capture.old_primary_calls, 0);
+        assert.equal(budgetAsked(blockedFollowup.session), beforeBudget);
+        assert.equal(factCount(blockedFollowup.session), beforeFacts);
+        assert.equal(
+          (blockedFollowup.session.messages ?? []).some(
+            (row) =>
+              row.role === "user" &&
+              row.client_id === "e3a_single_fact_blocked_yes" &&
+              row.content === "yes",
+          ),
+          true,
+        );
+        assert.equal(
+          assistantHasOldConfirmPrompt(blockedFollowup.session),
+          false,
+        );
+        assertZeroE3ASideEffects(
+          blockedFollowup.session,
+          capture,
+          "e3a_single_fact_blocked_followup",
+        );
+        const secondBlocked = await submitE3AFollowup({
+          session: blockedFollowup.session,
+          revision: blockedFollowup.session_revision,
+          statement: "I also need a written start date.",
+          clientTurnId: "e3a_single_fact_blocked_second",
+          capture,
+        });
+        const secondOuter = await requireAuthoritativeSession(
+          trajectory.session.session_id,
+        );
+        assert.equal(secondBlocked.ok, true);
+        assert.equal(secondOuter.revision, secondBlocked.session_revision);
+        assert.equal(capture.e1_calls, blockedE1);
+        assert.equal(budgetAsked(secondBlocked.session), beforeBudget);
+        assert.equal(factCount(secondBlocked.session), beforeFacts);
+        assertZeroE3ASideEffects(
+          secondBlocked.session,
+          capture,
+          "e3a_single_fact_blocked_second",
+        );
+        console.log(
+          `E3A_SINGLE_FACT ${JSON.stringify({
+            questions: trajectory.questions,
+            answers: trajectory.answers,
+            missing: inspected.readiness.missing.length,
+            missing_ids: inspected.readiness.missing,
+            disposition: inspected.readiness.disposition,
+            blocked_reason: inspected.readiness.blocked_reason ?? null,
+            can_ask: trajectory.session.decision_understanding?.readiness.can_ask ?? null,
+            d2_ok: inspected.d2.ok,
+            rounds: trajectory.rounds,
+          })}`,
+        );
+      });
+    });
+
+    await check("e3a_single_volunteered_fact_budget_blocks_with_two_gaps", async () => {
+      const capture = emptyCapture();
+      const opening: E3AOpeningSpec = {
+        statement: fixture.MARCUS_PUBLIC_FIRST,
+        volunteeredOpening: true,
+        claims: [fixture.D1_OPENING_VOLUNTEERED_CLAIMS[0]!],
+      };
+      await withIsolatedRoute(e3aHooks(opening, capture), capture, async () => {
+        const trajectory = await runE3ACollectingTrajectory({
+          label: "e3a_single_volunteered",
+          opening,
+          capture,
+          maxAnswers: 8,
+        });
+        assert.equal(trajectory.questions, 7);
+        assert.equal(trajectory.answers, 7);
+        const inspected = await inspectE3ARound({
+          session: trajectory.session,
+          revision: trajectory.revision,
+          label: "e3a_single_volunteered",
+        });
+        console.log(
+          `E3A_SINGLE_VOLUNTEERED_MISSING ${JSON.stringify({
+            missing: inspected.readiness.missing,
+            rounds: trajectory.rounds,
+          })}`,
+        );
+        assert.equal(inspected.readiness.disposition, "blocked");
+        assert.equal(inspected.readiness.blocked_reason, "budget_exhausted");
+        const firstRound = trajectory.rounds[0];
+        assert.ok(firstRound, "volunteered control must record the opening readiness");
+        const initialMissing = e3aBareRoleList(
+          e3aRoundStringList(firstRound, "missing_roles"),
+        );
+        assert.equal(
+          firstRound.missing,
+          9,
+          "opening volunteered desired_outcome must leave the original 9 missing roles",
+        );
+        assert.equal(initialMissing.length, 9);
+        const consumedFilled = new Set<string>();
+        for (const round of trajectory.rounds.slice(1)) {
+          const answered = e3aRoundStringList(round, "answered_roles");
+          const consumed = e3aRoundStringList(round, "consumed_roles");
+          assert.ok(
+            consumed.length > 0,
+            "each volunteered-control answer must record consumed authorized roles",
+          );
+          for (const role of [...answered, ...consumed]) {
+            assert.equal(
+              e3aRoleFilled(trajectory.session, role),
+              true,
+              `asked and consumed role ${role} must be filled`,
+            );
+          }
+          for (const role of consumed) {
+            if (e3aRoleFilled(trajectory.session, role)) {
+              consumedFilled.add(e3aBareRole(role));
+            }
+          }
+        }
+        const remainder = initialMissing.filter((role) => !consumedFilled.has(role));
+        const terminalMissing = e3aBareRoleList(
+          inspected.readiness.missing.map((row) => row.role_code),
+        );
+        for (const role of terminalMissing) {
+          assert.equal(
+            e3aRoleFilled(trajectory.session, role),
+            false,
+            `volunteered control missing role ${role} must remain unfilled`,
+          );
+        }
+        console.log(
+          `E3A_SINGLE_VOLUNTEERED_DIFF ${JSON.stringify({
+            initial_missing: initialMissing,
+            consumed_filled: [...consumedFilled].sort(),
+            remainder,
+            terminal_missing: terminalMissing,
+          })}`,
+        );
+        assert.deepEqual(
+          remainder,
+          terminalMissing,
+          "volunteered control missing set must match the opening-missing minus consumed-filled remainder",
+        );
+        assert.equal(inspected.readiness.missing.length, 2);
+        assert.deepEqual(terminalMissing, ["exit_criterion", "goal_priority"]);
+        assert.equal(
+          trajectory.rounds[trajectory.rounds.length - 1]?.missing,
+          2,
+          "seven answers must leave exactly 2 missing roles",
+        );
+        assert.equal(inspected.d2.ok, false);
+        assert.equal(inspected.summary?.ok ?? false, false);
+        assert.equal(
+          inspected.readiness.can_send_another_ordinary_question,
+          false,
+        );
+        assert.equal(budgetAsked(trajectory.session), 7);
+        assertCandidateTerminalConsumed({
+          session: trajectory.session,
+          lastTurnId: trajectory.lastTurnId,
+          label: "e3a_single_volunteered",
+        });
+        assert.equal(assistantHasOldConfirmPrompt(trajectory.session), false);
+        assertZeroE3ASideEffects(
+          trajectory.session,
+          capture,
+          "e3a_single_volunteered",
+        );
+      });
+    });
+
+    await check("e3a_ready_text_confirm_labels_have_zero_side_effects", async () => {
+      const texts = [
+        "yes",
+        "确认",
+        "确认并生成报告",
+        deliveryConfirmButtonLabel("en"),
+        deliveryConfirmButtonLabel("zh"),
+        understandingGateConfirmButtonLabel("en"),
+        understandingGateConfirmButtonLabel("zh"),
+      ];
+      for (const [index, text] of texts.entries()) {
+        const capture = emptyCapture();
+        await withIsolatedRoute(
+          e3aHooks(
+            {
+              statement: fixture.MARCUS_PUBLIC_FIRST,
+              volunteeredOpening: true,
+            },
+            capture,
+          ),
+          capture,
+          async () => {
+            const ready = await rebuildE3AReadyMarcus(
+              `e3a_confirm_${index}`,
+              capture,
+            );
+            const beforeFacts = factCount(ready.session);
+            const beforeBudget = budgetAsked(ready.session);
+            const beforeEvents = confirmationEventCount(ready.session);
+            const beforePromoted = promotedFactCount(ready.session);
+            const beforeE1 = capture.e1_calls;
+            const result = await submitE3AFollowup({
+              session: ready.session,
+              revision: ready.revision,
+              statement: text,
+              clientTurnId: `e3a_confirm_${index}_text`,
+              capture,
+            });
+            const outer = await requireAuthoritativeSession(
+              ready.session.session_id,
+            );
+            assert.equal(result.ok, true);
+            assert.equal(outer.revision, result.session_revision);
+            assert.equal(outer.last_committed_turn_id, `e3a_confirm_${index}_text`);
+            const session = result.session;
+            assert.equal(confirmationEventCount(session), beforeEvents);
+            assert.equal(promotedFactCount(session), beforePromoted);
+            assert.equal(factCount(session), beforeFacts);
+            assert.equal(budgetAsked(session), beforeBudget);
+            assert.equal(capture.old_primary_calls, 0);
+            assert.equal(capture.e1_calls, beforeE1);
+            assertZeroE3ASideEffects(session, capture, `e3a_confirm_${index}`);
+            assert.equal(
+              (session.messages ?? []).some(
+                (row) =>
+                  row.role === "user" &&
+                  row.client_id === `e3a_confirm_${index}_text` &&
+                  row.content === text,
+              ),
+              true,
+              "confirm text must be preserved on the post-submit local session",
+            );
+            assert.notEqual(session.agent_v2?.current_phase, "awaiting_confirmation");
+            console.log(
+              `E3A_CONFIRM_TEXT ${JSON.stringify({
+                text,
+                revision: result.session_revision,
+                outer_revision: outer.revision,
+                e1_calls: capture.e1_calls,
+                old_primary_calls: capture.old_primary_calls,
+              })}`,
+            );
+          },
+        );
+      }
+    });
+
+    await check("e3a_ready_supplement_text_keeps_candidate_boundary", async () => {
+      const capture = emptyCapture();
+      await withIsolatedRoute(
+        e3aHooks(
+          {
+            statement: fixture.MARCUS_PUBLIC_FIRST,
+            volunteeredOpening: true,
+          },
+          capture,
+        ),
+        capture,
+        async () => {
+          const ready = await rebuildE3AReadyMarcus("e3a_supplement", capture);
+          const supplement =
+            "I also need to keep a written Austin start date before I resign.";
+          const beforeFacts = factCount(ready.session);
+          const beforeBudget = budgetAsked(ready.session);
+          const beforeE1 = capture.e1_calls;
+          const result = await submitE3AFollowup({
+            session: ready.session,
+            revision: ready.revision,
+            statement: supplement,
+            clientTurnId: "e3a_supplement_text",
+            capture,
+          });
+          const outer = await requireAuthoritativeSession(
+            ready.session.session_id,
+          );
+          assert.equal(result.ok, true);
+          assert.equal(outer.revision, result.session_revision);
+          assert.equal(outer.last_committed_turn_id, "e3a_supplement_text");
+          const session = result.session;
+          assert.equal(factCount(session), beforeFacts);
+          assert.equal(budgetAsked(session), beforeBudget);
+          assert.equal(capture.e1_calls, beforeE1);
+          assertZeroE3ASideEffects(session, capture, "e3a_supplement");
+          assert.equal(
+            (session.messages ?? []).some(
+              (row) =>
+                row.role === "user" &&
+                row.client_id === "e3a_supplement_text" &&
+                row.content === supplement,
+            ),
+            true,
+            "supplement input must be preserved on the post-submit local session",
+          );
+          assert.notEqual(
+            session.agent_v2?.current_phase,
+            "awaiting_confirmation",
+          );
+          const second = await submitE3AFollowup({
+            session,
+            revision: result.session_revision,
+            statement: "yes",
+            clientTurnId: "e3a_supplement_second",
+            capture,
+          });
+          const secondOuter = await requireAuthoritativeSession(
+            ready.session.session_id,
+          );
+          assert.equal(second.ok, true);
+          assert.equal(secondOuter.revision, second.session_revision);
+          assert.equal(secondOuter.last_committed_turn_id, "e3a_supplement_second");
+          assert.equal(capture.e1_calls, beforeE1);
+          assert.equal(factCount(second.session), beforeFacts);
+          assert.equal(budgetAsked(second.session), beforeBudget);
+          assert.equal(
+            (second.session.messages ?? []).some(
+              (row) =>
+                row.role === "user" &&
+                row.client_id === "e3a_supplement_second" &&
+                row.content === "yes",
+            ),
+            true,
+          );
+          assertZeroE3ASideEffects(second.session, capture, "e3a_supplement_second");
+          console.log(
+            `E3A_SUPPLEMENT ${JSON.stringify({
+              phase: session.agent_v2?.current_phase ?? null,
+              facts: factCount(session),
+              revision: result.session_revision,
+              outer_revision: outer.revision,
+              second_revision: second.session_revision,
+              e1_calls: capture.e1_calls,
+            })}`,
+          );
+        },
+      );
+    });
+
+    await check("e3a_ready_replay_stale_revision_cancel_persist_fail_have_zero_side_effects", async () => {
+      const capture = emptyCapture();
+      await withIsolatedRoute(
+        e3aHooks(
+          {
+            statement: fixture.MARCUS_PUBLIC_FIRST,
+            volunteeredOpening: true,
+          },
+          capture,
+        ),
+        capture,
+        async () => {
+          const ready = await rebuildE3AReadyMarcus("e3a_ready_guard", capture);
+          const replay = await submitE3AFollowup({
+            session: ready.session,
+            revision: ready.revision,
+            statement: ready.lastStatement,
+            clientTurnId: ready.lastTurnId,
+            appendMessage: false,
+            capture,
+          });
+          assert.equal(replay.turn_idempotent, true);
+          const afterReplay = await requireAuthoritativeSession(
+            ready.session.session_id,
+          );
+          assert.equal(afterReplay.revision, ready.revision);
+          assert.equal(afterReplay.last_committed_turn_id, ready.lastTurnId);
+          assertZeroE3ASideEffects(replay.session, capture, "e3a_replay");
+
+          let stale: unknown = null;
+          try {
+            await submitE3AFollowup({
+              session: ready.session,
+              revision: ready.revision,
+              statement: "yes",
+              clientTurnId: "e3a_stale_yes",
+              expectedRevision: ready.revision - 1,
+              capture,
+            });
+          } catch (err) {
+            stale = err;
+          }
+          assert.ok(stale instanceof ClientSessionAuthorityError);
+          const afterStale = await requireAuthoritativeSession(
+            ready.session.session_id,
+          );
+          assert.equal(afterStale.revision, ready.revision);
+
+          const controller = new AbortController();
+          controller.abort();
+          let cancelled: unknown = null;
+          try {
+            await submitE3AFollowup({
+              session: ready.session,
+              revision: ready.revision,
+              statement: "确认",
+              clientTurnId: "e3a_cancel_confirm",
+              signal: controller.signal,
+              capture,
+            });
+          } catch (err) {
+            cancelled = err;
+          }
+          assert.ok(cancelled instanceof Error);
+          const afterCancel = await requireAuthoritativeSession(
+            ready.session.session_id,
+          );
+          assert.equal(afterCancel.revision, ready.revision);
+          assert.equal(afterCancel.last_committed_turn_id, ready.lastTurnId);
+          assertZeroE3ASideEffects(ready.session, capture, "e3a_cancel");
+        },
+      );
+
+      const persistCapture = emptyCapture();
+      const persistArmed = { current: false };
+      const persistSessionId = { current: "" };
+      const persistCasLog: Array<Record<string, unknown>> = [];
+      const persistHits = { count: 0 };
+      const persistStore = wrapMemoryStoreWithIntakeCasOutage({
+        armed: persistArmed,
+        sessionId: persistSessionId,
+        expectedRevision: 8,
+        turnId: "e3a_persist_yes",
+        log: persistCasLog,
+        hits: persistHits,
+      });
+      await withIsolatedRoute(
+        e3aHooks(
+          {
+            statement: fixture.MARCUS_PUBLIC_FIRST,
+            volunteeredOpening: true,
+          },
+          persistCapture,
+        ),
+        persistCapture,
+        async () => {
+          const ready = await rebuildE3AReadyMarcus(
+            "e3a_persist_fail",
+            persistCapture,
+          );
+          persistSessionId.current = ready.session.session_id;
+          const before = await requireAuthoritativeSession(
+            ready.session.session_id,
+          );
+          assert.equal(ready.revision, 8);
+          assert.equal(before.revision, 8);
+          persistArmed.current = true;
+          const beforeE1 = persistCapture.e1_calls;
+          let thrown: unknown = null;
+          try {
+            await submitE3AFollowup({
+              session: ready.session,
+              revision: ready.revision,
+              statement: "yes",
+              clientTurnId: "e3a_persist_yes",
+              capture: persistCapture,
+            });
+          } catch (err) {
+            thrown = err;
+          }
+          const server = await requireAuthoritativeSession(
+            ready.session.session_id,
+          );
+          const errorFrame = persistCapture.sse_frames.find(
+            (row) => row.type === "error",
+          );
+          assert.equal(persistHits.count, 1);
+          assert.ok(errorFrame, "CAS outage must emit an SSE error frame");
+          assert.equal(errorFrame?.code, "server_persistence_unavailable");
+          assert.equal(
+            persistCapture.sse_frames.some((row) => row.type === "complete"),
+            false,
+          );
+          assert.ok(thrown instanceof ClientSessionAuthorityError);
+          assert.equal(
+            (thrown as ClientSessionAuthorityError).body.code,
+            "server_persistence_unavailable",
+          );
+          assert.equal(server.revision, before.revision);
+          assert.equal(server.last_committed_turn_id, before.last_committed_turn_id);
+          assert.equal(server.snapshot_hash, before.snapshot_hash);
+          assert.equal(persistCapture.e1_calls, beforeE1);
+          assert.equal(persistCapture.old_primary_calls, 0);
+          assertZeroE3ASideEffects(
+            ready.session,
+            persistCapture,
+            "e3a_persist_fail",
+          );
+          console.log(
+            `E3A_READY_GUARDS ${JSON.stringify({
+              persist_thrown: thrown instanceof Error ? thrown.message : thrown,
+              persist_code:
+                thrown instanceof ClientSessionAuthorityError
+                  ? thrown.body.code
+                  : null,
+              cas_hits: persistHits.count,
+              cas_log: persistCasLog,
+              revision: server.revision,
+              snapshot_hash: server.snapshot_hash,
+            })}`,
+          );
+        },
+        persistStore,
+      );
+    });
+
+    await check("e3a_uninjected_default_path_stays_isolated", async () => {
+      const capture = emptyCapture();
+      await withIsolatedRoute(
+        {
+          primaryQaLunaCaller: createOldPrimaryCaller(capture),
+        },
+        capture,
+        async () => {
+          const prepared = await prepareFreshAuthoritativeSession("e3a_default");
+          const result = await submitFreshFirst({
+            session: prepared.session,
+            revision: prepared.revision,
+            statement: fixture.MARCUS_PUBLIC_FIRST,
+            clientTurnId: "e3a_default_first",
+            capture,
+          });
+          assert.equal(capture.e1_calls, 0);
+          assert.equal(capture.old_primary_calls, 1);
+          assert.equal(result.ok, true);
+          assert.equal(
+            Object.prototype.hasOwnProperty.call(
+              capture.last_old_user ?? {},
+              "inquiry",
+            ),
+            false,
+          );
+          console.log(
+            `E3A_DEFAULT ${JSON.stringify({
+              e1_calls: capture.e1_calls,
+              old_primary_calls: capture.old_primary_calls,
+            })}`,
+          );
+        },
+      );
     });
   }
 

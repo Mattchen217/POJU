@@ -264,6 +264,201 @@ function m1AuditFields(m1: POJUSessionState, fallback: POJUSessionState) {
   };
 }
 
+function lightInterviewCompleteCandidate(
+  hooks: AdaptiveTurnTestHooks | undefined,
+): boolean {
+  return Boolean(
+    hooks?.lightInterviewPrimaryE1?.lunaCaller &&
+      hooks.lightInterviewDeliveryPolicy &&
+      hooks.lightInterviewD1Candidate,
+  );
+}
+
+function cloneSessionJson(session: POJUSessionState): POJUSessionState {
+  return JSON.parse(JSON.stringify(session)) as POJUSessionState;
+}
+
+function candidateSessionHasDraftAuthority(session: POJUSessionState): boolean {
+  return (
+    session.decision_context?.status === "draft" &&
+    Boolean(session.decision_blueprint)
+  );
+}
+
+async function inspectCandidateDeliveryReadiness(session: POJUSessionState) {
+  const { inspectLightInterviewDeliveryReadiness } = await import(
+    "@/lib/poju/decision-intake/light-interview-delivery-readiness"
+  );
+  return inspectLightInterviewDeliveryReadiness({
+    session: cloneSessionJson(session),
+    now: new Date().toISOString(),
+    persist_ok: true,
+  });
+}
+
+async function inspectCandidateInboundStop(
+  session: POJUSessionState,
+): Promise<"ready_for_review" | "blocked" | null> {
+  if (!candidateSessionHasDraftAuthority(session)) return null;
+  const inspected = await inspectCandidateDeliveryReadiness(session);
+  if (
+    inspected.disposition === "ready_for_review" &&
+    inspected.missing.length === 0
+  ) {
+    return "ready_for_review";
+  }
+  if (inspected.disposition === "blocked") return "blocked";
+  return null;
+}
+
+function formatLightInterviewD2Projection(review: {
+  decision_question: string | null;
+  desired_outcome: string | null;
+  key_details: ReadonlyArray<{ display_text: string }>;
+  information_boundaries: ReadonlyArray<string>;
+}): string {
+  const lines: string[] = [];
+  if (review.decision_question?.trim()) lines.push(review.decision_question.trim());
+  if (review.desired_outcome?.trim()) lines.push(review.desired_outcome.trim());
+  for (const detail of review.key_details) {
+    if (detail.display_text.trim()) lines.push(detail.display_text.trim());
+  }
+  for (const boundary of review.information_boundaries) {
+    if (boundary.trim()) lines.push(boundary.trim());
+  }
+  return lines.join("\n");
+}
+
+function sameCandidateStringList(
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
+): boolean {
+  const a = left ?? [];
+  const b = right ?? [];
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+function candidateHasActiveIntakeHold(session: POJUSessionState): boolean {
+  const pending = session.pending_answer_resolution;
+  if (
+    pending &&
+    pending.status === "pending" &&
+    Array.isArray(pending.unresolved_items) &&
+    pending.unresolved_items.length > 0
+  ) {
+    return true;
+  }
+  const control = session.pending_intake_control;
+  if (
+    control &&
+    control.status === "pending" &&
+    Array.isArray(control.items) &&
+    control.items.some(
+      (item) => item.status === "pending" || item.status === "uncertain",
+    )
+  ) {
+    return true;
+  }
+  const conflict =
+    session.decision_understanding?.last_sent_question?.conflict_clarification;
+  return Boolean(
+    conflict &&
+      typeof conflict.conflict_id === "string" &&
+      Array.isArray(conflict.fact_ids) &&
+      conflict.fact_ids.length >= 2,
+  );
+}
+
+function candidateOrdinaryTurnConsumedLastQuestion(input: {
+  session: POJUSessionState;
+  sourceTurnId: string;
+}): boolean {
+  const last = input.session.decision_understanding?.last_sent_question;
+  if (!last?.plan_id || !last.question_text) return false;
+  const matches = (input.session.intake_answer_sources ?? []).filter(
+    (row) => row.source_turn_id === input.sourceTurnId,
+  );
+  if (matches.length !== 1) return false;
+  const asr = matches[0]!;
+  if (asr.turn_kind !== "ordinary_answer") return false;
+  if (asr.sent_question_id !== last.plan_id) return false;
+  if (asr.sent_question_text !== last.question_text) return false;
+  if (!sameCandidateStringList(asr.authorized_need_ids, last.need_ids)) {
+    return false;
+  }
+  if (!sameCandidateStringList(asr.authorized_role_codes, last.fact_role_codes)) {
+    return false;
+  }
+  const classification = asr.interpretation?.classification;
+  if (
+    !classification ||
+    classification === "invalid_input" ||
+    classification === "off_topic"
+  ) {
+    return false;
+  }
+  return (input.session.messages ?? []).some(
+    (row) => row.role === "user" && row.client_id === input.sourceTurnId,
+  );
+}
+
+function closeCandidateConsumedOrdinaryStop(input: {
+  session: POJUSessionState;
+  sourceTurnId: string;
+  persistError: string | null | undefined;
+}): POJUSessionState | null {
+  if (input.persistError && input.persistError !== "idempotent_skip") return null;
+  if (candidateHasActiveIntakeHold(input.session)) return null;
+  const understanding = input.session.decision_understanding;
+  if (!understanding) return null;
+  if (!understanding.last_sent_question) {
+    return {
+      ...input.session,
+      adaptive_ask_plan: null,
+      decision_understanding: {
+        ...understanding,
+        next_question_plan: null,
+      },
+    };
+  }
+  if (
+    !candidateOrdinaryTurnConsumedLastQuestion({
+      session: input.session,
+      sourceTurnId: input.sourceTurnId,
+    })
+  ) {
+    return null;
+  }
+  return {
+    ...input.session,
+    adaptive_ask_plan: null,
+    decision_understanding: {
+      ...understanding,
+      last_sent_question: null,
+      next_question_plan: null,
+    },
+  };
+}
+
+async function buildCandidateD2Summary(session: POJUSessionState) {
+  const { createLightInterviewFreezeHandoff } = await import(
+    "@/lib/poju/decision-intake/light-interview-freeze-handoff"
+  );
+  const loaded = cloneSessionJson(session);
+  const nowIso = () => new Date().toISOString();
+  const handoff = createLightInterviewFreezeHandoff({
+    session_id: loaded.session_id,
+    nowIso,
+    loadSession: () => cloneSessionJson(loaded),
+    persist: async (previous) => ({
+      session: previous,
+      committed: false,
+      error: "e3a_summary_must_not_persist",
+    }),
+  });
+  return handoff.buildSummary(loaded);
+}
+
 function isIntakeProtectionOutcome(
   outcome: CollectingDcTurnResult["outcome"] | undefined,
 ): boolean {
@@ -965,13 +1160,17 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     skipWhenSystemTurn: false,
   });
   let sessionBase = injectionPrep.session;
+  const candidateComplete = lightInterviewCompleteCandidate(input.__testOnlyM1Hooks);
+  const candidateInboundStop = candidateComplete
+    ? await inspectCandidateInboundStop(sessionBase)
+    : null;
 
   // Gate free-text = revise in the input (no「补充并修正」chip). Flip phase first so
   // Opening/collecting absorb the content — never re-run an identical gate summary.
   // After this turn merges updates, force back to the understanding gate when fields
   // are still complete (model often just says「好」with sufficient=false).
   let revisingUnderstandingGate = false;
-  if (userMessage.trim()) {
+  if (userMessage.trim() && !candidateInboundStop) {
     const phase0 =
       normalizeAgentPhase(sessionBase.agent_v2?.current_phase) ??
       sessionBase.agent_v2?.current_phase;
@@ -1158,11 +1357,48 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
   }
 
 
+  // E3-A: request-scoped complete light-interview candidate isolates post-stop
+  // text before old confirm labels, freeze, or supplement. Default path unchanged.
+  if (candidateInboundStop && !isOpeningSignal && Boolean(userMessage.trim())) {
+    const nowBoundary = new Date().toISOString();
+    const boundaryText =
+      "Input kept. This review step does not confirm, freeze, or start a report.";
+    const boundaryAssistant: POJUMessage = {
+      role: "assistant",
+      content: boundaryText,
+      timestamp: nowBoundary,
+      client_id: safeRandomUUID(),
+      meta: {
+        conversation_provenance: provenanceForKind("system_status"),
+        m1_fail_closed: true,
+      },
+    };
+    return finalizeCollectingAssistantTurn({
+      session: withSessionProfileFlags({
+        ...sessionBase,
+        messages: [...messagesWithUser, boundaryAssistant],
+        agent_v2: {
+          ...ensureAgentV2(sessionBase),
+          current_phase: "collecting_context",
+          stall_offer_pending: false,
+        },
+        last_interaction_at: nowBoundary,
+      }),
+      session_id: sessionForLlm.session_id,
+      authorized_ask_displayed: false,
+      natural_reply_displayed: false,
+      mark_audit_sent: false,
+      attempt_server_sign: Boolean(input.server_invoke),
+      sign: input.__testOnlyCollectingFinalizeSign,
+    });
+  }
+
   // M2.1 — Readiness confirm → Freeze (before adaptive ask / LLM).
   // When Understanding already stopped asking, user confirm promotes facts legally,
   // reaggregates DIRs, and freezes via sufficiency wire. No fake DIR known.
   {
     const confirmEligible =
+      !candidateComplete &&
       !isOpeningSignal &&
       Boolean(userMessage.trim()) &&
       sessionEligibleForFinalConfirm(sessionForLlm, userMessage);
@@ -1240,6 +1476,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     // DI2: any non-confirm turn at the final-understanding gate is a supplement.
     // Restore collecting_context and fall through to the existing Adaptive Question Engine.
     if (
+      !candidateComplete &&
       !isOpeningSignal &&
       Boolean(userMessage.trim()) &&
       isDi2FinalUnderstandingSupplementTurn(sessionForLlm, userMessage)
@@ -1714,7 +1951,78 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     m1CollectingTurn?.understanding ??
     m1CollectingTurn?.session.decision_understanding ??
     null;
+  let candidateStopDisplay: string | null = null;
+  if (candidateComplete && m1CollectingTurn && !m1HasAuthorizedQuestion) {
+    const lastUserForStop = [...messagesWithUser]
+      .reverse()
+      .find((row) => row.role === "user" && !row.is_rejected);
+    const stopSourceTurnId = lastUserForStop?.client_id?.trim() ?? "";
+    const inspectSession = {
+      ...m1CollectingTurn.session,
+      messages: messagesWithUser,
+    };
+    const inspectedBeforeClose = candidateSessionHasDraftAuthority(inspectSession)
+      ? await inspectCandidateDeliveryReadiness(inspectSession)
+      : null;
+    if (
+      stopSourceTurnId &&
+      (inspectedBeforeClose?.disposition === "ready_for_review" ||
+        inspectedBeforeClose?.disposition === "blocked")
+    ) {
+      const closed = closeCandidateConsumedOrdinaryStop({
+        session: inspectSession,
+        sourceTurnId: stopSourceTurnId,
+        persistError: m1CollectingTurn.persist_error,
+      });
+      if (closed) {
+        m1CollectingTurn = {
+          ...m1CollectingTurn,
+          session: closed,
+          understanding:
+            closed.decision_understanding ?? m1CollectingTurn.understanding,
+        };
+      }
+    }
+    const inspected = candidateSessionHasDraftAuthority(m1CollectingTurn.session)
+      ? await inspectCandidateDeliveryReadiness({
+          ...m1CollectingTurn.session,
+          messages: messagesWithUser,
+        })
+      : null;
+    if (
+      inspected?.disposition === "ready_for_review" &&
+      inspected.missing.length === 0
+    ) {
+      const built = await buildCandidateD2Summary({
+        ...m1CollectingTurn.session,
+        messages: messagesWithUser,
+      });
+      const projection = built.ok
+        ? formatLightInterviewD2Projection(built.review)
+        : "";
+      candidateStopDisplay =
+        [m1NaturalReplyText, projection].filter(Boolean).join("\n\n") ||
+        pivotChatCopy(
+          m1CollectingTurn.session.locked_output_locale ||
+            sessionForLlm.locked_output_locale ||
+            "zh",
+        ).planner_blocked_no_ask;
+    } else if (
+      inspected?.disposition === "blocked" ||
+      m1ReadinessSource?.readiness.can_ask === false
+    ) {
+      candidateStopDisplay =
+        m1NaturalReplyText ||
+        pivotChatCopy(
+          m1CollectingTurn.session.locked_output_locale ||
+            sessionForLlm.locked_output_locale ||
+            "zh",
+        ).planner_blocked_no_ask;
+    }
+  }
+  const m1DisplayNaturalText = candidateStopDisplay ?? m1NaturalReplyText;
   const m1HasReadinessConfirm =
+    !candidateComplete &&
     Boolean(m1CollectingTurn) &&
     m1CollectingTurn!.outcome !== "planner_blocked" &&
     !m1HasAuthorizedQuestion &&
@@ -1733,7 +2041,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     );
   const m1HasNaturalOnly =
     Boolean(m1CollectingTurn) &&
-    Boolean(m1NaturalReplyText) &&
+    Boolean(m1DisplayNaturalText) &&
     !m1HasAuthorizedQuestion &&
     !m1HasReadinessConfirm;
   if (
@@ -1741,7 +2049,8 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     (m1HasAuthorizedQuestion ||
       m1HasReadinessConfirm ||
       m1AskFailClosed ||
-      m1HasNaturalOnly)
+      m1HasNaturalOnly ||
+      Boolean(candidateStopDisplay))
   ) {
     const nowIso = new Date().toISOString();
     const rollingExpiry = new Date(Date.now() + THIRTY_DAYS_MS).toISOString();
@@ -1769,7 +2078,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         "\n\n如果以上理解正确，请回复确认；如需补充，请直接说明。"
       : null;
     const composed = composeCollectingAssistantContent({
-      model_response_text: m1NaturalReplyText || null,
+      model_response_text: m1DisplayNaturalText || null,
       ask_bubble: m1AskBubble,
       readiness_confirm: readinessConfirmText,
       locale:
@@ -2003,15 +2312,27 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             };
             skipGuard = true;
           } else {
-            const summary =
-              m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
-              "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
-            finalContent = `【理解确认】${summary}
+            if (candidateComplete) {
+              finalContent =
+                m1DisplayNaturalText ||
+                m1NaturalReplyText ||
+                pivotChatCopy(
+                  m1CollectingTurn.session.locked_output_locale ||
+                    sessionForLlm.locked_output_locale ||
+                    "zh",
+                ).planner_blocked_no_ask;
+              naturalReplyDisplayed = Boolean(m1NaturalReplyText);
+            } else {
+              const summary =
+                m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
+                "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
+              finalContent = `【理解确认】${summary}
 
 如果以上理解正确，请回复确认；如需补充，请直接说明。`;
+              naturalReplyDisplayed = false;
+            }
             authorizedAskDisplayed = false;
             displayedAskPlanId = null;
-            naturalReplyDisplayed = false;
             sessionOut = {
               ...released,
               adaptive_ask_plan: null,
@@ -2136,7 +2457,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
                 }),
                 formal_ask: "rejected",
               };
-              if (canAskFalse) {
+              if (canAskFalse && !candidateComplete) {
                 const summary =
                   m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
                   "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
@@ -2144,6 +2465,9 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
 
 如果以上理解正确，请回复确认；如需补充，请直接说明。`;
                 naturalReplyDisplayed = false;
+              } else if (canAskFalse && candidateComplete) {
+                finalContent = m1DisplayNaturalText || m1NaturalReplyText;
+                naturalReplyDisplayed = Boolean(m1NaturalReplyText);
               } else if (m1NaturalReplyText) {
                 finalContent = m1NaturalReplyText;
                 naturalReplyDisplayed = true;
@@ -2384,6 +2708,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     };
   } else if (
     m1CollectingTurn &&
+    !candidateComplete &&
     !m1BlockedOrUnderstandingFail &&
     m1CollectingTurn.understanding &&
     m1CollectingTurn.understanding.readiness.can_ask === false &&
@@ -2406,7 +2731,11 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     agent_v2 = { ...agent_v2, current_phase: "collecting_context" };
   }
 
-  if (advance.trigger_delivery && !workingSession.main_delivery_done) {
+  if (
+    !candidateComplete &&
+    advance.trigger_delivery &&
+    !workingSession.main_delivery_done
+  ) {
     agent_v2 = { ...agent_v2, current_phase: "awaiting_confirmation" };
   }
 
@@ -2773,12 +3102,19 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     let clarificationReservation: { plan_id: string; claimed_at: string } | null =
       null;
     if (preGuard.decision_understanding?.last_sent_question?.plan_id === plan.plan_id) {
-      const summary =
-        m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
-        "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
-      finalContent = `【理解确认】${summary}
+      if (candidateComplete) {
+        finalContent =
+          m1DisplayNaturalText ||
+          m1NaturalReplyText ||
+          pivotChatCopy(sessionOutputLocale).planner_blocked_no_ask;
+      } else {
+        const summary =
+          m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
+          "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
+        finalContent = `【理解确认】${summary}
 
 如果以上理解正确，请回复确认；如需补充，请直接说明。`;
+      }
       sessionOut = {
         ...preGuard,
         adaptive_ask_plan: null,
@@ -2798,12 +3134,19 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           plan.plan_id,
           nowIso,
         );
-        const summary =
-          m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
-          "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
-        finalContent = `【理解确认】${summary}
+        if (candidateComplete) {
+          finalContent =
+            m1DisplayNaturalText ||
+            m1NaturalReplyText ||
+            pivotChatCopy(sessionOutputLocale).planner_blocked_no_ask;
+        } else {
+          const summary =
+            m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
+            "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
+          finalContent = `【理解确认】${summary}
 
 如果以上理解正确，请回复确认；如需补充，请直接说明。`;
+        }
         sessionOut = {
           ...released,
           adaptive_ask_plan: null,
@@ -2840,12 +3183,19 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             nowIso,
           );
         }
-        const summary =
-          m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
-          "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
-        finalContent = `【理解确认】${summary}
+        if (candidateComplete) {
+          finalContent =
+            m1DisplayNaturalText ||
+            m1NaturalReplyText ||
+            pivotChatCopy(sessionOutputLocale).planner_blocked_no_ask;
+        } else {
+          const summary =
+            m1CollectingTurn.understanding?.current_understanding.summary?.trim() ||
+            "当前关键信息已足够。请确认以上理解是否正确；确认后进入下一阶段。";
+          finalContent = `【理解确认】${summary}
 
 如果以上理解正确，请回复确认；如需补充，请直接说明。`;
+        }
         sessionOut = {
           ...afterBlock,
           adaptive_ask_plan: null,
@@ -2860,6 +3210,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     }
   } else if (
     m1CollectingTurn &&
+    !candidateComplete &&
     m1CollectingTurn.outcome !== "planner_blocked" &&
     !(
       !m1CollectingTurn.authorized_question &&
