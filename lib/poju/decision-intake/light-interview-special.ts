@@ -16,10 +16,13 @@ import {
   correctablePriorAnswers,
   extractGroundedProposedDecisionTarget,
   locateSourceQuote,
+  type CFinalReviewD1Capability,
 } from "./answer-interpretation";
 import {
   d1CorrectableFactIds,
   d1CorrectablePriorAnswers,
+  findValidatedVolunteeredBinding,
+  validateLightInterviewD1CorrectionInheritance,
 } from "./light-interview-evidence";
 import {
   CONFLICT_CLARIFICATION_INTENT_CERTAINTIES,
@@ -83,6 +86,37 @@ import {
 import { isActivePendingIntakeControl } from "./pending-intake-control";
 import { createInitialAgentState } from "@/lib/poju/agent-state";
 import type { UnderstandingState } from "./types";
+
+export function createCFinalReviewD1Capability(): CFinalReviewD1Capability {
+  return {
+    priorAnswers: d1CorrectablePriorAnswers,
+    factIds: d1CorrectableFactIds,
+    factHasValidatedSource: ({ session, factId, dirId, role }) => {
+      const fact = (session.decision_context?.reality_facts ?? []).find(
+        (row) => row.fact_id === factId,
+      );
+      if (!fact) return false;
+      if (
+        findValidatedVolunteeredBinding({
+          session,
+          source_turn_id: fact.source_turn_id ?? "",
+          dir_id: dirId,
+          role,
+          statement: fact.statement,
+          fact,
+        })
+      ) {
+        return true;
+      }
+      return validateLightInterviewD1CorrectionInheritance({
+        session,
+        fact,
+        dir_id: dirId,
+        role,
+      }).ok;
+    },
+  };
+}
 
 export const LIGHT_INTERVIEW_SPECIAL_VERSION =
   "di21_r3b2_light_interview_special_v1" as const;
@@ -537,11 +571,14 @@ function projectCorrectablePriors(input: {
   sourceTurnId: string | null;
   request: LightInterviewRequest;
   d1VolunteeredCorrection?: boolean;
+  d1Capability?: CFinalReviewD1Capability | null;
 }): LightSpecialCorrectablePrior[] {
   const turnId = input.sourceTurnId ?? "";
-  const priors = input.d1VolunteeredCorrection
-    ? d1CorrectablePriorAnswers(input.session, turnId)
-    : correctablePriorAnswers(input.session, turnId);
+  const priors = input.d1Capability
+    ? correctableFinalReviewPriorAnswers(input.session, turnId, input.d1Capability)
+    : input.d1VolunteeredCorrection
+      ? d1CorrectablePriorAnswers(input.session, turnId)
+      : correctablePriorAnswers(input.session, turnId);
   return priors.map((row) => ({
     role_code: row.role_code,
     fact_ids: [...row.fact_ids],
@@ -659,6 +696,7 @@ export function buildLightSpecialInterviewRequest(input: {
   init_only: boolean;
   current_message: { id: string | null; text: string };
   d1_volunteered_correction?: boolean;
+  d1_authenticated_final_review?: boolean;
 }): LightSpecialBuildResult {
   const currentInput = verifyLightSpecialCurrentInput({
     session: input.session,
@@ -693,6 +731,10 @@ export function buildLightSpecialInterviewRequest(input: {
       sourceTurnId: input.current_message.id,
       request: built.request,
       d1VolunteeredCorrection: input.d1_volunteered_correction === true,
+      d1Capability:
+        input.d1_authenticated_final_review === true
+          ? createCFinalReviewD1Capability()
+          : null,
     });
     if (priors.length > 0) {
       request = { ...built.request, correctable_prior_answers: priors };
@@ -918,6 +960,7 @@ export function parseLightSpecialInterviewOutputForFinalReview(
   session: POJUSessionState,
   binding: LightSpecialBindingSnapshot,
   understanding: UnderstandingState,
+  d1Capability?: CFinalReviewD1Capability | null,
 ): LightSpecialParseResult {
   return parseLightSpecialInterviewOutputCore(
     raw,
@@ -926,6 +969,8 @@ export function parseLightSpecialInterviewOutputForFinalReview(
     binding,
     understanding,
     "final_review",
+    false,
+    d1Capability,
   );
 }
 
@@ -956,6 +1001,7 @@ function parseLightSpecialInterviewOutputCore(
   understanding: UnderstandingState,
   correctionMode: "ordinary" | "final_review",
   d1VolunteeredCorrection = false,
+  d1Capability?: CFinalReviewD1Capability | null,
 ): LightSpecialParseResult {
   const stale = verifyLightSpecialBinding({
     binding,
@@ -1169,6 +1215,7 @@ function parseLightSpecialInterviewOutputCore(
             request,
             output: ordinary.output,
             correction,
+            d1Capability,
           })
         : validateCorrectionBinding({
             session,
@@ -1307,9 +1354,14 @@ function validateFinalReviewCorrectionBinding(input: {
   request: LightSpecialInterviewRequest;
   output: LightInterviewOutput;
   correction: LightSpecialCorrectionBinding;
+  d1Capability?: CFinalReviewD1Capability | null;
 }): LightInterviewFailure | null {
   const sourceTurnId = input.request.current_message.id ?? "";
-  const priors = correctableFinalReviewPriorAnswers(input.session, sourceTurnId);
+  const priors = correctableFinalReviewPriorAnswers(
+    input.session,
+    sourceTurnId,
+    input.d1Capability,
+  );
   const prior = priors.find((row) => row.role_code === input.correction.role_code);
   if (!prior) return fail("rejected", "correction_role_not_historically_authorized");
   const oldFact = (input.session.decision_context?.reality_facts ?? []).find(
@@ -1338,6 +1390,7 @@ function validateFinalReviewCorrectionBinding(input: {
     sourceTurnId,
     roleMatch[1]!,
     roleMatch[2]!,
+    input.d1Capability,
   );
   if (corrected.length > 1) {
     return fail("unsupported", "correction_multiple_targets");

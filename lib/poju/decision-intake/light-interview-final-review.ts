@@ -23,6 +23,7 @@ import {
   correctableFinalReviewFactIds,
   correctableFinalReviewPriorAnswers,
   locateSourceQuote,
+  type CFinalReviewD1Capability,
 } from "./answer-interpretation";
 import { recordAnswerInterpretation } from "./answer-source-record";
 import {
@@ -36,14 +37,23 @@ import {
 } from "./budget-ledger";
 import { sessionReadyForFinalConfirm } from "./confirm-and-freeze";
 import { resolveAwaitingConflictClarificationTarget } from "./conflict-clarification-primary";
-import { evaluateDesiredOutcomeGate } from "./intake-layer-gates";
+import {
+  evaluateDesiredOutcomeGate,
+  evaluateProblemUnderstandingGate,
+} from "./intake-layer-gates";
+import { inspectLightInterviewDeliveryReadiness } from "./light-interview-delivery-readiness";
 import {
   inspectIntakeProtectionGate,
   readIntakeProtection,
 } from "./intake-protection";
 import { lightInterviewFactHasBeenCorrected } from "./light-interview";
 import {
+  findValidatedVolunteeredBinding,
+  validateLightInterviewD1CorrectionInheritance,
+} from "./light-interview-evidence";
+import {
   buildLightSpecialInterviewRequest,
+  createCFinalReviewD1Capability,
   latestValidLightSpecialUserMessage,
   parseLightSpecialInterviewOutputForFinalReview,
   selectLightSpecialFlow,
@@ -172,6 +182,8 @@ export type FinalReviewPersistExpected = {
   context_id: string;
   context_version: number;
   session_revision?: number;
+  session_id?: string;
+  evidence_fingerprint?: string;
 };
 
 export type FinalReviewPersist = (
@@ -665,6 +677,7 @@ function authoritySnapshot(session: POJUSessionState): string {
             rejections: row.interpretation.rejections,
           }
         : null,
+      volunteered_bindings: row.volunteered_bindings ?? [],
     })),
     messages: validUserMessages(session),
   };
@@ -848,6 +861,74 @@ function reviewEligible(
   return blockedByLiveState(session, nowMs);
 }
 
+async function reviewEligibleD1Authenticated(
+  session: POJUSessionState,
+  lastSuccess: boolean,
+  now: string,
+  nowMs: number,
+): Promise<string | null> {
+  const identity = identityConsistent(session);
+  if (identity) return identity;
+  if (!lastSuccess) return "operation_incomplete";
+  const live = blockedByLiveState(session, nowMs);
+  if (live) return live;
+  const dc = session.decision_context;
+  if (!dc) return "dc_not_draft";
+  if (!evaluateProblemUnderstandingGate(dc).passed) {
+    return "problem_understanding_gate_failed";
+  }
+  if (!evaluateDesiredOutcomeGate(dc).passed) {
+    return "desired_outcome_gate_failed";
+  }
+  const readiness = await inspectLightInterviewDeliveryReadiness({
+    session,
+    now,
+    persist_ok: true,
+  });
+  if (readiness.disposition !== "ready_for_review") {
+    return `d1_disposition_${readiness.disposition}`;
+  }
+  if (readiness.missing.length !== 0) return "d1_missing_roles_remain";
+  return null;
+}
+
+async function d1ReadinessStillAuthorizes(
+  session: POJUSessionState,
+  now: string,
+): Promise<boolean> {
+  const dc = session.decision_context;
+  if (!dc) return false;
+  if (!evaluateProblemUnderstandingGate(dc).passed) return false;
+  if (!evaluateDesiredOutcomeGate(dc).passed) return false;
+  const readiness = await inspectLightInterviewDeliveryReadiness({
+    session,
+    now,
+    persist_ok: true,
+  });
+  return readiness.disposition === "ready_for_review" && readiness.missing.length === 0;
+}
+
+function reviewEligibleD1Sync(
+  session: POJUSessionState,
+  lastSuccess: boolean,
+  nowMs: number,
+): string | null {
+  const identity = identityConsistent(session);
+  if (identity) return identity;
+  if (!lastSuccess) return "operation_incomplete";
+  const live = blockedByLiveState(session, nowMs);
+  if (live) return live;
+  const dc = session.decision_context;
+  if (!dc) return "dc_not_draft";
+  if (!evaluateProblemUnderstandingGate(dc).passed) {
+    return "problem_understanding_gate_failed";
+  }
+  if (!evaluateDesiredOutcomeGate(dc).passed) {
+    return "desired_outcome_gate_failed";
+  }
+  return null;
+}
+
 function needIsOpenForUser(needId: string, session: POJUSessionState): boolean {
   const need = reportInformationNeedById(needId);
   if (!need) return false;
@@ -872,6 +953,7 @@ function catalogRoleLegal(dirId: string, role: string): boolean {
 export function buildFinalReviewEditReferences(input: {
   session: POJUSessionState;
   review: FinalReviewProjection;
+  d1Authenticated?: boolean;
 }): FinalReviewEditReference[] {
   const refs: FinalReviewEditReference[] = [];
   const seen = new Set<string>();
@@ -893,7 +975,28 @@ export function buildFinalReviewEditReferences(input: {
     for (const dirId of fact.related_dir_ids ?? []) {
       for (const role of fact.fact_roles ?? []) {
         const code = `v1/dir/${dirId}/role/${role}`;
-        if (!record.authorized_role_codes.includes(code)) continue;
+        const authorized = record.authorized_role_codes.includes(code);
+        const volunteered =
+          input.d1Authenticated === true &&
+          Boolean(
+            findValidatedVolunteeredBinding({
+              session: input.session,
+              source_turn_id: fact.source_turn_id ?? "",
+              dir_id: dirId,
+              role,
+              statement: fact.statement,
+              fact,
+            }),
+          );
+        const inherited =
+          input.d1Authenticated === true &&
+          validateLightInterviewD1CorrectionInheritance({
+            session: input.session,
+            fact,
+            dir_id: dirId,
+            role,
+          }).ok;
+        if (!authorized && !volunteered && !inherited) continue;
         if (
           record.turn_kind === "final_review_update" &&
           !(record.final_review_update?.role_bindings ?? []).some(
@@ -1004,6 +1107,7 @@ function validateCorrectionForReview(input: {
   statement: string;
   source_turn_id: string;
   parsed: LightSpecialInterviewOutput;
+  d1Capability?: CFinalReviewD1Capability | null;
 }): { ok: true; target_fact_id: string; role_code: string } | { ok: false; reason: string } {
   const correction = input.parsed.correction;
   if (!correction) return { ok: false, reason: "correction_binding_missing" };
@@ -1014,7 +1118,11 @@ function validateCorrectionForReview(input: {
       row.id === correction.target_fact_id,
   );
   if (!inReview) return { ok: false, reason: "correction_target_not_in_current_review" };
-  const priors = correctableFinalReviewPriorAnswers(input.session, input.source_turn_id);
+  const priors = correctableFinalReviewPriorAnswers(
+    input.session,
+    input.source_turn_id,
+    input.d1Capability,
+  );
   const prior = priors.find((row) => row.role_code === correction.role_code);
   if (!prior) return { ok: false, reason: "correction_role_not_historically_authorized" };
   if (!prior.fact_ids.includes(correction.target_fact_id)) {
@@ -1040,6 +1148,7 @@ function validateCorrectionForReview(input: {
     input.source_turn_id,
     roleMatch[1]!,
     roleMatch[2]!,
+    input.d1Capability,
   );
   if (corrected.length > 1) return { ok: false, reason: "correction_multiple_targets" };
   if (corrected.length !== 1 || corrected[0] !== correction.target_fact_id) {
@@ -1069,6 +1178,102 @@ function validateCorrectionForReview(input: {
   };
 }
 
+function identicalSortedStrings(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  const a = [...left].sort();
+  const b = [...right].sort();
+  return a.every((value, index) => value === b[index]);
+}
+
+function d1AuthenticatedCanonicalOpenNeedRef(input: {
+  session: POJUSessionState;
+  role_code: string;
+  refs: FinalReviewEditReference[];
+}): FinalReviewEditReference | null {
+  if (input.refs.length === 0) return null;
+  if (input.refs.some((ref) => ref.kind !== "open_need")) return null;
+  const mappings: Array<{
+    ref: FinalReviewEditReference;
+    source_kind: string;
+    dir_id: string;
+    fact_role: string;
+    role_code: string;
+    dir_ids: string[];
+    fact_role_keys: string[];
+    related_ddr_ids: string[];
+    blueprint_ddr_ids: string[];
+  }> = [];
+  for (const ref of input.refs) {
+    if (ref.role_code !== input.role_code) return null;
+    const needId = ref.need_id?.trim() ?? "";
+    if (!needId) return null;
+    const need = reportInformationNeedById(needId);
+    if (!need) return null;
+    if (need.source_kind !== "decision_context") return null;
+    if (need.ask_policy !== "ask_if_material") return null;
+    const eligible = evaluatePrimaryNeedStructuralEligibility({
+      need_id: need.need_id,
+      blueprint: input.session.decision_blueprint,
+      dc: input.session.decision_context,
+    });
+    if (!eligible.eligible) return null;
+    if (!needIsOpenForUser(need.need_id, input.session)) return null;
+    if (!need.dir_ids.includes(ref.dir_id)) return null;
+    if (
+      !need.fact_role_refs.some(
+        (row) => row.dir_id === ref.dir_id && row.fact_role === ref.fact_role,
+      )
+    ) {
+      return null;
+    }
+    const blueprintDdrIds = resolveDdrIdsForDir(
+      ref.dir_id,
+      input.session.decision_blueprint ?? null,
+    );
+    if (!blueprintDdrIds.length || blueprintDdrIds.some((id) => id.startsWith("DDR_FOR_"))) {
+      return null;
+    }
+    mappings.push({
+      ref,
+      source_kind: need.source_kind,
+      dir_id: ref.dir_id,
+      fact_role: ref.fact_role,
+      role_code: ref.role_code,
+      dir_ids: [...need.dir_ids],
+      fact_role_keys: need.fact_role_refs.map((row) => `${row.dir_id}:${row.fact_role}`),
+      related_ddr_ids: [...need.related_ddr_ids],
+      blueprint_ddr_ids: blueprintDdrIds,
+    });
+  }
+  const first = mappings[0]!;
+  const identical = mappings.every(
+    (row) =>
+      row.source_kind === first.source_kind &&
+      row.dir_id === first.dir_id &&
+      row.fact_role === first.fact_role &&
+      row.role_code === first.role_code &&
+      identicalSortedStrings(row.dir_ids, first.dir_ids) &&
+      identicalSortedStrings(row.fact_role_keys, first.fact_role_keys) &&
+      identicalSortedStrings(row.related_ddr_ids, first.related_ddr_ids) &&
+      identicalSortedStrings(row.blueprint_ddr_ids, first.blueprint_ddr_ids),
+  );
+  if (!identical) return null;
+  const canonicalId = `need:dc:${first.dir_id}`;
+  const canonical = mappings.find((row) => row.ref.need_id === canonicalId);
+  if (!canonical) return null;
+  const canonicalNeed = reportInformationNeedById(canonicalId);
+  if (!canonicalNeed) return null;
+  if (canonicalNeed.source_kind !== first.source_kind) return null;
+  const canonicalEligible = evaluatePrimaryNeedStructuralEligibility({
+    need_id: canonicalNeed.need_id,
+    blueprint: input.session.decision_blueprint,
+    dc: input.session.decision_context,
+  });
+  if (!canonicalEligible.eligible) return null;
+  if (!needIsOpenForUser(canonicalNeed.need_id, input.session)) return null;
+  return canonical.ref;
+}
+
 function finalReviewAuthorizationIdentityKey(input: {
   kind: FinalReviewRoleBinding["kind"];
   source_turn_id?: string | null;
@@ -1094,6 +1299,7 @@ function authorizeSupplementTargets(input: {
   review: FinalReviewProjection;
   references: FinalReviewEditReference[];
   draft: ModelAnswerDraft;
+  d1Authenticated?: boolean;
 }):
   | {
       ok: true;
@@ -1124,7 +1330,7 @@ function authorizeSupplementTargets(input: {
   for (const item of input.draft.extracted_items) {
     const code = item.role_code_hint ?? null;
     if (!code) return { ok: false, reason: "supplement_role_unbound" };
-    const refs = allowed.get(code) ?? [];
+    let refs = allowed.get(code) ?? [];
     if (refs.length === 0) return { ok: false, reason: `supplement_role_unauthorized:${code}` };
     const uniqueSources = new Set(
       refs.map((ref) =>
@@ -1134,7 +1340,18 @@ function authorizeSupplementTargets(input: {
       ),
     );
     if (uniqueSources.size !== 1) {
-      return { ok: false, reason: "supplement_mixed_authorization_sources" };
+      if (!input.d1Authenticated) {
+        return { ok: false, reason: "supplement_mixed_authorization_sources" };
+      }
+      const canonical = d1AuthenticatedCanonicalOpenNeedRef({
+        session: input.session,
+        role_code: code,
+        refs,
+      });
+      if (!canonical) {
+        return { ok: false, reason: "supplement_mixed_authorization_sources" };
+      }
+      refs = [canonical];
     }
     const ref = refs[0]!;
     const ddrs = resolveDdrIdsForDir(
@@ -1180,7 +1397,41 @@ function authorizeSupplementTargets(input: {
       const record = (input.session.intake_answer_sources ?? []).find(
         (row) => row.source_turn_id === sourceTurnId,
       );
-      if (!record || !record.authorized_role_codes.includes(code)) {
+      const historicalFact = ref.fact_id
+        ? (input.session.decision_context?.reality_facts ?? []).find(
+            (row) => row.fact_id === ref.fact_id,
+          )
+        : undefined;
+      const volunteeredHistorical =
+        input.d1Authenticated === true &&
+        Boolean(
+          historicalFact &&
+            findValidatedVolunteeredBinding({
+              session: input.session,
+              source_turn_id: sourceTurnId ?? "",
+              dir_id: ref.dir_id,
+              role: ref.fact_role,
+              statement: historicalFact.statement,
+              fact: historicalFact,
+            }),
+        );
+      const inheritedHistorical =
+        input.d1Authenticated === true &&
+        Boolean(
+          historicalFact &&
+            validateLightInterviewD1CorrectionInheritance({
+              session: input.session,
+              fact: historicalFact,
+              dir_id: ref.dir_id,
+              role: ref.fact_role,
+            }).ok,
+        );
+      if (
+        !record ||
+        (!record.authorized_role_codes.includes(code) &&
+          !volunteeredHistorical &&
+          !inheritedHistorical)
+      ) {
         return { ok: false, reason: `supplement_historical_asr_unverified:${code}` };
       }
       const historicalIdentity = finalReviewAuthorizationIdentityKey({
@@ -1265,9 +1516,12 @@ export function createLightInterviewFinalReviewController(input: {
   persist: FinalReviewPersist;
   nowIso?: () => string;
   testOnlyApply?: FinalReviewTestOnlyApply;
+  d1AuthenticatedReadiness?: boolean;
 }) {
   const nowIso = input.nowIso ?? (() => new Date().toISOString());
   const applyEvent = input.testOnlyApply ?? applyAnswerEventToSessionDc;
+  const d1Authenticated = input.d1AuthenticatedReadiness === true;
+  const d1Capability = d1Authenticated ? createCFinalReviewD1Capability() : null;
   finalReviewControllerSeq += 1;
   const instanceId = `c${finalReviewControllerSeq}`;
   const state: ControllerState = {
@@ -1607,6 +1861,81 @@ export function createLightInterviewFinalReviewController(input: {
     return { ok: true, review: cloneJson(review), session };
   };
 
+  const buildFinalReviewD1Authenticated = async (
+    sessionInput: POJUSessionState,
+  ): Promise<FinalReviewBuildResult> => {
+    if (!d1Authenticated) return buildFinalReview(sessionInput);
+    if (state.destroyed) return fail("controller_destroyed", sessionInput);
+    if (state.persisting) return fail("controller_busy", sessionInput);
+    if (sessionInput.session_id !== state.session_id) {
+      return fail("session_mismatch", sessionInput);
+    }
+    const session = currentSession(sessionInput);
+    if (clarificationHoldBlocks(session)) {
+      state.review = null;
+      state.snapshot = null;
+      return fail("pending_answer", session);
+    }
+    const blocked = await reviewEligibleD1Authenticated(
+      session,
+      state.last_success && !state.update_open,
+      nowIso(),
+      nowMs(),
+    );
+    if (blocked) {
+      state.review = null;
+      state.snapshot = null;
+      return fail(blocked, session);
+    }
+    const snapshot = authoritySnapshot(session);
+    const releaseCompletedHold = () => {
+      if (
+        state.clarification_hold &&
+        state.clarification_hold.kind !== "reexpression" &&
+        clarificationHoldCompleted(session)
+      ) {
+        state.clarification_hold = null;
+      }
+    };
+    if (state.confirm_consumed) {
+      if (state.snapshot === snapshot && state.review) {
+        const frozen = { ...cloneJson(state.review), confirmable: false };
+        state.review = frozen;
+        releaseCompletedHold();
+        return { ok: true, review: cloneJson(frozen), session };
+      }
+      state.review_revision += 1;
+      const frozenReview = {
+        ...projectReview({
+          session,
+          revision: state.review_revision,
+          operation_id: state.operation_id,
+          instance_id: instanceId,
+        }),
+        confirmable: false,
+      };
+      state.review = cloneJson(frozenReview);
+      state.snapshot = snapshot;
+      releaseCompletedHold();
+      return { ok: true, review: cloneJson(frozenReview), session };
+    }
+    if (state.snapshot === snapshot && state.review) {
+      releaseCompletedHold();
+      return { ok: true, review: cloneJson(state.review), session };
+    }
+    state.review_revision += 1;
+    const review = projectReview({
+      session,
+      revision: state.review_revision,
+      operation_id: state.operation_id,
+      instance_id: instanceId,
+    });
+    state.review = cloneJson(review);
+    state.snapshot = snapshot;
+    releaseCompletedHold();
+    return { ok: true, review: cloneJson(review), session };
+  };
+
   const beginFinalReviewUpdate = (sessionInput: POJUSessionState): {
     ok: true;
     operation_id: number;
@@ -1637,7 +1966,9 @@ export function createLightInterviewFinalReviewController(input: {
       if (authoritySnapshot(session) !== reexpressionHold.snapshot) {
         return fail("stale_authority_snapshot", session);
       }
-      const blocked = reviewEligible(session, state.last_success, nowMs());
+      const blocked = d1Authenticated
+        ? reviewEligibleD1Sync(session, state.last_success, nowMs())
+        : reviewEligible(session, state.last_success, nowMs());
       if (blocked) return fail(blocked, session);
       const boundReview = cloneJson(reexpressionHold.review);
       const snapshot = authoritySnapshot(session);
@@ -1663,7 +1994,9 @@ export function createLightInterviewFinalReviewController(input: {
     if (!state.review.confirmable) {
       return fail("review_not_confirmable", session);
     }
-    const blocked = reviewEligible(session, state.last_success, nowMs());
+    const blocked = d1Authenticated
+      ? reviewEligibleD1Sync(session, state.last_success, nowMs())
+      : reviewEligible(session, state.last_success, nowMs());
     if (blocked) return fail(blocked, session);
     if (authoritySnapshot(session) !== state.snapshot) {
       return fail("stale_authority_snapshot", session);
@@ -1728,7 +2061,9 @@ export function createLightInterviewFinalReviewController(input: {
       closeFailedUpdate(operationId);
       return fail("session_mismatch", args.session);
     }
-    if (dcAuthoritySnapshot(session) !== dcAuthoritySnapshot(capturedBaseline.session)) {
+    const snapshotMismatch =
+      dcAuthoritySnapshot(session) !== dcAuthoritySnapshot(capturedBaseline.session);
+    if (snapshotMismatch && !d1Authenticated) {
       closeFailedUpdate(operationId);
       return fail("stale_authority_snapshot", args.session);
     }
@@ -1787,6 +2122,7 @@ export function createLightInterviewFinalReviewController(input: {
       locale: args.locale,
       init_only: false,
       current_message: { id: args.source_turn_id, text: statement },
+      d1_authenticated_final_review: d1Authenticated,
     });
     if (!built.ok) {
       closeFailedUpdate(operationId);
@@ -1800,6 +2136,7 @@ export function createLightInterviewFinalReviewController(input: {
     const references = buildFinalReviewEditReferences({
       session: capturedBaseline.session,
       review: reviewForRefs,
+      d1Authenticated,
     });
     const lightOutput = args.interpret({
       request: built.request,
@@ -1815,6 +2152,7 @@ export function createLightInterviewFinalReviewController(input: {
       session,
       built.binding,
       understanding,
+      d1Capability,
     );
     if (!stillOwns()) {
       return fail(state.destroyed ? "controller_destroyed" : "late_update_rejected", args.session);
@@ -1822,6 +2160,10 @@ export function createLightInterviewFinalReviewController(input: {
     if (!parsed.ok) {
       closeFailedUpdate(operationId);
       return fail(`b2_parse_${parsed.status}:${parsed.reason}`, args.session);
+    }
+    if (snapshotMismatch && (parsed.output.answer?.classification ?? "") !== "correction") {
+      closeFailedUpdate(operationId);
+      return fail("stale_authority_snapshot", args.session);
     }
 
     const classification = parsed.output.answer?.classification ?? "invalid_input";
@@ -1871,10 +2213,15 @@ export function createLightInterviewFinalReviewController(input: {
         statement,
         source_turn_id: args.source_turn_id,
         parsed: parsed.output,
+        d1Capability,
       });
       if (!checked.ok) {
         closeFailedUpdate(operationId);
         return fail(checked.reason, args.session);
+      }
+      if (snapshotMismatch) {
+        closeFailedUpdate(operationId);
+        return fail("stale_authority_snapshot", args.session);
       }
       const match = ROLE_CODE_RE.exec(checked.role_code)!;
       const ddrs = resolveDdrIdsForDir(
@@ -1928,6 +2275,7 @@ export function createLightInterviewFinalReviewController(input: {
         review: reviewForRefs,
         references,
         draft,
+        d1Authenticated,
       });
       if (!authorized.ok) {
         enterClarificationHold(
@@ -1987,6 +2335,7 @@ export function createLightInterviewFinalReviewController(input: {
       draft,
       source_record: record,
       model_call: { provider: null, model: "offline-synthetic-stub" },
+      d1Capability,
     });
     session = recordAnswerInterpretation(session, args.source_turn_id, event, nowIso());
 
@@ -2234,9 +2583,13 @@ export function createLightInterviewFinalReviewController(input: {
     ) {
       state.clarification_hold = null;
     }
-    const eligible = reviewEligible(session, true, nowMs());
+    const eligible = d1Authenticated
+      ? await reviewEligibleD1Authenticated(session, true, nowIso(), nowMs())
+      : reviewEligible(session, true, nowMs());
     if (eligible) {
-      state.last_success = sessionReadyForFinalConfirm(session);
+      state.last_success = d1Authenticated
+        ? await d1ReadinessStillAuthorizes(session, nowIso())
+        : sessionReadyForFinalConfirm(session);
       state.review = null;
       state.snapshot = null;
       return {
@@ -2250,7 +2603,9 @@ export function createLightInterviewFinalReviewController(input: {
       };
     }
     state.last_success = true;
-    const rebuilt = buildFinalReview(session);
+    const rebuilt = d1Authenticated
+      ? await buildFinalReviewD1Authenticated(session)
+      : buildFinalReview(session);
     if (!rebuilt.ok) {
       return {
         ok: true,
@@ -2311,7 +2666,9 @@ export function createLightInterviewFinalReviewController(input: {
     if (session.session_id !== state.session_id) {
       return fail("session_mismatch", session);
     }
-    const blocked = reviewEligible(session, state.last_success, nowMs());
+    const blocked = d1Authenticated
+      ? await reviewEligibleD1Authenticated(session, state.last_success, nowIso(), nowMs())
+      : reviewEligible(session, state.last_success, nowMs());
     if (blocked) return fail(blocked, session);
     const snapshot = authoritySnapshot(session);
     if (snapshot !== state.snapshot) return fail("authority_snapshot_mismatch", session);
@@ -2346,6 +2703,7 @@ export function createLightInterviewFinalReviewController(input: {
 
   return {
     buildFinalReview,
+    buildFinalReviewD1Authenticated,
     beginFinalReviewUpdate,
     completeFinalReviewUpdate,
     confirmCurrentFinalReview,

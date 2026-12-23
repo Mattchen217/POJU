@@ -757,16 +757,71 @@ export function correctableFactIds(
     .map((f) => f.fact_id);
 }
 
+export type CFinalReviewD1Capability = {
+  priorAnswers: (session: POJUSessionState, sourceTurnId: string) => CorrectablePriorAnswer[];
+  factIds: (
+    session: POJUSessionState,
+    sourceTurnId: string,
+    dirId: string,
+    role: string,
+  ) => string[];
+  factHasValidatedSource: (input: {
+    session: POJUSessionState;
+    factId: string;
+    dirId: string;
+    role: string;
+  }) => boolean;
+};
+
+function mergeCorrectablePriorAnswers(
+  left: CorrectablePriorAnswer[],
+  right: CorrectablePriorAnswer[],
+): CorrectablePriorAnswer[] {
+  const out = new Map<string, CorrectablePriorAnswer>();
+  for (const row of [...left, ...right]) {
+    const entry = out.get(row.role_code) ?? {
+      role_code: row.role_code,
+      fact_ids: [],
+      statement: "",
+    };
+    for (const factId of row.fact_ids) {
+      if (!entry.fact_ids.includes(factId)) entry.fact_ids.push(factId);
+    }
+    if (row.statement) entry.statement = row.statement;
+    out.set(row.role_code, entry);
+  }
+  return [...out.values()];
+}
+
+function cFinalReviewFactHasValidatedD1Source(
+  input: {
+    session: POJUSessionState;
+    factId: string;
+    dirId: string;
+    role: string;
+  },
+  d1Capability?: CFinalReviewD1Capability | null,
+): boolean {
+  return d1Capability?.factHasValidatedSource(input) === true;
+}
+
 /** C-only current correction targets: historically eligible and not superseded. */
 export function correctableFinalReviewFactIds(
   session: POJUSessionState,
   sourceTurnId: string,
   dirId: string,
   role: string,
+  d1Capability?: CFinalReviewD1Capability | null,
 ): string[] {
-  return correctableFactIds(session, sourceTurnId, dirId, role).filter(
+  const current = correctableFactIds(session, sourceTurnId, dirId, role).filter(
     (factId) => !lightInterviewFactHasBeenCorrectedSafe(session, factId),
   );
+  const d1Current = d1Capability?.factIds(session, sourceTurnId, dirId, role) ?? [];
+  const out = [...current];
+  for (const factId of d1Current) {
+    if (!out.includes(factId)) out.push(factId);
+  }
+  return out;
 }
 
 export type CorrectablePriorAnswer = {
@@ -817,6 +872,7 @@ export function correctablePriorAnswers(
 export function correctableFinalReviewPriorAnswers(
   session: POJUSessionState,
   sourceTurnId: string,
+  d1Capability?: CFinalReviewD1Capability | null,
 ): CorrectablePriorAnswer[] {
   const sources = new Map(
     (session.intake_answer_sources ?? []).map((r) => [r.source_turn_id, r] as const),
@@ -834,7 +890,14 @@ export function correctableFinalReviewPriorAnswers(
         const code = `v1/dir/${dirId}/role/${role}`;
         if (!record.authorized_role_codes.includes(code)) continue;
         if (record.turn_kind === "final_review_update" || record.final_review_update) {
-          if (!storedFinalReviewRecordAuthorizesLaterCorrection(session, record, code)) {
+          if (
+            !storedFinalReviewRecordAuthorizesLaterCorrection(
+              session,
+              record,
+              code,
+              d1Capability,
+            )
+          ) {
             continue;
           }
         }
@@ -845,7 +908,10 @@ export function correctableFinalReviewPriorAnswers(
       }
     }
   }
-  return [...out.values()];
+  return mergeCorrectablePriorAnswers(
+    [...out.values()],
+    d1Capability?.priorAnswers(session, sourceTurnId) ?? [],
+  );
 }
 
 function lightInterviewFactHasBeenCorrectedSafe(
@@ -948,6 +1014,7 @@ function historicalRecordAuthorizesRole(
   sourceTurnId: string,
   roleCode: string,
   currentTurnId: string,
+  d1Capability?: CFinalReviewD1Capability | null,
 ): boolean {
   if (!sourceTurnId || sourceTurnId === currentTurnId) return false;
   const record = (session.intake_answer_sources ?? []).find(
@@ -957,7 +1024,7 @@ function historicalRecordAuthorizesRole(
   if (record.raw_user_statement.trim().length === 0) return false;
   if (!record.authorized_role_codes.includes(roleCode)) return false;
   if (record.turn_kind === "final_review_update" || record.final_review_update) {
-    return revalidateStoredFinalReviewRecord(session, record);
+    return revalidateStoredFinalReviewRecord(session, record, d1Capability);
   }
   return true;
 }
@@ -967,6 +1034,7 @@ function roleBindingLegalOnSession(
   binding: FinalReviewRoleBinding,
   currentTurnId: string,
   operation: "supplement" | "correction",
+  d1Capability?: CFinalReviewD1Capability | null,
 ): boolean {
   const match = ROLE_CODE_RE.exec(binding.role_code);
   if (!match) return false;
@@ -1002,6 +1070,7 @@ function roleBindingLegalOnSession(
       binding.source_turn_id ?? "",
       binding.role_code,
       currentTurnId,
+      d1Capability,
     );
   }
   if (binding.kind === "correction_target") {
@@ -1025,13 +1094,28 @@ function roleBindingLegalOnSession(
         session,
         source,
         binding.role_code,
+        d1Capability,
       );
     }
-    return historicalRecordAuthorizesRole(
-      session,
-      sourceTurnId,
-      binding.role_code,
-      currentTurnId,
+    if (
+      historicalRecordAuthorizesRole(
+        session,
+        sourceTurnId,
+        binding.role_code,
+        currentTurnId,
+        d1Capability,
+      )
+    ) {
+      return true;
+    }
+    return cFinalReviewFactHasValidatedD1Source(
+      {
+        session,
+        factId,
+        dirId,
+        role,
+      },
+      d1Capability,
     );
   }
   return false;
@@ -1040,6 +1124,7 @@ function roleBindingLegalOnSession(
 function revalidateStoredFinalReviewRecord(
   session: POJUSessionState,
   record: AnswerSourceRecord,
+  d1Capability?: CFinalReviewD1Capability | null,
 ): boolean {
   const binding = record.final_review_update;
   if (!binding) return false;
@@ -1057,7 +1142,13 @@ function revalidateStoredFinalReviewRecord(
     return false;
   }
   return roleBindings.every((row) =>
-    roleBindingLegalOnSession(session, row, record.source_turn_id, binding.operation),
+    roleBindingLegalOnSession(
+      session,
+      row,
+      record.source_turn_id,
+      binding.operation,
+      d1Capability,
+    ),
   );
 }
 
@@ -1065,6 +1156,7 @@ function storedFinalReviewRecordAuthorizesLaterCorrection(
   session: POJUSessionState,
   record: AnswerSourceRecord,
   roleCode: string,
+  d1Capability?: CFinalReviewD1Capability | null,
 ): boolean {
   const binding = record.final_review_update;
   if (!binding) return false;
@@ -1099,7 +1191,18 @@ function storedFinalReviewRecordAuthorizesLaterCorrection(
       (row) => row.source_turn_id === sourceTurnId,
     );
     if (!source || source.raw_user_statement.trim().length === 0) return false;
-    return source.authorized_role_codes.includes(roleCode);
+    if (source.authorized_role_codes.includes(roleCode)) return true;
+    const targetId = matched.target_fact_id ?? "";
+    if (!targetId) return false;
+    return cFinalReviewFactHasValidatedD1Source(
+      {
+        session,
+        factId: targetId,
+        dirId: match[1]!,
+        role: match[2]!,
+      },
+      d1Capability,
+    );
   }
   return false;
 }
@@ -1115,6 +1218,7 @@ function sameFinalReviewUpdateBinding(
 function finalReviewTargetsFromRecord(
   session: POJUSessionState,
   record: AnswerSourceRecord,
+  d1Capability?: CFinalReviewD1Capability | null,
 ): AnswerEventTargets | { auth_error: "missing_authorized_answer_target" | "missing_authorized_fact_roles" } {
   const binding = record.final_review_update;
   if (!binding) {
@@ -1180,7 +1284,15 @@ function finalReviewTargetsFromRecord(
     return { auth_error: "missing_authorized_fact_roles" };
   }
   for (const row of roleBindings) {
-    if (!roleBindingLegalOnSession(session, row, record.source_turn_id, binding.operation)) {
+    if (
+      !roleBindingLegalOnSession(
+        session,
+        row,
+        record.source_turn_id,
+        binding.operation,
+        d1Capability,
+      )
+    ) {
       return { auth_error: "missing_authorized_answer_target" };
     }
   }
@@ -1221,6 +1333,7 @@ export function answerEventFromFinalReviewDraft(input: {
   draft: ModelAnswerDraft;
   source_record: AnswerSourceRecord;
   model_call?: { provider: string | null; model: string | null } | null;
+  d1Capability?: CFinalReviewD1Capability | null;
 }): AnswerEvent {
   const statement = input.statement.trim();
   const record = input.source_record;
@@ -1258,7 +1371,7 @@ export function answerEventFromFinalReviewDraft(input: {
   ) {
     return fail("missing_authorized_answer_target");
   }
-  const targets = finalReviewTargetsFromRecord(input.session, record);
+  const targets = finalReviewTargetsFromRecord(input.session, record, input.d1Capability);
   const authError = "auth_error" in targets ? targets.auth_error : undefined;
   if (
     authError === "missing_authorized_answer_target" ||
@@ -1283,8 +1396,15 @@ export function answerEventFromFinalReviewDraft(input: {
     }),
     statement,
   );
-  if (input.draft.classification !== "correction") return event;
-  const writes = event.proposed_writes.map((write) => {
+  const grounded =
+    input.d1Capability &&
+    (input.draft.classification === "correction" ||
+      input.draft.classification === "supplement" ||
+      input.draft.classification === "clear_answer")
+      ? groundFinalReviewLocatorWrites(event, statement)
+      : event;
+  if (input.draft.classification !== "correction") return grounded;
+  const writes = grounded.proposed_writes.map((write) => {
     if (write.kind !== "reality_fact") return write;
     const dirId = write.related_dir_ids[0];
     const role = write.fact_roles[0];
@@ -1294,13 +1414,39 @@ export function answerEventFromFinalReviewDraft(input: {
       input.source_turn_id,
       dirId,
       role,
+      input.d1Capability,
     );
     return {
       ...write,
       corrects_fact_ids: current.length === 1 ? [current[0]!] : current,
     };
   });
-  return { ...event, proposed_writes: writes };
+  return { ...grounded, proposed_writes: writes };
+}
+
+function groundFinalReviewLocatorWrites(
+  event: AnswerEvent,
+  rawUserStatement: string,
+): AnswerEvent {
+  return {
+    ...event,
+    proposed_writes: event.proposed_writes.map((write) => {
+      if (write.kind !== "reality_fact" && write.kind !== "constraint") return write;
+      const fragment = uniqueGroundedWriteFragment(write, rawUserStatement);
+      if (!fragment) return write;
+      const matching = (write.provenance ?? []).filter(
+        (row) =>
+          row.located_start === fragment.start &&
+          row.located_end === fragment.end &&
+          row.source_quote === fragment.quote,
+      );
+      return {
+        ...write,
+        statement: fragment.quote,
+        provenance: matching.length > 0 ? matching : write.provenance,
+      };
+    }),
+  };
 }
 
 function rangesOverlap(

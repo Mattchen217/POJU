@@ -4,8 +4,9 @@
  *   node --import tsx scripts/test-di21-light-interview-freeze-handoff-offline.ts
  *
  * Genuine existing C special-interview collection, legal stop, original
- * evaluateDecisionSufficiency and DIR/NA/role authority. Does not freeze,
- * run old text confirm, generate reports, or write a core freeze-handoff module.
+ * evaluateDecisionSufficiency and DIR/NA/role authority. D2 adds latest-summary
+ * click confirmation, legal promotion, and in-memory freeze. Does not generate
+ * reports or call real models.
  */
 
 import "fake-indexeddb/auto";
@@ -25,6 +26,7 @@ import {
   REPORT_INFORMATION_NEEDS,
   reportInformationNeedById,
 } from "../lib/poju/decision-intake/report-information-needs.v1";
+import { d2AuthoritativeEvidenceFingerprint } from "../lib/poju/decision-intake/light-interview-freeze-handoff";
 
 const OFFLINE_BLOCK = "di21_light_interview_freeze_handoff_offline_network_blocked";
 const GATE_BASE = "7d2601a4ea466b040772f18667dc9b88d4a66bb1";
@@ -33,6 +35,10 @@ const TIMING_DIR = "DIR-TIMING-WINDOW";
 const TIMING_ROLE = "timing_window";
 const TIMING_NEED = "need:dc:DIR-TIMING-WINDOW";
 const TIMING_ROLE_CODE = "v1/dir/DIR-TIMING-WINDOW/role/timing_window";
+const STAKES_NEED = "need:dc:DIR-DEF-STAKES";
+const CONSTRAINT_NEED = "need:dc:DIR-OPT-CONSTRAINTS";
+const STAKES_VOLUNTEERED_QUOTE = "losing my stable income if the startup fails";
+const STAKES_VOLUNTEERED_CLAUSE = `My biggest concern is ${STAKES_VOLUNTEERED_QUOTE}.`;
 const TIMING_STATEMENT =
   "The written offer expires on March 15, 2027, which is the decision deadline.";
 const TIMING_QUOTE = "expires on March 15, 2027";
@@ -1388,6 +1394,16 @@ async function main(): Promise<void> {
     stopNow: d1StopNow,
     clockMs: d1ClockMs,
   });
+
+  await runD2Pretest({
+    fixture,
+    refreshDecisionUnderstanding,
+  });
+
+  await runD2Acceptance({
+    fixture,
+    refreshDecisionUnderstanding,
+  });
 }
 
 type D1BudgetTrace = {
@@ -2637,6 +2653,183 @@ async function d1AttachAuthorized(input: {
   }
 }
 
+type D2OpeningRequest = {
+  inquiry: {
+    can_ask: boolean;
+    material_gaps: string[];
+    catalog: Array<{
+      need_id: string;
+      formal_selection_eligible: boolean;
+    }>;
+  };
+};
+
+type D2OpeningNeedLegality = {
+  ok: boolean;
+  reason: string | null;
+  need_id: string;
+  in_catalog: boolean;
+  formal_selection_eligible: boolean;
+  in_material_gaps: boolean;
+  covered_by_volunteered: boolean;
+  is_stakes: boolean;
+  can_ask: boolean;
+};
+
+function d2OpeningCoveredRoles(input: {
+  fixture: typeof import("./fixtures/di21-light-interview");
+  output: Record<string, unknown>;
+}): Set<string> {
+  const volunteered = Array.isArray(input.output.volunteered_evidence)
+    ? input.output.volunteered_evidence
+    : [];
+  return new Set(
+    volunteered.flatMap((row) => {
+      if (!row || typeof row !== "object") return [];
+      const item = row as { role_code?: unknown; certainty?: unknown };
+      if (item.certainty !== "explicit" || typeof item.role_code !== "string") return [];
+      return [input.fixture.bareLightInterviewRole(item.role_code)];
+    }),
+  );
+}
+
+function d2OpeningNeedIsStakes(
+  fixture: typeof import("./fixtures/di21-light-interview"),
+  needId: string,
+): boolean {
+  return fixture
+    .d1NeedRoleCodes(needId)
+    .some((role) => fixture.bareLightInterviewRole(role).includes("stakes"));
+}
+
+function d2InspectOpeningNeedLegality(input: {
+  fixture: typeof import("./fixtures/di21-light-interview");
+  request: D2OpeningRequest;
+  needId: string;
+  coveredRoles: ReadonlySet<string>;
+}): D2OpeningNeedLegality {
+  const catalog = input.request.inquiry.catalog.find((row) => row.need_id === input.needId);
+  const inCatalog = Boolean(catalog);
+  const eligible = catalog?.formal_selection_eligible === true;
+  const inGaps = input.request.inquiry.material_gaps.includes(input.needId);
+  const covered = input.fixture.d1NeedCoveredByRoles(input.needId, input.coveredRoles);
+  const isStakes = d2OpeningNeedIsStakes(input.fixture, input.needId);
+  const canAsk = input.request.inquiry.can_ask === true;
+  let reason: string | null = null;
+  if (!canAsk) reason = `opening_can_ask_false:${input.needId}`;
+  else if (!inCatalog) reason = `opening_need_not_in_catalog:${input.needId}`;
+  else if (!eligible) reason = `opening_need_not_formal_selection_eligible:${input.needId}`;
+  else if (!inGaps) reason = `opening_need_not_missing:${input.needId}`;
+  else if (covered) reason = `opening_need_covered_by_volunteered:${input.needId}`;
+  else if (isStakes) reason = `opening_need_is_stakes:${input.needId}`;
+  return {
+    ok: reason === null,
+    reason,
+    need_id: input.needId,
+    in_catalog: inCatalog,
+    formal_selection_eligible: eligible,
+    in_material_gaps: inGaps,
+    covered_by_volunteered: covered,
+    is_stakes: isStakes,
+    can_ask: canAsk,
+  };
+}
+
+function d2PickLegitimateNonStakesOpeningNeed(input: {
+  fixture: typeof import("./fixtures/di21-light-interview");
+  request: D2OpeningRequest;
+  coveredRoles: ReadonlySet<string>;
+}): string | null {
+  const remaining = input.request.inquiry.material_gaps.filter((needId) =>
+    d2InspectOpeningNeedLegality({
+      fixture: input.fixture,
+      request: input.request,
+      needId,
+      coveredRoles: input.coveredRoles,
+    }).ok,
+  );
+  if (remaining.includes(CONSTRAINT_NEED)) return CONSTRAINT_NEED;
+  return remaining[0] ?? null;
+}
+
+function d2RetargetOpeningSyntheticOutput(input: {
+  fixture: typeof import("./fixtures/di21-light-interview");
+  output: Record<string, unknown>;
+  needId: string;
+}): Record<string, unknown> {
+  const copy = input.fixture.d1QuestionCopyForNeed(input.needId);
+  input.output.next = {
+    need_id: input.needId,
+    question: copy.question,
+    reason: "synthetic selected need remains material",
+  };
+  input.output.suggestions = copy.suggestions;
+  input.output.need_opinions = [
+    {
+      need_id: input.needId,
+      status: "relevant_now",
+      rationale: "synthetic selected need remains material",
+    },
+  ];
+  return input.output;
+}
+
+function d2ApplyOpeningPreferredNeed(input: {
+  fixture: typeof import("./fixtures/di21-light-interview");
+  request: D2OpeningRequest;
+  output: Record<string, unknown>;
+  preferredNeedId: string;
+}): Record<string, unknown> {
+  const coveredRoles = d2OpeningCoveredRoles({
+    fixture: input.fixture,
+    output: input.output,
+  });
+  const preferred = d2InspectOpeningNeedLegality({
+    fixture: input.fixture,
+    request: input.request,
+    needId: input.preferredNeedId,
+    coveredRoles,
+  });
+  const defaultNeedId =
+    input.output.next &&
+    typeof input.output.next === "object" &&
+    typeof (input.output.next as { need_id?: unknown }).need_id === "string"
+      ? ((input.output.next as { need_id: string }).need_id)
+      : null;
+  let selectedNeedId = defaultNeedId;
+  let fallbackNeedId: string | null = null;
+  if (preferred.ok) {
+    selectedNeedId = input.preferredNeedId;
+  } else {
+    fallbackNeedId = d2PickLegitimateNonStakesOpeningNeed({
+      fixture: input.fixture,
+      request: input.request,
+      coveredRoles,
+    });
+    if (fallbackNeedId) selectedNeedId = fallbackNeedId;
+  }
+  if (selectedNeedId) {
+    d2RetargetOpeningSyntheticOutput({
+      fixture: input.fixture,
+      output: input.output,
+      needId: selectedNeedId,
+    });
+  }
+  console.log(
+    `D2_OPENING_PREFERRED_SELECTION ${JSON.stringify({
+      preferred_need_id: input.preferredNeedId,
+      preferred_legality: preferred,
+      default_need_id: defaultNeedId,
+      fallback_need_id: fallbackNeedId,
+      selected_need_id: selectedNeedId,
+      covered_roles: [...coveredRoles],
+      material_gaps: [...input.request.inquiry.material_gaps],
+      can_ask: input.request.inquiry.can_ask,
+    })}`,
+  );
+  return input.output;
+}
+
 async function d1BootstrapSession(input: {
   fixture: typeof import("./fixtures/di21-light-interview");
   refreshDecisionUnderstanding: typeof import("../lib/poju/decision-intake/understanding-state").refreshDecisionUnderstanding;
@@ -2649,6 +2842,7 @@ async function d1BootstrapSession(input: {
     kind?: "reality_fact" | "constraint";
   }>;
   questionOverride?: string | null;
+  openingPreferredNeed?: string | null;
 }): Promise<{
   state: D1DriverState;
   opening: Record<string, unknown>;
@@ -2662,15 +2856,23 @@ async function d1BootstrapSession(input: {
     sessionId: input.sessionId,
     sourceTurnId: `${input.sessionId}_open`,
     deliveryReadiness: true,
-    injectOutput: ({ request, statement: openingStatement, locale }) =>
-      input.fixture.d1BuildOpeningSyntheticTurn({
+    injectOutput: ({ request, statement: openingStatement, locale }) => {
+      const output = input.fixture.d1BuildOpeningSyntheticTurn({
         request,
         statement: openingStatement,
         locale,
         volunteeredOpening: input.volunteeredOpening === true,
         claims: input.claims,
         questionOverride: input.questionOverride,
-      }),
+      });
+      if (!input.openingPreferredNeed) return output;
+      return d2ApplyOpeningPreferredNeed({
+        fixture: input.fixture,
+        request,
+        output,
+        preferredNeedId: input.openingPreferredNeed,
+      });
+    },
   });
   if (opening.constructor_error) {
     throw new Error(`${input.sessionId}_opening:${opening.constructor_error}`);
@@ -2740,6 +2942,7 @@ async function collectD1FromBootstrap(input: {
     quote: string;
     kind?: "reality_fact" | "constraint";
   }>;
+  openingPreferredNeed?: string | null;
 }): Promise<D1CollectResult> {
   const sessionId = input.sessionId;
   const boot = await d1BootstrapSession({
@@ -2749,6 +2952,7 @@ async function collectD1FromBootstrap(input: {
     volunteeredOpening: input.volunteeredOpening === true,
     statement: input.statement,
     claims: input.claims,
+    openingPreferredNeed: input.openingPreferredNeed ?? null,
   });
   const state = boot.state;
   const traces: D1TurnTrace[] = [];
@@ -8089,6 +8293,5369 @@ async function runD1B3LastGapNextNullReady(input: {
       synthetic_call_count: callCount,
     },
   };
+}
+
+type D2BranchResult = {
+  name: string;
+  status: "PASS" | "FAIL" | "BLOCKED";
+  detail: unknown;
+};
+
+function d2FactEvidenceRows(session: POJUSessionState) {
+  return (session.decision_context?.reality_facts ?? []).map((fact) => ({
+    fact_id: fact.fact_id,
+    statement: fact.statement,
+    status: fact.status,
+    verification_level: fact.verification_level,
+    user_confirmed: fact.user_confirmed,
+    source_turn_id: fact.source_turn_id,
+    source_stage: fact.source_stage,
+    fact_roles: fact.fact_roles ?? [],
+    related_dir_ids: fact.related_dir_ids ?? [],
+    corrects_fact_ids: fact.corrects_fact_ids ?? [],
+  }));
+}
+
+function d2ConstraintEvidenceRows(session: POJUSessionState) {
+  return (session.decision_context?.constraints ?? []).map((constraint) => ({
+    constraint_id: constraint.constraint_id,
+    statement: constraint.statement,
+    status: constraint.status,
+    verification_level: constraint.verification_level,
+    user_confirmed: constraint.user_confirmed,
+    source_turn_id: constraint.source_turn_id,
+    related_dir_ids: constraint.related_dir_ids ?? [],
+  }));
+}
+
+async function d2InspectReadySession(input: {
+  session: POJUSessionState;
+  now: string;
+  inspect: typeof import("../lib/poju/decision-intake/light-interview-delivery-readiness").inspectLightInterviewDeliveryReadiness;
+  evaluateDecisionSufficiency: typeof import("../lib/poju/decision-context/stop-criteria").evaluateDecisionSufficiency;
+  sessionReadyForFinalConfirm: typeof import("../lib/poju/decision-intake/confirm-and-freeze").sessionReadyForFinalConfirm;
+}) {
+  const inspected = await input.inspect({
+    session: input.session,
+    now: input.now,
+    persist_ok: true,
+  });
+  const dc = input.session.decision_context;
+  const sufficiency = dc ? input.evaluateDecisionSufficiency(dc) : null;
+  const understanding = input.session.decision_understanding;
+  return {
+    inspected,
+    sufficiency,
+    understanding_verdict: understanding?.readiness.verdict ?? null,
+    understanding_can_ask: understanding?.readiness.can_ask ?? null,
+    session_ready_for_final_confirm: input.sessionReadyForFinalConfirm(input.session),
+    last_sent_plan_id: understanding?.last_sent_question?.plan_id ?? null,
+    next_question_plan: Boolean(understanding?.next_question_plan),
+    dc_status: dc?.status ?? null,
+    confirmation_event_count: (input.session.confirmation_events ?? []).length,
+    facts: d2FactEvidenceRows(input.session),
+    constraints: d2ConstraintEvidenceRows(input.session),
+  };
+}
+
+function d2OrdinaryVolunteeredStakesIdentity(input: {
+  session: POJUSessionState;
+  factId: string;
+  sourceTurnId: string;
+  expectedAuthorizedBareRole?: string;
+}):
+  | {
+      ok: true;
+      fact_id: string;
+      source_turn_id: string;
+      authorized_role_codes: string[];
+      volunteered_bindings: NonNullable<
+        NonNullable<POJUSessionState["intake_answer_sources"]>[number]["volunteered_bindings"]
+      >;
+    }
+  | { ok: false; error: string; detail: unknown } {
+  const facts = (input.session.decision_context?.reality_facts ?? []).filter(
+    (row) => row.fact_id === input.factId,
+  );
+  const sourceFacts = (input.session.decision_context?.reality_facts ?? []).filter(
+    (row) =>
+      row.source_turn_id === input.sourceTurnId && (row.fact_roles ?? []).includes("stakes"),
+  );
+  const sources = (input.session.intake_answer_sources ?? []).filter(
+    (row) => row.source_turn_id === input.sourceTurnId,
+  );
+  const asr = sources[0];
+  const bindings = (asr?.volunteered_bindings ?? []).filter(
+    (row) => row.origin === "ordinary_volunteered" && row.role_code === "stakes",
+  );
+  const authorized = asr?.authorized_role_codes ?? [];
+  const detail = {
+    fact_count: facts.length,
+    source_stakes_fact_count: sourceFacts.length,
+    source_asr_count: sources.length,
+    authorized_role_codes: authorized,
+    volunteered_bindings: asr?.volunteered_bindings ?? [],
+    matching_ordinary_stakes_bindings: bindings.length,
+    expected_authorized_bare_role: input.expectedAuthorizedBareRole ?? null,
+  };
+  if (facts.length !== 1 || sourceFacts.length !== 1 || sourceFacts[0]?.fact_id !== input.factId) {
+    return { ok: false, error: "ordinary_volunteered_stakes_source_not_unique", detail };
+  }
+  if (sources.length !== 1 || !asr) {
+    return { ok: false, error: "ordinary_volunteered_stakes_asr_not_unique", detail };
+  }
+  if (authorized.length === 0) {
+    return { ok: false, error: "ordinary_volunteered_stakes_authorized_roles_empty", detail };
+  }
+  if (authorized.some((code) => code.includes("stakes"))) {
+    return { ok: false, error: "stakes_was_originally_authorized_not_volunteered", detail };
+  }
+  if (
+    input.expectedAuthorizedBareRole &&
+    !authorized.some((code) => code.includes(input.expectedAuthorizedBareRole ?? ""))
+  ) {
+    return { ok: false, error: "ordinary_volunteered_stakes_authorized_role_mismatch", detail };
+  }
+  if (bindings.length !== 1) {
+    return { ok: false, error: "ordinary_volunteered_stakes_binding_missing", detail };
+  }
+  if (bindings[0]?.source_quote !== STAKES_VOLUNTEERED_QUOTE) {
+    return {
+      ok: false,
+      error: "ordinary_volunteered_stakes_asr_quote_mismatch",
+      detail: { ...detail, binding_source_quote: bindings[0]?.source_quote ?? null },
+    };
+  }
+  if (!asr.raw_user_statement.includes(STAKES_VOLUNTEERED_QUOTE)) {
+    return {
+      ok: false,
+      error: "ordinary_volunteered_stakes_asr_raw_mismatch",
+      detail: { ...detail, raw_user_statement: asr.raw_user_statement },
+    };
+  }
+  return {
+    ok: true,
+    fact_id: input.factId,
+    source_turn_id: input.sourceTurnId,
+    authorized_role_codes: [...authorized],
+    volunteered_bindings: [...(asr.volunteered_bindings ?? [])],
+  };
+}
+
+async function collectD2OrdinaryVolunteeredStakesReady(input: {
+  fixture: typeof import("./fixtures/di21-light-interview");
+  refreshDecisionUnderstanding: typeof import("../lib/poju/decision-intake/understanding-state").refreshDecisionUnderstanding;
+  inspect: typeof import("../lib/poju/decision-intake/light-interview-delivery-readiness").inspectLightInterviewDeliveryReadiness;
+  sessionId: string;
+}): Promise<
+  | {
+      session: POJUSessionState;
+      now: string;
+      ordinary_sends: number;
+      answer_count: number;
+      stakes_fact_id: string;
+      stakes_source_turn_id: string;
+      authorized_role_codes: string[];
+      volunteered_bindings: unknown;
+      final_disposition: string;
+      missing: unknown;
+    }
+  | { error: string; detail: unknown }
+> {
+  const collected = await collectD1FromBootstrap({
+    fixture: input.fixture,
+    refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+    inspect: input.inspect,
+    sessionId: input.sessionId,
+    volunteeredOpening: true,
+    maxTurns: 0,
+    openingPreferredNeed: TIMING_NEED,
+  });
+  const openingStakes = (collected.session.decision_context?.reality_facts ?? []).filter(
+    (row) =>
+      row.source_stage === "opening" && (row.fact_roles ?? []).includes("stakes"),
+  );
+  if (openingStakes.length > 0) {
+    return {
+      error: "opening_preinjected_stakes",
+      detail: { opening_stakes_fact_ids: openingStakes.map((row) => row.fact_id) },
+    };
+  }
+  const pending = collected.pending;
+  const pendingRole = pending?.fact_role_codes[0] ?? "";
+  const pendingBare = input.fixture.bareLightInterviewRole(pendingRole);
+  if (!pending || !pendingRole) {
+    return {
+      error: "opening_non_stakes_role_not_actually_authorized",
+      detail: {
+        pending,
+        ordinary_sends: collected.ordinary_sends,
+        final_disposition: collected.final_disposition,
+        missing: collected.missing,
+        remaining_hard_budget:
+          collected.session.decision_understanding?.budget.remaining_hard_budget ?? null,
+        blocked_reason: collected.blocked_reason,
+      },
+    };
+  }
+  if (pending.fact_role_codes.some((role) => role.includes("stakes"))) {
+    return {
+      error: "current_authorized_role_is_stakes",
+      detail: {
+        pending,
+        opening_selected_need_id:
+          collected.session.decision_understanding?.last_sent_question?.need_ids ?? null,
+      },
+    };
+  }
+  const opened = await input.inspect({
+    session: collected.session,
+    now: collected.now,
+    persist_ok: true,
+  });
+  if (!opened.missing.some((row) => row.role_code === "stakes")) {
+    return {
+      error: "stakes_not_missing_when_non_stakes_authorized",
+      detail: { missing: opened.missing, pending, pending_bare_role: pendingBare },
+    };
+  }
+  const timingTurn = pendingBare === "timing_window";
+  const authorizedAnswer = timingTurn
+    ? {
+        statement: `The written offer expires on March 15. ${STAKES_VOLUNTEERED_CLAUSE}`,
+        quote: "expires on March 15",
+        kind: "reality_fact" as const,
+      }
+    : input.fixture.d1SemanticAnswerForRole(pendingRole);
+  const statement = timingTurn
+    ? authorizedAnswer.statement
+    : `${authorizedAnswer.statement} ${STAKES_VOLUNTEERED_CLAUSE}`;
+  const stakesOffsets = input.fixture.quoteOffsetsAgainstTrimmed(
+    statement,
+    STAKES_VOLUNTEERED_QUOTE,
+  );
+  const authorizedChanges = timingTurn
+    ? [
+        {
+          kind: "reality_fact",
+          source_quote: authorizedAnswer.quote,
+          source_start: input.fixture.quoteOffsetsAgainstTrimmed(
+            statement,
+            authorizedAnswer.quote,
+          ).source_start,
+          source_end: input.fixture.quoteOffsetsAgainstTrimmed(
+            statement,
+            authorizedAnswer.quote,
+          ).source_end,
+          role_code_hint: TIMING_ROLE_CODE,
+          certainty: "explicit",
+          text: authorizedAnswer.quote,
+        },
+      ]
+    : input.fixture.d1LocatedChangesForRole({
+        statement,
+        roleCode: pendingRole,
+        answer: authorizedAnswer,
+      });
+  let clockMs = Date.parse(collected.now) + 60_000;
+  let nowIso = new Date(clockMs).toISOString();
+  await input.fixture.setDi21DateClock(nowIso);
+  const volunteeredTurn = `${input.sessionId}_stakes_vol`;
+  const volunteeredRound = await input.fixture.captureLightSpecialOrdinary({
+    label: volunteeredTurn,
+    session: collected.session,
+    statement,
+    sourceTurnId: volunteeredTurn,
+    locale: "en",
+    now: nowIso,
+    deliveryReadiness: true,
+    injectOutput: ({ request }) =>
+      input.fixture.d1BuildOrdinarySyntheticTurn({
+        request,
+        statement,
+        locale: "en",
+        classification: "clear_answer",
+        protectionKind: "valid_answer",
+        authorizedNeedIds: pending.need_ids,
+        authorizedRoleCodes: pending.fact_role_codes,
+        changes: authorizedChanges,
+        volunteeredEvidence: [
+          {
+            need_id: STAKES_NEED,
+            role_code: "stakes",
+            kind: "reality_fact",
+            source_quote: STAKES_VOLUNTEERED_QUOTE,
+            source_start: stakesOffsets.source_start,
+            source_end: stakesOffsets.source_end,
+            certainty: "explicit",
+          },
+        ],
+      }),
+  });
+  if (volunteeredRound.constructor_error || volunteeredRound.persist_error) {
+    return {
+      error: "ordinary_volunteered_stakes_turn_failed",
+      detail: {
+        constructor_error: volunteeredRound.constructor_error,
+        persist_error: volunteeredRound.persist_error,
+        authorized_role_codes: pending.fact_role_codes,
+      },
+    };
+  }
+  const attachedVol = await d1AttachAuthorized({
+    fixture: input.fixture,
+    round: volunteeredRound,
+    turnId: volunteeredTurn,
+    assistantTurnId: `${volunteeredTurn}_asst`,
+    now: nowIso,
+  });
+  let session = attachedVol.session;
+  let nextPending = attachedVol.pending;
+  let ordinarySends = collected.ordinary_sends + (attachedVol.attach_success ? 1 : 0);
+  let answerCount = collected.answer_count + 1;
+  const stakesFact = (session.decision_context?.reality_facts ?? []).find(
+    (row) =>
+      row.source_turn_id === volunteeredTurn && (row.fact_roles ?? []).includes("stakes"),
+  );
+  if (!stakesFact) {
+    return {
+      error: "ordinary_volunteered_stakes_not_written",
+      detail: {
+        constructor_error: volunteeredRound.constructor_error,
+        persist_error: volunteeredRound.persist_error,
+        authorized_role_codes: pending.fact_role_codes,
+      },
+    };
+  }
+  const writtenIdentity = d2OrdinaryVolunteeredStakesIdentity({
+    session,
+    factId: stakesFact.fact_id,
+    sourceTurnId: volunteeredTurn,
+    expectedAuthorizedBareRole: pendingBare,
+  });
+  if (!writtenIdentity.ok) {
+    return { error: writtenIdentity.error, detail: writtenIdentity.detail };
+  }
+  for (let i = 0; i < 12; i += 1) {
+    session = input.refreshDecisionUnderstanding(session, { now: nowIso });
+    const inspected = await input.inspect({
+      session,
+      now: nowIso,
+      persist_ok: true,
+    });
+    if (inspected.disposition === "ready_for_review") {
+      if (inspected.missing.length !== 0) {
+        return {
+          error: "stakes_path_ready_with_missing_roles",
+          detail: { missing: inspected.missing },
+        };
+      }
+      const readyIdentity = d2OrdinaryVolunteeredStakesIdentity({
+        session,
+        factId: stakesFact.fact_id,
+        sourceTurnId: volunteeredTurn,
+        expectedAuthorizedBareRole: pendingBare,
+      });
+      if (!readyIdentity.ok) {
+        return { error: readyIdentity.error, detail: readyIdentity.detail };
+      }
+      return {
+        session,
+        now: nowIso,
+        ordinary_sends: ordinarySends,
+        answer_count: answerCount,
+        stakes_fact_id: stakesFact.fact_id,
+        stakes_source_turn_id: volunteeredTurn,
+        authorized_role_codes: readyIdentity.authorized_role_codes,
+        volunteered_bindings: readyIdentity.volunteered_bindings,
+        final_disposition: inspected.disposition,
+        missing: inspected.missing,
+      };
+    }
+    if (inspected.disposition === "blocked") {
+      return {
+        error: "stakes_path_blocked_before_ready",
+        detail: {
+          missing: inspected.missing,
+          blocked_reason: inspected.blocked_reason ?? null,
+          remaining_hard_budget:
+            session.decision_understanding?.budget.remaining_hard_budget ?? null,
+        },
+      };
+    }
+    if (!nextPending) {
+      return {
+        error: "stakes_path_pending_missing_before_ready",
+        detail: { missing: inspected.missing, disposition: inspected.disposition },
+      };
+    }
+    clockMs += 60_000;
+    nowIso = new Date(clockMs).toISOString();
+    await input.fixture.setDi21DateClock(nowIso);
+    const nextRole = nextPending.fact_role_codes[0] ?? "";
+    const nextAnswer = input.fixture.d1SemanticAnswerForRole(nextRole);
+    const userTurnId = `${input.sessionId}_turn_${i}_${clockMs}`;
+    const round = await input.fixture.captureLightSpecialOrdinary({
+      label: userTurnId,
+      session,
+      statement: nextAnswer.statement,
+      sourceTurnId: userTurnId,
+      locale: "en",
+      now: nowIso,
+      deliveryReadiness: true,
+      injectOutput: ({ request }) =>
+        input.fixture.d1BuildOrdinarySyntheticTurn({
+          request,
+          statement: nextAnswer.statement,
+          locale: "en",
+          classification: "clear_answer",
+          protectionKind: "valid_answer",
+          authorizedNeedIds: nextPending!.need_ids,
+          authorizedRoleCodes: nextPending!.fact_role_codes,
+          changes: input.fixture.d1LocatedChangesForRole({
+            statement: nextAnswer.statement,
+            roleCode: nextRole,
+            answer: nextAnswer,
+          }),
+        }),
+    });
+    if (round.constructor_error || round.persist_error) {
+      return {
+        error: "stakes_path_followup_turn_failed",
+        detail: {
+          constructor_error: round.constructor_error,
+          persist_error: round.persist_error,
+        },
+      };
+    }
+    const attached = await d1AttachAuthorized({
+      fixture: input.fixture,
+      round,
+      turnId: userTurnId,
+      assistantTurnId: `${userTurnId}_asst`,
+      now: nowIso,
+    });
+    session = attached.session;
+    nextPending = attached.pending;
+    if (attached.attach_success) ordinarySends += 1;
+    answerCount += 1;
+  }
+  const last = await input.inspect({ session, now: nowIso, persist_ok: true });
+  return {
+    error: "stakes_path_not_ready",
+    detail: { missing: last.missing, disposition: last.disposition, ordinary_sends: ordinarySends },
+  };
+}
+
+async function runD2CReviewButton(input: {
+  fixture: typeof import("./fixtures/di21-light-interview");
+  session: POJUSessionState;
+  now: string;
+  snapshot: Awaited<ReturnType<typeof d2InspectReadySession>>;
+}): Promise<{ status: "PASS" | "FAIL" | "BLOCKED"; detail: unknown }> {
+  const reviewMod = await import("../lib/poju/decision-intake/light-interview-final-review");
+  const persist = input.fixture.createIsolatedMemoryPersist();
+  const controller = reviewMod.createLightInterviewFinalReviewController({
+    session_id: input.session.session_id,
+    persist: persist.persist,
+    nowIso: () => input.now,
+  });
+  const built = controller.buildFinalReview(input.session);
+  const current = controller.currentReview();
+  const refs = built.ok
+    ? reviewMod.buildFinalReviewEditReferences({
+        session: input.session,
+        review: built.review,
+      })
+    : [];
+  const detail = {
+    d1: {
+      disposition: input.snapshot.inspected.disposition,
+      missing: input.snapshot.inspected.missing,
+      confirmable_targets: input.snapshot.inspected.confirmable_targets,
+    },
+    understanding_verdict: input.snapshot.understanding_verdict,
+    understanding_can_ask: input.snapshot.understanding_can_ask,
+    session_ready_for_final_confirm: input.snapshot.session_ready_for_final_confirm,
+    last_sent_plan_id: input.snapshot.last_sent_plan_id,
+    next_question_plan: input.snapshot.next_question_plan,
+    c_build_ok: built.ok,
+    c_build_reason: built.ok ? null : built.reason,
+    review_id: built.ok ? built.review.review_id : current?.review_id ?? null,
+    review_revision: built.ok ? built.review.review_revision : current?.review_revision ?? null,
+    confirmable: built.ok ? built.review.confirmable : current?.confirmable ?? null,
+    button_event: built.ok
+      ? {
+          type: "confirm_and_generate_report",
+          session_id: input.session.session_id,
+          review_id: built.review.review_id,
+          review_revision: built.review.review_revision,
+        }
+      : null,
+    evidence_ref_ids: built.ok ? built.review.evidence_refs.map((row) => row.id) : [],
+    correction_target_fact_ids: refs
+      .filter((row) => row.kind === "correction_target")
+      .map((row) => row.fact_id ?? null),
+    confirmation_event_count: (input.session.confirmation_events ?? []).length,
+  };
+  if (input.snapshot.inspected.disposition !== "ready_for_review") {
+    return { status: "FAIL", detail: { ...detail, reason: "d1_session_not_ready_for_review" } };
+  }
+  if (!built.ok || !built.review.review_id || !detail.button_event) {
+    return { status: "FAIL", detail: { ...detail, reason: "c_build_or_button_identity_missing" } };
+  }
+  return { status: "PASS", detail };
+}
+
+async function runD2CClickWithoutConfirmation(input: {
+  fixture: typeof import("./fixtures/di21-light-interview");
+  session: POJUSessionState;
+  now: string;
+}): Promise<{ status: "PASS" | "FAIL" | "BLOCKED"; detail: unknown }> {
+  const reviewMod = await import("../lib/poju/decision-intake/light-interview-final-review");
+  const persist = input.fixture.createIsolatedMemoryPersist();
+  const controller = reviewMod.createLightInterviewFinalReviewController({
+    session_id: input.session.session_id,
+    persist: persist.persist,
+    nowIso: () => input.now,
+  });
+  const built = controller.buildFinalReview(input.session);
+  if (!built.ok) {
+    return {
+      status: "FAIL",
+      detail: { reason: "c_build_rejected_before_click", c_build_reason: built.reason },
+    };
+  }
+  const beforeEvents = (input.session.confirmation_events ?? []).length;
+  const beforeFacts = JSON.stringify(d2FactEvidenceRows(input.session));
+  const clicked = await controller.confirmCurrentFinalReview({
+    event: {
+      type: "confirm_and_generate_report",
+      session_id: input.session.session_id,
+      review_id: built.review.review_id,
+      review_revision: built.review.review_revision,
+    },
+    loadSession: () => input.session,
+  });
+  const afterSession = clicked.session;
+  const afterEvents = (afterSession.confirmation_events ?? []).length;
+  const promoted = (afterSession.decision_context?.reality_facts ?? []).filter(
+    (fact) => fact.user_confirmed === true || fact.status === "confirmed",
+  );
+  const detail = {
+    click_ok: clicked.ok,
+    click_reason: clicked.ok ? null : clicked.reason,
+    handoff_outcome: clicked.ok ? clicked.handoff.outcome : null,
+    confirmation_events_before: beforeEvents,
+    confirmation_events_after: afterEvents,
+    facts_unchanged: JSON.stringify(d2FactEvidenceRows(afterSession)) === beforeFacts,
+    promoted_fact_ids: promoted.map((fact) => fact.fact_id),
+    dc_status_after: afterSession.decision_context?.status ?? null,
+    freeze_receipt_count: (afterSession.dc_freeze_receipts ?? []).length,
+  };
+  if (!clicked.ok) {
+    return { status: "FAIL", detail: { ...detail, reason: "c_latest_button_rejected" } };
+  }
+  if (clicked.handoff.outcome !== "confirmed_for_handoff") {
+    return { status: "FAIL", detail: { ...detail, reason: "c_click_outcome_not_handoff" } };
+  }
+  if (afterEvents !== beforeEvents || promoted.length > 0 || !detail.facts_unchanged) {
+    return { status: "FAIL", detail: { ...detail, reason: "c_click_wrote_confirmation_or_promoted" } };
+  }
+  if (
+    afterSession.decision_context?.status === "final" ||
+    (afterSession.dc_freeze_receipts ?? []).length > 0
+  ) {
+    return { status: "FAIL", detail: { ...detail, reason: "c_click_wrote_freeze" } };
+  }
+  return { status: "PASS", detail };
+}
+
+async function runD2CSummaryCorrection(input: {
+  fixture: typeof import("./fixtures/di21-light-interview");
+  session: POJUSessionState;
+  now: string;
+  targetFactId: string;
+  roleCode: string;
+  statement: string;
+  quote: string;
+  sourceTurnId: string;
+}): Promise<{ status: "PASS" | "FAIL" | "BLOCKED"; detail: unknown }> {
+  const reviewMod = await import("../lib/poju/decision-intake/light-interview-final-review");
+  const persist = input.fixture.createIsolatedMemoryPersist();
+  const controller = reviewMod.createLightInterviewFinalReviewController({
+    session_id: input.session.session_id,
+    persist: persist.persist,
+    nowIso: () => input.now,
+  });
+  const built = controller.buildFinalReview(input.session);
+  if (!built.ok) {
+    return {
+      status: "FAIL",
+      detail: {
+        reason: "c_build_rejected_before_correction",
+        c_build_reason: built.reason,
+        target_fact_id: input.targetFactId,
+        role_code: input.roleCode,
+      },
+    };
+  }
+  const refs = reviewMod.buildFinalReviewEditReferences({
+    session: input.session,
+    review: built.review,
+  });
+  const targetAsr = (input.session.intake_answer_sources ?? []).find((row) => {
+    const fact = (input.session.decision_context?.reality_facts ?? []).find(
+      (item) => item.fact_id === input.targetFactId,
+    );
+    return row.source_turn_id === fact?.source_turn_id;
+  });
+  const began = controller.beginFinalReviewUpdate(input.session);
+  let staleAfterBegin: { ok: boolean; reason: string | null } | null = null;
+  if (began.ok) {
+    const stale = await controller.confirmCurrentFinalReview({
+      event: {
+        type: "confirm_and_generate_report",
+        session_id: input.session.session_id,
+        review_id: built.review.review_id,
+        review_revision: built.review.review_revision,
+      },
+      loadSession: () => input.session,
+    });
+    staleAfterBegin = { ok: stale.ok, reason: stale.ok ? null : stale.reason };
+  }
+  const inbound = input.fixture.appendUserAuthoredMessage(input.session, {
+    statement: input.statement,
+    sourceTurnId: input.sourceTurnId,
+    timestamp: input.now,
+  });
+  const offsets = input.fixture.quoteOffsetsAgainstTrimmed(input.statement, input.quote);
+  const updated = began.ok
+    ? await controller.completeFinalReviewUpdate({
+        session: inbound,
+        statement: input.statement,
+        source_turn_id: input.sourceTurnId,
+        locale: "en",
+        operation_id: began.operation_id,
+        interpret: ({ request }) =>
+          input.fixture.syntheticLightSpecialOutput({
+            request,
+            statement: input.statement,
+            locale: "en",
+            classification: "correction",
+            protectionKind: "valid_correction",
+            changes: [
+              {
+                kind: "reality_fact",
+                source_quote: input.quote,
+                source_start: offsets.source_start,
+                source_end: offsets.source_end,
+                role_code_hint: input.roleCode,
+                certainty: "explicit",
+                text: input.quote,
+              },
+            ],
+            correction: {
+              target_fact_id: input.targetFactId,
+              role_code: input.roleCode,
+            },
+          }),
+      })
+    : null;
+  const afterSession = updated?.session ?? inbound;
+  const written = (afterSession.decision_context?.reality_facts ?? []).find(
+    (row) =>
+      row.source_turn_id === input.sourceTurnId &&
+      (row.corrects_fact_ids ?? []).includes(input.targetFactId),
+  );
+  const updateAsr = (afterSession.intake_answer_sources ?? []).find(
+    (row) => row.source_turn_id === input.sourceTurnId,
+  );
+  const detail = {
+    target_fact_id: input.targetFactId,
+    role_code: input.roleCode,
+    target_authorized_role_codes: targetAsr?.authorized_role_codes ?? [],
+    target_volunteered_bindings: targetAsr?.volunteered_bindings ?? [],
+    correction_target_in_c_refs: refs.some(
+      (row) => row.kind === "correction_target" && row.fact_id === input.targetFactId,
+    ),
+    begin_ok: began.ok,
+    begin_reason: began.ok ? null : began.reason,
+    stale_button_after_begin: staleAfterBegin,
+    complete_ok: updated?.ok ?? false,
+    complete_status: updated && updated.ok ? updated.status : null,
+    complete_reason:
+      updated && !updated.ok
+        ? updated.reason
+        : updated && updated.ok
+          ? updated.reason ?? null
+          : began.ok
+            ? null
+            : began.reason,
+    written: Boolean(written),
+    written_fact_id: written?.fact_id ?? null,
+    corrects_fact_ids: written?.corrects_fact_ids ?? [],
+    update_asr_turn_kind: updateAsr?.turn_kind ?? null,
+    update_authorization_source: updateAsr?.final_review_update?.authorization_source ?? null,
+    confirmation_event_count: (afterSession.confirmation_events ?? []).length,
+  };
+  if (!began.ok) {
+    return { status: "FAIL", detail: { ...detail, reason: "c_begin_update_rejected" } };
+  }
+  if (staleAfterBegin?.ok !== false) {
+    return { status: "FAIL", detail: { ...detail, reason: "old_button_still_valid_after_begin" } };
+  }
+  if (!updated || written) {
+    return {
+      status: "FAIL",
+      detail: { ...detail, reason: "default_c_gained_volunteered_correction" },
+    };
+  }
+  if ((afterSession.confirmation_events ?? []).length !== (input.session.confirmation_events ?? []).length) {
+    return { status: "FAIL", detail: { ...detail, reason: "correction_wrote_confirmation_event" } };
+  }
+  return { status: "PASS", detail };
+}
+
+async function d2ReadinessDiagnostics(input: {
+  session: POJUSessionState;
+  now: string;
+  refreshDecisionUnderstanding: typeof import("../lib/poju/decision-intake/understanding-state").refreshDecisionUnderstanding;
+  inspect: typeof import("../lib/poju/decision-intake/light-interview-delivery-readiness").inspectLightInterviewDeliveryReadiness;
+  sessionReadyForFinalConfirm: typeof import("../lib/poju/decision-intake/confirm-and-freeze").sessionReadyForFinalConfirm;
+}): Promise<Record<string, unknown>> {
+  const refreshed = input.refreshDecisionUnderstanding(input.session, { now: input.now });
+  const inspected = await input.inspect({
+    session: refreshed,
+    now: input.now,
+    persist_ok: true,
+  });
+  return {
+    unrefreshed_old_c_ready: input.sessionReadyForFinalConfirm(input.session),
+    refreshed_old_c_ready: input.sessionReadyForFinalConfirm(refreshed),
+    d1_disposition: inspected.disposition,
+    d1_missing: inspected.missing,
+    d1_confirmable_targets: inspected.confirmable_targets,
+    asr: (refreshed.intake_answer_sources ?? []).map((row) => ({
+      source_turn_id: row.source_turn_id,
+      turn_kind: row.turn_kind ?? null,
+      raw_user_statement: row.raw_user_statement,
+      classification: row.interpretation?.classification ?? null,
+      authorized_role_codes: row.authorized_role_codes,
+      volunteered_bindings: row.volunteered_bindings ?? [],
+      writes: row.interpretation?.writes ?? [],
+    })),
+    facts: (refreshed.decision_context?.reality_facts ?? []).map((row) => ({
+      fact_id: row.fact_id,
+      statement: row.statement,
+      source_turn_id: row.source_turn_id ?? null,
+      fact_roles: row.fact_roles ?? [],
+      related_dir_ids: row.related_dir_ids ?? [],
+      corrects_fact_ids: row.corrects_fact_ids ?? [],
+      status: row.status,
+      verification_level: row.verification_level,
+    })),
+  };
+}
+
+async function runD2Branch(
+  name: string,
+  run: () => Promise<{ status: "PASS" | "FAIL" | "BLOCKED"; detail: unknown }>,
+): Promise<D2BranchResult> {
+  try {
+    const result = await run();
+    return { name, status: result.status, detail: result.detail };
+  } catch (err) {
+    return {
+      name,
+      status: "FAIL",
+      detail: err instanceof Error ? err.message : "d2_branch_threw",
+    };
+  }
+}
+
+async function runD2Pretest(input: {
+  fixture: typeof import("./fixtures/di21-light-interview");
+  refreshDecisionUnderstanding: typeof import("../lib/poju/decision-intake/understanding-state").refreshDecisionUnderstanding;
+}): Promise<void> {
+  const { inspectLightInterviewDeliveryReadiness } = await import(
+    "../lib/poju/decision-intake/light-interview-delivery-readiness"
+  );
+  const { evaluateDecisionSufficiency } = await import(
+    "../lib/poju/decision-context/stop-criteria"
+  );
+  const { sessionReadyForFinalConfirm } = await import(
+    "../lib/poju/decision-intake/confirm-and-freeze"
+  );
+  const branches: D2BranchResult[] = [];
+  const record = (row: D2BranchResult) => {
+    branches.push(row);
+    console.log(`D2_BRANCH ${JSON.stringify(row)}`);
+  };
+  await input.fixture.enableDi21DateClock(input.fixture.DI21_SYNTH_NOW);
+  try {
+    const marcus = await collectD1FromBootstrap({
+      fixture: input.fixture,
+      refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+      inspect: inspectLightInterviewDeliveryReadiness,
+      sessionId: "sess_r3d2_marcus7",
+      volunteeredOpening: true,
+    });
+    const marcusSnap = await d2InspectReadySession({
+      session: marcus.session,
+      now: marcus.now,
+      inspect: inspectLightInterviewDeliveryReadiness,
+      evaluateDecisionSufficiency,
+      sessionReadyForFinalConfirm,
+    });
+    record(
+      await runD2Branch("d2_marcus7_d1_collection", async () => {
+        const missingCount = Array.isArray(marcus.missing) ? marcus.missing.length : -1;
+        const detail = {
+          ordinary_sends: marcus.ordinary_sends,
+          answer_count: marcus.answer_count,
+          final_disposition: marcus.final_disposition,
+          missing: marcus.missing,
+          confirmable_targets: marcusSnap.inspected.confirmable_targets,
+          facts: marcusSnap.facts,
+          constraints: marcusSnap.constraints,
+        };
+        if (marcus.ordinary_sends !== 7 || marcus.answer_count !== 7) {
+          return { status: "FAIL", detail: { ...detail, reason: "marcus_loop_not_seven" } };
+        }
+        if (marcus.final_disposition !== "ready_for_review" || missingCount !== 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "marcus_not_ready" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    const rich = await collectD1FromBootstrap({
+      fixture: input.fixture,
+      refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+      inspect: inspectLightInterviewDeliveryReadiness,
+      sessionId: "sess_r3d2_rich3",
+      volunteeredOpening: true,
+      statement: input.fixture.MARCUS_RICH_FIRST,
+      claims: input.fixture.D1_RICH_OPENING_VOLUNTEERED_CLAIMS,
+    });
+    const richSnap = await d2InspectReadySession({
+      session: rich.session,
+      now: rich.now,
+      inspect: inspectLightInterviewDeliveryReadiness,
+      evaluateDecisionSufficiency,
+      sessionReadyForFinalConfirm,
+    });
+    record(
+      await runD2Branch("d2_rich3_d1_collection", async () => {
+        const missingCount = Array.isArray(rich.missing) ? rich.missing.length : -1;
+        const detail = {
+          ordinary_sends: rich.ordinary_sends,
+          answer_count: rich.answer_count,
+          final_disposition: rich.final_disposition,
+          missing: rich.missing,
+          confirmable_targets: richSnap.inspected.confirmable_targets,
+          facts: richSnap.facts,
+          constraints: richSnap.constraints,
+        };
+        if (rich.ordinary_sends !== 3 || rich.answer_count !== 3) {
+          return { status: "FAIL", detail: { ...detail, reason: "rich_loop_not_three" } };
+        }
+        if (rich.final_disposition !== "ready_for_review" || missingCount !== 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "rich_not_ready" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_marcus7_c_review_button", async () =>
+        runD2CReviewButton({
+          fixture: input.fixture,
+          session: marcus.session,
+          now: marcus.now,
+          snapshot: marcusSnap,
+        }),
+      ),
+    );
+    record(
+      await runD2Branch("d2_rich3_d1_and_old_c_readiness", async () => {
+        const detail = await d2ReadinessDiagnostics({
+          session: rich.session,
+          now: rich.now,
+          refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+          inspect: inspectLightInterviewDeliveryReadiness,
+          sessionReadyForFinalConfirm,
+        });
+        if (detail.d1_disposition !== "ready_for_review" || !Array.isArray(detail.d1_missing) || detail.d1_missing.length !== 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "rich3_d1_not_ready_after_refresh" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+    record(
+      await runD2Branch("d2_rich3_c_review_button", async () =>
+        runD2CReviewButton({
+          fixture: input.fixture,
+          session: rich.session,
+          now: rich.now,
+          snapshot: richSnap,
+        }),
+      ),
+    );
+    record(
+      await runD2Branch("d2_marcus7_c_click_authorizes_without_confirmation", async () =>
+        runD2CClickWithoutConfirmation({
+          fixture: input.fixture,
+          session: marcus.session,
+          now: marcus.now,
+        }),
+      ),
+    );
+    record(
+      await runD2Branch("d2_rich3_c_click_authorizes_without_confirmation", async () =>
+        runD2CClickWithoutConfirmation({
+          fixture: input.fixture,
+          session: rich.session,
+          now: rich.now,
+        }),
+      ),
+    );
+
+    const openingOutcome = (marcus.session.decision_context?.reality_facts ?? []).find(
+      (row) =>
+        row.source_stage === "opening" && (row.fact_roles ?? []).includes("desired_outcome"),
+    );
+    record(
+      await runD2Branch("d2_c_correct_opening_desired_outcome", async () => {
+        if (!openingOutcome) {
+          return { status: "FAIL", detail: { reason: "opening_desired_outcome_missing" } };
+        }
+        return runD2CSummaryCorrection({
+          fixture: input.fixture,
+          session: marcus.session,
+          now: marcus.now,
+          targetFactId: openingOutcome.fact_id,
+          roleCode: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+          statement: "Correction: I now want a path that keeps a stable income first.",
+          quote: "keeps a stable income first",
+          sourceTurnId: "sess_r3d2_c_corr_outcome",
+        });
+      }),
+    );
+
+    const stakesReady = await collectD2OrdinaryVolunteeredStakesReady({
+      fixture: input.fixture,
+      refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+      inspect: inspectLightInterviewDeliveryReadiness,
+      sessionId: "sess_r3d2_stakes",
+    });
+    record(
+      await runD2Branch("d2_c_correct_ordinary_volunteered_stakes", async () => {
+        if ("error" in stakesReady) {
+          return { status: "FAIL", detail: stakesReady };
+        }
+        const identity = d2OrdinaryVolunteeredStakesIdentity({
+          session: stakesReady.session,
+          factId: stakesReady.stakes_fact_id,
+          sourceTurnId: stakesReady.stakes_source_turn_id,
+        });
+        if (!identity.ok) {
+          return { status: "FAIL", detail: { reason: identity.error, identity: identity.detail } };
+        }
+        const missingCount = Array.isArray(stakesReady.missing) ? stakesReady.missing.length : -1;
+        if (stakesReady.final_disposition !== "ready_for_review" || missingCount !== 0) {
+          return {
+            status: "FAIL",
+            detail: {
+              reason: "ordinary_volunteered_stakes_path_not_ready",
+              disposition: stakesReady.final_disposition,
+              missing: stakesReady.missing,
+            },
+          };
+        }
+        const correction = await runD2CSummaryCorrection({
+          fixture: input.fixture,
+          session: stakesReady.session,
+          now: stakesReady.now,
+          targetFactId: stakesReady.stakes_fact_id,
+          roleCode: "v1/dir/DIR-DEF-STAKES/role/stakes",
+          statement: "Correction: a wrong choice could cost my household stability.",
+          quote: "cost my household stability",
+          sourceTurnId: "sess_r3d2_c_corr_stakes",
+        });
+        return {
+          status: correction.status,
+          detail: {
+            collection: {
+              ordinary_sends: stakesReady.ordinary_sends,
+              answer_count: stakesReady.answer_count,
+              final_disposition: stakesReady.final_disposition,
+              missing: stakesReady.missing,
+              stakes_fact_id: stakesReady.stakes_fact_id,
+              stakes_source_turn_id: stakesReady.stakes_source_turn_id,
+              authorized_role_codes: identity.authorized_role_codes,
+              volunteered_bindings: identity.volunteered_bindings,
+            },
+            correction: correction.detail,
+          },
+        };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_positive_sufficiency_evidence_roles", async () => {
+        const detail = {
+          marcus: {
+            ordinary_sends: marcus.ordinary_sends,
+            disposition: marcusSnap.inspected.disposition,
+            missing: marcusSnap.inspected.missing,
+            confirmable_targets: marcusSnap.inspected.confirmable_targets,
+            can_stop: marcusSnap.sufficiency?.canStop ?? null,
+            sufficiency_verdict: marcusSnap.sufficiency?.verdict ?? null,
+            blocking_dir_ids: marcusSnap.sufficiency?.blocking_dir_ids ?? [],
+            facts: marcusSnap.facts,
+            constraints: marcusSnap.constraints,
+          },
+          rich: {
+            ordinary_sends: rich.ordinary_sends,
+            disposition: richSnap.inspected.disposition,
+            missing: richSnap.inspected.missing,
+            confirmable_targets: richSnap.inspected.confirmable_targets,
+            can_stop: richSnap.sufficiency?.canStop ?? null,
+            sufficiency_verdict: richSnap.sufficiency?.verdict ?? null,
+            blocking_dir_ids: richSnap.sufficiency?.blocking_dir_ids ?? [],
+            facts: richSnap.facts,
+            constraints: richSnap.constraints,
+          },
+        };
+        if (
+          marcus.final_disposition !== "ready_for_review" ||
+          rich.final_disposition !== "ready_for_review"
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "positive_collection_not_ready" } };
+        }
+        if (marcusSnap.facts.length === 0 || richSnap.facts.length === 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "positive_evidence_roles_missing" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+  } finally {
+    await input.fixture.restoreDi21DateClock();
+  }
+
+  const required = [
+    "d2_marcus7_d1_collection",
+    "d2_rich3_d1_collection",
+    "d2_marcus7_c_review_button",
+    "d2_rich3_c_review_button",
+    "d2_marcus7_c_click_authorizes_without_confirmation",
+    "d2_rich3_c_click_authorizes_without_confirmation",
+    "d2_c_correct_opening_desired_outcome",
+    "d2_c_correct_ordinary_volunteered_stakes",
+    "d2_positive_sufficiency_evidence_roles",
+  ];
+  const missingRequired = required.filter((name) => !branches.some((row) => row.name === name));
+  const failed = branches.filter((row) => row.status === "FAIL");
+  const blocked = branches.filter((row) => row.status === "BLOCKED");
+  console.log(
+    `D2_PRETEST_SUMMARY ${JSON.stringify({
+      branches,
+      failed: failed.map((row) => row.name),
+      blocked: blocked.map((row) => row.name),
+      missing_required: missingRequired,
+      handoff_module: "present_after_red",
+    })}`,
+  );
+  if (failed.length > 0 || blocked.length > 0 || missingRequired.length > 0) {
+    process.exitCode = 1;
+  }
+}
+
+function d2Clone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function createD2OfflineStore(session: POJUSessionState) {
+  const state = {
+    current: d2Clone(session),
+    failNext: false,
+    commits: 0,
+  };
+  return {
+    state,
+    load: () => d2Clone(state.current),
+    persist: async (
+      _previous: POJUSessionState,
+      next: POJUSessionState,
+      _key: string,
+      expected?: {
+        context_id: string;
+        context_version: number;
+        session_revision?: number;
+        session_id?: string;
+        evidence_fingerprint?: string;
+      },
+    ) => {
+      if (state.failNext) {
+        state.failNext = false;
+        return { session: d2Clone(state.current), committed: false, error: "persist_failed" };
+      }
+      if (
+        expected &&
+        (state.current.decision_context?.context_id !== expected.context_id ||
+          state.current.decision_context?.version !== expected.context_version ||
+          (expected.session_revision != null &&
+            state.current.session_revision !== expected.session_revision) ||
+          (expected.session_id != null && state.current.session_id !== expected.session_id))
+      ) {
+        return { session: d2Clone(state.current), committed: false, error: "cas_mismatch" };
+      }
+      if (
+        expected?.evidence_fingerprint &&
+        d2AuthoritativeEvidenceFingerprint(state.current) !== expected.evidence_fingerprint
+      ) {
+        return { session: d2Clone(state.current), committed: false, error: "cas_mismatch" };
+      }
+      state.current = d2Clone(next);
+      state.commits += 1;
+      return { session: d2Clone(state.current), committed: true };
+    },
+  };
+}
+
+function d2DisplayedKeyDetailIds(review: {
+  key_details: Array<{ display_text: string; evidence_ids: string[]; classifications: string[] }>;
+}): string[] {
+  return [...new Set(review.key_details.flatMap((row) => row.evidence_ids))];
+}
+
+function d2EventTargetIds(
+  events: Array<{
+    target_type?: string;
+    fact_id?: string;
+    constraint_id?: string;
+  }>,
+): { facts: string[]; constraints: string[] } {
+  const facts: string[] = [];
+  const constraints: string[] = [];
+  for (const row of events) {
+    if (row.target_type === "constraint" && row.constraint_id) constraints.push(row.constraint_id);
+    else if (row.fact_id) facts.push(row.fact_id);
+  }
+  return { facts, constraints };
+}
+
+function d2SameIdSet(left: string[], right: string[]): boolean {
+  const a = [...new Set(left)].sort();
+  const b = [...new Set(right)].sort();
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function d2IsOpeningContainer(fact: {
+  fact_roles?: string[];
+  source_stage?: string;
+}): boolean {
+  return (fact.fact_roles ?? []).includes("opening_user_statement");
+}
+
+function d2AuthorityRejectReason(reason: string | null | undefined): boolean {
+  if (!reason) return false;
+  return (
+    reason.includes("correction_target_superseded") ||
+    reason.includes("correction_target_not_in_current_review") ||
+    reason.includes("correction_target_not_in_session_history") ||
+    reason.includes("correction_multiple_targets") ||
+    reason.includes("correction_target_not_unique") ||
+    reason.includes("correction_role_not_historically_authorized") ||
+    reason.includes("correction_binding") ||
+    reason.includes("change_source_quote_unlocated") ||
+    reason.includes("volunteered")
+  );
+}
+
+async function d2RunLegalPastAttemptSupplement(input: {
+  fixture: typeof import("./fixtures/di21-light-interview");
+  handoffMod: typeof import("../lib/poju/decision-intake/light-interview-freeze-handoff");
+  session: POJUSessionState;
+  now: string;
+  sourceTurnId: string;
+  certainty?: "explicit" | "estimated";
+}): Promise<
+  | {
+      ok: true;
+      store: ReturnType<typeof createD2OfflineStore>;
+      handoff: ReturnType<typeof input.handoffMod.createLightInterviewFreezeHandoff>;
+      rebuilt: Extract<
+        Awaited<
+          ReturnType<
+            ReturnType<typeof input.handoffMod.createLightInterviewFreezeHandoff>["buildSummary"]
+          >
+        >,
+        { ok: true }
+      >;
+      written: NonNullable<POJUSessionState["decision_context"]>["reality_facts"][number];
+      asr: NonNullable<POJUSessionState["intake_answer_sources"]>[number];
+      statement: string;
+      quote: string;
+      offsets: { source_start: number; source_end: number };
+    }
+  | { ok: false; detail: unknown }
+> {
+  const reviewMod = await import("../lib/poju/decision-intake/light-interview-final-review");
+  const store = createD2OfflineStore(input.session);
+  const handoff = input.handoffMod.createLightInterviewFreezeHandoff({
+    session_id: input.session.session_id,
+    persist: store.persist,
+    loadSession: store.load,
+    nowIso: () => input.now,
+  });
+  const built = await handoff.buildSummary(store.load());
+  if (!built.ok) return { ok: false, detail: built };
+  const refs = reviewMod.buildFinalReviewEditReferences({
+    session: built.session,
+    review: built.review,
+    d1Authenticated: true,
+  });
+  const pastAttemptRefs = refs.filter(
+    (row) =>
+      row.kind === "open_need" &&
+      row.dir_id === "DIR-PAST-ATTEMPTS" &&
+      row.fact_role === "past_attempt" &&
+      row.role_code === "v1/dir/DIR-PAST-ATTEMPTS/role/past_attempt" &&
+      row.need_id === "need:dc:DIR-PAST-ATTEMPTS",
+  );
+  if (pastAttemptRefs.length !== 1) {
+    return { ok: false, detail: { reason: "past_attempt_open_need_missing", refs } };
+  }
+  const openNeed = pastAttemptRefs[0]!;
+  const began = await handoff.beginUpdate(store.load());
+  if (!began.ok) return { ok: false, detail: { reason: "supplement_begin_rejected", began } };
+  const statement =
+    "I reviewed the written Austin offer and asked my manager for a written promotion timeline.";
+  const quote = "reviewed the written Austin offer";
+  const inbound = input.fixture.appendUserAuthoredMessage(store.load(), {
+    statement,
+    sourceTurnId: input.sourceTurnId,
+    timestamp: input.now,
+  });
+  const offsets = input.fixture.quoteOffsetsAgainstTrimmed(statement, quote);
+  const updated = await handoff.completeUpdate({
+    session: inbound,
+    statement,
+    source_turn_id: input.sourceTurnId,
+    locale: "en",
+    operation_id: began.operation_id,
+    interpret: ({ request }) =>
+      input.fixture.syntheticLightSpecialOutput({
+        request,
+        statement,
+        locale: "en",
+        classification: "supplement",
+        askMode: "no_ask",
+        changes: [
+          {
+            kind: "reality_fact",
+            source_quote: quote,
+            source_start: offsets.source_start,
+            source_end: offsets.source_end,
+            role_code_hint: openNeed.role_code,
+            certainty: input.certainty ?? "explicit",
+            text: quote,
+          },
+        ],
+      }),
+  });
+  const afterComplete = store.load();
+  const written = (afterComplete.decision_context?.reality_facts ?? []).find(
+    (row) => row.source_turn_id === input.sourceTurnId,
+  );
+  const asr = (afterComplete.intake_answer_sources ?? []).find(
+    (row) => row.source_turn_id === input.sourceTurnId,
+  );
+  const rebuilt = await handoff.buildSummary(store.load());
+  if (!updated.ok || !written || !asr || !rebuilt.ok) {
+    return {
+      ok: false,
+      detail: {
+        reason: "supplement_or_rebuild_failed",
+        complete_ok: updated.ok,
+        complete_reason: updated.ok ? null : updated.reason,
+        written: Boolean(written),
+        rebuilt_ok: rebuilt.ok,
+        rebuilt_reason: rebuilt.ok ? null : rebuilt.reason,
+      },
+    };
+  }
+  return {
+    ok: true,
+    store,
+    handoff,
+    rebuilt,
+    written,
+    asr,
+    statement,
+    quote,
+    offsets,
+  };
+}
+
+function d2ConfirmEvent(input: {
+  sessionId: string;
+  reviewId: string;
+  reviewRevision: number;
+  actionId: string;
+  now: string;
+}) {
+  return {
+    type: "confirm_and_generate_report" as const,
+    session_id: input.sessionId,
+    review_id: input.reviewId,
+    review_revision: input.reviewRevision,
+    confirmation_action_id: input.actionId,
+    occurred_at: input.now,
+  };
+}
+
+function d2OrdinaryDisplayedFact(input: {
+  session: POJUSessionState;
+  review: { key_details: Array<{ display_text: string; evidence_ids: string[]; classifications: string[] }> };
+}): NonNullable<POJUSessionState["decision_context"]>["reality_facts"][number] | null {
+  const displayed = new Set(d2DisplayedKeyDetailIds(input.review));
+  const facts = input.session.decision_context?.reality_facts ?? [];
+  return (
+    facts.find((fact) => {
+      if (!displayed.has(fact.fact_id) || d2IsOpeningContainer(fact)) return false;
+      if (fact.status !== "unverified" || fact.verification_level !== "user_asserted") return false;
+      if (facts.some((other) => (other.corrects_fact_ids ?? []).includes(fact.fact_id))) return false;
+      const asr = (input.session.intake_answer_sources ?? []).find(
+        (row) => row.source_turn_id === fact.source_turn_id,
+      );
+      if (!asr || asr.turn_kind !== "ordinary_answer") return false;
+      return (fact.related_dir_ids ?? []).some((dirId) =>
+        (fact.fact_roles ?? []).some((role) =>
+          (asr.authorized_role_codes ?? []).includes(`v1/dir/${dirId}/role/${role}`),
+        ),
+      );
+    }) ?? null
+  );
+}
+
+async function runD2PositiveFreeze(input: {
+  fixture: typeof import("./fixtures/di21-light-interview");
+  session: POJUSessionState;
+  now: string;
+  label: string;
+}): Promise<{ status: "PASS" | "FAIL" | "BLOCKED"; detail: unknown }> {
+  const handoffMod = await import("../lib/poju/decision-intake/light-interview-freeze-handoff");
+  const store = createD2OfflineStore(input.session);
+  const beforeFacts = d2Clone(input.session.decision_context?.reality_facts ?? []);
+  const beforeAsr = d2Clone(input.session.intake_answer_sources ?? []);
+  const handoff = handoffMod.createLightInterviewFreezeHandoff({
+    session_id: input.session.session_id,
+    persist: store.persist,
+    loadSession: store.load,
+    nowIso: () => input.now,
+  });
+  const built = await handoff.buildSummary(store.load());
+  if (!built.ok) {
+    const { inspectLightInterviewDeliveryReadiness } = await import(
+      "../lib/poju/decision-intake/light-interview-delivery-readiness"
+    );
+    const { sessionReadyForFinalConfirm } = await import(
+      "../lib/poju/decision-intake/confirm-and-freeze"
+    );
+    const { refreshDecisionUnderstanding } = await import(
+      "../lib/poju/decision-intake/understanding-state"
+    );
+    const diagnostics = await d2ReadinessDiagnostics({
+      session: input.session,
+      now: input.now,
+      refreshDecisionUnderstanding,
+      inspect: inspectLightInterviewDeliveryReadiness,
+      sessionReadyForFinalConfirm,
+    });
+    return {
+      status: "FAIL",
+      detail: { reason: "d2_summary_rejected", label: input.label, built, diagnostics },
+    };
+  }
+  const clickId = handoff.nextClickActionId();
+  const confirmed = await handoff.confirmLatestSummary({
+    event: {
+      type: "confirm_and_generate_report",
+      session_id: input.session.session_id,
+      review_id: built.review.review_id,
+      review_revision: built.review.review_revision,
+      confirmation_action_id: clickId,
+      occurred_at: input.now,
+    },
+  });
+  if (!confirmed.ok) {
+    return {
+      status: confirmed.reason === "sufficiency_cannot_stop" ? "BLOCKED" : "FAIL",
+      detail: confirmed,
+    };
+  }
+  const after = confirmed.session;
+  const freezeOk =
+    confirmed.freeze.ok === true &&
+    confirmed.freeze.skipped !== true &&
+    after.decision_context?.status === "final";
+  const events = after.confirmation_events ?? [];
+  const promoted = (after.decision_context?.reality_facts ?? []).filter((row) =>
+    confirmed.promoted_fact_ids.includes(row.fact_id),
+  );
+  const estimatesPromoted = (after.decision_context?.reality_facts ?? []).filter(
+    (row) => row.verification_level === "user_estimate" && row.status === "confirmed",
+  );
+  const asrPreserved =
+    JSON.stringify(
+      (after.intake_answer_sources ?? []).map((row) => ({
+        source_turn_id: row.source_turn_id,
+        raw_user_statement: row.raw_user_statement,
+        volunteered_bindings: row.volunteered_bindings ?? [],
+      })),
+    ) ===
+    JSON.stringify(
+      beforeAsr.map((row) => ({
+        source_turn_id: row.source_turn_id,
+        raw_user_statement: row.raw_user_statement,
+        volunteered_bindings: row.volunteered_bindings ?? [],
+      })),
+    );
+  const detail = {
+    label: input.label,
+    review_id: built.review.review_id,
+    confirmable_targets: built.readiness.confirmable_targets,
+    confirmation_event_count: events.length,
+    promoted_fact_ids: confirmed.promoted_fact_ids,
+    promoted_constraint_ids: confirmed.promoted_constraint_ids,
+    can_stop: confirmed.sufficiency.canStop,
+    freeze_skipped: confirmed.freeze.ok && confirmed.freeze.skipped === true,
+    dc_status: after.decision_context?.status ?? null,
+    content_hash: after.decision_context?.content_hash ?? null,
+    estimates_confirmed: estimatesPromoted.map((row) => row.fact_id),
+    asr_preserved: asrPreserved,
+    fact_ids_before: beforeFacts.map((row) => row.fact_id),
+    fact_ids_after: (after.decision_context?.reality_facts ?? []).map((row) => row.fact_id),
+    promoted_legal: promoted.every(
+      (row) =>
+        row.status === "confirmed" &&
+        row.verification_level === "user_asserted" &&
+        row.user_confirmed === true,
+    ),
+    correction_chain_preserved: beforeFacts.every((before) => {
+      const afterFact = (after.decision_context?.reality_facts ?? []).find(
+        (row) => row.fact_id === before.fact_id,
+      );
+      return (
+        Boolean(afterFact) &&
+        JSON.stringify(afterFact?.corrects_fact_ids ?? []) ===
+          JSON.stringify(before.corrects_fact_ids ?? []) &&
+        afterFact?.source_turn_id === before.source_turn_id &&
+        afterFact?.statement === before.statement
+      );
+    }),
+    boundaries_preserved:
+      JSON.stringify(after.decision_context?.information_boundaries ?? []) ===
+      JSON.stringify(input.session.decision_context?.information_boundaries ?? []),
+    events_use_button_action: events.every(
+      (row) =>
+        row.confirmation_turn_id == null &&
+        typeof row.confirmation_action_id === "string" &&
+        row.confirmation_action_id.startsWith(clickId),
+    ),
+  };
+  if (!freezeOk || !confirmed.sufficiency.canStop || events.length === 0) {
+    return { status: "FAIL", detail: { ...detail, reason: "d2_positive_freeze_incomplete" } };
+  }
+  if (
+    estimatesPromoted.length > 0 ||
+    !asrPreserved ||
+    !detail.promoted_legal ||
+    !detail.correction_chain_preserved ||
+    !detail.boundaries_preserved ||
+    !detail.events_use_button_action
+  ) {
+    return { status: "FAIL", detail: { ...detail, reason: "d2_positive_evidence_contract_broken" } };
+  }
+  return { status: "PASS", detail };
+}
+
+async function runD2Acceptance(input: {
+  fixture: typeof import("./fixtures/di21-light-interview");
+  refreshDecisionUnderstanding: typeof import("../lib/poju/decision-intake/understanding-state").refreshDecisionUnderstanding;
+}): Promise<void> {
+  const { inspectLightInterviewDeliveryReadiness } = await import(
+    "../lib/poju/decision-intake/light-interview-delivery-readiness"
+  );
+  const handoffMod = await import("../lib/poju/decision-intake/light-interview-freeze-handoff");
+  const branches: D2BranchResult[] = [];
+  const record = (row: D2BranchResult) => {
+    branches.push(row);
+    console.log(`D2_ACCEPT ${JSON.stringify(row)}`);
+  };
+  await input.fixture.enableDi21DateClock(input.fixture.DI21_SYNTH_NOW);
+  try {
+    const marcus = await collectD1FromBootstrap({
+      fixture: input.fixture,
+      refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+      inspect: inspectLightInterviewDeliveryReadiness,
+      sessionId: "sess_r3d2_accept_marcus7",
+      volunteeredOpening: true,
+    });
+    const rich = await collectD1FromBootstrap({
+      fixture: input.fixture,
+      refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+      inspect: inspectLightInterviewDeliveryReadiness,
+      sessionId: "sess_r3d2_accept_rich3",
+      volunteeredOpening: true,
+      statement: input.fixture.MARCUS_RICH_FIRST ?? input.fixture.MARCUS_PUBLIC_FIRST,
+      claims: input.fixture.D1_RICH_OPENING_VOLUNTEERED_CLAIMS,
+    });
+    record(
+      await runD2Branch("d2_marcus7_click_confirm_freeze", async () =>
+        runD2PositiveFreeze({
+          fixture: input.fixture,
+          session: marcus.session,
+          now: marcus.now,
+          label: "marcus7",
+        }),
+      ),
+    );
+    record(
+      await runD2Branch("d2_rich3_click_confirm_freeze", async () =>
+        runD2PositiveFreeze({
+          fixture: input.fixture,
+          session: rich.session,
+          now: rich.now,
+          label: "rich3",
+        }),
+      ),
+    );
+
+    const budget = await collectD1FromBootstrap({
+      fixture: input.fixture,
+      refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+      inspect: inspectLightInterviewDeliveryReadiness,
+      sessionId: "sess_r3d2_accept_budget",
+      maxTurns: 16,
+    });
+    record(
+      await runD2Branch("d2_budget_blocked_no_button", async () => {
+        const store = createD2OfflineStore(budget.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: budget.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => budget.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        const detail = {
+          disposition: budget.final_disposition,
+          blocked_reason: budget.blocked_reason,
+          build_ok: built.ok,
+          build_reason: built.ok ? null : built.reason,
+          confirmation_event_count: (store.load().confirmation_events ?? []).length,
+          dc_status: store.load().decision_context?.status ?? null,
+        };
+        if (budget.final_disposition !== "blocked") {
+          return { status: "FAIL", detail: { ...detail, reason: "budget_path_not_blocked" } };
+        }
+        if (built.ok || detail.confirmation_event_count !== 0 || detail.dc_status === "final") {
+          return { status: "FAIL", detail: { ...detail, reason: "blocked_path_gained_handoff" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    const estimateBlocked = await collectD1FromBootstrap({
+      fixture: input.fixture,
+      refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+      inspect: inspectLightInterviewDeliveryReadiness,
+      sessionId: "sess_r3d2_accept_estimate_block",
+      answerMode: "estimate_first",
+      maxTurns: 16,
+    });
+    record(
+      await runD2Branch("d2_estimate_blocked_no_button", async () => {
+        const store = createD2OfflineStore(estimateBlocked.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: estimateBlocked.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => estimateBlocked.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        const detail = {
+          disposition: estimateBlocked.final_disposition,
+          blocked_reason: estimateBlocked.blocked_reason,
+          build_ok: built.ok,
+          build_reason: built.ok ? null : built.reason,
+          confirmation_event_count: (store.load().confirmation_events ?? []).length,
+          dc_status: store.load().decision_context?.status ?? null,
+        };
+        if (estimateBlocked.final_disposition === "ready_for_review") {
+          return { status: "FAIL", detail: { ...detail, reason: "estimate_path_false_ready" } };
+        }
+        if (built.ok || detail.confirmation_event_count !== 0 || detail.dc_status === "final") {
+          return { status: "FAIL", detail: { ...detail, reason: "estimate_block_gained_handoff" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    const estimate = await collectD1FromBootstrap({
+      fixture: input.fixture,
+      refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+      inspect: inspectLightInterviewDeliveryReadiness,
+      sessionId: "sess_r3d2_accept_estimate",
+      volunteeredOpening: true,
+      answerMode: "estimate_stakes",
+    });
+    record(
+      await runD2Branch("d2_estimate_not_promoted", async () => {
+        const estimates = (estimate.session.decision_context?.reality_facts ?? []).filter(
+          (row) => row.verification_level === "user_estimate",
+        );
+        const store = createD2OfflineStore(estimate.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: estimate.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => estimate.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        let confirmed: Awaited<ReturnType<typeof handoff.confirmLatestSummary>> | null = null;
+        if (built.ok) {
+          confirmed = await handoff.confirmLatestSummary({
+            event: {
+              type: "confirm_and_generate_report",
+              session_id: estimate.session.session_id,
+              review_id: built.review.review_id,
+              review_revision: built.review.review_revision,
+              confirmation_action_id: handoff.nextClickActionId(),
+              occurred_at: estimate.now,
+            },
+          });
+        }
+        const after = store.load();
+        const promotedEstimates = (after.decision_context?.reality_facts ?? []).filter(
+          (row) =>
+            row.verification_level === "user_estimate" &&
+            (row.status === "confirmed" || row.user_confirmed === true),
+        );
+        const detail = {
+          disposition: estimate.final_disposition,
+          estimate_fact_ids: estimates.map((row) => row.fact_id),
+          build_ok: built.ok,
+          confirm_ok: confirmed?.ok ?? false,
+          promoted_estimates: promotedEstimates.map((row) => row.fact_id),
+        };
+        if (promotedEstimates.length > 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "estimate_was_promoted" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_natural_language_confirm_zero_auth", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        const texts = ["确认", "Confirm and generate the report", "confirm_and_generate_report"];
+        const attempts = [];
+        for (const text of texts) {
+          const rejected = handoff.rejectNaturalLanguageConfirm(store.load(), text);
+          const clicked = await handoff.confirmLatestSummary({ event: text });
+          attempts.push({
+            text,
+            rejected_ok: rejected.ok,
+            click_ok: clicked.ok,
+            events: (store.load().confirmation_events ?? []).length,
+          });
+        }
+        const detail = { build_ok: built.ok, attempts };
+        if (!built.ok || attempts.some((row) => row.click_ok || row.events !== 0)) {
+          return { status: "FAIL", detail: { ...detail, reason: "natural_language_authorized" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_opening_correction_then_reclick", async () => {
+        const openingOutcome = (marcus.session.decision_context?.reality_facts ?? []).find(
+          (row) =>
+            row.source_stage === "opening" && (row.fact_roles ?? []).includes("desired_outcome"),
+        );
+        if (!openingOutcome) {
+          return { status: "FAIL", detail: { reason: "opening_desired_outcome_missing" } };
+        }
+        const store = createD2OfflineStore(marcus.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const began = await handoff.beginUpdate(store.load());
+        const statement = "Correction: I now want a path that keeps a stable income first.";
+        const quote = "keeps a stable income first";
+        const inbound = input.fixture.appendUserAuthoredMessage(store.load(), {
+          statement,
+          sourceTurnId: "sess_r3d2_accept_corr_outcome",
+          timestamp: marcus.now,
+        });
+        const offsets = input.fixture.quoteOffsetsAgainstTrimmed(statement, quote);
+        const updated = began.ok
+          ? await handoff.completeUpdate({
+              session: inbound,
+              statement,
+              source_turn_id: "sess_r3d2_accept_corr_outcome",
+              locale: "en",
+              operation_id: began.operation_id,
+              interpret: ({ request }) =>
+                input.fixture.syntheticLightSpecialOutput({
+                  request,
+                  statement,
+                  locale: "en",
+                  classification: "correction",
+                  protectionKind: "valid_correction",
+                  changes: [
+                    {
+                      kind: "reality_fact",
+                      source_quote: quote,
+                      source_start: offsets.source_start,
+                      source_end: offsets.source_end,
+                      role_code_hint: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+                      certainty: "explicit",
+                      text: quote,
+                    },
+                  ],
+                  correction: {
+                    target_fact_id: openingOutcome.fact_id,
+                    role_code: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+                  },
+                }),
+            })
+          : null;
+        const written = (store.load().decision_context?.reality_facts ?? []).find((row) =>
+          (row.corrects_fact_ids ?? []).includes(openingOutcome.fact_id),
+        );
+        const rebuilt = await handoff.buildSummary(store.load());
+        const diagnostics = await d2ReadinessDiagnostics({
+          session: store.load(),
+          now: marcus.now,
+          refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+          inspect: inspectLightInterviewDeliveryReadiness,
+          sessionReadyForFinalConfirm: (
+            await import("../lib/poju/decision-intake/confirm-and-freeze")
+          ).sessionReadyForFinalConfirm,
+        });
+        const detail = {
+          begin_ok: began.ok,
+          begin_reason: began.ok ? null : began.reason,
+          complete_ok: updated?.ok ?? false,
+          complete_reason: updated && !updated.ok ? updated.reason : updated?.reason ?? null,
+          complete_status: updated?.ok ? updated.status : null,
+          written: Boolean(written),
+          written_statement: written?.statement ?? null,
+          written_source_turn_id: written?.source_turn_id ?? null,
+          rebuild_ok: rebuilt.ok,
+          rebuild_reason: rebuilt.ok ? null : rebuilt.reason,
+          diagnostics,
+        };
+        if (!began.ok || !updated?.ok || !written || !rebuilt.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "opening_correction_or_rebuild_failed" } };
+        }
+        const confirmed = await handoff.confirmLatestSummary({
+          event: {
+            type: "confirm_and_generate_report",
+            session_id: marcus.session.session_id,
+            review_id: rebuilt.review.review_id,
+            review_revision: rebuilt.review.review_revision,
+            confirmation_action_id: handoff.nextClickActionId(),
+            occurred_at: marcus.now,
+          },
+        });
+        if (!confirmed.ok) {
+          return {
+            status: confirmed.reason === "sufficiency_cannot_stop" ? "BLOCKED" : "FAIL",
+            detail: { ...detail, confirmed },
+          };
+        }
+        return { status: "PASS", detail: { ...detail, freeze_status: confirmed.session.decision_context?.status } };
+      }),
+    );
+
+    const stakesReady = await collectD2OrdinaryVolunteeredStakesReady({
+      fixture: input.fixture,
+      refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+      inspect: inspectLightInterviewDeliveryReadiness,
+      sessionId: "sess_r3d2_accept_stakes",
+    });
+    record(
+      await runD2Branch("d2_ordinary_stakes_correction_then_reclick", async () => {
+        if ("error" in stakesReady) return { status: "FAIL", detail: stakesReady };
+        const store = createD2OfflineStore(stakesReady.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: stakesReady.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => stakesReady.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const began = await handoff.beginUpdate(store.load());
+        const statement = "Correction: a wrong choice could cost my household stability.";
+        const quote = "cost my household stability";
+        const inbound = input.fixture.appendUserAuthoredMessage(store.load(), {
+          statement,
+          sourceTurnId: "sess_r3d2_accept_corr_stakes",
+          timestamp: stakesReady.now,
+        });
+        const offsets = input.fixture.quoteOffsetsAgainstTrimmed(statement, quote);
+        const updated = began.ok
+          ? await handoff.completeUpdate({
+              session: inbound,
+              statement,
+              source_turn_id: "sess_r3d2_accept_corr_stakes",
+              locale: "en",
+              operation_id: began.operation_id,
+              interpret: ({ request }) =>
+                input.fixture.syntheticLightSpecialOutput({
+                  request,
+                  statement,
+                  locale: "en",
+                  classification: "correction",
+                  protectionKind: "valid_correction",
+                  changes: [
+                    {
+                      kind: "reality_fact",
+                      source_quote: quote,
+                      source_start: offsets.source_start,
+                      source_end: offsets.source_end,
+                      role_code_hint: "v1/dir/DIR-DEF-STAKES/role/stakes",
+                      certainty: "explicit",
+                      text: quote,
+                    },
+                  ],
+                  correction: {
+                    target_fact_id: stakesReady.stakes_fact_id,
+                    role_code: "v1/dir/DIR-DEF-STAKES/role/stakes",
+                  },
+                }),
+            })
+          : null;
+        const written = (store.load().decision_context?.reality_facts ?? []).find((row) =>
+          (row.corrects_fact_ids ?? []).includes(stakesReady.stakes_fact_id),
+        );
+        const rebuilt = await handoff.buildSummary(store.load());
+        const diagnostics = await d2ReadinessDiagnostics({
+          session: store.load(),
+          now: stakesReady.now,
+          refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+          inspect: inspectLightInterviewDeliveryReadiness,
+          sessionReadyForFinalConfirm: (
+            await import("../lib/poju/decision-intake/confirm-and-freeze")
+          ).sessionReadyForFinalConfirm,
+        });
+        if (!began.ok || !updated?.ok || !written || !rebuilt.ok) {
+          return {
+            status: "FAIL",
+            detail: {
+              begin_ok: began.ok,
+              begin_reason: began.ok ? null : began.reason,
+              complete_ok: updated?.ok ?? false,
+              complete_reason: updated && !updated.ok ? updated.reason : updated?.reason ?? null,
+              complete_status: updated?.ok ? updated.status : null,
+              written: Boolean(written),
+              written_statement: written?.statement ?? null,
+              written_source_turn_id: written?.source_turn_id ?? null,
+              rebuild_ok: rebuilt.ok,
+              rebuild_reason: rebuilt.ok ? null : rebuilt.reason,
+              diagnostics,
+            },
+          };
+        }
+        const confirmed = await handoff.confirmLatestSummary({
+          event: {
+            type: "confirm_and_generate_report",
+            session_id: stakesReady.session.session_id,
+            review_id: rebuilt.review.review_id,
+            review_revision: rebuilt.review.review_revision,
+            confirmation_action_id: handoff.nextClickActionId(),
+            occurred_at: stakesReady.now,
+          },
+        });
+        if (!confirmed.ok) {
+          return {
+            status: confirmed.reason === "sufficiency_cannot_stop" ? "BLOCKED" : "FAIL",
+            detail: confirmed,
+          };
+        }
+        const supersededEvents = (confirmed.confirmation_events ?? []).filter(
+          (row) => row.target_type === "fact" && row.fact_id === stakesReady.stakes_fact_id,
+        );
+        if (supersededEvents.length > 0) {
+          return { status: "FAIL", detail: { reason: "superseded_stakes_confirmed" } };
+        }
+        return { status: "PASS", detail: { written_fact_id: written.fact_id } };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_tamper_and_stale_click_rejected", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const issuedTamper = handoff.nextClickActionId();
+        const tampered = store.load();
+        const fact = tampered.decision_context?.reality_facts[0];
+        if (fact) fact.statement = `${fact.statement} tampered`;
+        store.state.current = tampered;
+        const statementClick = await handoff.confirmLatestSummary({
+          event: {
+            type: "confirm_and_generate_report",
+            session_id: marcus.session.session_id,
+            review_id: built.review.review_id,
+            review_revision: built.review.review_revision,
+            confirmation_action_id: issuedTamper,
+            occurred_at: marcus.now,
+          },
+        });
+        const store2 = createD2OfflineStore(marcus.session);
+        const handoff2 = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store2.persist,
+          loadSession: store2.load,
+          nowIso: () => marcus.now,
+        });
+        const built2 = await handoff2.buildSummary(store2.load());
+        const issuedStale = built2.ok ? handoff2.nextClickActionId() : "";
+        const stale = built2.ok
+          ? await handoff2.confirmLatestSummary({
+              event: {
+                type: "confirm_and_generate_report",
+                session_id: marcus.session.session_id,
+                review_id: built2.review.review_id,
+                review_revision: built2.review.review_revision - 1,
+                confirmation_action_id: issuedStale,
+                occurred_at: marcus.now,
+              },
+            })
+          : built2;
+        const issuedCross = built2.ok ? handoff2.nextClickActionId() : "";
+        const cross = built2.ok
+          ? await handoff2.confirmLatestSummary({
+              event: {
+                type: "confirm_and_generate_report",
+                session_id: "sess_other",
+                review_id: built2.review.review_id,
+                review_revision: built2.review.review_revision,
+                confirmation_action_id: issuedCross,
+                occurred_at: marcus.now,
+              },
+            })
+          : built2;
+        const detail = {
+          statement_click_ok: statementClick.ok,
+          statement_reason: statementClick.ok ? null : statementClick.reason,
+          stale_ok: "ok" in stale ? stale.ok : false,
+          cross_ok: "ok" in cross ? cross.ok : false,
+          events: (store.load().confirmation_events ?? []).length,
+        };
+        if (statementClick.ok || ("ok" in stale && stale.ok) || ("ok" in cross && cross.ok) || detail.events !== 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "tamper_or_stale_authorized" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_double_click_and_persist_fail", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const event = {
+          type: "confirm_and_generate_report" as const,
+          session_id: marcus.session.session_id,
+          review_id: built.review.review_id,
+          review_revision: built.review.review_revision,
+          confirmation_action_id: handoff.nextClickActionId(),
+          occurred_at: marcus.now,
+        };
+        const [first, second] = await Promise.all([
+          handoff.confirmLatestSummary({ event }),
+          handoff.confirmLatestSummary({
+            event: { ...event, confirmation_action_id: `${event.confirmation_action_id}_dup` },
+          }),
+        ]);
+        const successCount = [first, second].filter((row) => row.ok).length;
+        const failStore = createD2OfflineStore(marcus.session);
+        const failHandoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: failStore.persist,
+          loadSession: failStore.load,
+          nowIso: () => marcus.now,
+        });
+        const failBuilt = await failHandoff.buildSummary(failStore.load());
+        failStore.state.failNext = true;
+        const failed = failBuilt.ok
+          ? await failHandoff.confirmLatestSummary({
+              event: {
+                type: "confirm_and_generate_report",
+                session_id: marcus.session.session_id,
+                review_id: failBuilt.review.review_id,
+                review_revision: failBuilt.review.review_revision,
+                confirmation_action_id: failHandoff.nextClickActionId(),
+                occurred_at: marcus.now,
+              },
+            })
+          : failBuilt;
+        const detail = {
+          successCount,
+          persist_fail_ok: "ok" in failed ? failed.ok : false,
+          persist_fail_status: failStore.load().decision_context?.status ?? null,
+          persist_fail_events: (failStore.load().confirmation_events ?? []).length,
+          commits: store.state.commits,
+        };
+        if (successCount !== 1) {
+          return { status: "FAIL", detail: { ...detail, reason: "double_click_not_single_success" } };
+        }
+        if (("ok" in failed && failed.ok) || detail.persist_fail_status === "final" || detail.persist_fail_events !== 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "persist_fail_partial_commit" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_supplement_then_reclick", async () => {
+        const reviewMod = await import("../lib/poju/decision-intake/light-interview-final-review");
+        const store = createD2OfflineStore(marcus.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const refs = reviewMod.buildFinalReviewEditReferences({
+          session: built.session,
+          review: built.review,
+        });
+        const openNeedRefs = refs.filter((row) => row.kind === "open_need");
+        const pastAttemptRole = "v1/dir/DIR-PAST-ATTEMPTS/role/past_attempt";
+        const pastAttemptAliasRefs = openNeedRefs.filter(
+          (row) =>
+            row.dir_id === "DIR-PAST-ATTEMPTS" &&
+            row.fact_role === "past_attempt" &&
+            row.role_code === pastAttemptRole,
+        );
+        const pastAttemptAliasIds = [
+          ...new Set(pastAttemptAliasRefs.map((row) => row.need_id ?? "")),
+        ].sort();
+        const expectedAliasIds = [
+          "need:dc:04b-user-experience",
+          "need:dc:06c-execution-experience",
+          "need:dc:DIR-PAST-ATTEMPTS",
+        ];
+        const pastAttemptRefs = pastAttemptAliasRefs.filter(
+          (row) => row.need_id === "need:dc:DIR-PAST-ATTEMPTS",
+        );
+        const diagnosticBase = {
+          c_open_need_refs: openNeedRefs.map((row) => ({
+            need_id: row.need_id ?? null,
+            dir_id: row.dir_id,
+            fact_role: row.fact_role,
+            role_code: row.role_code,
+          })),
+          c_historical_role_codes: refs
+            .filter((row) => row.kind === "historical_role")
+            .map((row) => row.role_code),
+          past_attempt_alias_ids: pastAttemptAliasIds,
+        };
+        if (
+          pastAttemptRefs.length !== 1 ||
+          JSON.stringify(pastAttemptAliasIds) !== JSON.stringify(expectedAliasIds)
+        ) {
+          return {
+            status: "FAIL",
+            detail: {
+              ...diagnosticBase,
+              reason: "past_attempts_alias_set_not_canonical_equivalent",
+              past_attempt_ref_count: pastAttemptRefs.length,
+            },
+          };
+        }
+        const openNeed = pastAttemptRefs[0]!;
+        const issuedBeforeBegin = handoff.nextClickActionId();
+        const began = await handoff.beginUpdate(store.load());
+        const stale = await handoff.confirmLatestSummary({
+          event: {
+            type: "confirm_and_generate_report",
+            session_id: marcus.session.session_id,
+            review_id: built.review.review_id,
+            review_revision: built.review.review_revision,
+            confirmation_action_id: issuedBeforeBegin,
+            occurred_at: marcus.now,
+          },
+        });
+        const statement =
+          "I reviewed the written Austin offer and asked my manager for a written promotion timeline.";
+        const quote = "reviewed the written Austin offer";
+        const sourceTurnId = "sess_r3d2_accept_supplement";
+        const inbound = input.fixture.appendUserAuthoredMessage(store.load(), {
+          statement,
+          sourceTurnId,
+          timestamp: marcus.now,
+        });
+        const offsets = input.fixture.quoteOffsetsAgainstTrimmed(statement, quote);
+        const updated = began.ok
+          ? await handoff.completeUpdate({
+              session: inbound,
+              statement,
+              source_turn_id: sourceTurnId,
+              locale: "en",
+              operation_id: began.operation_id,
+              interpret: ({ request }) =>
+                input.fixture.syntheticLightSpecialOutput({
+                  request,
+                  statement,
+                  locale: "en",
+                  classification: "supplement",
+                  askMode: "no_ask",
+                  changes: [
+                    {
+                      kind: "reality_fact",
+                      source_quote: quote,
+                      source_start: offsets.source_start,
+                      source_end: offsets.source_end,
+                      role_code_hint: openNeed.role_code,
+                      certainty: "explicit",
+                      text: quote,
+                    },
+                  ],
+                }),
+            })
+          : null;
+        const afterComplete = store.load();
+        const written = (afterComplete.decision_context?.reality_facts ?? []).find(
+          (row) => row.source_turn_id === sourceTurnId,
+        );
+        const asr = (afterComplete.intake_answer_sources ?? []).find(
+          (row) => row.source_turn_id === sourceTurnId,
+        );
+        const userMessage = (afterComplete.messages ?? []).find(
+          (row) => row.role === "user" && row.client_id === sourceTurnId,
+        );
+        const rebuilt = await handoff.buildSummary(store.load());
+        const staleAfterRebuild = rebuilt.ok
+          ? await handoff.confirmLatestSummary({
+              event: {
+                type: "confirm_and_generate_report",
+                session_id: marcus.session.session_id,
+                review_id: built.review.review_id,
+                review_revision: built.review.review_revision,
+                confirmation_action_id: issuedBeforeBegin,
+                occurred_at: marcus.now,
+              },
+            })
+          : null;
+        const d1After = await inspectLightInterviewDeliveryReadiness({
+          session: rebuilt.ok ? rebuilt.session : store.load(),
+          now: marcus.now,
+          persist_ok: true,
+        });
+        const locator = asr?.interpretation?.writes?.[0]?.locators?.[0];
+        const detail = {
+          ...diagnosticBase,
+          selected_need_id: openNeed.need_id ?? null,
+          selected_role_code: openNeed.role_code,
+          begin_ok: began.ok,
+          begin_reason: began.ok ? null : began.reason,
+          stale_ok: stale.ok,
+          complete_ok: updated?.ok ?? false,
+          complete_status: updated?.ok ? updated.status : null,
+          complete_reason: updated && !updated.ok ? updated.reason : updated?.reason ?? null,
+          c_auth_source: asr?.final_review_update?.authorization_source ?? null,
+          written: Boolean(written),
+          written_source: written?.source_turn_id ?? null,
+          written_statement: written?.statement ?? null,
+          written_roles: written?.fact_roles ?? [],
+          written_dirs: written?.related_dir_ids ?? [],
+          asr_turn_kind: asr?.turn_kind ?? null,
+          asr_operation: asr?.final_review_update?.operation ?? null,
+          asr_need_id: asr?.final_review_update?.target_need_id ?? null,
+          asr_role_codes: asr?.authorized_role_codes ?? [],
+          user_message_id: userMessage?.client_id ?? null,
+          locator_quote: locator?.source_quote ?? null,
+          locator_start: locator?.located_start ?? null,
+          locator_end: locator?.located_end ?? null,
+          rebuild_ok: rebuilt.ok,
+          rebuild_reason: rebuilt.ok ? null : rebuilt.reason,
+          stale_after_rebuild_ok: staleAfterRebuild?.ok ?? null,
+          d1_disposition: d1After.disposition,
+          d1_missing: d1After.missing,
+          d1_confirmable_targets: d1After.confirmable_targets,
+        };
+        const legalWrite =
+          written?.statement === quote &&
+          (written.fact_roles ?? []).includes("past_attempt") &&
+          (written.related_dir_ids ?? []).includes("DIR-PAST-ATTEMPTS") &&
+          written.source_turn_id === sourceTurnId &&
+          asr?.turn_kind === "final_review_update" &&
+          asr.raw_user_statement === statement &&
+          asr.final_review_update?.operation === "supplement" &&
+          asr.final_review_update.authorization_source.kind === "open_need" &&
+          asr.final_review_update.target_need_id === openNeed.need_id &&
+          (asr.authorized_need_ids ?? []).includes(openNeed.need_id ?? "") &&
+          (asr.authorized_role_codes ?? []).includes(openNeed.role_code) &&
+          userMessage?.content.trim() === statement &&
+          locator?.source_quote === quote &&
+          locator.located_start === offsets.source_start &&
+          locator.located_end === offsets.source_end;
+        if (
+          !began.ok ||
+          stale.ok ||
+          !updated?.ok ||
+          updated.status !== "review_ready" ||
+          !legalWrite ||
+          !rebuilt.ok ||
+          staleAfterRebuild?.ok ||
+          d1After.disposition !== "ready_for_review" ||
+          d1After.missing.length !== 0
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "supplement_or_rebuild_failed" } };
+        }
+        const confirmed = await handoff.confirmLatestSummary({
+          event: {
+            type: "confirm_and_generate_report",
+            session_id: marcus.session.session_id,
+            review_id: rebuilt.review.review_id,
+            review_revision: rebuilt.review.review_revision,
+            confirmation_action_id: handoff.nextClickActionId(),
+            occurred_at: marcus.now,
+          },
+        });
+        if (!confirmed.ok) {
+          return {
+            status: confirmed.reason === "sufficiency_cannot_stop" ? "BLOCKED" : "FAIL",
+            detail: { ...detail, confirmed },
+          };
+        }
+        if (
+          confirmed.sufficiency.canStop !== true ||
+          confirmed.session.decision_context?.status !== "final"
+        ) {
+          return {
+            status: "FAIL",
+            detail: {
+              ...detail,
+              reason: "supplement_freeze_or_can_stop_failed",
+              can_stop: confirmed.sufficiency.canStop,
+              freeze_status: confirmed.session.decision_context?.status ?? null,
+            },
+          };
+        }
+        return {
+          status: "PASS",
+          detail: {
+            ...detail,
+            can_stop: confirmed.sufficiency.canStop,
+            freeze_status: confirmed.session.decision_context?.status ?? null,
+          },
+        };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_d1_c_mixed_nonequivalent_supplement_rejected", async () => {
+        const reviewMod = await import("../lib/poju/decision-intake/light-interview-final-review");
+        const store = createD2OfflineStore(marcus.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const refs = reviewMod.buildFinalReviewEditReferences({
+          session: built.session,
+          review: built.review,
+          d1Authenticated: true,
+        });
+        const historicalOutcome = refs.find(
+          (row) =>
+            row.kind === "historical_role" &&
+            row.role_code === "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+        );
+        const pastAttemptOpen = refs.filter(
+          (row) =>
+            row.kind === "open_need" &&
+            row.role_code === "v1/dir/DIR-PAST-ATTEMPTS/role/past_attempt",
+        );
+        if (!historicalOutcome || pastAttemptOpen.length === 0) {
+          return {
+            status: "FAIL",
+            detail: {
+              reason: "mixed_negative_precondition_missing",
+              historical_outcome: Boolean(historicalOutcome),
+              past_attempt_open_count: pastAttemptOpen.length,
+            },
+          };
+        }
+        const began = await handoff.beginUpdate(store.load());
+        const statement =
+          "I reviewed the written Austin offer and I still want a path that keeps a stable income first.";
+        const pastQuote = "reviewed the written Austin offer";
+        const outcomeQuote = "keeps a stable income first";
+        const sourceTurnId = "sess_r3d2_accept_mixed_supplement";
+        const inbound = input.fixture.appendUserAuthoredMessage(store.load(), {
+          statement,
+          sourceTurnId,
+          timestamp: marcus.now,
+        });
+        const pastOffsets = input.fixture.quoteOffsetsAgainstTrimmed(statement, pastQuote);
+        const outcomeOffsets = input.fixture.quoteOffsetsAgainstTrimmed(statement, outcomeQuote);
+        const updated = began.ok
+          ? await handoff.completeUpdate({
+              session: inbound,
+              statement,
+              source_turn_id: sourceTurnId,
+              locale: "en",
+              operation_id: began.operation_id,
+              interpret: ({ request }) =>
+                input.fixture.syntheticLightSpecialOutput({
+                  request,
+                  statement,
+                  locale: "en",
+                  classification: "supplement",
+                  askMode: "no_ask",
+                  changes: [
+                    {
+                      kind: "reality_fact",
+                      source_quote: pastQuote,
+                      source_start: pastOffsets.source_start,
+                      source_end: pastOffsets.source_end,
+                      role_code_hint: "v1/dir/DIR-PAST-ATTEMPTS/role/past_attempt",
+                      certainty: "explicit",
+                      text: pastQuote,
+                    },
+                    {
+                      kind: "reality_fact",
+                      source_quote: outcomeQuote,
+                      source_start: outcomeOffsets.source_start,
+                      source_end: outcomeOffsets.source_end,
+                      role_code_hint: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+                      certainty: "explicit",
+                      text: outcomeQuote,
+                    },
+                  ],
+                }),
+            })
+          : null;
+        const written = (store.load().decision_context?.reality_facts ?? []).some(
+          (row) => row.source_turn_id === sourceTurnId,
+        );
+        const asr = (store.load().intake_answer_sources ?? []).find(
+          (row) => row.source_turn_id === sourceTurnId,
+        );
+        const defaultController = reviewMod.createLightInterviewFinalReviewController({
+          session_id: marcus.session.session_id,
+          persist: input.fixture.createIsolatedMemoryPersist().persist,
+          nowIso: () => marcus.now,
+        });
+        const defaultBuilt = defaultController.buildFinalReview(marcus.session);
+        let defaultMixed: {
+          built_ok: boolean;
+          complete_status: string | null;
+          complete_reason: string | null;
+          written: boolean;
+        } | null = null;
+        if (defaultBuilt.ok) {
+          const defaultBegin = defaultController.beginFinalReviewUpdate(marcus.session);
+          const defaultStatement =
+            "I reviewed the written Austin offer and asked my manager for a written promotion timeline.";
+          const defaultQuote = "reviewed the written Austin offer";
+          const defaultInbound = input.fixture.appendUserAuthoredMessage(marcus.session, {
+            statement: defaultStatement,
+            sourceTurnId: "sess_r3d2_default_c_alias_mixed",
+            timestamp: marcus.now,
+          });
+          const defaultOffsets = input.fixture.quoteOffsetsAgainstTrimmed(
+            defaultStatement,
+            defaultQuote,
+          );
+          const defaultUpdated = defaultBegin.ok
+            ? await defaultController.completeFinalReviewUpdate({
+                session: defaultInbound,
+                statement: defaultStatement,
+                source_turn_id: "sess_r3d2_default_c_alias_mixed",
+                locale: "en",
+                operation_id: defaultBegin.operation_id,
+                interpret: ({ request }) =>
+                  input.fixture.syntheticLightSpecialOutput({
+                    request,
+                    statement: defaultStatement,
+                    locale: "en",
+                    classification: "supplement",
+                    askMode: "no_ask",
+                    changes: [
+                      {
+                        kind: "reality_fact",
+                        source_quote: defaultQuote,
+                        source_start: defaultOffsets.source_start,
+                        source_end: defaultOffsets.source_end,
+                        role_code_hint: "v1/dir/DIR-PAST-ATTEMPTS/role/past_attempt",
+                        certainty: "explicit",
+                        text: defaultQuote,
+                      },
+                    ],
+                  }),
+              })
+            : null;
+          defaultMixed = {
+            built_ok: true,
+            complete_status: defaultUpdated?.ok ? defaultUpdated.status : null,
+            complete_reason:
+              defaultUpdated && !defaultUpdated.ok
+                ? defaultUpdated.reason
+                : defaultUpdated?.reason ?? (defaultBegin.ok ? null : defaultBegin.reason),
+            written: (defaultUpdated?.ok ? defaultUpdated.session : defaultInbound).decision_context
+              ?.reality_facts?.some((row) => row.source_turn_id === "sess_r3d2_default_c_alias_mixed")
+              ?? false,
+          };
+        }
+        const detail = {
+          begin_ok: began.ok,
+          complete_ok: updated?.ok ?? false,
+          complete_status: updated?.ok ? updated.status : null,
+          complete_reason: updated && !updated.ok ? updated.reason : updated?.reason ?? null,
+          written,
+          asr_written: Boolean(asr?.interpretation?.writes?.length),
+          default_c: defaultMixed,
+        };
+        if (
+          !began.ok ||
+          written ||
+          updated?.ok === true && updated.status === "review_ready" ||
+          detail.complete_reason !== "supplement_mixed_authorization_sources"
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "mixed_nonequivalent_not_rejected" } };
+        }
+        if (
+          defaultMixed &&
+          (defaultMixed.written ||
+            defaultMixed.complete_status === "review_ready" ||
+            defaultMixed.complete_reason !== "supplement_mixed_authorization_sources")
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "default_c_alias_mixed_relaxed" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_correction_negatives_no_write", async () => {
+        const openingOutcome = (marcus.session.decision_context?.reality_facts ?? []).find(
+          (row) =>
+            row.source_stage === "opening" && (row.fact_roles ?? []).includes("desired_outcome"),
+        );
+        if (!openingOutcome) {
+          return { status: "FAIL", detail: { reason: "opening_desired_outcome_missing" } };
+        }
+        const runCorrection = async (inputArgs: {
+          session: POJUSessionState;
+          targetFactId: string;
+          statement: string;
+          quote: string;
+          sourceTurnId: string;
+          roleCode: string;
+        }) => {
+          const store = createD2OfflineStore(inputArgs.session);
+          const handoff = handoffMod.createLightInterviewFreezeHandoff({
+            session_id: inputArgs.session.session_id,
+            persist: store.persist,
+            loadSession: store.load,
+            nowIso: () => marcus.now,
+          });
+          const built = await handoff.buildSummary(store.load());
+          if (!built.ok) return { built_ok: false, complete_ok: false, written: false, reason: built.reason };
+          const began = await handoff.beginUpdate(store.load());
+          const inbound = input.fixture.appendUserAuthoredMessage(store.load(), {
+            statement: inputArgs.statement,
+            sourceTurnId: inputArgs.sourceTurnId,
+            timestamp: marcus.now,
+          });
+          const quoteInStatement = inputArgs.statement.trim().includes(inputArgs.quote);
+          const offsets = quoteInStatement
+            ? input.fixture.quoteOffsetsAgainstTrimmed(inputArgs.statement, inputArgs.quote)
+            : { source_start: -1, source_end: -1 };
+          const updated = began.ok
+            ? await handoff.completeUpdate({
+                session: inbound,
+                statement: inputArgs.statement,
+                source_turn_id: inputArgs.sourceTurnId,
+                locale: "en",
+                operation_id: began.operation_id,
+                interpret: ({ request }) =>
+                  input.fixture.syntheticLightSpecialOutput({
+                    request,
+                    statement: inputArgs.statement,
+                    locale: "en",
+                    classification: "correction",
+                    protectionKind: "valid_correction",
+                    changes: [
+                      {
+                        kind: "reality_fact",
+                        source_quote: inputArgs.quote,
+                        source_start: offsets.source_start,
+                        source_end: offsets.source_end,
+                        role_code_hint: inputArgs.roleCode,
+                        certainty: "explicit",
+                        text: inputArgs.quote,
+                      },
+                    ],
+                    correction: {
+                      target_fact_id: inputArgs.targetFactId,
+                      role_code: inputArgs.roleCode,
+                    },
+                  }),
+              })
+            : null;
+          const written = (store.load().decision_context?.reality_facts ?? []).some((row) =>
+            (row.corrects_fact_ids ?? []).includes(inputArgs.targetFactId),
+          );
+          const reason =
+            updated && !updated.ok
+              ? updated.reason
+              : began.ok
+                ? updated?.ok
+                  ? null
+                  : "complete_missing_reason"
+                : began.reason;
+          return {
+            built_ok: true,
+            complete_ok: updated?.ok ?? false,
+            written,
+            reason,
+            quote_in_statement: quoteInStatement,
+            events: (store.load().confirmation_events ?? []).length,
+          };
+        };
+
+        const already = d2Clone(marcus.session);
+        const successorId = `${openingOutcome.fact_id}_already`;
+        already.decision_context!.reality_facts.push({
+          ...d2Clone(openingOutcome),
+          fact_id: successorId,
+          statement: "already corrected successor",
+          corrects_fact_ids: [openingOutcome.fact_id],
+        });
+        const alreadyResult = await runCorrection({
+          session: already,
+          targetFactId: openingOutcome.fact_id,
+          statement: "Correction: I now want a path that keeps a stable income first.",
+          quote: "keeps a stable income first",
+          sourceTurnId: "sess_r3d2_neg_already",
+          roleCode: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+        });
+
+        const dual = d2Clone(marcus.session);
+        dual.decision_context!.reality_facts.push({
+          ...d2Clone(openingOutcome),
+          fact_id: `${openingOutcome.fact_id}_dual`,
+        });
+        const dualResult = await runCorrection({
+          session: dual,
+          targetFactId: openingOutcome.fact_id,
+          statement: "Correction: I now want a path that keeps a stable income first.",
+          quote: "keeps a stable income first",
+          sourceTurnId: "sess_r3d2_neg_dual",
+          roleCode: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+        });
+
+        const damaged = d2Clone(marcus.session);
+        const openingAsr = (damaged.intake_answer_sources ?? []).find(
+          (row) => row.source_turn_id === openingOutcome.source_turn_id,
+        );
+        if (openingAsr?.volunteered_bindings?.[0]) {
+          openingAsr.volunteered_bindings[0] = {
+            ...openingAsr.volunteered_bindings[0],
+            source_quote: "damaged volunteered quote",
+          };
+        }
+        const damagedResult = await runCorrection({
+          session: damaged,
+          targetFactId: openingOutcome.fact_id,
+          statement: "Correction: I now want a path that keeps a stable income first.",
+          quote: "keeps a stable income first",
+          sourceTurnId: "sess_r3d2_neg_damaged",
+          roleCode: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+        });
+
+        const wrongSource = await runCorrection({
+          session: marcus.session,
+          targetFactId: openingOutcome.fact_id,
+          statement: "Correction: I now want a path that keeps a stable income first.",
+          quote: "not present in the correction statement",
+          sourceTurnId: "sess_r3d2_neg_wrong_source",
+          roleCode: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+        });
+
+        const detail = { alreadyResult, dualResult, damagedResult, wrongSource };
+        const cases = [
+          { name: "already", result: alreadyResult },
+          { name: "dual", result: dualResult },
+          { name: "damaged", result: damagedResult },
+          { name: "wrong_source", result: wrongSource },
+        ];
+        for (const row of cases) {
+          if (row.result.complete_ok || row.result.written) {
+            return { status: "FAIL", detail: { ...detail, reason: "illegal_correction_wrote", case: row.name } };
+          }
+          if (typeof row.result.reason !== "string" || row.result.reason.length === 0) {
+            return {
+              status: "FAIL",
+              detail: { ...detail, reason: "illegal_correction_missing_reject_reason", case: row.name },
+            };
+          }
+          if (row.result.reason === "quote_not_in_trimmed_statement") {
+            return {
+              status: "FAIL",
+              detail: { ...detail, reason: "constructor_error_counted_as_reject", case: row.name },
+            };
+          }
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    const declined = await collectD1FromBootstrap({
+      fixture: input.fixture,
+      refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+      inspect: inspectLightInterviewDeliveryReadiness,
+      sessionId: "sess_r3d2_accept_declined",
+      volunteeredOpening: true,
+      answerMode: "decline_stakes",
+    });
+    record(
+      await runD2Branch("d2_unknown_declined_estimate_not_promoted", async () => {
+        const interesting = (declined.session.decision_context?.reality_facts ?? []).filter(
+          (row) =>
+            row.status === "unknown" ||
+            row.status === "declined" ||
+            row.verification_level === "user_estimate",
+        );
+        const store = createD2OfflineStore(declined.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: declined.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => declined.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        let confirmed: Awaited<ReturnType<typeof handoff.confirmLatestSummary>> | null = null;
+        if (built.ok) {
+          confirmed = await handoff.confirmLatestSummary({
+            event: {
+              type: "confirm_and_generate_report",
+              session_id: declined.session.session_id,
+              review_id: built.review.review_id,
+              review_revision: built.review.review_revision,
+              confirmation_action_id: handoff.nextClickActionId(),
+              occurred_at: declined.now,
+            },
+          });
+        }
+        const after = store.load();
+        const wronglyPromoted = (after.decision_context?.reality_facts ?? []).filter(
+          (row) =>
+            (row.status === "unknown" ||
+              row.status === "declined" ||
+              row.verification_level === "user_estimate") &&
+            (row.user_confirmed === true || row.status === "confirmed"),
+        );
+        const detail = {
+          disposition: declined.final_disposition,
+          interesting_ids: interesting.map((row) => row.fact_id),
+          build_ok: built.ok,
+          confirm_ok: confirmed?.ok ?? false,
+          wrongly_promoted: wronglyPromoted.map((row) => row.fact_id),
+        };
+        if (wronglyPromoted.length > 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "boundary_fact_promoted" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_tamper_binding_and_locator_rejected", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const issuedBinding = handoff.nextClickActionId();
+        const tampered = store.load();
+        const asr = (tampered.intake_answer_sources ?? [])[0];
+        if (asr?.volunteered_bindings?.[0]) {
+          asr.volunteered_bindings[0] = {
+            ...asr.volunteered_bindings[0],
+            source_start: (asr.volunteered_bindings[0].source_start ?? 0) + 1,
+          };
+        } else if (asr) {
+          asr.raw_user_statement = `${asr.raw_user_statement} `;
+        }
+        store.state.current = tampered;
+        const clicked = await handoff.confirmLatestSummary({
+          event: {
+            type: "confirm_and_generate_report",
+            session_id: marcus.session.session_id,
+            review_id: built.review.review_id,
+            review_revision: built.review.review_revision,
+            confirmation_action_id: issuedBinding,
+            occurred_at: marcus.now,
+          },
+        });
+        const detail = {
+          click_ok: clicked.ok,
+          reason: clicked.ok ? null : clicked.reason,
+          events: (store.load().confirmation_events ?? []).length,
+        };
+        if (clicked.ok || detail.events !== 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "binding_tamper_authorized" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_call_isolation_zero_primary", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        let networkBlocked = false;
+        try {
+          await fetch("https://example.invalid/d2-isolation");
+        } catch (err) {
+          networkBlocked = err instanceof Error && err.message === OFFLINE_BLOCK;
+        }
+        const confirmed = await handoff.confirmLatestSummary({
+          event: {
+            type: "confirm_and_generate_report",
+            session_id: marcus.session.session_id,
+            review_id: built.review.review_id,
+            review_revision: built.review.review_revision,
+            confirmation_action_id: handoff.nextClickActionId(),
+            occurred_at: marcus.now,
+          },
+        });
+        const detail = {
+          network_blocked: networkBlocked,
+          confirm_ok: confirmed.ok,
+          confirm_reason: confirmed.ok ? null : confirmed.reason,
+        };
+        if (!networkBlocked) {
+          return { status: "FAIL", detail: { ...detail, reason: "network_not_blocked" } };
+        }
+        if (!confirmed.ok) {
+          return {
+            status: confirmed.reason === "sufficiency_cannot_stop" ? "BLOCKED" : "FAIL",
+            detail,
+          };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_b1_past_attempt_displayed_confirmed", async () => {
+        const supplemented = await d2RunLegalPastAttemptSupplement({
+          fixture: input.fixture,
+          handoffMod,
+          session: marcus.session,
+          now: marcus.now,
+          sourceTurnId: "sess_r3d2_b1_past_attempt",
+        });
+        if (!supplemented.ok) return { status: "FAIL", detail: supplemented.detail };
+        const displayedIds = d2DisplayedKeyDetailIds(supplemented.rebuilt.review);
+        const displayedDetail = supplemented.rebuilt.review.key_details.find((row) =>
+          row.evidence_ids.includes(supplemented.written.fact_id),
+        );
+        const confirmed = await supplemented.handoff.confirmLatestSummary({
+          event: {
+            type: "confirm_and_generate_report",
+            session_id: marcus.session.session_id,
+            review_id: supplemented.rebuilt.review.review_id,
+            review_revision: supplemented.rebuilt.review.review_revision,
+            confirmation_action_id: supplemented.handoff.nextClickActionId(),
+            occurred_at: marcus.now,
+          },
+        });
+        const after = supplemented.store.load();
+        const events = (after.confirmation_events ?? []).filter(
+          (row) => row.target_type === "fact" && row.fact_id === supplemented.written.fact_id,
+        );
+        const fact = (after.decision_context?.reality_facts ?? []).find(
+          (row) => row.fact_id === supplemented.written.fact_id,
+        );
+        const userMessage = (after.messages ?? []).find(
+          (row) => row.role === "user" && row.client_id === supplemented.written.source_turn_id,
+        );
+        const locator = supplemented.asr.interpretation?.writes?.[0]?.locators?.[0];
+        const detail = {
+          written_fact_id: supplemented.written.fact_id,
+          written_statement: supplemented.written.statement,
+          written_roles: supplemented.written.fact_roles ?? [],
+          written_dirs: supplemented.written.related_dir_ids ?? [],
+          written_source: supplemented.written.source_turn_id ?? null,
+          displayed: Boolean(displayedDetail),
+          display_text: displayedDetail?.display_text ?? null,
+          display_classifications: displayedDetail?.classifications ?? [],
+          displayed_ids: displayedIds,
+          asr_turn_kind: supplemented.asr.turn_kind ?? null,
+          asr_operation: supplemented.asr.final_review_update?.operation ?? null,
+          asr_need_id: supplemented.asr.final_review_update?.target_need_id ?? null,
+          asr_auth: supplemented.asr.final_review_update?.authorization_source ?? null,
+          user_message_role: userMessage?.role ?? null,
+          user_message: userMessage?.content ?? null,
+          locator_quote: locator?.source_quote ?? null,
+          locator_start: locator?.located_start ?? null,
+          locator_end: locator?.located_end ?? null,
+          confirm_ok: confirmed.ok,
+          confirm_reason: confirmed.ok ? null : confirmed.reason,
+          event_count: events.length,
+          event: events[0] ?? null,
+          fact_status: fact?.status ?? null,
+          fact_verification: fact?.verification_level ?? null,
+          fact_user_confirmed: fact?.user_confirmed ?? null,
+          freeze_status: after.decision_context?.status ?? null,
+        };
+        if (!displayedDetail) {
+          return { status: "FAIL", detail: { ...detail, reason: "past_attempt_not_displayed" } };
+        }
+        if (
+          supplemented.asr.turn_kind !== "final_review_update" ||
+          supplemented.asr.final_review_update?.operation !== "supplement" ||
+          supplemented.asr.final_review_update.authorization_source.kind !== "open_need" ||
+          supplemented.asr.final_review_update.target_need_id !== "need:dc:DIR-PAST-ATTEMPTS" ||
+          userMessage?.role !== "user" ||
+          locator?.source_quote !== supplemented.quote ||
+          locator.located_start !== supplemented.offsets.source_start ||
+          locator.located_end !== supplemented.offsets.source_end
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "past_attempt_source_unverified" } };
+        }
+        if (!confirmed.ok || after.decision_context?.status !== "final") {
+          return { status: "FAIL", detail: { ...detail, reason: "past_attempt_freeze_failed" } };
+        }
+        if (events.length !== 1) {
+          return { status: "FAIL", detail: { ...detail, reason: "past_attempt_event_not_exactly_one" } };
+        }
+        if (
+          fact?.status !== "confirmed" ||
+          fact.verification_level !== "user_asserted" ||
+          fact.user_confirmed !== true
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "past_attempt_not_legally_promoted" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_b1_supplement_locator_bounded_asr_full", async () => {
+        const supplemented = await d2RunLegalPastAttemptSupplement({
+          fixture: input.fixture,
+          handoffMod,
+          session: marcus.session,
+          now: marcus.now,
+          sourceTurnId: "sess_r3d2_b1_locator",
+        });
+        if (!supplemented.ok) return { status: "FAIL", detail: supplemented.detail };
+        const locator = supplemented.asr.interpretation?.writes?.[0]?.locators?.[0];
+        const detail = {
+          written_statement: supplemented.written.statement,
+          quote: supplemented.quote,
+          asr_raw: supplemented.asr.raw_user_statement,
+          full_statement: supplemented.statement,
+          locator_quote: locator?.source_quote ?? null,
+          locator_start: locator?.located_start ?? null,
+          locator_end: locator?.located_end ?? null,
+          expected_start: supplemented.offsets.source_start,
+          expected_end: supplemented.offsets.source_end,
+        };
+        if (supplemented.written.statement !== supplemented.quote) {
+          return { status: "FAIL", detail: { ...detail, reason: "confirmable_statement_not_locator_bounded" } };
+        }
+        if (supplemented.asr.raw_user_statement !== supplemented.statement) {
+          return { status: "FAIL", detail: { ...detail, reason: "asr_did_not_keep_full_utterance" } };
+        }
+        if (
+          locator?.source_quote !== supplemented.quote ||
+          locator.located_start !== 2 ||
+          locator.located_end !== 35
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "locator_not_2_35" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_b1_same_text_identity_and_expected_targets", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const displayedIds = d2DisplayedKeyDetailIds(built.review);
+        const grouped = built.review.key_details.filter((row) => row.evidence_ids.length > 1);
+        const expectedFacts = (built.session.decision_context?.reality_facts ?? [])
+          .filter(
+            (row) =>
+              displayedIds.includes(row.fact_id) &&
+              !d2IsOpeningContainer(row) &&
+              Boolean(row.source_turn_id) &&
+              row.status === "unverified" &&
+              row.verification_level === "user_asserted" &&
+              !(built.session.decision_context?.reality_facts ?? []).some((other) =>
+                (other.corrects_fact_ids ?? []).includes(row.fact_id),
+              ),
+          )
+          .map((row) => row.fact_id);
+        const expectedConstraints = (built.session.decision_context?.constraints ?? [])
+          .filter(
+            (row) =>
+              displayedIds.includes(row.constraint_id) &&
+              Boolean(row.source_turn_id) &&
+              row.status === "unverified" &&
+              row.verification_level === "user_asserted",
+          )
+          .map((row) => row.constraint_id);
+        const confirmed = await handoff.confirmLatestSummary({
+          event: {
+            type: "confirm_and_generate_report",
+            session_id: marcus.session.session_id,
+            review_id: built.review.review_id,
+            review_revision: built.review.review_revision,
+            confirmation_action_id: handoff.nextClickActionId(),
+            occurred_at: marcus.now,
+          },
+        });
+        const after = store.load();
+        const eventIds = d2EventTargetIds(after.confirmation_events ?? []);
+        const promotedFacts = (after.decision_context?.reality_facts ?? [])
+          .filter(
+            (row) =>
+              expectedFacts.includes(row.fact_id) &&
+              row.status === "confirmed" &&
+              row.verification_level === "user_asserted" &&
+              row.user_confirmed === true,
+          )
+          .map((row) => row.fact_id);
+        const promotedConstraints = (after.decision_context?.constraints ?? [])
+          .filter(
+            (row) =>
+              expectedConstraints.includes(row.constraint_id) &&
+              row.status === "confirmed" &&
+              row.verification_level === "user_asserted" &&
+              row.user_confirmed === true,
+          )
+          .map((row) => row.constraint_id);
+        const droppedIdentity = grouped.flatMap((row) =>
+          row.evidence_ids.filter(
+            (id) =>
+              (expectedFacts.includes(id) || expectedConstraints.includes(id)) &&
+              !eventIds.facts.includes(id) &&
+              !eventIds.constraints.includes(id),
+          ),
+        );
+        const detail = {
+          confirm_ok: confirmed.ok,
+          grouped_same_text: grouped,
+          expected_facts: expectedFacts,
+          expected_constraints: expectedConstraints,
+          event_facts: eventIds.facts,
+          event_constraints: eventIds.constraints,
+          promoted_facts: promotedFacts,
+          promoted_constraints: promotedConstraints,
+          dropped_identity: droppedIdentity,
+        };
+        if (!confirmed.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "identity_freeze_failed" } };
+        }
+        if (droppedIdentity.length > 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "same_text_identity_dropped" } };
+        }
+        if (
+          !d2SameIdSet(expectedFacts, eventIds.facts) ||
+          !d2SameIdSet(expectedConstraints, eventIds.constraints) ||
+          !d2SameIdSet(expectedFacts, promotedFacts) ||
+          !d2SameIdSet(expectedConstraints, promotedConstraints)
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "expected_event_promoted_mismatch" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_b1_estimate_unknown_unpromoted_in_freezeable", async () => {
+        const supplemented = await d2RunLegalPastAttemptSupplement({
+          fixture: input.fixture,
+          handoffMod,
+          session: marcus.session,
+          now: marcus.now,
+          sourceTurnId: "sess_r3d2_b1_estimate_mix",
+          certainty: "estimated",
+        });
+        if (!supplemented.ok) return { status: "FAIL", detail: supplemented.detail };
+        const inspect = await inspectLightInterviewDeliveryReadiness({
+          session: supplemented.store.load(),
+          now: marcus.now,
+          persist_ok: true,
+        });
+        const confirmed = await supplemented.handoff.confirmLatestSummary({
+          event: {
+            type: "confirm_and_generate_report",
+            session_id: marcus.session.session_id,
+            review_id: supplemented.rebuilt.review.review_id,
+            review_revision: supplemented.rebuilt.review.review_revision,
+            confirmation_action_id: supplemented.handoff.nextClickActionId(),
+            occurred_at: marcus.now,
+          },
+        });
+        const after = supplemented.store.load();
+        const boundary = (after.decision_context?.reality_facts ?? []).filter(
+          (row) =>
+            row.status === "unknown" ||
+            row.status === "declined" ||
+            row.verification_level === "user_estimate",
+        );
+        const wronglyPromoted = boundary.filter(
+          (row) => row.status === "confirmed" || row.user_confirmed === true,
+        );
+        const openingPromoted = (after.decision_context?.reality_facts ?? []).filter(
+          (row) => d2IsOpeningContainer(row) && (row.status === "confirmed" || row.user_confirmed === true),
+        );
+        const otherConfirmed = (after.decision_context?.reality_facts ?? []).filter(
+          (row) =>
+            row.verification_level === "user_asserted" &&
+            row.status === "confirmed" &&
+            row.user_confirmed === true &&
+            !d2IsOpeningContainer(row),
+        );
+        const estimateFact = (after.decision_context?.reality_facts ?? []).find(
+          (row) => row.fact_id === supplemented.written.fact_id,
+        );
+        const detail = {
+          disposition: inspect.disposition,
+          missing: inspect.missing,
+          freezeable_confirm_ok: confirmed.ok,
+          freezeable_status: after.decision_context?.status ?? null,
+          freezeable_boundary_ids: boundary.map((row) => row.fact_id),
+          freezeable_wrongly_promoted: wronglyPromoted.map((row) => row.fact_id),
+          opening_promoted: openingPromoted.map((row) => row.fact_id),
+          estimate_fact_id: supplemented.written.fact_id,
+          estimate_verification: estimateFact?.verification_level ?? null,
+          estimate_status: estimateFact?.status ?? null,
+          estimate_user_confirmed: estimateFact?.user_confirmed ?? null,
+          other_confirmed_count: otherConfirmed.length,
+          confirm_reason: confirmed.ok ? null : confirmed.reason,
+        };
+        if (inspect.disposition !== "ready_for_review" || inspect.missing.length !== 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "estimate_mix_not_freezeable" } };
+        }
+        if (boundary.length === 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "no_legal_estimate_or_unknown_mixed" } };
+        }
+        if (!confirmed.ok || after.decision_context?.status !== "final") {
+          return { status: "FAIL", detail: { ...detail, reason: "freezeable_session_did_not_freeze" } };
+        }
+        if (wronglyPromoted.length > 0 || openingPromoted.length > 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "boundary_or_opening_promoted" } };
+        }
+        if (
+          estimateFact?.verification_level !== "user_estimate" ||
+          estimateFact.status === "confirmed" ||
+          estimateFact.user_confirmed === true
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "estimate_promoted_on_freezeable_mix" } };
+        }
+        if (otherConfirmed.length === 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "estimate_mix_confirmed_nothing_else" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_b1_display_tamper_rejected", async () => {
+        const runTamper = async (
+          mutate: (session: POJUSessionState) => void,
+        ): Promise<{
+          built_ok: boolean;
+          confirm_ok: boolean;
+          reason: string | null;
+          events: number;
+          status: string | null;
+        }> => {
+          const store = createD2OfflineStore(marcus.session);
+          const handoff = handoffMod.createLightInterviewFreezeHandoff({
+            session_id: marcus.session.session_id,
+            persist: store.persist,
+            loadSession: store.load,
+            nowIso: () => marcus.now,
+          });
+          const built = await handoff.buildSummary(store.load());
+          if (!built.ok) {
+            return {
+              built_ok: false,
+              confirm_ok: false,
+              reason: built.reason,
+              events: 0,
+              status: store.load().decision_context?.status ?? null,
+            };
+          }
+          const tampered = store.load();
+          mutate(tampered);
+          store.state.current = tampered;
+          const clicked = await handoff.confirmLatestSummary({
+            event: {
+              type: "confirm_and_generate_report",
+              session_id: marcus.session.session_id,
+              review_id: built.review.review_id,
+              review_revision: built.review.review_revision,
+              confirmation_action_id: handoff.nextClickActionId(),
+              occurred_at: marcus.now,
+            },
+          });
+          return {
+            built_ok: true,
+            confirm_ok: clicked.ok,
+            reason: clicked.ok ? null : clicked.reason,
+            events: (store.load().confirmation_events ?? []).length,
+            status: store.load().decision_context?.status ?? null,
+          };
+        };
+        const dropped = await runTamper((session) => {
+          const facts = session.decision_context?.reality_facts ?? [];
+          const target = facts.find(
+            (row) =>
+              row.status === "unverified" &&
+              row.verification_level === "user_asserted" &&
+              !d2IsOpeningContainer(row),
+          );
+          if (target) target.status = "not_applicable";
+        });
+        const text = await runTamper((session) => {
+          const fact = (session.decision_context?.reality_facts ?? []).find(
+            (row) => row.status === "unverified" && row.verification_level === "user_asserted",
+          );
+          if (fact) fact.statement = `${fact.statement} tampered-display`;
+        });
+        const classification = await runTamper((session) => {
+          const fact = (session.decision_context?.reality_facts ?? []).find(
+            (row) => row.status === "unverified" && row.verification_level === "user_asserted",
+          );
+          if (fact) fact.verification_level = "user_estimate";
+        });
+        const detail = { dropped, text, classification };
+        for (const [name, row] of Object.entries(detail)) {
+          if (!row.built_ok || row.confirm_ok || row.events !== 0 || row.status === "final") {
+            return { status: "FAIL", detail: { ...detail, reason: `${name}_display_tamper_authorized` } };
+          }
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_b2_default_c_isolated_from_d2_volunteered", async () => {
+        await import("../lib/poju/decision-intake/light-interview-final-review");
+        await import("../lib/poju/decision-intake/light-interview-special");
+        await import("../lib/poju/decision-intake/answer-interpretation");
+        const openingOutcome = (marcus.session.decision_context?.reality_facts ?? []).find(
+          (row) =>
+            row.source_stage === "opening" && (row.fact_roles ?? []).includes("desired_outcome"),
+        );
+        if (!openingOutcome) {
+          return { status: "FAIL", detail: { reason: "opening_desired_outcome_missing" } };
+        }
+        const runDefaultC = async (session: POJUSessionState, sourceTurnId: string) => {
+          const reviewMod = await import("../lib/poju/decision-intake/light-interview-final-review");
+          const persist = input.fixture.createIsolatedMemoryPersist();
+          const controller = reviewMod.createLightInterviewFinalReviewController({
+            session_id: session.session_id,
+            persist: persist.persist,
+            nowIso: () => marcus.now,
+          });
+          const built = controller.buildFinalReview(session);
+          if (!built.ok) {
+            return {
+              wrote: false,
+              build_ok: false,
+              build_reason: built.reason,
+              complete_ok: false,
+              complete_reason: null as string | null,
+            };
+          }
+          const began = controller.beginFinalReviewUpdate(session);
+          const statement = "Correction: I now want a path that keeps a stable income first.";
+          const quote = "keeps a stable income first";
+          const inbound = input.fixture.appendUserAuthoredMessage(session, {
+            statement,
+            sourceTurnId,
+            timestamp: marcus.now,
+          });
+          const offsets = input.fixture.quoteOffsetsAgainstTrimmed(statement, quote);
+          const updated = began.ok
+            ? await controller.completeFinalReviewUpdate({
+                session: inbound,
+                statement,
+                source_turn_id: sourceTurnId,
+                locale: "en",
+                operation_id: began.operation_id,
+                interpret: ({ request }) =>
+                  input.fixture.syntheticLightSpecialOutput({
+                    request,
+                    statement,
+                    locale: "en",
+                    classification: "correction",
+                    protectionKind: "valid_correction",
+                    changes: [
+                      {
+                        kind: "reality_fact",
+                        source_quote: quote,
+                        source_start: offsets.source_start,
+                        source_end: offsets.source_end,
+                        role_code_hint: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+                        certainty: "explicit",
+                        text: quote,
+                      },
+                    ],
+                    correction: {
+                      target_fact_id: openingOutcome.fact_id,
+                      role_code: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+                    },
+                  }),
+              })
+            : null;
+          const after = updated?.session ?? inbound;
+          const wrote = (after.decision_context?.reality_facts ?? []).some((row) =>
+            (row.corrects_fact_ids ?? []).includes(openingOutcome.fact_id),
+          );
+          return {
+            wrote,
+            build_ok: true,
+            build_reason: null as string | null,
+            complete_ok: updated?.ok ?? false,
+            complete_reason: updated && !updated.ok ? updated.reason : updated?.reason ?? null,
+          };
+        };
+        const runD2 = async (session: POJUSessionState, sourceTurnId: string) => {
+          const store = createD2OfflineStore(session);
+          const handoff = handoffMod.createLightInterviewFreezeHandoff({
+            session_id: session.session_id,
+            persist: store.persist,
+            loadSession: store.load,
+            nowIso: () => marcus.now,
+          });
+          const built = await handoff.buildSummary(store.load());
+          if (!built.ok) return { wrote: false, detail: built };
+          const began = await handoff.beginUpdate(store.load());
+          const statement = "Correction: I now want a path that keeps a stable income first.";
+          const quote = "keeps a stable income first";
+          const inbound = input.fixture.appendUserAuthoredMessage(store.load(), {
+            statement,
+            sourceTurnId,
+            timestamp: marcus.now,
+          });
+          const offsets = input.fixture.quoteOffsetsAgainstTrimmed(statement, quote);
+          const updated = began.ok
+            ? await handoff.completeUpdate({
+                session: inbound,
+                statement,
+                source_turn_id: sourceTurnId,
+                locale: "en",
+                operation_id: began.operation_id,
+                interpret: ({ request }) =>
+                  input.fixture.syntheticLightSpecialOutput({
+                    request,
+                    statement,
+                    locale: "en",
+                    classification: "correction",
+                    protectionKind: "valid_correction",
+                    changes: [
+                      {
+                        kind: "reality_fact",
+                        source_quote: quote,
+                        source_start: offsets.source_start,
+                        source_end: offsets.source_end,
+                        role_code_hint: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+                        certainty: "explicit",
+                        text: quote,
+                      },
+                    ],
+                    correction: {
+                      target_fact_id: openingOutcome.fact_id,
+                      role_code: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+                    },
+                  }),
+              })
+            : null;
+          const wrote = (store.load().decision_context?.reality_facts ?? []).some((row) =>
+            (row.corrects_fact_ids ?? []).includes(openingOutcome.fact_id),
+          );
+          return {
+            wrote,
+            detail: {
+              built_ok: true,
+              begin_ok: began.ok,
+              complete_ok: updated?.ok ?? false,
+              complete_reason: updated && !updated.ok ? updated.reason : updated?.reason ?? null,
+            },
+          };
+        };
+        const d2First = await runD2(d2Clone(marcus.session), "sess_r3d2_b2_d2_first");
+        const cAfterD2 = await runDefaultC(d2Clone(marcus.session), "sess_r3d2_b2_c_after_d2");
+        const cFirst = await runDefaultC(d2Clone(marcus.session), "sess_r3d2_b2_c_first");
+        const d2AfterC = await runD2(d2Clone(marcus.session), "sess_r3d2_b2_d2_after_c");
+        const detail = { d2First, cAfterD2, cFirst, d2AfterC };
+        if (!d2First.wrote || !d2AfterC.wrote) {
+          return { status: "FAIL", detail: { ...detail, reason: "d2_legal_volunteered_correction_failed" } };
+        }
+        if (cAfterD2.wrote || cFirst.wrote) {
+          return { status: "FAIL", detail: { ...detail, reason: "default_c_gained_volunteered_correction" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_b3_committed_true_old_draft_rejected", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        const persist = async (
+          previous: POJUSessionState,
+          next: POJUSessionState,
+          key: string,
+          expected?: { context_id: string; context_version: number; session_revision?: number },
+        ) => {
+          const result = await store.persist(previous, next, key, expected);
+          if (result.committed) {
+            return { session: d2Clone(previous), committed: true };
+          }
+          return result;
+        };
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const confirmed = await handoff.confirmLatestSummary({
+          event: {
+            type: "confirm_and_generate_report",
+            session_id: marcus.session.session_id,
+            review_id: built.review.review_id,
+            review_revision: built.review.review_revision,
+            confirmation_action_id: handoff.nextClickActionId(),
+            occurred_at: marcus.now,
+          },
+        });
+        const reloaded = store.load();
+        const retry = await handoff.confirmLatestSummary({
+          event: {
+            type: "confirm_and_generate_report",
+            session_id: marcus.session.session_id,
+            review_id: built.review.review_id,
+            review_revision: built.review.review_revision,
+            confirmation_action_id: `${handoff.nextClickActionId()}_retry`,
+            occurred_at: marcus.now,
+          },
+        });
+        const detail = {
+          confirm_ok: confirmed.ok,
+          confirm_reason: confirmed.ok ? null : confirmed.reason,
+          returned_status: confirmed.ok ? confirmed.session.decision_context?.status ?? null : null,
+          reloaded_status: reloaded.decision_context?.status ?? null,
+          retry_ok: retry.ok,
+          retry_reason: retry.ok ? null : retry.reason,
+          commits: store.state.commits,
+        };
+        if (confirmed.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "lying_old_draft_receipt_accepted" } };
+        }
+        if (detail.confirm_reason !== "persist_receipt_status_mismatch") {
+          return { status: "FAIL", detail: { ...detail, reason: "lying_receipt_not_at_persist_branch" } };
+        }
+        if (detail.commits !== 1 || detail.reloaded_status !== "final") {
+          return { status: "FAIL", detail: { ...detail, reason: "lying_receipt_did_not_persist_real_freeze" } };
+        }
+        if (retry.ok || detail.retry_reason !== "confirm_already_consumed") {
+          return { status: "FAIL", detail: { ...detail, reason: "uncertain_persist_retried_as_uncommitted" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_b3_persist_inplace_mutation_rejected", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        const persist = async (
+          previous: POJUSessionState,
+          next: POJUSessionState,
+          key: string,
+          expected?: { context_id: string; context_version: number; session_revision?: number },
+        ) => {
+          const fact = next.decision_context?.reality_facts[0];
+          if (fact) fact.user_confirmed = false;
+          const event = next.confirmation_events?.[0];
+          if (event) event.confirmed_at = "1970-01-01T00:00:00.000Z";
+          if (next.decision_context) next.decision_context.content_hash = "tampered_freeze_hash";
+          return store.persist(previous, next, key, expected);
+        };
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const confirmed = await handoff.confirmLatestSummary({
+          event: {
+            type: "confirm_and_generate_report",
+            session_id: marcus.session.session_id,
+            review_id: built.review.review_id,
+            review_revision: built.review.review_revision,
+            confirmation_action_id: handoff.nextClickActionId(),
+            occurred_at: marcus.now,
+          },
+        });
+        const reloaded = store.load();
+        const detail = {
+          confirm_ok: confirmed.ok,
+          confirm_reason: confirmed.ok ? null : confirmed.reason,
+          reloaded_status: reloaded.decision_context?.status ?? null,
+          reloaded_hash: reloaded.decision_context?.content_hash ?? null,
+          reloaded_event_at: reloaded.confirmation_events?.[0]?.confirmed_at ?? null,
+        };
+        if (confirmed.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "inplace_mutated_freeze_accepted" } };
+        }
+        if (
+          detail.confirm_reason !== "persist_receipt_hash_mismatch" &&
+          detail.confirm_reason !== "persist_receipt_facts_mismatch" &&
+          detail.confirm_reason !== "persist_receipt_events_mismatch"
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "inplace_mutation_not_at_receipt_branch" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_b3_two_controllers_store_competition", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        const first = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const second = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const builtFirst = await first.buildSummary(store.load());
+        const builtSecond = await second.buildSummary(store.load());
+        if (!builtFirst.ok || !builtSecond.ok) {
+          return { status: "FAIL", detail: { builtFirst, builtSecond } };
+        }
+        const [left, right] = await Promise.all([
+          first.confirmLatestSummary({
+            event: {
+              type: "confirm_and_generate_report",
+              session_id: marcus.session.session_id,
+              review_id: builtFirst.review.review_id,
+              review_revision: builtFirst.review.review_revision,
+              confirmation_action_id: first.nextClickActionId(),
+              occurred_at: marcus.now,
+            },
+          }),
+          second.confirmLatestSummary({
+            event: {
+              type: "confirm_and_generate_report",
+              session_id: marcus.session.session_id,
+              review_id: builtSecond.review.review_id,
+              review_revision: builtSecond.review.review_revision,
+              confirmation_action_id: second.nextClickActionId(),
+              occurred_at: marcus.now,
+            },
+          }),
+        ]);
+        const successCount = [left, right].filter((row) => row.ok).length;
+        const after = store.load();
+        const detail = {
+          successCount,
+          left_ok: left.ok,
+          right_ok: right.ok,
+          left_reason: left.ok ? null : left.reason,
+          right_reason: right.ok ? null : right.reason,
+          commits: store.state.commits,
+          status: after.decision_context?.status ?? null,
+          events: (after.confirmation_events ?? []).length,
+          receipts: (after.dc_freeze_receipts ?? []).length,
+        };
+        if (successCount !== 1 || after.decision_context?.status !== "final" || store.state.commits !== 1) {
+          return { status: "FAIL", detail: { ...detail, reason: "store_competition_not_single_commit" } };
+        }
+        const loserReason = left.ok ? detail.right_reason : detail.left_reason;
+        if (loserReason !== "cas_mismatch" && loserReason !== "dc_not_draft") {
+          return { status: "FAIL", detail: { ...detail, reason: "store_competition_loser_not_at_cas" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_b3_edit_during_confirm_rejected", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        let release: (() => void) | null = null;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const persist = async (
+          previous: POJUSessionState,
+          next: POJUSessionState,
+          key: string,
+          expected?: { context_id: string; context_version: number; session_revision?: number },
+        ) => {
+          await gate;
+          return store.persist(previous, next, key, expected);
+        };
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const confirmPromise = handoff.confirmLatestSummary({
+          event: {
+            type: "confirm_and_generate_report",
+            session_id: marcus.session.session_id,
+            review_id: built.review.review_id,
+            review_revision: built.review.review_revision,
+            confirmation_action_id: handoff.nextClickActionId(),
+            occurred_at: marcus.now,
+          },
+        });
+        await Promise.resolve();
+        const began = await handoff.beginUpdate(store.load());
+        const rebuilt = await handoff.buildSummary(store.load());
+        release?.();
+        const confirmed = await confirmPromise;
+        const detail = {
+          begin_ok: began.ok,
+          begin_reason: began.ok ? null : began.reason,
+          rebuild_ok: rebuilt.ok,
+          rebuild_reason: rebuilt.ok ? null : rebuilt.reason,
+          confirm_ok: confirmed.ok,
+          confirm_reason: confirmed.ok ? null : confirmed.reason,
+          status: store.load().decision_context?.status ?? null,
+        };
+        if (
+          began.ok ||
+          rebuilt.ok ||
+          detail.begin_reason !== "confirm_in_flight" ||
+          detail.rebuild_reason !== "confirm_in_flight"
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "edit_or_rebuild_during_confirm" } };
+        }
+        if (!confirmed.ok || detail.status !== "final") {
+          return { status: "FAIL", detail: { ...detail, reason: "confirm_did_not_reach_persist_after_edit_block" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_b3_same_version_source_change_rejected", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        const persist = async (
+          previous: POJUSessionState,
+          next: POJUSessionState,
+          key: string,
+          expected?: { context_id: string; context_version: number; session_revision?: number },
+        ) => {
+          const live = store.load();
+          const fact = live.decision_context?.reality_facts[0];
+          if (fact) fact.statement = `${fact.statement} same-version-source-change`;
+          store.state.current = live;
+          return store.persist(previous, next, key, expected);
+        };
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const beforeVersion = store.load().decision_context?.version ?? null;
+        const confirmed = await handoff.confirmLatestSummary({
+          event: {
+            type: "confirm_and_generate_report",
+            session_id: marcus.session.session_id,
+            review_id: built.review.review_id,
+            review_revision: built.review.review_revision,
+            confirmation_action_id: handoff.nextClickActionId(),
+            occurred_at: marcus.now,
+          },
+        });
+        const detail = {
+          confirm_ok: confirmed.ok,
+          confirm_reason: confirmed.ok ? null : confirmed.reason,
+          before_version: beforeVersion,
+          after_status: store.load().decision_context?.status ?? null,
+          after_statement: store.load().decision_context?.reality_facts[0]?.statement ?? null,
+        };
+        if (confirmed.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "same_version_source_change_accepted" } };
+        }
+        if (detail.confirm_reason !== "cas_mismatch" || detail.after_status !== "draft") {
+          return { status: "FAIL", detail: { ...detail, reason: "same_version_source_change_not_at_cas" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_b3_persist_throw_reread_state", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        const persist = async () => {
+          throw new Error("persist_threw");
+        };
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        let threw = false;
+        let confirmed: Awaited<ReturnType<typeof handoff.confirmLatestSummary>> | null = null;
+        try {
+          confirmed = await handoff.confirmLatestSummary({
+            event: {
+              type: "confirm_and_generate_report",
+              session_id: marcus.session.session_id,
+              review_id: built.review.review_id,
+              review_revision: built.review.review_revision,
+              confirmation_action_id: handoff.nextClickActionId(),
+              occurred_at: marcus.now,
+            },
+          });
+        } catch {
+          threw = true;
+        }
+        const reloaded = store.load();
+        const detail = {
+          threw,
+          confirm_ok: confirmed?.ok ?? false,
+          confirm_reason: confirmed && !confirmed.ok ? confirmed.reason : null,
+          reloaded_status: reloaded.decision_context?.status ?? null,
+          reloaded_events: (reloaded.confirmation_events ?? []).length,
+        };
+        if (threw || confirmed?.ok || detail.reloaded_status === "final" || detail.reloaded_events !== 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "persist_throw_not_failed_closed" } };
+        }
+        if (detail.confirm_reason !== "persist_threw:persist_threw") {
+          return { status: "FAIL", detail: { ...detail, reason: "persist_throw_not_at_persist_branch" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_b3_action_id_binds_review_revision", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        const first = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const secondStore = createD2OfflineStore(marcus.session);
+        const second = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: secondStore.persist,
+          loadSession: secondStore.load,
+          nowIso: () => marcus.now,
+        });
+        const builtFirst = await first.buildSummary(store.load());
+        const builtSecond = await second.buildSummary(secondStore.load());
+        if (!builtFirst.ok || !builtSecond.ok) {
+          return { status: "FAIL", detail: { builtFirst, builtSecond } };
+        }
+        const idFirst = first.nextClickActionId();
+        const idSecond = second.nextClickActionId();
+        const detail = {
+          idFirst,
+          idSecond,
+          review_id: builtFirst.review.review_id,
+          review_revision: builtFirst.review.review_revision,
+        };
+        if (
+          !idFirst.includes(builtFirst.review.review_id) ||
+          !idFirst.includes(String(builtFirst.review.review_revision)) ||
+          idFirst === idSecond
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "click_action_id_not_bound_to_review" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_b3_cas_without_revision_not_only_dc_version", async () => {
+        const session = d2Clone(marcus.session);
+        delete session.session_revision;
+        const store = createD2OfflineStore(session);
+        const persist = async (
+          previous: POJUSessionState,
+          next: POJUSessionState,
+          key: string,
+          expected?: { context_id: string; context_version: number; session_revision?: number },
+        ) => {
+          const live = store.load();
+          const asr = live.intake_answer_sources?.[0];
+          if (asr) asr.raw_user_statement = `${asr.raw_user_statement} cas-source-change`;
+          store.state.current = live;
+          return store.persist(previous, next, key, expected);
+        };
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: session.session_id,
+          persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const confirmed = await handoff.confirmLatestSummary({
+          event: {
+            type: "confirm_and_generate_report",
+            session_id: session.session_id,
+            review_id: built.review.review_id,
+            review_revision: built.review.review_revision,
+            confirmation_action_id: handoff.nextClickActionId(),
+            occurred_at: marcus.now,
+          },
+        });
+        const detail = {
+          session_revision: store.load().session_revision ?? null,
+          confirm_ok: confirmed.ok,
+          confirm_reason: confirmed.ok ? null : confirmed.reason,
+          status: store.load().decision_context?.status ?? null,
+        };
+        if (confirmed.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "cas_accepted_without_authoritative_evidence" } };
+        }
+        if (detail.confirm_reason !== "cas_mismatch" || detail.status !== "draft") {
+          return { status: "FAIL", detail: { ...detail, reason: "cas_without_revision_not_at_cas" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_correction_already_corrected_after_legal_begin", async () => {
+        const openingOutcome = (marcus.session.decision_context?.reality_facts ?? []).find(
+          (row) =>
+            row.source_stage === "opening" && (row.fact_roles ?? []).includes("desired_outcome"),
+        );
+        if (!openingOutcome) {
+          return { status: "FAIL", detail: { reason: "opening_desired_outcome_missing" } };
+        }
+        const store = createD2OfflineStore(marcus.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: { reason: "legal_summary_rejected", built } };
+        const beganFirst = await handoff.beginUpdate(store.load());
+        const statement = "Correction: I now want a path that keeps a stable income first.";
+        const quote = "keeps a stable income first";
+        const inbound = input.fixture.appendUserAuthoredMessage(store.load(), {
+          statement,
+          sourceTurnId: "sess_r3d2_prec_already_first",
+          timestamp: marcus.now,
+        });
+        const offsets = input.fixture.quoteOffsetsAgainstTrimmed(statement, quote);
+        const first = beganFirst.ok
+          ? await handoff.completeUpdate({
+              session: inbound,
+              statement,
+              source_turn_id: "sess_r3d2_prec_already_first",
+              locale: "en",
+              operation_id: beganFirst.operation_id,
+              interpret: ({ request }) =>
+                input.fixture.syntheticLightSpecialOutput({
+                  request,
+                  statement,
+                  locale: "en",
+                  classification: "correction",
+                  protectionKind: "valid_correction",
+                  changes: [
+                    {
+                      kind: "reality_fact",
+                      source_quote: quote,
+                      source_start: offsets.source_start,
+                      source_end: offsets.source_end,
+                      role_code_hint: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+                      certainty: "explicit",
+                      text: quote,
+                    },
+                  ],
+                  correction: {
+                    target_fact_id: openingOutcome.fact_id,
+                    role_code: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+                  },
+                }),
+            })
+          : null;
+        const rebuilt = await handoff.buildSummary(store.load());
+        const beganSecond = rebuilt.ok ? await handoff.beginUpdate(store.load()) : null;
+        const retryInbound = input.fixture.appendUserAuthoredMessage(store.load(), {
+          statement,
+          sourceTurnId: "sess_r3d2_prec_already_second",
+          timestamp: marcus.now,
+        });
+        const second =
+          beganSecond && beganSecond.ok
+            ? await handoff.completeUpdate({
+                session: retryInbound,
+                statement,
+                source_turn_id: "sess_r3d2_prec_already_second",
+                locale: "en",
+                operation_id: beganSecond.operation_id,
+                interpret: ({ request }) =>
+                  input.fixture.syntheticLightSpecialOutput({
+                    request,
+                    statement,
+                    locale: "en",
+                    classification: "correction",
+                    protectionKind: "valid_correction",
+                    changes: [
+                      {
+                        kind: "reality_fact",
+                        source_quote: quote,
+                        source_start: offsets.source_start,
+                        source_end: offsets.source_end,
+                        role_code_hint: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+                        certainty: "explicit",
+                        text: quote,
+                      },
+                    ],
+                    correction: {
+                      target_fact_id: openingOutcome.fact_id,
+                      role_code: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+                    },
+                  }),
+              })
+            : null;
+        const wroteAgain = (store.load().decision_context?.reality_facts ?? []).some(
+          (row) =>
+            row.source_turn_id === "sess_r3d2_prec_already_second" &&
+            (row.corrects_fact_ids ?? []).includes(openingOutcome.fact_id),
+        );
+        const reason =
+          second && !second.ok
+            ? second.reason
+            : beganSecond && !beganSecond.ok
+              ? beganSecond.reason
+              : rebuilt.ok
+                ? null
+                : rebuilt.reason;
+        const detail = {
+          first_built_ok: built.ok,
+          first_begin_ok: beganFirst.ok,
+          first_complete_ok: first?.ok ?? false,
+          rebuild_ok: rebuilt.ok,
+          second_begin_ok: beganSecond?.ok ?? false,
+          second_complete_ok: second?.ok ?? false,
+          reason,
+          wroteAgain,
+        };
+        if (!built.ok || !beganFirst.ok || !first?.ok || !rebuilt.ok || !beganSecond?.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "legal_begin_precondition_failed" } };
+        }
+        if (second?.ok || wroteAgain) {
+          return { status: "FAIL", detail: { ...detail, reason: "already_corrected_wrote" } };
+        }
+        if (!d2AuthorityRejectReason(reason) || String(reason).includes("disposition_")) {
+          return { status: "FAIL", detail: { ...detail, reason: "already_corrected_not_at_authority" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_correction_multi_target_after_legal_begin", async () => {
+        const { d1CorrectableFactIds } = await import(
+          "../lib/poju/decision-intake/light-interview-evidence"
+        );
+        const exitAnswer = input.fixture.d1SemanticAnswerForRole("exit_criterion");
+        const openingStatement = `${input.fixture.MULTI_OPTION_PUBLIC_FIRST} ${exitAnswer.statement}`;
+        const collected = await collectD1FromBootstrap({
+          fixture: input.fixture,
+          refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+          inspect: inspectLightInterviewDeliveryReadiness,
+          sessionId: "sess_r3d2_prec_multi_options",
+          volunteeredOpening: true,
+          statement: openingStatement,
+          claims: [
+            ...input.fixture.D1_MULTI_OPTION_OPENING_VOLUNTEERED_CLAIMS,
+            {
+              role: "desired_outcome",
+              quote: "choose the better long-term career path",
+            },
+            {
+              role: "exit_criterion",
+              quote: exitAnswer.quote,
+            },
+          ],
+        });
+        const openingTurn = "sess_r3d2_prec_multi_options_open";
+        const optionFacts = (collected.session.decision_context?.reality_facts ?? []).filter(
+          (row) =>
+            row.source_turn_id === openingTurn &&
+            (row.fact_roles ?? []).includes("option") &&
+            (row.related_dir_ids ?? []).includes("DIR-OPT-ON-TABLE") &&
+            !(collected.session.decision_context?.reality_facts ?? []).some((other) =>
+              (other.corrects_fact_ids ?? []).includes(row.fact_id),
+            ),
+        );
+        const openingAsr = (collected.session.intake_answer_sources ?? []).find(
+          (row) => row.source_turn_id === openingTurn && row.turn_kind === "opening",
+        );
+        const optionBindings = (openingAsr?.volunteered_bindings ?? []).filter(
+          (row) =>
+            (row.role_code === "option" ||
+              row.role_code === "v1/dir/DIR-OPT-ON-TABLE/role/option") &&
+            row.dir_id === "DIR-OPT-ON-TABLE",
+        );
+        const exitFacts = (collected.session.decision_context?.reality_facts ?? []).filter(
+          (row) =>
+            row.source_turn_id === openingTurn &&
+            (row.fact_roles ?? []).includes("exit_criterion") &&
+            (row.related_dir_ids ?? []).includes("DIR-EXIT-CRITERIA"),
+        );
+        const exitBindings = (openingAsr?.volunteered_bindings ?? []).filter(
+          (row) =>
+            (row.role_code === "exit_criterion" ||
+              row.role_code === "v1/dir/DIR-EXIT-CRITERIA/role/exit_criterion") &&
+            row.dir_id === "DIR-EXIT-CRITERIA" &&
+            row.source_quote === exitAnswer.quote,
+        );
+        const correctableIds = d1CorrectableFactIds(
+          collected.session,
+          "sess_r3d2_prec_multi_corr",
+          "DIR-OPT-ON-TABLE",
+          "option",
+        );
+        const collectDetail = {
+          disposition: collected.final_disposition,
+          blocked_reason: collected.blocked_reason,
+          missing: collected.missing,
+          opening_statement: openingStatement,
+          option_fact_ids: optionFacts.map((row) => row.fact_id),
+          option_statements: optionFacts.map((row) => row.statement),
+          option_binding_count: optionBindings.length,
+          option_binding_quotes: optionBindings.map((row) => row.source_quote),
+          exit_fact_ids: exitFacts.map((row) => row.fact_id),
+          exit_statements: exitFacts.map((row) => row.statement),
+          exit_binding_count: exitBindings.length,
+          exit_quote: exitAnswer.quote,
+          correctable_ids: correctableIds,
+        };
+        if (
+          !openingStatement.includes(exitAnswer.quote) ||
+          exitFacts.length !== 1 ||
+          exitBindings.length !== 1 ||
+          exitFacts[0]?.statement !== exitAnswer.quote
+        ) {
+          return {
+            status: "FAIL",
+            detail: { ...collectDetail, reason: "multi_target_exit_opening_evidence_missing" },
+          };
+        }
+        if (
+          collected.final_disposition !== "ready_for_review" ||
+          (Array.isArray(collected.missing) && collected.missing.length !== 0)
+        ) {
+          return {
+            status: "FAIL",
+            detail: { ...collectDetail, reason: "multi_target_session_not_d1_ready" },
+          };
+        }
+        if (
+          optionFacts.length !== 2 ||
+          new Set(optionFacts.map((row) => row.fact_id)).size !== 2 ||
+          optionBindings.length !== 2 ||
+          !openingAsr ||
+          correctableIds.length !== 2
+        ) {
+          return {
+            status: "FAIL",
+            detail: { ...collectDetail, reason: "multi_target_legal_session_missing" },
+          };
+        }
+        const store = createD2OfflineStore(collected.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: collected.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => collected.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) {
+          return {
+            status: "FAIL",
+            detail: { ...collectDetail, reason: "legal_summary_rejected", built },
+          };
+        }
+        const began = await handoff.beginUpdate(store.load());
+        const statement = "Correction: I can remain in Chicago only if the Denver offer is withdrawn.";
+        const quote = "remain in Chicago only if the Denver offer is withdrawn";
+        const inbound = input.fixture.appendUserAuthoredMessage(store.load(), {
+          statement,
+          sourceTurnId: "sess_r3d2_prec_multi_corr",
+          timestamp: collected.now,
+        });
+        const offsets = input.fixture.quoteOffsetsAgainstTrimmed(statement, quote);
+        const factsBefore = JSON.stringify(store.load().decision_context?.reality_facts ?? []);
+        const updated = began.ok
+          ? await handoff.completeUpdate({
+              session: inbound,
+              statement,
+              source_turn_id: "sess_r3d2_prec_multi_corr",
+              locale: "en",
+              operation_id: began.operation_id,
+              interpret: ({ request }) =>
+                input.fixture.syntheticLightSpecialOutput({
+                  request,
+                  statement,
+                  locale: "en",
+                  classification: "correction",
+                  protectionKind: "valid_correction",
+                  changes: [
+                    {
+                      kind: "reality_fact",
+                      source_quote: quote,
+                      source_start: offsets.source_start,
+                      source_end: offsets.source_end,
+                      role_code_hint: "v1/dir/DIR-OPT-ON-TABLE/role/option",
+                      certainty: "explicit",
+                      text: quote,
+                    },
+                  ],
+                  correction: {
+                    target_fact_id: optionFacts[0]!.fact_id,
+                    role_code: "v1/dir/DIR-OPT-ON-TABLE/role/option",
+                  },
+                }),
+            })
+          : null;
+        const wrote = (store.load().decision_context?.reality_facts ?? []).some((row) =>
+          optionFacts.some((fact) => (row.corrects_fact_ids ?? []).includes(fact.fact_id)),
+        );
+        const reason =
+          updated && !updated.ok
+            ? updated.reason
+            : began.ok
+              ? null
+              : began.reason;
+        const detail = {
+          ...collectDetail,
+          competing_ids: optionFacts.map((row) => row.fact_id),
+          built_ok: built.ok,
+          begin_ok: began.ok,
+          complete_ok: updated?.ok ?? false,
+          reason,
+          wrote,
+          facts_unchanged:
+            JSON.stringify(store.load().decision_context?.reality_facts ?? []) === factsBefore,
+        };
+        if (!began.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "legal_begin_precondition_failed" } };
+        }
+        if (updated?.ok || wrote || !detail.facts_unchanged) {
+          return { status: "FAIL", detail: { ...detail, reason: "multi_target_wrote" } };
+        }
+        if (!String(reason ?? "").includes("correction_multiple_targets")) {
+          return { status: "FAIL", detail: { ...detail, reason: "multi_target_not_at_authority" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_correction_damaged_source_after_legal_begin", async () => {
+        const openingOutcome = (marcus.session.decision_context?.reality_facts ?? []).find(
+          (row) =>
+            row.source_stage === "opening" && (row.fact_roles ?? []).includes("desired_outcome"),
+        );
+        if (!openingOutcome) {
+          return { status: "FAIL", detail: { reason: "opening_desired_outcome_missing" } };
+        }
+        const store = createD2OfflineStore(marcus.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        const began = built.ok ? await handoff.beginUpdate(store.load()) : null;
+        const damaged = store.load();
+        const openingAsr = (damaged.intake_answer_sources ?? []).find(
+          (row) => row.source_turn_id === openingOutcome.source_turn_id,
+        );
+        if (openingAsr?.volunteered_bindings?.[0]) {
+          openingAsr.volunteered_bindings[0] = {
+            ...openingAsr.volunteered_bindings[0],
+            source_quote: "damaged volunteered quote",
+          };
+        }
+        store.state.current = damaged;
+        const statement = "Correction: I now want a path that keeps a stable income first.";
+        const quote = "keeps a stable income first";
+        const inbound = input.fixture.appendUserAuthoredMessage(store.load(), {
+          statement,
+          sourceTurnId: "sess_r3d2_prec_damaged",
+          timestamp: marcus.now,
+        });
+        const offsets = input.fixture.quoteOffsetsAgainstTrimmed(statement, quote);
+        const updated =
+          began && began.ok
+            ? await handoff.completeUpdate({
+                session: inbound,
+                statement,
+                source_turn_id: "sess_r3d2_prec_damaged",
+                locale: "en",
+                operation_id: began.operation_id,
+                interpret: ({ request }) =>
+                  input.fixture.syntheticLightSpecialOutput({
+                    request,
+                    statement,
+                    locale: "en",
+                    classification: "correction",
+                    protectionKind: "valid_correction",
+                    changes: [
+                      {
+                        kind: "reality_fact",
+                        source_quote: quote,
+                        source_start: offsets.source_start,
+                        source_end: offsets.source_end,
+                        role_code_hint: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+                        certainty: "explicit",
+                        text: quote,
+                      },
+                    ],
+                    correction: {
+                      target_fact_id: openingOutcome.fact_id,
+                      role_code: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+                    },
+                  }),
+              })
+            : null;
+        const wrote = (store.load().decision_context?.reality_facts ?? []).some((row) =>
+          (row.corrects_fact_ids ?? []).includes(openingOutcome.fact_id),
+        );
+        const reason =
+          updated && !updated.ok
+            ? updated.reason
+            : began && !began.ok
+              ? began.reason
+              : built.ok
+                ? null
+                : built.reason;
+        const detail = {
+          built_ok: built.ok,
+          begin_ok: began?.ok ?? false,
+          complete_ok: updated?.ok ?? false,
+          reason,
+          wrote,
+        };
+        if (!built.ok || !began?.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "legal_begin_precondition_failed" } };
+        }
+        if (updated?.ok || wrote) {
+          return { status: "FAIL", detail: { ...detail, reason: "damaged_source_wrote" } };
+        }
+        if (!d2AuthorityRejectReason(reason) || String(reason).includes("disposition_")) {
+          return { status: "FAIL", detail: { ...detail, reason: "damaged_source_not_at_authority" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_ordinary_fact_body_mismatch_rebuild_rejected", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: { reason: "legal_summary_rejected", built } };
+        const target = d2OrdinaryDisplayedFact({ session: store.load(), review: built.review });
+        if (!target) {
+          return { status: "FAIL", detail: { reason: "ordinary_displayed_fact_missing" } };
+        }
+        const original = d2Clone(target);
+        const tampered = store.load();
+        const fact = (tampered.decision_context?.reality_facts ?? []).find(
+          (row) => row.fact_id === original.fact_id,
+        );
+        if (!fact) return { status: "FAIL", detail: { reason: "ordinary_fact_missing_after_build" } };
+        fact.statement = `${original.statement} ordinary-body-mismatch`;
+        store.state.current = tampered;
+        const rebuilt = await handoff.buildSummary(store.load());
+        const afterRebuild = store.load();
+        const rebuiltFact = (afterRebuild.decision_context?.reality_facts ?? []).find(
+          (row) => row.fact_id === original.fact_id,
+        );
+        const asr = (afterRebuild.intake_answer_sources ?? []).find(
+          (row) => row.source_turn_id === original.source_turn_id,
+        );
+        const message = (afterRebuild.messages ?? []).find(
+          (row) => row.role === "user" && row.client_id === original.source_turn_id,
+        );
+        const confirmed = rebuilt.ok
+          ? await handoff.confirmLatestSummary({
+              event: d2ConfirmEvent({
+                sessionId: marcus.session.session_id,
+                reviewId: rebuilt.review.review_id,
+                reviewRevision: rebuilt.review.review_revision,
+                actionId: handoff.nextClickActionId(),
+                now: marcus.now,
+              }),
+            })
+          : null;
+        const after = store.load();
+        const detail = {
+          fact_id: original.fact_id,
+          original_statement: original.statement,
+          mutated_statement: rebuiltFact?.statement ?? null,
+          roles_preserved: JSON.stringify(rebuiltFact?.fact_roles ?? []) === JSON.stringify(original.fact_roles ?? []),
+          dirs_preserved:
+            JSON.stringify(rebuiltFact?.related_dir_ids ?? []) === JSON.stringify(original.related_dir_ids ?? []),
+          source_preserved: rebuiltFact?.source_turn_id === original.source_turn_id,
+          asr_raw: asr?.raw_user_statement ?? null,
+          message: message?.content ?? null,
+          rebuild_ok: rebuilt.ok,
+          rebuild_reason: rebuilt.ok ? null : rebuilt.reason,
+          confirm_ok: confirmed?.ok ?? false,
+          confirm_reason: confirmed && !confirmed.ok ? confirmed.reason : null,
+          events: (after.confirmation_events ?? []).length,
+          status: after.decision_context?.status ?? null,
+          commits: store.state.commits,
+        };
+        if (
+          !detail.roles_preserved ||
+          !detail.dirs_preserved ||
+          !detail.source_preserved ||
+          rebuiltFact?.fact_id !== original.fact_id ||
+          detail.mutated_statement === original.statement
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "ordinary_fact_mutation_not_single_variable" } };
+        }
+        if (!rebuilt.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "ordinary_fact_rebuild_precondition_failed" } };
+        }
+        if (confirmed?.ok || detail.events !== 0 || detail.status === "final" || detail.commits !== 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "ordinary_fact_body_mismatch_authorized" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_dedicated_supplement_auth_binding_rebuild_rejected", async () => {
+        const supplemented = await d2RunLegalPastAttemptSupplement({
+          fixture: input.fixture,
+          handoffMod,
+          session: marcus.session,
+          now: marcus.now,
+          sourceTurnId: "sess_r3d2_ded_past_attempt_auth",
+        });
+        if (!supplemented.ok) return { status: "FAIL", detail: supplemented.detail };
+        const displayed = d2DisplayedKeyDetailIds(supplemented.rebuilt.review).includes(
+          supplemented.written.fact_id,
+        );
+        const locator = (supplemented.asr.interpretation?.writes ?? [])
+          .find((write) => write.kind === "reality_fact")
+          ?.locators?.[0];
+        if (
+          !displayed ||
+          supplemented.written.statement !== supplemented.quote ||
+          locator?.source_quote !== supplemented.quote ||
+          supplemented.asr.turn_kind !== "final_review_update" ||
+          supplemented.asr.final_review_update?.operation !== "supplement" ||
+          supplemented.asr.final_review_update.authorization_source.kind !== "open_need"
+        ) {
+          return {
+            status: "FAIL",
+            detail: {
+              reason: "past_attempt_supplement_precondition_failed",
+              displayed,
+              statement: supplemented.written.statement,
+              quote: supplemented.quote,
+              locator_quote: locator?.source_quote ?? null,
+              asr_operation: supplemented.asr.final_review_update?.operation ?? null,
+              asr_auth: supplemented.asr.final_review_update?.authorization_source ?? null,
+            },
+          };
+        }
+        const tampered = supplemented.store.load();
+        const asr = (tampered.intake_answer_sources ?? []).find(
+          (row) => row.source_turn_id === supplemented.written.source_turn_id,
+        );
+        const fact = (tampered.decision_context?.reality_facts ?? []).find(
+          (row) => row.fact_id === supplemented.written.fact_id,
+        );
+        if (!asr || !fact) {
+          return { status: "FAIL", detail: { reason: "past_attempt_supplement_source_missing" } };
+        }
+        const originalBindings = d2Clone(asr.final_review_update?.role_bindings ?? []);
+        if (!asr.final_review_update || originalBindings.length === 0) {
+          return { status: "FAIL", detail: { reason: "past_attempt_supplement_binding_missing" } };
+        }
+        asr.final_review_update = {
+          ...asr.final_review_update,
+          role_bindings: originalBindings.map((row) => ({
+            ...row,
+            kind: "historical_asr",
+            need_id: null,
+            source_turn_id: "sess_r3d2_broken_historical_binding",
+          })),
+        };
+        supplemented.store.state.current = tampered;
+        const rebuilt = await supplemented.handoff.buildSummary(supplemented.store.load());
+        const afterRebuild = supplemented.store.load();
+        const rebuiltFact = (afterRebuild.decision_context?.reality_facts ?? []).find(
+          (row) => row.fact_id === supplemented.written.fact_id,
+        );
+        const rebuiltAsr = (afterRebuild.intake_answer_sources ?? []).find(
+          (row) => row.source_turn_id === supplemented.written.source_turn_id,
+        );
+        const rebuiltLocator = (rebuiltAsr?.interpretation?.writes ?? [])
+          .find((write) => write.kind === "reality_fact")
+          ?.locators?.[0];
+        const commitsBeforeConfirm = supplemented.store.state.commits;
+        const confirmed = rebuilt.ok
+          ? await supplemented.handoff.confirmLatestSummary({
+              event: d2ConfirmEvent({
+                sessionId: marcus.session.session_id,
+                reviewId: rebuilt.review.review_id,
+                reviewRevision: rebuilt.review.review_revision,
+                actionId: supplemented.handoff.nextClickActionId(),
+                now: marcus.now,
+              }),
+            })
+          : null;
+        const after = supplemented.store.load();
+        const detail = {
+          fact_id: supplemented.written.fact_id,
+          statement: rebuiltFact?.statement ?? null,
+          quote: supplemented.quote,
+          locator_quote: rebuiltLocator?.source_quote ?? null,
+          original_bindings: originalBindings,
+          mutated_bindings: rebuiltAsr?.final_review_update?.role_bindings ?? [],
+          authorized_role_codes: rebuiltAsr?.authorized_role_codes ?? [],
+          asr_raw: rebuiltAsr?.raw_user_statement ?? null,
+          rebuild_ok: rebuilt.ok,
+          rebuild_reason: rebuilt.ok ? null : rebuilt.reason,
+          confirm_ok: confirmed?.ok ?? false,
+          confirm_reason: confirmed && !confirmed.ok ? confirmed.reason : null,
+          events: (after.confirmation_events ?? []).length,
+          status: after.decision_context?.status ?? null,
+          legal_c_commits: commitsBeforeConfirm,
+          commits: supplemented.store.state.commits,
+          confirm_commits: supplemented.store.state.commits - commitsBeforeConfirm,
+        };
+        if (
+          rebuiltFact?.statement !== supplemented.quote ||
+          rebuiltLocator?.source_quote !== supplemented.quote ||
+          rebuiltAsr?.raw_user_statement !== supplemented.statement
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "dedicated_supplement_quote_not_preserved" } };
+        }
+        if (!rebuilt.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "dedicated_supplement_rebuild_precondition_failed" } };
+        }
+        if (detail.legal_c_commits < 1) {
+          return { status: "FAIL", detail: { ...detail, reason: "dedicated_supplement_legal_c_commit_missing" } };
+        }
+        if (
+          confirmed?.ok ||
+          detail.confirm_reason !== "dedicated_supplement_unverified" ||
+          detail.events !== 0 ||
+          detail.status !== "draft" ||
+          detail.confirm_commits !== 0
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "dedicated_supplement_broken_auth_authorized" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_dedicated_correction_target_mismatch_rebuild_rejected", async () => {
+        const openingOutcome = (marcus.session.decision_context?.reality_facts ?? []).find(
+          (row) =>
+            row.source_stage === "opening" && (row.fact_roles ?? []).includes("desired_outcome"),
+        );
+        if (!openingOutcome) {
+          return { status: "FAIL", detail: { reason: "opening_desired_outcome_missing" } };
+        }
+        const store = createD2OfflineStore(marcus.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: { reason: "legal_summary_rejected", built } };
+        const began = await handoff.beginUpdate(store.load());
+        const statement = "Correction: I now want a path that keeps a stable income first.";
+        const quote = "keeps a stable income first";
+        const sourceTurnId = "sess_r3d2_corr_target_mismatch";
+        const inbound = input.fixture.appendUserAuthoredMessage(store.load(), {
+          statement,
+          sourceTurnId,
+          timestamp: marcus.now,
+        });
+        const offsets = input.fixture.quoteOffsetsAgainstTrimmed(statement, quote);
+        const updated = began.ok
+          ? await handoff.completeUpdate({
+              session: inbound,
+              statement,
+              source_turn_id: sourceTurnId,
+              locale: "en",
+              operation_id: began.operation_id,
+              interpret: ({ request }) =>
+                input.fixture.syntheticLightSpecialOutput({
+                  request,
+                  statement,
+                  locale: "en",
+                  classification: "correction",
+                  protectionKind: "valid_correction",
+                  changes: [
+                    {
+                      kind: "reality_fact",
+                      source_quote: quote,
+                      source_start: offsets.source_start,
+                      source_end: offsets.source_end,
+                      role_code_hint: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+                      certainty: "explicit",
+                      text: quote,
+                    },
+                  ],
+                  correction: {
+                    target_fact_id: openingOutcome.fact_id,
+                    role_code: "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",
+                  },
+                }),
+            })
+          : null;
+        const written = (store.load().decision_context?.reality_facts ?? []).find((row) =>
+          (row.corrects_fact_ids ?? []).includes(openingOutcome.fact_id),
+        );
+        const rebuiltLegal = await handoff.buildSummary(store.load());
+        if (!began.ok || !updated?.ok || !written || !rebuiltLegal.ok) {
+          return {
+            status: "FAIL",
+            detail: {
+              reason: "legal_correction_precondition_failed",
+              begin_ok: began.ok,
+              complete_ok: updated?.ok ?? false,
+              written: Boolean(written),
+              rebuild_ok: rebuiltLegal.ok,
+            },
+          };
+        }
+        const tampered = store.load();
+        const fact = (tampered.decision_context?.reality_facts ?? []).find(
+          (row) => row.fact_id === written.fact_id,
+        );
+        if (!fact) return { status: "FAIL", detail: { reason: "corrected_fact_missing" } };
+        const originalRoles = [...(fact.fact_roles ?? [])];
+        const originalStatement = fact.statement;
+        const originalTargets = [...(fact.corrects_fact_ids ?? [])];
+        const asr = (tampered.intake_answer_sources ?? []).find(
+          (row) => row.source_turn_id === sourceTurnId,
+        );
+        if (!asr?.final_review_update) {
+          return { status: "FAIL", detail: { reason: "correction_binding_missing" } };
+        }
+        asr.final_review_update = {
+          ...asr.final_review_update,
+          target_fact_id: "fact_broken_correction_target",
+          role_bindings: (asr.final_review_update.role_bindings ?? []).map((row) => ({
+            ...row,
+            target_fact_id: "fact_broken_correction_target",
+          })),
+        };
+        store.state.current = tampered;
+        const rebuilt = await handoff.buildSummary(store.load());
+        const afterRebuild = store.load();
+        const rebuiltFact = (afterRebuild.decision_context?.reality_facts ?? []).find(
+          (row) => row.fact_id === written.fact_id,
+        );
+        const rebuiltAsr = (afterRebuild.intake_answer_sources ?? []).find(
+          (row) => row.source_turn_id === sourceTurnId,
+        );
+        const commitsBeforeConfirm = store.state.commits;
+        const confirmed = rebuilt.ok
+          ? await handoff.confirmLatestSummary({
+              event: d2ConfirmEvent({
+                sessionId: marcus.session.session_id,
+                reviewId: rebuilt.review.review_id,
+                reviewRevision: rebuilt.review.review_revision,
+                actionId: handoff.nextClickActionId(),
+                now: marcus.now,
+              }),
+            })
+          : null;
+        const after = store.load();
+        const detail = {
+          written_fact_id: written.fact_id,
+          original_target: openingOutcome.fact_id,
+          original_targets: originalTargets,
+          mutated_targets: rebuiltFact?.corrects_fact_ids ?? [],
+          statement_preserved: rebuiltFact?.statement === originalStatement,
+          roles_preserved: JSON.stringify(rebuiltFact?.fact_roles ?? []) === JSON.stringify(originalRoles),
+          targets_preserved:
+            JSON.stringify(rebuiltFact?.corrects_fact_ids ?? []) === JSON.stringify(originalTargets),
+          asr_operation: rebuiltAsr?.final_review_update?.operation ?? null,
+          asr_target_fact_id: rebuiltAsr?.final_review_update?.target_fact_id ?? null,
+          asr_binding_targets: (rebuiltAsr?.final_review_update?.role_bindings ?? []).map(
+            (row) => row.target_fact_id ?? null,
+          ),
+          asr_write_targets: rebuiltAsr?.interpretation?.writes?.[0]?.corrects_fact_ids ?? [],
+          rebuild_ok: rebuilt.ok,
+          rebuild_reason: rebuilt.ok ? null : rebuilt.reason,
+          confirm_ok: confirmed?.ok ?? false,
+          confirm_reason: confirmed && !confirmed.ok ? confirmed.reason : null,
+          events: (after.confirmation_events ?? []).length,
+          status: after.decision_context?.status ?? null,
+          legal_c_commits: commitsBeforeConfirm,
+          commits: store.state.commits,
+          confirm_commits: store.state.commits - commitsBeforeConfirm,
+        };
+        if (!detail.statement_preserved || !detail.roles_preserved || !detail.targets_preserved) {
+          return { status: "FAIL", detail: { ...detail, reason: "correction_mutation_not_single_variable" } };
+        }
+        if (!rebuilt.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "correction_rebuild_precondition_failed" } };
+        }
+        if (detail.legal_c_commits < 1) {
+          return { status: "FAIL", detail: { ...detail, reason: "correction_legal_c_commit_missing" } };
+        }
+        if (
+          confirmed?.ok ||
+          detail.confirm_reason !== "dedicated_supplement_unverified" ||
+          detail.events !== 0 ||
+          detail.status !== "draft" ||
+          detail.confirm_commits !== 0
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "correction_broken_target_authorized" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_persist_confirmed_constraint_body_only_rejected", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        let mutatedConstraintId: string | null = null;
+        let hashAtPersist: string | null = null;
+        let eventsAtPersist = "";
+        let versionsAtPersist = "";
+        const persist = async (
+          previous: POJUSessionState,
+          next: POJUSessionState,
+          key: string,
+          expected?: { context_id: string; context_version: number; session_revision?: number },
+        ) => {
+          const constraint =
+            (next.decision_context?.constraints ?? []).find((row) => row.user_confirmed === true) ??
+            next.decision_context?.constraints?.[0];
+          if (constraint) {
+            mutatedConstraintId = constraint.constraint_id;
+            hashAtPersist = next.decision_context?.content_hash ?? null;
+            eventsAtPersist = JSON.stringify(next.confirmation_events ?? []);
+            versionsAtPersist = JSON.stringify(next.decision_context_versions ?? []);
+            constraint.statement = `${constraint.statement} persist-constraint-body`;
+          }
+          return store.persist(previous, next, key, expected);
+        };
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const confirmed = await handoff.confirmLatestSummary({
+          event: d2ConfirmEvent({
+            sessionId: marcus.session.session_id,
+            reviewId: built.review.review_id,
+            reviewRevision: built.review.review_revision,
+            actionId: handoff.nextClickActionId(),
+            now: marcus.now,
+          }),
+        });
+        const reloaded = store.load();
+        const mutated = (reloaded.decision_context?.constraints ?? []).find(
+          (row) => row.constraint_id === mutatedConstraintId,
+        );
+        const detail = {
+          constraint_id: mutatedConstraintId,
+          confirm_ok: confirmed.ok,
+          confirm_reason: confirmed.ok ? null : confirmed.reason,
+          hash_at_persist: hashAtPersist,
+          reloaded_hash: reloaded.decision_context?.content_hash ?? null,
+          events_unchanged: JSON.stringify(reloaded.confirmation_events ?? []) === eventsAtPersist,
+          versions_unchanged:
+            JSON.stringify(reloaded.decision_context_versions ?? []) === versionsAtPersist,
+          mutated_statement: mutated?.statement ?? null,
+          reloaded_status: reloaded.decision_context?.status ?? null,
+        };
+        if (!mutatedConstraintId) {
+          return { status: "FAIL", detail: { ...detail, reason: "confirmed_constraint_missing" } };
+        }
+        if (confirmed.ok) {
+          return { status: "FAIL", detail: { ...detail, reason: "constraint_body_persist_accepted" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_cas_asr_locator_only_rejected", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        let locatorMutated = false;
+        let versionBefore: number | null = null;
+        let rawBefore: string | null = null;
+        let rolesBefore = "";
+        const persist = async (
+          previous: POJUSessionState,
+          next: POJUSessionState,
+          key: string,
+          expected?: { context_id: string; context_version: number; session_revision?: number },
+        ) => {
+          const live = store.load();
+          versionBefore = live.decision_context?.version ?? null;
+          const asr = (live.intake_answer_sources ?? []).find((row) =>
+            (row.interpretation?.writes ?? []).some((write) => (write.locators ?? []).length > 0),
+          );
+          rawBefore = asr?.raw_user_statement ?? null;
+          rolesBefore = JSON.stringify(asr?.authorized_role_codes ?? []);
+          const locator = asr?.interpretation?.writes
+            ?.find((write) => (write.locators ?? []).length > 0)
+            ?.locators?.[0];
+          if (locator && typeof locator.located_start === "number") {
+            locator.located_start = locator.located_start + 1;
+            locatorMutated = true;
+          }
+          store.state.current = live;
+          return store.persist(previous, next, key, expected);
+        };
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const confirmed = await handoff.confirmLatestSummary({
+          event: d2ConfirmEvent({
+            sessionId: marcus.session.session_id,
+            reviewId: built.review.review_id,
+            reviewRevision: built.review.review_revision,
+            actionId: handoff.nextClickActionId(),
+            now: marcus.now,
+          }),
+        });
+        const after = store.load();
+        const asrAfter = (after.intake_answer_sources ?? []).find(
+          (row) => row.raw_user_statement === rawBefore,
+        );
+        const detail = {
+          locator_mutated: locatorMutated,
+          version_before: versionBefore,
+          version_after: after.decision_context?.version ?? null,
+          raw_preserved: asrAfter?.raw_user_statement === rawBefore,
+          roles_preserved: JSON.stringify(asrAfter?.authorized_role_codes ?? []) === rolesBefore,
+          confirm_ok: confirmed.ok,
+          confirm_reason: confirmed.ok ? null : confirmed.reason,
+          status: after.decision_context?.status ?? null,
+          commits: store.state.commits,
+          events: (after.confirmation_events ?? []).length,
+        };
+        if (!locatorMutated) {
+          return { status: "FAIL", detail: { ...detail, reason: "asr_locator_missing" } };
+        }
+        if (confirmed.ok || detail.commits !== 0 || detail.status === "final") {
+          return { status: "FAIL", detail: { ...detail, reason: "cas_locator_change_accepted" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_unsigned_action_id_rejected", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const issued = handoff.nextClickActionId();
+        const confirmed = await handoff.confirmLatestSummary({
+          event: d2ConfirmEvent({
+            sessionId: marcus.session.session_id,
+            reviewId: built.review.review_id,
+            reviewRevision: built.review.review_revision,
+            actionId: "unsigned_arbitrary_action",
+            now: marcus.now,
+          }),
+        });
+        const after = store.load();
+        const detail = {
+          issued,
+          confirm_ok: confirmed.ok,
+          confirm_reason: confirmed.ok ? null : confirmed.reason,
+          events: (after.confirmation_events ?? []).length,
+          status: after.decision_context?.status ?? null,
+          commits: store.state.commits,
+        };
+        if (confirmed.ok || detail.events !== 0 || detail.status === "final" || detail.commits !== 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "unsigned_action_id_authorized" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_foreign_controller_action_id_rejected", async () => {
+        const firstStore = createD2OfflineStore(marcus.session);
+        const secondStore = createD2OfflineStore(marcus.session);
+        const first = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: firstStore.persist,
+          loadSession: firstStore.load,
+          nowIso: () => marcus.now,
+        });
+        const second = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: secondStore.persist,
+          loadSession: secondStore.load,
+          nowIso: () => marcus.now,
+        });
+        const builtFirst = await first.buildSummary(firstStore.load());
+        const builtSecond = await second.buildSummary(secondStore.load());
+        if (!builtFirst.ok || !builtSecond.ok) {
+          return { status: "FAIL", detail: { builtFirst, builtSecond } };
+        }
+        const foreignId = first.nextClickActionId();
+        second.nextClickActionId();
+        const confirmed = await second.confirmLatestSummary({
+          event: d2ConfirmEvent({
+            sessionId: marcus.session.session_id,
+            reviewId: builtSecond.review.review_id,
+            reviewRevision: builtSecond.review.review_revision,
+            actionId: foreignId,
+            now: marcus.now,
+          }),
+        });
+        const after = secondStore.load();
+        const detail = {
+          foreign_id: foreignId,
+          second_review_id: builtSecond.review.review_id,
+          second_review_revision: builtSecond.review.review_revision,
+          confirm_ok: confirmed.ok,
+          confirm_reason: confirmed.ok ? null : confirmed.reason,
+          events: (after.confirmation_events ?? []).length,
+          status: after.decision_context?.status ?? null,
+          commits: secondStore.state.commits,
+          first_commits: firstStore.state.commits,
+        };
+        if (confirmed.ok || detail.events !== 0 || detail.status === "final" || detail.commits !== 0) {
+          return { status: "FAIL", detail: { ...detail, reason: "foreign_action_id_authorized" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_rebuilt_summary_stale_action_id_rejected", async () => {
+        const reviewMod = await import("../lib/poju/decision-intake/light-interview-final-review");
+        const store = createD2OfflineStore(marcus.session);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const staleId = handoff.nextClickActionId();
+        const refs = reviewMod.buildFinalReviewEditReferences({
+          session: built.session,
+          review: built.review,
+          d1Authenticated: true,
+        });
+        const pastAttemptRefs = refs.filter(
+          (row) =>
+            row.kind === "open_need" &&
+            row.dir_id === "DIR-PAST-ATTEMPTS" &&
+            row.fact_role === "past_attempt" &&
+            row.role_code === "v1/dir/DIR-PAST-ATTEMPTS/role/past_attempt" &&
+            row.need_id === "need:dc:DIR-PAST-ATTEMPTS",
+        );
+        if (pastAttemptRefs.length !== 1) {
+          return { status: "FAIL", detail: { reason: "past_attempt_open_need_missing", refs } };
+        }
+        const openNeed = pastAttemptRefs[0]!;
+        const began = await handoff.beginUpdate(store.load());
+        const statement =
+          "I reviewed the written Austin offer and asked my manager for a written promotion timeline.";
+        const quote = "reviewed the written Austin offer";
+        const sourceTurnId = "sess_r3d2_stale_action_supplement";
+        const inbound = input.fixture.appendUserAuthoredMessage(store.load(), {
+          statement,
+          sourceTurnId,
+          timestamp: marcus.now,
+        });
+        const offsets = input.fixture.quoteOffsetsAgainstTrimmed(statement, quote);
+        const updated = began.ok
+          ? await handoff.completeUpdate({
+              session: inbound,
+              statement,
+              source_turn_id: sourceTurnId,
+              locale: "en",
+              operation_id: began.operation_id,
+              interpret: ({ request }) =>
+                input.fixture.syntheticLightSpecialOutput({
+                  request,
+                  statement,
+                  locale: "en",
+                  classification: "supplement",
+                  askMode: "no_ask",
+                  changes: [
+                    {
+                      kind: "reality_fact",
+                      source_quote: quote,
+                      source_start: offsets.source_start,
+                      source_end: offsets.source_end,
+                      role_code_hint: openNeed.role_code,
+                      certainty: "explicit",
+                      text: quote,
+                    },
+                  ],
+                }),
+            })
+          : null;
+        const written = (store.load().decision_context?.reality_facts ?? []).find(
+          (row) => row.source_turn_id === sourceTurnId,
+        );
+        const rebuilt = await handoff.buildSummary(store.load());
+        const reviewChanged =
+          rebuilt.ok &&
+          (rebuilt.review.review_id !== built.review.review_id ||
+            rebuilt.review.review_revision !== built.review.review_revision);
+        if (!began.ok || !updated?.ok || !written || !rebuilt.ok || !reviewChanged) {
+          return {
+            status: "FAIL",
+            detail: {
+              reason: "real_c_update_review_precondition_failed",
+              begin_ok: began.ok,
+              complete_ok: updated?.ok ?? false,
+              written: Boolean(written),
+              rebuild_ok: rebuilt.ok,
+              old_review_id: built.review.review_id,
+              old_review_revision: built.review.review_revision,
+              new_review_id: rebuilt.ok ? rebuilt.review.review_id : null,
+              new_review_revision: rebuilt.ok ? rebuilt.review.review_revision : null,
+              review_changed: reviewChanged,
+            },
+          };
+        }
+        const commitsBeforeConfirm = store.state.commits;
+        const confirmed = await handoff.confirmLatestSummary({
+          event: d2ConfirmEvent({
+            sessionId: marcus.session.session_id,
+            reviewId: rebuilt.review.review_id,
+            reviewRevision: rebuilt.review.review_revision,
+            actionId: staleId,
+            now: marcus.now,
+          }),
+        });
+        const after = store.load();
+        const detail = {
+          stale_id: staleId,
+          issued_for_review_id: built.review.review_id,
+          issued_for_review_revision: built.review.review_revision,
+          old_review_id: built.review.review_id,
+          old_review_revision: built.review.review_revision,
+          new_review_id: rebuilt.review.review_id,
+          new_review_revision: rebuilt.review.review_revision,
+          review_changed: reviewChanged,
+          written_fact_id: written.fact_id,
+          confirm_ok: confirmed.ok,
+          confirm_reason: confirmed.ok ? null : confirmed.reason,
+          events: (after.confirmation_events ?? []).length,
+          status: after.decision_context?.status ?? null,
+          legal_c_commits: commitsBeforeConfirm,
+          commits: store.state.commits,
+          confirm_commits: store.state.commits - commitsBeforeConfirm,
+        };
+        if (detail.legal_c_commits < 1) {
+          return { status: "FAIL", detail: { ...detail, reason: "stale_action_legal_c_commit_missing" } };
+        }
+        if (
+          confirmed.ok ||
+          detail.confirm_reason !== "confirm_action_id_unissued" ||
+          detail.events !== 0 ||
+          detail.status !== "draft" ||
+          detail.confirm_commits !== 0
+        ) {
+          return { status: "FAIL", detail: { ...detail, reason: "rebuilt_stale_action_id_authorized" } };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_mixed_timing_full_utterance_rebuild_rejected", async () => {
+        const mixedRaw = `The written offer expires on March 15. ${STAKES_VOLUNTEERED_CLAUSE}`;
+        const timingQuote = "expires on March 15";
+        const collected = await collectD2OrdinaryVolunteeredStakesReady({
+          fixture: input.fixture,
+          refreshDecisionUnderstanding: input.refreshDecisionUnderstanding,
+          inspect: inspectLightInterviewDeliveryReadiness,
+          sessionId: "sess_r3d2_accept_mixed_full_utterance",
+        });
+        if ("error" in collected) {
+          return { status: "FAIL", detail: { ...collected, reason: "mixed_timing_stakes_collection_failed" } };
+        }
+        if (collected.final_disposition !== "ready_for_review") {
+          return {
+            status: "FAIL",
+            detail: {
+              reason: "mixed_timing_stakes_not_ready",
+              disposition: collected.final_disposition,
+              missing: collected.missing,
+            },
+          };
+        }
+        const mutated = d2Clone(collected.session);
+        const mixedTurn = collected.stakes_source_turn_id;
+        const asr = (mutated.intake_answer_sources ?? []).find((row) => row.source_turn_id === mixedTurn);
+        const timingFact = (mutated.decision_context?.reality_facts ?? []).find(
+          (row) =>
+            row.source_turn_id === mixedTurn && (row.fact_roles ?? []).includes(TIMING_ROLE),
+        );
+        const stakesFact = (mutated.decision_context?.reality_facts ?? []).find(
+          (row) => row.fact_id === collected.stakes_fact_id,
+        );
+        const timingWrite = (asr?.interpretation?.writes ?? []).find(
+          (write) =>
+            write.kind === "reality_fact" &&
+            write.dir_id === TIMING_DIR &&
+            (write.fact_role === TIMING_ROLE || write.fact_role === TIMING_ROLE_CODE),
+        );
+        const locator = timingWrite?.locators?.[0] ?? null;
+        const precondition = {
+          mixed_turn: mixedTurn,
+          asr_raw: asr?.raw_user_statement ?? null,
+          authorized_role_codes: asr?.authorized_role_codes ?? [],
+          timing_fact_id: timingFact?.fact_id ?? null,
+          timing_statement: timingFact?.statement ?? null,
+          timing_write_dir: timingWrite?.dir_id ?? null,
+          timing_write_role: timingWrite?.fact_role ?? null,
+          timing_locator: locator,
+          stakes_statement: stakesFact?.statement ?? null,
+          stakes_source_turn_id: stakesFact?.source_turn_id ?? null,
+        };
+        if (!asr || asr.raw_user_statement !== mixedRaw) {
+          return { status: "FAIL", detail: { ...precondition, reason: "mixed_asr_raw_mismatch" } };
+        }
+        if (!timingFact || timingFact.statement !== timingQuote) {
+          return {
+            status: "FAIL",
+            detail: { ...precondition, reason: "timing_fact_body_not_located_quote" },
+          };
+        }
+        if (!timingWrite || !locator) {
+          return { status: "FAIL", detail: { ...precondition, reason: "timing_locator_missing" } };
+        }
+        if ((asr.authorized_role_codes ?? []).some((code) => code.includes("stakes"))) {
+          return {
+            status: "FAIL",
+            detail: { ...precondition, reason: "stakes_was_authorized_not_volunteered" },
+          };
+        }
+        if (
+          !(asr.authorized_role_codes ?? []).includes(TIMING_ROLE_CODE) &&
+          !(asr.authorized_role_codes ?? []).some((code) => code.includes(TIMING_ROLE))
+        ) {
+          return {
+            status: "FAIL",
+            detail: { ...precondition, reason: "timing_role_not_authorized" },
+          };
+        }
+        if (!stakesFact || stakesFact.statement !== STAKES_VOLUNTEERED_QUOTE) {
+          return { status: "FAIL", detail: { ...precondition, reason: "stakes_fact_identity_missing" } };
+        }
+        const asrBefore = JSON.stringify(asr);
+        const stakesBefore = JSON.stringify(stakesFact);
+        const timingIdentityBefore = JSON.stringify({
+          fact_id: timingFact.fact_id,
+          source_turn_id: timingFact.source_turn_id,
+          fact_roles: timingFact.fact_roles,
+          related_dir_ids: timingFact.related_dir_ids,
+        });
+        timingFact.statement = mixedRaw;
+        const store = createD2OfflineStore(mutated);
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: mutated.session_id,
+          persist: store.persist,
+          loadSession: store.load,
+          nowIso: () => collected.now,
+        });
+        const liveAsr = (store.load().intake_answer_sources ?? []).find(
+          (row) => row.source_turn_id === mixedTurn,
+        );
+        const liveTiming = (store.load().decision_context?.reality_facts ?? []).find(
+          (row) => row.fact_id === timingFact.fact_id,
+        );
+        const liveStakes = (store.load().decision_context?.reality_facts ?? []).find(
+          (row) => row.fact_id === collected.stakes_fact_id,
+        );
+        const rebuilt = await handoff.buildSummary(store.load());
+        const commitsBeforeConfirm = store.state.commits;
+        const issued = rebuilt.ok ? handoff.nextClickActionId() : null;
+        const confirmed = rebuilt.ok
+          ? await handoff.confirmLatestSummary({
+              event: d2ConfirmEvent({
+                sessionId: mutated.session_id,
+                reviewId: rebuilt.review.review_id,
+                reviewRevision: rebuilt.review.review_revision,
+                actionId: issued ?? "",
+                now: collected.now,
+              }),
+            })
+          : null;
+        const after = store.load();
+        const afterTiming = (after.decision_context?.reality_facts ?? []).find(
+          (row) => row.fact_id === timingFact.fact_id,
+        );
+        const detail = {
+          ...precondition,
+          asr_preserved: JSON.stringify(liveAsr) === asrBefore,
+          stakes_preserved: JSON.stringify(liveStakes) === stakesBefore,
+          timing_identity_preserved:
+            JSON.stringify({
+              fact_id: liveTiming?.fact_id,
+              source_turn_id: liveTiming?.source_turn_id,
+              fact_roles: liveTiming?.fact_roles,
+              related_dir_ids: liveTiming?.related_dir_ids,
+            }) === timingIdentityBefore,
+          mutated_timing_statement: afterTiming?.statement ?? liveTiming?.statement ?? null,
+          rebuild_ok: rebuilt.ok,
+          rebuild_reason: rebuilt.ok ? null : rebuilt.reason,
+          issued,
+          confirm_ok: confirmed?.ok ?? false,
+          confirm_reason: confirmed && !confirmed.ok ? confirmed.reason : confirmed?.ok ? null : "rebuild_skipped_confirm",
+          events: (after.confirmation_events ?? []).length,
+          status: after.decision_context?.status ?? null,
+          confirm_commits: store.state.commits - commitsBeforeConfirm,
+        };
+        if (!detail.asr_preserved || !detail.stakes_preserved || !detail.timing_identity_preserved) {
+          return { status: "FAIL", detail: { ...detail, reason: "mixed_tamper_not_single_variable" } };
+        }
+        if (!rebuilt.ok) {
+          return {
+            status: "FAIL",
+            detail: { ...detail, reason: "mixed_utterance_rebuild_rejected_before_confirm" },
+          };
+        }
+        if (
+          confirmed?.ok ||
+          detail.events !== 0 ||
+          detail.status !== "draft" ||
+          detail.confirm_commits !== 0
+        ) {
+          return {
+            status: "FAIL",
+            detail: { ...detail, reason: "mixed_full_utterance_timing_authorized" },
+          };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+
+    record(
+      await runD2Branch("d2_confirm_event_mutated_during_load_rejected", async () => {
+        const store = createD2OfflineStore(marcus.session);
+        let pauseFirstLoad = false;
+        let waitEntered = false;
+        let pausedLoadCount = 0;
+        let loadSessionCalls = 0;
+        let releaseWait: (() => void) | null = null;
+        const loadSession = async () => {
+          loadSessionCalls += 1;
+          if (pauseFirstLoad) {
+            pauseFirstLoad = false;
+            pausedLoadCount += 1;
+            waitEntered = true;
+            console.log(
+              `D2_CLICK_WAIT_ENTERED ${JSON.stringify({
+                wait_entered: true,
+                paused_load_count: pausedLoadCount,
+                load_session_calls: loadSessionCalls,
+              })}`,
+            );
+            await new Promise<void>((resolve) => {
+              releaseWait = resolve;
+            });
+          }
+          return store.load();
+        };
+        const handoff = handoffMod.createLightInterviewFreezeHandoff({
+          session_id: marcus.session.session_id,
+          persist: store.persist,
+          loadSession,
+          nowIso: () => marcus.now,
+        });
+        const built = await handoff.buildSummary(store.load());
+        if (!built.ok) return { status: "FAIL", detail: built };
+        const issued = handoff.nextClickActionId();
+        pauseFirstLoad = true;
+        const event = d2ConfirmEvent({
+          sessionId: marcus.session.session_id,
+          reviewId: built.review.review_id,
+          reviewRevision: built.review.review_revision,
+          actionId: "unsigned_wait_mutation",
+          now: marcus.now,
+        });
+        const confirmPromise = handoff.confirmLatestSummary({ event });
+        const waitStarted = Date.now();
+        while (!waitEntered && Date.now() - waitStarted < 5_000) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+        if (!waitEntered || !releaseWait) {
+          pauseFirstLoad = false;
+          releaseWait?.();
+          await confirmPromise;
+          return {
+            status: "FAIL",
+            detail: {
+              reason: "load_session_wait_not_entered",
+              wait_entered: waitEntered,
+              paused_load_count: pausedLoadCount,
+              load_session_calls: loadSessionCalls,
+            },
+          };
+        }
+        event.confirmation_action_id = issued;
+        pauseFirstLoad = false;
+        releaseWait();
+        const mutatedConfirm = await confirmPromise;
+        const afterMutation = store.load();
+        const commitsAfterMutation = store.state.commits;
+        const independentIssued = handoff.nextClickActionId();
+        const legalConfirm = await handoff.confirmLatestSummary({
+          event: d2ConfirmEvent({
+            sessionId: marcus.session.session_id,
+            reviewId: built.review.review_id,
+            reviewRevision: built.review.review_revision,
+            actionId: independentIssued,
+            now: marcus.now,
+          }),
+        });
+        const afterLegal = store.load();
+        const detail = {
+          issued,
+          unsigned_before_wait: "unsigned_wait_mutation",
+          mutated_action_id: event.confirmation_action_id,
+          wait_entered: waitEntered,
+          paused_load_count: pausedLoadCount,
+          load_session_calls: loadSessionCalls,
+          mutated_confirm_ok: mutatedConfirm.ok,
+          mutated_confirm_reason: mutatedConfirm.ok ? null : mutatedConfirm.reason,
+          events_after_mutation: (afterMutation.confirmation_events ?? []).length,
+          status_after_mutation: afterMutation.decision_context?.status ?? null,
+          commits_after_mutation: commitsAfterMutation,
+          independent_issued: independentIssued,
+          legal_confirm_ok: legalConfirm.ok,
+          legal_confirm_reason: legalConfirm.ok ? null : legalConfirm.reason,
+          events_after_legal: (afterLegal.confirmation_events ?? []).length,
+          status_after_legal: afterLegal.decision_context?.status ?? null,
+        };
+        if (
+          mutatedConfirm.ok ||
+          detail.mutated_confirm_reason !== "confirm_action_id_unissued" ||
+          detail.events_after_mutation !== 0 ||
+          detail.status_after_mutation !== "draft" ||
+          detail.commits_after_mutation !== 0
+        ) {
+          return {
+            status: "FAIL",
+            detail: { ...detail, reason: "mutated_during_load_action_id_authorized" },
+          };
+        }
+        if (!legalConfirm.ok) {
+          return {
+            status: "FAIL",
+            detail: { ...detail, reason: "independent_legal_click_failed" },
+          };
+        }
+        return { status: "PASS", detail };
+      }),
+    );
+  } finally {
+    await input.fixture.restoreDi21DateClock();
+  }
+
+  const required = [
+    "d2_marcus7_click_confirm_freeze",
+    "d2_rich3_click_confirm_freeze",
+    "d2_budget_blocked_no_button",
+    "d2_estimate_blocked_no_button",
+    "d2_estimate_not_promoted",
+    "d2_natural_language_confirm_zero_auth",
+    "d2_opening_correction_then_reclick",
+    "d2_ordinary_stakes_correction_then_reclick",
+    "d2_tamper_and_stale_click_rejected",
+    "d2_double_click_and_persist_fail",
+    "d2_supplement_then_reclick",
+    "d2_d1_c_mixed_nonequivalent_supplement_rejected",
+    "d2_correction_negatives_no_write",
+    "d2_unknown_declined_estimate_not_promoted",
+    "d2_tamper_binding_and_locator_rejected",
+    "d2_call_isolation_zero_primary",
+    "d2_b1_past_attempt_displayed_confirmed",
+    "d2_b1_supplement_locator_bounded_asr_full",
+    "d2_b1_same_text_identity_and_expected_targets",
+    "d2_b1_estimate_unknown_unpromoted_in_freezeable",
+    "d2_b1_display_tamper_rejected",
+    "d2_b2_default_c_isolated_from_d2_volunteered",
+    "d2_b3_committed_true_old_draft_rejected",
+    "d2_b3_persist_inplace_mutation_rejected",
+    "d2_b3_two_controllers_store_competition",
+    "d2_b3_edit_during_confirm_rejected",
+    "d2_b3_same_version_source_change_rejected",
+    "d2_b3_persist_throw_reread_state",
+    "d2_b3_action_id_binds_review_revision",
+    "d2_b3_cas_without_revision_not_only_dc_version",
+    "d2_correction_already_corrected_after_legal_begin",
+    "d2_correction_multi_target_after_legal_begin",
+    "d2_correction_damaged_source_after_legal_begin",
+    "d2_ordinary_fact_body_mismatch_rebuild_rejected",
+    "d2_dedicated_supplement_auth_binding_rebuild_rejected",
+    "d2_dedicated_correction_target_mismatch_rebuild_rejected",
+    "d2_persist_confirmed_constraint_body_only_rejected",
+    "d2_cas_asr_locator_only_rejected",
+    "d2_unsigned_action_id_rejected",
+    "d2_foreign_controller_action_id_rejected",
+    "d2_rebuilt_summary_stale_action_id_rejected",
+    "d2_mixed_timing_full_utterance_rebuild_rejected",
+    "d2_confirm_event_mutated_during_load_rejected",
+  ];
+  const missingRequired = required.filter((name) => !branches.some((row) => row.name === name));
+  const failed = branches.filter((row) => row.status === "FAIL");
+  const blocked = branches.filter((row) => row.status === "BLOCKED");
+  console.log(
+    `D2_ACCEPTANCE_SUMMARY ${JSON.stringify({
+      branches,
+      failed: failed.map((row) => row.name),
+      blocked: blocked.map((row) => row.name),
+      missing_required: missingRequired,
+    })}`,
+  );
+  if (failed.length > 0 || blocked.length > 0 || missingRequired.length > 0) {
+    process.exitCode = 1;
+  }
 }
 
 main().catch((err) => {
