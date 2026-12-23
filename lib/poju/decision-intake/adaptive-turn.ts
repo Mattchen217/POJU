@@ -53,6 +53,7 @@ import {
   type InvestigationPathModelOutput,
 } from "./report-need-primary-contract";
 import { kickPersonalFeatureAnalysisParallel } from "./personal-feature-analysis-bridge";
+import type { QaPersonalFeatureLunaCaller } from "./qa-personal-feature-analysis";
 import {
   applyConflictClarificationFromPrimary,
   findClarifiedConflictForTurn,
@@ -956,6 +957,12 @@ export type AdaptiveTurnTestHooks = {
    */
   lightInterviewPrimaryE1?: {
     lunaCaller: PrimaryQaLunaCaller;
+    /**
+     * @internal Test-only request-scoped PFA substitute. Forwarded only at the
+     * first-round candidate and ordinary E1 kick sites. Production omits this;
+     * never set from client params, headers, or environment switches.
+     */
+    personalFeatureLunaCaller?: QaPersonalFeatureLunaCaller;
   };
   /**
    * @internal Request-scoped opening capture written by the init_only E1
@@ -1879,6 +1886,12 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
   // Never legacy Understanding dual-call. Never repair/retry on JSON failure.
   markPrimaryInvoked(primaryScope);
   // DI21-D: start Personal Feature Analysis in parallel with Primary (no await).
+  // Forward the PFA substitute only on the same first-round E1 candidate gate.
+  const e1Hook = input.test_hooks?.lightInterviewPrimaryE1;
+  const openingCandidateE1 =
+    Boolean(input.init_only) &&
+    Boolean(e1Hook) &&
+    Boolean(input.test_hooks?.lightInterviewOpeningCapture);
   kickPersonalFeatureAnalysisParallel({
     session: result.session,
     source_turn_id: input.source_turn_id,
@@ -1888,12 +1901,10 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     locale: input.locale,
     signal: input.signal,
     eligible: true,
+    testLunaCaller: openingCandidateE1
+      ? e1Hook?.personalFeatureLunaCaller
+      : undefined,
   });
-  const e1Hook = input.test_hooks?.lightInterviewPrimaryE1;
-  const openingCandidateE1 =
-    Boolean(input.init_only) &&
-    Boolean(e1Hook) &&
-    Boolean(input.test_hooks?.lightInterviewOpeningCapture);
   let primary: PrimaryQaResult;
   if (openingCandidateE1 && e1Hook) {
     if (!lightInterviewCandidateHooksComplete(input.test_hooks)) {
@@ -3234,6 +3245,11 @@ async function runAdaptiveQuestionTurnInner(
     });
     markPrimaryInvoked(primaryScope);
     // DI21-D: ordinary collecting — parallel Personal Feature Analysis (no await).
+    // Forward the PFA substitute only when the ordinary E1 candidate deps are complete.
+    const e1Hook = input.test_hooks?.lightInterviewPrimaryE1;
+    const ordinaryCandidateE1 =
+      Boolean(e1Hook) &&
+      lightInterviewCandidateHooksComplete(input.test_hooks);
     kickPersonalFeatureAnalysisParallel({
       session: current,
       source_turn_id: input.source_turn_id,
@@ -3243,8 +3259,10 @@ async function runAdaptiveQuestionTurnInner(
       locale: input.locale,
       signal: input.signal,
       eligible: true,
+      testLunaCaller: ordinaryCandidateE1
+        ? e1Hook?.personalFeatureLunaCaller
+        : undefined,
     });
-    const e1Hook = input.test_hooks?.lightInterviewPrimaryE1;
     let primary: PrimaryQaResult;
     if (e1Hook) {
       if (!lightInterviewCandidateHooksComplete(input.test_hooks)) {

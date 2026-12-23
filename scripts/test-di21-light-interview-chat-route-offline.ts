@@ -31,6 +31,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import tls from "node:tls";
+import { getBaziChart } from "shunshi-bazi-core";
 import { POST as postChat } from "../app/api/poju/chat/route";
 import {
   createMemorySessionAuthorityStore,
@@ -45,6 +46,7 @@ import { runWithAuthoritativeChatTestHooks } from "../lib/poju/session-authority
 import {
   AUTHORITATIVE_CHAT_STREAM_ROUTE,
   submitAuthoritativeChatTurn,
+  type AuthoritativeChatClientSuccess,
 } from "../lib/poju/session-authority/chat-client";
 import { ClientSessionAuthorityError } from "../lib/poju/session-authority/client";
 import {
@@ -53,11 +55,31 @@ import {
 } from "../lib/poju/decision-intake/light-interview-delivery-readiness";
 import { d1ProvesReadyNoQuestion } from "../lib/poju/decision-intake/fresh-session-bootstrap";
 import { pivotChatCopy } from "../lib/poju/pivot-chat-copy";
-import type { AdaptiveTurnTestHooks } from "../lib/poju/decision-intake/adaptive-turn";
+import {
+  runAdaptiveQuestionTurn,
+  type AdaptiveTurnTestHooks,
+} from "../lib/poju/decision-intake/adaptive-turn";
+import type { AdaptiveTurnResult } from "../lib/poju/decision-intake/types";
 import type { LightInterviewRequest } from "../lib/poju/decision-intake/light-interview";
 import type { PrimaryQaLunaCaller } from "../lib/poju/decision-intake/primary-qa-model";
 import type { POJUSessionState } from "../lib/poju/types";
 import type { QaGptLunaJsonCallInput } from "../lib/poju/qa-gpt-luna/call-json";
+import type {
+  QaPersonalFeatureArtifact,
+  QaPersonalFeatureLunaCaller,
+} from "../lib/poju/decision-intake/qa-personal-feature-analysis";
+import {
+  attachPersonalFeatureMetaToMessage,
+  recordFromArtifact,
+} from "../lib/poju/decision-intake/personal-feature-analysis-local-store";
+import {
+  createPersonalFeatureAnalysisBridge,
+  getPersonalFeatureAnalysisBridge,
+  runWithPersonalFeatureAnalysisBridgeAsync,
+  type PersonalFeatureAnalysisBridge,
+} from "../lib/poju/decision-intake/personal-feature-analysis-bridge";
+import { shunshiParamsFromBirthInfo } from "../lib/profile/birth-info-utils";
+import type { UserProfile } from "../lib/profile/types";
 
 const OFFLINE_BLOCK = "di21_light_interview_chat_route_offline_network_blocked";
 const BASE_DEFAULT_BOOTSTRAP_PERSIST = `  const key = \`dc_seed:m1r:\${current.session_id}:\${input.source_turn_id}\`;
@@ -124,6 +146,7 @@ type CapturedRouteTurn = {
   request_url: string;
   request_body: Record<string, unknown> | null;
   sse_frames: Record<string, unknown>[];
+  sse_collect: Promise<void> | null;
   e1_calls: number;
   old_primary_calls: number;
   last_e1_request: LightInterviewRequest | null;
@@ -387,21 +410,34 @@ function createOldPrimaryCaller(capture: CapturedRouteTurn): PrimaryQaLunaCaller
   };
 }
 
-function installChatFetchProbe(capture: CapturedRouteTurn): () => void {
+function installChatFetchProbe(
+  capture: CapturedRouteTurn,
+  options?: {
+    asyncSse?: boolean;
+    captureForBody?: (
+      body: Record<string, unknown> | null,
+    ) => CapturedRouteTurn;
+  },
+): () => void {
   const originalFetch = globalThis.fetch;
   allowedChatFetch = true;
   globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     if (url.includes("/api/poju/chat")) {
-      capture.request_url = url;
+      let parsedBody: Record<string, unknown> | null = null;
       if (typeof init?.body === "string") {
         try {
           const parsed = JSON.parse(init.body) as unknown;
-          capture.request_body = isPlainObject(parsed) ? parsed : null;
+          parsedBody = isPlainObject(parsed) ? parsed : null;
         } catch {
-          capture.request_body = null;
+          parsedBody = null;
         }
       }
+      const target = options?.captureForBody
+        ? options.captureForBody(parsedBody)
+        : capture;
+      target.request_url = url;
+      target.request_body = parsedBody;
       const req = new Request(url.startsWith("http") ? url : `http://localhost${url}`, {
         method: init?.method ?? "POST",
         headers: init?.headers,
@@ -410,7 +446,13 @@ function installChatFetchProbe(capture: CapturedRouteTurn): () => void {
       });
       const res = await postChat(req);
       const clone = res.clone();
-      capture.sse_frames = parseSseFrames(await clone.text());
+      if (options?.asyncSse) {
+        target.sse_collect = clone.text().then((text) => {
+          target.sse_frames = parseSseFrames(text);
+        });
+        return res;
+      }
+      target.sse_frames = parseSseFrames(await clone.text());
       return res;
     }
     throw new Error(`${OFFLINE_BLOCK}:${url}`);
@@ -527,6 +569,12 @@ async function submitFreshFirst(input: {
   signal?: AbortSignal;
   expectedRevision?: number;
   appendMessage?: boolean;
+  profile?: UserProfile | null;
+  claimed_stored_profile_id?: string | null;
+  onPrimaryComplete?: (success: AuthoritativeChatClientSuccess) => void;
+  onPersonalAnalysisEvent?: NonNullable<
+    Parameters<typeof submitAuthoritativeChatTurn>[0]["onPersonalAnalysisEvent"]
+  >;
 }) {
   const alreadyPresent = (input.session.messages ?? []).some(
     (row) => row.role === "user" && row.client_id === input.clientTurnId,
@@ -554,6 +602,11 @@ async function submitFreshFirst(input: {
     expected_revision: input.expectedRevision ?? input.revision,
     locale: input.locale ?? "en",
     signal: input.signal,
+    profile: input.profile,
+    userProfile: input.profile,
+    claimed_stored_profile_id: input.claimed_stored_profile_id,
+    onPrimaryComplete: input.onPrimaryComplete,
+    onPersonalAnalysisEvent: input.onPersonalAnalysisEvent,
   });
 }
 
@@ -565,6 +618,12 @@ async function submitOrdinary(input: {
   signal?: AbortSignal;
   capture: CapturedRouteTurn;
   appendMessage?: boolean;
+  profile?: UserProfile | null;
+  claimed_stored_profile_id?: string | null;
+  onPrimaryComplete?: (success: AuthoritativeChatClientSuccess) => void;
+  onPersonalAnalysisEvent?: NonNullable<
+    Parameters<typeof submitAuthoritativeChatTurn>[0]["onPersonalAnalysisEvent"]
+  >;
 }) {
   const alreadyPresent = (input.prepared.session.messages ?? []).some(
     (row) => row.role === "user" && row.client_id === input.clientTurnId,
@@ -592,6 +651,11 @@ async function submitOrdinary(input: {
     expected_revision: input.expectedRevision ?? input.prepared.revision,
     locale: "en",
     signal: input.signal,
+    profile: input.profile,
+    userProfile: input.profile,
+    claimed_stored_profile_id: input.claimed_stored_profile_id,
+    onPrimaryComplete: input.onPrimaryComplete,
+    onPersonalAnalysisEvent: input.onPersonalAnalysisEvent,
   });
 }
 
@@ -615,6 +679,7 @@ function emptyCapture(): CapturedRouteTurn {
     request_url: "",
     request_body: null,
     sse_frames: [],
+    sse_collect: null,
     e1_calls: 0,
     old_primary_calls: 0,
     last_e1_request: null,
@@ -910,6 +975,825 @@ function assertNoBusinessSeed(session: POJUSessionState, label: string): void {
     `${label}: no collected constraints`,
   );
   assert.equal(budgetAsked(session), 0, `${label}: no question budget consume`);
+}
+
+const E2C_MARCUS_PROFILE_ID = "prof_e2c_marcus_chicago";
+const E2C_PFA_PLAIN =
+  "You tend to keep a workable fallback before changing course.";
+
+type E2CAnalysisEvent = {
+  type: string;
+  source_turn_id: string | null;
+  analysis_id: string | null;
+  attempt_id: string | null;
+  assistant_message_id: string | null;
+  status: string;
+  artifact?: unknown;
+  reason?: string | null;
+};
+
+type E2CTurnEvidence = {
+  primary: AuthoritativeChatClientSuccess | null;
+  analysis: E2CAnalysisEvent[];
+  order: string[];
+};
+
+type E2CReleaseGate = {
+  promise: Promise<void>;
+  release: () => void;
+  readonly released: boolean;
+};
+
+type E2CEnteredGate = {
+  promise: Promise<void>;
+  mark: () => void;
+  readonly entered: boolean;
+};
+
+type E2CPfaTally = {
+  calls: number;
+  usersByTurn: Map<string, Record<string, unknown>>;
+};
+
+function createE2CReleaseGate(): E2CReleaseGate {
+  let released = false;
+  let resolve!: () => void;
+  const promise = new Promise<void>((next) => {
+    resolve = next;
+  });
+  return {
+    promise,
+    release: () => {
+      if (released) return;
+      released = true;
+      resolve();
+    },
+    get released() {
+      return released;
+    },
+  };
+}
+
+function createE2CEnteredGate(): E2CEnteredGate {
+  let entered = false;
+  let resolve!: () => void;
+  const promise = new Promise<void>((next) => {
+    resolve = next;
+  });
+  return {
+    promise,
+    mark: () => {
+      if (entered) return;
+      entered = true;
+      resolve();
+    },
+    get entered() {
+      return entered;
+    },
+  };
+}
+
+function createE2CTurnEvidence(): {
+  evidence: E2CTurnEvidence;
+  primaryReady: Promise<AuthoritativeChatClientSuccess>;
+  onPrimaryComplete: (success: AuthoritativeChatClientSuccess) => void;
+  onPersonalAnalysisEvent: (event: E2CAnalysisEvent) => void;
+} {
+  const evidence: E2CTurnEvidence = {
+    primary: null,
+    analysis: [],
+    order: [],
+  };
+  let resolvePrimary!: (success: AuthoritativeChatClientSuccess) => void;
+  const primaryReady = new Promise<AuthoritativeChatClientSuccess>((resolve) => {
+    resolvePrimary = resolve;
+  });
+  return {
+    evidence,
+    primaryReady,
+    onPrimaryComplete: (success) => {
+      evidence.primary = success;
+      evidence.order.push("primary_complete");
+      resolvePrimary(success);
+    },
+    onPersonalAnalysisEvent: (event) => {
+      evidence.analysis.push({
+        type: event.type,
+        source_turn_id: event.source_turn_id,
+        analysis_id: event.analysis_id,
+        attempt_id: event.attempt_id,
+        assistant_message_id: event.assistant_message_id,
+        status: event.status,
+        artifact: event.artifact,
+        reason: event.reason,
+      });
+      evidence.order.push(event.type);
+    },
+  };
+}
+
+async function waitAbortable(
+  promise: Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!signal) {
+    await promise;
+    return;
+  }
+  if (signal.aborted) {
+    const err = new Error("aborted");
+    err.name = "AbortError";
+    throw err;
+  }
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      const err = new Error("aborted");
+      err.name = "AbortError";
+      reject(err);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function waitUntil(pred: () => boolean, label: string): Promise<void> {
+  if (pred()) return;
+  await waitWithWatchdog(
+    new Promise<void>((resolve) => {
+      const tick = () => {
+        if (pred()) {
+          resolve();
+          return;
+        }
+        setImmediate(tick);
+      };
+      tick();
+    }),
+    label,
+  );
+}
+
+async function waitWithWatchdog<T>(
+  promise: Promise<T>,
+  label: string,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label}_watchdog`)), 20000);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function buildMarcusChicagoProfile(): UserProfile {
+  const birth = {
+    year: 1991,
+    month: 8,
+    day: 14,
+    hour_period: "chen" as const,
+    hour: 7,
+    minute: 42,
+    gender: "M" as const,
+    timezone: "America/Chicago",
+    birth_location: {
+      name: "Chicago, Illinois, USA",
+      latitude: 41.8781,
+      longitude: -87.6298,
+      timezone: "America/Chicago",
+      use_defaults: false,
+    },
+  };
+  const params = shunshiParamsFromBirthInfo(birth);
+  assert.equal(params.hour, 7);
+  assert.equal(params.minute, 42);
+  assert.equal(birth.timezone, "America/Chicago");
+  assert.equal(birth.birth_location.timezone, "America/Chicago");
+  const chart = getBaziChart({
+    year: params.year,
+    month: params.month,
+    day: params.day,
+    hour: params.hour,
+    minute: params.minute,
+    gender: params.gender,
+    city: params.city,
+    latitude: params.latitude,
+    longitude: params.longitude,
+    standardMeridian: params.standardMeridian,
+    useTrueSolarTime: true,
+    sect: 1,
+  });
+  const pillars = chart.八字?.柱位详细;
+  return {
+    id: E2C_MARCUS_PROFILE_ID,
+    birth,
+    bazi: {
+      yearPillar: pillars?.年柱?.干支 ?? "?",
+      monthPillar: pillars?.月柱?.干支 ?? "?",
+      dayPillar: pillars?.日柱?.干支 ?? "?",
+      hourPillar: pillars?.时柱?.干支 ?? "?",
+    },
+    diagnosis: {
+      dayMaster: chart.八字?.日主 ?? "?",
+      favorableElements: [String(chart.八字?.五行分值?.日主五行 ?? "unknown")],
+      challengingElements: [],
+      patternSummary: `day master ${chart.八字?.日主 ?? "?"}`,
+    },
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    source: "shunshi",
+    used_true_solar_time: params.usedTrueSolarTime,
+  };
+}
+
+async function prepareFreshChartSession(
+  label: string,
+  profile: UserProfile,
+): Promise<{
+  record: Awaited<ReturnType<typeof initializeAuthoritativeSession>>;
+  session: POJUSessionState;
+  revision: number;
+}> {
+  const record = await initializeAuthoritativeSession({
+    original_question: fixture.MARCUS_PUBLIC_FIRST,
+    device_id: `dev_e2c_${label}`,
+    selected_stored_profile_id: profile.id,
+  });
+  await fixture.setDi21DateClock(fixture.DI21_SYNTH_NOW);
+  const session = {
+    ...record.session_snapshot,
+    session_id: record.session_id,
+    session_revision: record.revision,
+  };
+  return { record, session, revision: record.revision };
+}
+
+function d1ChartHooks(
+  lunaCaller: PrimaryQaLunaCaller,
+  pfaCaller: QaPersonalFeatureLunaCaller,
+  capture: CapturedRouteTurn,
+): AdaptiveTurnTestHooks {
+  return {
+    lightInterviewPrimaryE1: {
+      lunaCaller,
+      personalFeatureLunaCaller: pfaCaller,
+    },
+    primaryQaLunaCaller: createRejectingOldPrimaryCaller(capture),
+    lightInterviewDeliveryPolicy: createLightInterviewDeliveryPolicyHook(),
+    lightInterviewD1Candidate: fixture.createLightInterviewD1CandidateHook(),
+  };
+}
+
+function assertLowestSubstitutesInstalled(hooks: AdaptiveTurnTestHooks): void {
+  assert.equal(typeof hooks.lightInterviewPrimaryE1?.lunaCaller, "function");
+  assert.equal(
+    typeof hooks.lightInterviewPrimaryE1?.personalFeatureLunaCaller,
+    "function",
+  );
+}
+
+function assertE1RequestHasNoChartOrPfa(request: LightInterviewRequest): void {
+  const raw = JSON.stringify(request);
+  for (const marker of [
+    '"structured"',
+    '"allowed_term_manifest"',
+    '"ziwei_closed_set"',
+    '"plain_analysis"',
+    '"basis_segments"',
+    '"personal_feature"',
+    '"four_pillars"',
+  ]) {
+    assert.equal(
+      raw.includes(marker),
+      false,
+      `E1 request must not include ${marker}`,
+    );
+  }
+}
+
+function assertPfaReceivedCompleteProfile(
+  user: Record<string, unknown>,
+  turnId: string,
+): void {
+  assert.equal(isPlainObject(user.turn) ? user.turn.source_turn_id : null, turnId);
+  const profile = isPlainObject(user.personal_profile)
+    ? user.personal_profile
+    : null;
+  assert.ok(profile, "PFA must receive personal_profile");
+  assert.equal(profile?.status, "available");
+  const structured = isPlainObject(profile?.structured)
+    ? profile.structured
+    : null;
+  assert.ok(structured, "PFA must receive structured chart");
+  assert.equal(typeof structured?.day_master, "string");
+  assert.ok(String(structured?.day_master ?? "").trim().length > 0);
+  assert.ok(isPlainObject(structured?.four_pillars), "PFA structured four_pillars");
+  assert.ok(
+    isPlainObject(profile?.semantic_interpretation),
+    "PFA must receive semantic_interpretation",
+  );
+  assert.ok(
+    Array.isArray(profile?.allowed_term_manifest) &&
+      profile.allowed_term_manifest.length > 0,
+    "PFA must receive allowed_term_manifest",
+  );
+}
+
+function pfaAvailableFromUser(user: Record<string, unknown>): Record<string, unknown> {
+  const profile = isPlainObject(user.personal_profile)
+    ? user.personal_profile
+    : {};
+  const manifest = Array.isArray(profile.allowed_term_manifest)
+    ? profile.allowed_term_manifest
+    : [];
+  const terms = manifest.filter(
+    (row): row is { term_id: string; source_fields: string[] } =>
+      isPlainObject(row) &&
+      typeof row.term_id === "string" &&
+      Array.isArray(row.source_fields) &&
+      row.source_fields.every((field) => typeof field === "string") &&
+      row.source_fields.length > 0,
+  );
+  const preferred =
+    terms.find(
+      (row) =>
+        row.term_id === "day_master" &&
+        row.source_fields.includes("structured.day_master"),
+    ) ?? terms[0];
+  if (!preferred) {
+    throw new Error("e2c_pfa_manifest_missing_usable_term");
+  }
+  const field = preferred.source_fields[0]!;
+  return {
+    status: "available",
+    plain_analysis: E2C_PFA_PLAIN,
+    basis_segments: [
+      { type: "text", text: "This reading uses " },
+      {
+        type: "term",
+        term_id: preferred.term_id,
+        source_fields: [field],
+      },
+      { type: "text", text: " from the local chart." },
+    ],
+    source_fields: [field],
+    analysis_notes: [],
+  };
+}
+
+function createChartE1Caller(input: {
+  tally: CapturedRouteTurn;
+  buildOutput: (request: LightInterviewRequest, statement: string) => unknown;
+  enteredByTurn?: Map<string, E2CEnteredGate>;
+  holdByTurn?: Map<string, E2CReleaseGate>;
+}): PrimaryQaLunaCaller {
+  return async (call: QaGptLunaJsonCallInput) => {
+    input.tally.e1_calls += 1;
+    const userText = call.messages.find((row) => row.role === "user")?.content ?? "";
+    const parsed = JSON.parse(userText) as LightInterviewRequest;
+    input.tally.last_e1_request = parsed;
+    assertE1RequestHasNoChartOrPfa(parsed);
+    const turnId = parsed.current_message?.id ?? "";
+    input.enteredByTurn?.get(turnId)?.mark();
+    const hold = input.holdByTurn?.get(turnId);
+    if (hold) {
+      await waitAbortable(hold.promise, call.signal);
+    }
+    const statement = parsed.current_message?.text ?? "";
+    return fixture.fakeLunaResult(input.buildOutput(parsed, statement));
+  };
+}
+
+function createChartPfaCaller(input: {
+  tally: E2CPfaTally;
+  enteredByTurn?: Map<string, E2CEnteredGate>;
+  holdByTurn?: Map<string, E2CReleaseGate>;
+  returnedByTurn?: Map<string, E2CEnteredGate>;
+  throwError?: string;
+}): QaPersonalFeatureLunaCaller {
+  return async (call: QaGptLunaJsonCallInput) => {
+    input.tally.calls += 1;
+    const userText = call.messages.find((row) => row.role === "user")?.content ?? "";
+    const parsed = JSON.parse(userText) as Record<string, unknown>;
+    const turn = isPlainObject(parsed.turn) ? parsed.turn : {};
+    const turnId = typeof turn.source_turn_id === "string" ? turn.source_turn_id : "";
+    input.tally.usersByTurn.set(turnId, parsed);
+    input.enteredByTurn?.get(turnId)?.mark();
+    if (input.throwError) {
+      throw new Error(input.throwError);
+    }
+    const hold = input.holdByTurn?.get(turnId);
+    if (hold) {
+      await waitAbortable(hold.promise, call.signal);
+    }
+    const output = pfaAvailableFromUser(parsed);
+    input.returnedByTurn?.get(turnId)?.mark();
+    return fixture.fakeLunaResult(output);
+  };
+}
+
+function e2cOpeningOrOrdinaryOutput(
+  request: LightInterviewRequest,
+  statement: string,
+): unknown {
+  if (request.init_only) {
+    return fixture.d1BuildOpeningSyntheticTurn({
+      request,
+      statement,
+      locale: "en",
+      volunteeredOpening: true,
+    });
+  }
+  const pendingNeed = request.last_question?.need_ids ?? [];
+  const pendingRole = request.last_question?.role_codes ?? [];
+  const answer = ordinaryAnswerForPending(
+    {
+      need_ids: pendingNeed,
+      fact_role_codes: pendingRole,
+      question_text: request.last_question?.text ?? "",
+    },
+    statement,
+  );
+  return fixture.d1BuildOrdinarySyntheticTurn({
+    request,
+    statement,
+    locale: "en",
+    classification: "clear_answer",
+    protectionKind: "valid_answer",
+    changes: answer.changes,
+    authorizedNeedIds: pendingNeed,
+    authorizedRoleCodes: pendingRole,
+  });
+}
+
+function assertUploadedMarcusBirth(body: Record<string, unknown> | null): void {
+  assert.ok(body, "chart turn must upload a chat body");
+  const profile = isPlainObject(body?.profile) ? body.profile : null;
+  assert.ok(profile, "chart turn must upload UserProfile");
+  assert.equal(profile?.id, E2C_MARCUS_PROFILE_ID);
+  const birth = isPlainObject(profile?.birth) ? profile.birth : null;
+  assert.ok(birth, "uploaded profile must keep birth");
+  assert.equal(birth?.year, 1991);
+  assert.equal(birth?.month, 8);
+  assert.equal(birth?.day, 14);
+  assert.equal(birth?.hour, 7);
+  assert.equal(birth?.minute, 42);
+  assert.equal(birth?.gender, "M");
+  assert.equal(birth?.timezone, "America/Chicago");
+  const location = isPlainObject(birth?.birth_location)
+    ? birth.birth_location
+    : null;
+  assert.equal(location?.timezone, "America/Chicago");
+  assert.equal(location?.name, "Chicago, Illinois, USA");
+  assert.equal(body?.claimed_stored_profile_id, E2C_MARCUS_PROFILE_ID);
+}
+
+function assertNoPfaLeak(input: {
+  session: POJUSessionState;
+  requestBody?: Record<string, unknown> | null;
+}): void {
+  const sessionRaw = JSON.stringify(input.session);
+  assert.equal(sessionRaw.includes(E2C_PFA_PLAIN), false);
+  assert.equal(
+    JSON.stringify(input.session.decision_context?.reality_facts ?? []).includes(
+      E2C_PFA_PLAIN,
+    ),
+    false,
+  );
+  assert.equal(
+    String(
+      input.session.decision_understanding?.last_sent_question?.question_text ?? "",
+    ).includes(E2C_PFA_PLAIN),
+    false,
+  );
+  if (input.requestBody) {
+    assert.equal(JSON.stringify(input.requestBody).includes(E2C_PFA_PLAIN), false);
+  }
+  assert.equal(input.session.main_delivery_done, false);
+  assert.equal(input.session.pending_decision_report_job_id ?? null, null);
+}
+
+function assertAvailablePfaEvent(input: {
+  event: E2CAnalysisEvent;
+  sourceTurnId: string;
+  assistantMessageId: string | null;
+  attemptId: string | null;
+}): void {
+  assert.equal(input.event.type, "personal_analysis_completed");
+  assert.equal(input.event.status, "available");
+  assert.equal(input.event.source_turn_id, input.sourceTurnId);
+  assert.equal(input.event.assistant_message_id, input.assistantMessageId);
+  assert.equal(input.event.attempt_id, input.attemptId);
+  const artifact = isPlainObject(input.event.artifact)
+    ? input.event.artifact
+    : null;
+  assert.ok(artifact, "completed PFA must carry a real parser artifact");
+  assert.equal(artifact?.status, "available");
+  assert.equal(artifact?.plain_analysis, E2C_PFA_PLAIN);
+  assert.equal(typeof artifact?.basis_text, "string");
+  assert.ok(String(artifact?.basis_text ?? "").trim().length > 0);
+  assert.ok(Array.isArray(artifact?.basis_segments));
+  const terms = (artifact?.basis_segments as unknown[]).filter(
+    (row) => isPlainObject(row) && row.type === "term",
+  );
+  assert.ok(terms.length > 0, "available PFA must keep legal term segments");
+  assert.ok(Array.isArray(artifact?.source_fields));
+  assert.ok((artifact?.source_fields as unknown[]).length > 0);
+}
+
+async function withIsolatedRouteAsync<T>(
+  hooks: AdaptiveTurnTestHooks,
+  capture: CapturedRouteTurn,
+  fn: () => Promise<T>,
+  options?: {
+    captureForBody?: (
+      body: Record<string, unknown> | null,
+    ) => CapturedRouteTurn;
+  },
+): Promise<T> {
+  assertLowestSubstitutesInstalled(hooks);
+  const restoreFetch = installChatFetchProbe(capture, {
+    asyncSse: true,
+    captureForBody: options?.captureForBody,
+  });
+  try {
+    return await runWithSessionAuthorityStore(createMemorySessionAuthorityStore(), () =>
+      runWithAuthoritativeChatTestHooks(hooks, fn),
+    );
+  } finally {
+    restoreFetch();
+  }
+}
+
+async function finishAsyncCapture(capture: CapturedRouteTurn): Promise<void> {
+  if (capture.sse_collect) await capture.sse_collect;
+}
+
+function releaseE2CGates(
+  holds: Array<Map<string, E2CReleaseGate> | undefined>,
+): void {
+  for (const map of holds) {
+    if (!map) continue;
+    for (const gate of map.values()) gate.release();
+  }
+}
+
+async function settleE2CSubmit(pending: Promise<unknown> | null): Promise<void> {
+  if (!pending) return;
+  try {
+    await pending;
+  } catch {
+    /* failure cleanup must still drain the real stream */
+  }
+}
+
+async function finishE2CCaptures(
+  captures: Array<CapturedRouteTurn | undefined>,
+): Promise<void> {
+  for (const capture of captures) {
+    if (!capture) continue;
+    try {
+      await finishAsyncCapture(capture);
+    } catch {
+      /* clone collect failure must not leave the isolated probe hanging */
+    }
+  }
+}
+
+type BridgeForwardCapture = {
+  source_turn_id: string | null;
+  testLunaCaller: QaPersonalFeatureLunaCaller | undefined;
+};
+
+function emptyOpeningCapture(): NonNullable<
+  AdaptiveTurnTestHooks["lightInterviewOpeningCapture"]
+> {
+  return {
+    light_output: null,
+    primary_parse_ok: false,
+    volunteered_evidence: [],
+    e1_ok: false,
+  };
+}
+
+function adaptiveTurnDiagnostic(result: AdaptiveTurnResult): Record<string, unknown> {
+  return {
+    outcome: result.outcome,
+    persist_error: result.persist_error ?? null,
+    ask_error: result.ask_error ?? null,
+    plan_id: result.plan?.plan_id ?? null,
+    authorized_question: result.authorized_question,
+    readiness: result.understanding?.readiness ?? null,
+  };
+}
+
+function assertNoChartSession(session: POJUSessionState, label: string): void {
+  const profile = session.personal_analysis_profile ?? null;
+  if (profile == null) return;
+  assert.equal(
+    profile.source,
+    "unavailable",
+    `${label}: no-chart profile source must be unavailable`,
+  );
+  assert.equal(
+    profile.birth_present,
+    false,
+    `${label}: no-chart profile must not have birth data`,
+  );
+  assert.equal(
+    profile.profile_id,
+    null,
+    `${label}: no-chart profile_id must be null`,
+  );
+  assert.equal(
+    profile.profile_hash,
+    null,
+    `${label}: no-chart profile_hash must be null`,
+  );
+  assert.equal(
+    profile.bazi_engine,
+    null,
+    `${label}: no-chart bazi_engine must be null`,
+  );
+  assert.equal(
+    profile.ziwei_engine,
+    null,
+    `${label}: no-chart ziwei_engine must be null`,
+  );
+  assert.equal(
+    profile.data_availability?.bazi,
+    "missing",
+    `${label}: no-chart bazi availability must be missing`,
+  );
+  assert.equal(
+    profile.data_availability?.ziwei,
+    "missing",
+    `${label}: no-chart ziwei availability must be missing`,
+  );
+}
+
+async function captureUnattachedOpeningDraft(label: string): Promise<{
+  session: POJUSessionState;
+  sourceTurnId: string;
+  statement: string;
+}> {
+  const record = await initializeAuthoritativeSession({
+    original_question: fixture.MARCUS_PUBLIC_FIRST,
+    device_id: `dev_e2c_${label}`,
+  });
+  await fixture.setDi21DateClock(fixture.DI21_SYNTH_NOW);
+  const sourceTurnId = `${record.session_id}_open`;
+  const opening = await fixture.captureLightSpecialOpening({
+    label: `${label}_open`,
+    statement: fixture.MARCUS_PUBLIC_FIRST,
+    locale: "en",
+    sessionId: record.session_id,
+    sourceTurnId,
+    deliveryReadiness: true,
+    injectOutput: ({ request, statement, locale }) =>
+      fixture.d1BuildOpeningSyntheticTurn({
+        request,
+        statement,
+        locale,
+        volunteeredOpening: true,
+      }),
+  });
+  if (opening.constructor_error || !opening.session) {
+    throw new Error(
+      `${label}_opening_draft_failed:${opening.constructor_error ?? "no_session"}:${JSON.stringify({
+        outcome: opening.turn_result,
+        persist_error: opening.persist_error,
+        plan: opening.plan?.plan_id ?? null,
+      })}`,
+    );
+  }
+  const session = cloneJson(opening.session);
+  assert.equal(
+    session.decision_context?.status ?? null,
+    "draft",
+    `${label}: captured opening must keep a real draft DC`,
+  );
+  assert.ok(session.decision_blueprint, `${label}: captured opening must keep Blueprint`);
+  assert.equal(
+    session.decision_understanding?.last_sent_question ?? null,
+    null,
+    `${label}: unattached opening must not have an actually sent question`,
+  );
+  assert.equal(
+    (session.messages ?? []).filter((row) => row.role === "assistant").length,
+    0,
+    `${label}: unattached opening must not attach an assistant send`,
+  );
+  assertNoChartSession(session, label);
+  return {
+    session,
+    sourceTurnId,
+    statement: fixture.MARCUS_PUBLIC_FIRST,
+  };
+}
+
+async function runAdaptiveWithObservedBridge<T>(input: {
+  kicks: BridgeForwardCapture[];
+  label: string;
+  run: () => Promise<T>;
+}): Promise<T> {
+  const observedBridge: PersonalFeatureAnalysisBridge =
+    createPersonalFeatureAnalysisBridge();
+  const originalBegin = observedBridge.beginParallel.bind(observedBridge);
+  observedBridge.beginParallel = (beginInput) => {
+    input.kicks.push({
+      source_turn_id: beginInput.source_turn_id ?? null,
+      testLunaCaller: beginInput.testLunaCaller,
+    });
+    originalBegin(beginInput);
+  };
+  return runWithPersonalFeatureAnalysisBridgeAsync(observedBridge, async () => {
+    assert.equal(
+      getPersonalFeatureAnalysisBridge(),
+      observedBridge,
+      `${input.label}: request-scoped bridge identity must equal the observed instance`,
+    );
+    try {
+      return await input.run();
+    } finally {
+      await observedBridge.drainForSse();
+    }
+  });
+}
+
+function assertExactObservedKick(input: {
+  kicks: BridgeForwardCapture[];
+  sourceTurnId: string;
+  expectedCaller: QaPersonalFeatureLunaCaller | undefined;
+  result: AdaptiveTurnResult;
+  label: string;
+}): void {
+  assert.equal(
+    input.kicks.length,
+    1,
+    `${input.label}: adaptive turn must produce exactly one real PFA kick ${JSON.stringify({
+      kicks: input.kicks.map((row) => ({
+        source_turn_id: row.source_turn_id,
+        forwarded: row.testLunaCaller != null,
+      })),
+      ...adaptiveTurnDiagnostic(input.result),
+    })}`,
+  );
+  assert.equal(
+    input.kicks[0]?.source_turn_id,
+    input.sourceTurnId,
+    `${input.label}: kicked source_turn_id must match the adaptive turn`,
+  );
+  assert.equal(
+    input.kicks[0]?.testLunaCaller,
+    input.expectedCaller,
+    `${input.label}: forwarded PFA caller must match the installed substitute by reference`,
+  );
+}
+
+function historyIdentity(session: POJUSessionState): Array<{
+  role: string;
+  client_id: string | null;
+  content: string;
+}> {
+  return (session.messages ?? []).map((row) => ({
+    role: row.role,
+    client_id: row.client_id ?? null,
+    content: row.content,
+  }));
+}
+
+function assertBlobHasNoPfaArtifact(
+  blob: unknown,
+  artifact: QaPersonalFeatureArtifact,
+  label: string,
+): void {
+  const raw = JSON.stringify(blob);
+  for (const marker of [
+    artifact.plain_analysis,
+    artifact.basis_text,
+    artifact.basis_text_marked,
+    artifact.analysis_id,
+    "personal_feature_analysis_id",
+    "personal_feature_status",
+    '"personal_feature"',
+  ]) {
+    if (!marker) continue;
+    assert.equal(raw.includes(marker), false, `${label} must not include ${marker}`);
+  }
 }
 
 async function main() {
@@ -3198,6 +4082,1007 @@ async function main() {
           );
         },
       );
+    });
+
+    await check("e2c_slow_pfa_first_round_unlocks_primary_before_analysis", async () => {
+      const profile = buildMarcusChicagoProfile();
+      const tally = emptyCapture();
+      const capture = emptyCapture();
+      const pfaTally: E2CPfaTally = { calls: 0, usersByTurn: new Map() };
+      const firstTurn = "e2c_slow_first";
+      const e1Entered = new Map([[firstTurn, createE2CEnteredGate()]]);
+      const pfaEntered = new Map([[firstTurn, createE2CEnteredGate()]]);
+      const e1Hold = new Map([[firstTurn, createE2CReleaseGate()]]);
+      const pfaHold = new Map([[firstTurn, createE2CReleaseGate()]]);
+      const hooks = d1ChartHooks(
+        createChartE1Caller({
+          tally,
+          buildOutput: e2cOpeningOrOrdinaryOutput,
+          enteredByTurn: e1Entered,
+          holdByTurn: e1Hold,
+        }),
+        createChartPfaCaller({
+          tally: pfaTally,
+          enteredByTurn: pfaEntered,
+          holdByTurn: pfaHold,
+        }),
+        tally,
+      );
+      await withIsolatedRouteAsync(hooks, capture, async () => {
+        const prepared = await prepareFreshChartSession("slow", profile);
+        assert.equal(prepared.revision, 0);
+        assert.equal(
+          (prepared.session.messages ?? []).length,
+          (prepared.record.session_snapshot.messages ?? []).length,
+        );
+        const evidence = createE2CTurnEvidence();
+        let submitPromise: ReturnType<typeof submitFreshFirst> | null = null;
+        try {
+          submitPromise = submitFreshFirst({
+            session: prepared.session,
+            revision: prepared.revision,
+            statement: fixture.MARCUS_PUBLIC_FIRST,
+            clientTurnId: firstTurn,
+            capture,
+            profile,
+            claimed_stored_profile_id: profile.id,
+            onPrimaryComplete: evidence.onPrimaryComplete,
+            onPersonalAnalysisEvent: evidence.onPersonalAnalysisEvent,
+          });
+          await waitWithWatchdog(e1Entered.get(firstTurn)!.promise, "slow_e1_entered");
+          await waitWithWatchdog(pfaEntered.get(firstTurn)!.promise, "slow_pfa_entered");
+          assert.equal(tally.e1_calls, 1);
+          assert.equal(pfaTally.calls, 1);
+          assert.equal(tally.old_primary_calls, 0);
+          assert.equal(pfaHold.get(firstTurn)!.released, false);
+          const pfaUser = pfaTally.usersByTurn.get(firstTurn);
+          assert.ok(pfaUser, "slow first round PFA must receive a USER payload");
+          assertPfaReceivedCompleteProfile(pfaUser, firstTurn);
+          assert.ok(tally.last_e1_request);
+          assertE1RequestHasNoChartOrPfa(tally.last_e1_request);
+          e1Hold.get(firstTurn)!.release();
+          const primary = await waitWithWatchdog(
+            evidence.primaryReady,
+            "slow_primary_complete",
+          );
+          assert.equal(pfaHold.get(firstTurn)!.released, false);
+          assert.equal(primary.session_revision, 1);
+          const serverAfterPrimary = await requireAuthoritativeSession(
+            prepared.session.session_id,
+          );
+          assert.equal(serverAfterPrimary.revision, 1);
+          assert.equal(serverAfterPrimary.last_committed_turn_id, firstTurn);
+          await waitUntil(
+            () =>
+              evidence.evidence.analysis.some(
+                (row) => row.type === "personal_analysis_pending",
+              ),
+            "slow_pending",
+          );
+          const pending = evidence.evidence.analysis.find(
+            (row) => row.type === "personal_analysis_pending",
+          );
+          assert.ok(pending);
+          assert.equal(pending?.source_turn_id, firstTurn);
+          assert.equal(
+            pending?.analysis_id == null || typeof pending?.analysis_id === "string",
+            true,
+          );
+          assert.equal(
+            evidence.evidence.analysis.some(
+              (row) => row.type === "personal_analysis_completed",
+            ),
+            false,
+          );
+          assert.deepEqual(evidence.evidence.order.slice(0, 2), [
+            "primary_complete",
+            "personal_analysis_pending",
+          ]);
+          const assistant = lastAssistant(primary.session);
+          assert.ok(assistant?.content);
+          assert.equal((assistant?.options ?? []).length, 3);
+          const asked = primary.session.decision_understanding?.last_sent_question;
+          assert.ok(asked?.question_text, "slow PFA must still unlock a formal question");
+          assertNoPfaLeak({ session: primary.session, requestBody: capture.request_body });
+          assertUploadedMarcusBirth(capture.request_body);
+          pfaHold.get(firstTurn)!.release();
+          const result = await submitPromise;
+          await finishAsyncCapture(capture);
+          assert.equal(result.session_revision, 1);
+          const completed = evidence.evidence.analysis.find(
+            (row) => row.type === "personal_analysis_completed",
+          );
+          assert.ok(completed);
+          assertAvailablePfaEvent({
+            event: completed!,
+            sourceTurnId: firstTurn,
+            assistantMessageId: lastAssistant(result.session)?.client_id ?? null,
+            attemptId: pending?.attempt_id ?? null,
+          });
+          assert.equal(tally.e1_calls, 1);
+          assert.equal(pfaTally.calls, 1);
+          assert.equal(tally.old_primary_calls, 0);
+          console.log(
+            `E2C_SLOW ${JSON.stringify({
+              revision: result.session_revision,
+              e1_calls: tally.e1_calls,
+              pfa_calls: pfaTally.calls,
+              old_primary_calls: tally.old_primary_calls,
+              event_order: evidence.evidence.order,
+              pending_analysis_id: pending?.analysis_id ?? null,
+              question: asked?.question_text ?? null,
+              suggestions: assistant?.options ?? [],
+            })}`,
+          );
+        } finally {
+          releaseE2CGates([e1Hold, pfaHold]);
+          await settleE2CSubmit(submitPromise);
+          await finishE2CCaptures([capture]);
+        }
+      });
+    });
+
+    await check("e2c_continue_fast_pfa_and_cross_round_reverse_pairing", async () => {
+      const profile = buildMarcusChicagoProfile();
+      const tally = emptyCapture();
+      const dummy = emptyCapture();
+      const captures = new Map<string, CapturedRouteTurn>();
+      const pfaTally: E2CPfaTally = { calls: 0, usersByTurn: new Map() };
+      const firstTurn = "e2c_chain_first";
+      const secondTurn = "e2c_chain_second";
+      const e1Entered = new Map([
+        [firstTurn, createE2CEnteredGate()],
+        [secondTurn, createE2CEnteredGate()],
+      ]);
+      const pfaEntered = new Map([
+        [firstTurn, createE2CEnteredGate()],
+        [secondTurn, createE2CEnteredGate()],
+      ]);
+      const pfaReturned = new Map([
+        [firstTurn, createE2CEnteredGate()],
+        [secondTurn, createE2CEnteredGate()],
+      ]);
+      const e1Hold = new Map([
+        [firstTurn, createE2CReleaseGate()],
+        [secondTurn, createE2CReleaseGate()],
+      ]);
+      const pfaHold = new Map([[firstTurn, createE2CReleaseGate()]]);
+      const hooks = d1ChartHooks(
+        createChartE1Caller({
+          tally,
+          buildOutput: e2cOpeningOrOrdinaryOutput,
+          enteredByTurn: e1Entered,
+          holdByTurn: e1Hold,
+        }),
+        createChartPfaCaller({
+          tally: pfaTally,
+          enteredByTurn: pfaEntered,
+          holdByTurn: pfaHold,
+          returnedByTurn: pfaReturned,
+        }),
+        tally,
+      );
+      await withIsolatedRouteAsync(
+        hooks,
+        dummy,
+        async () => {
+          const prepared = await prepareFreshChartSession("chain", profile);
+          const firstEvidence = createE2CTurnEvidence();
+          const secondEvidence = createE2CTurnEvidence();
+          let firstSubmit: ReturnType<typeof submitFreshFirst> | null = null;
+          let secondSubmit: ReturnType<typeof submitOrdinary> | null = null;
+          try {
+            firstSubmit = submitFreshFirst({
+              session: prepared.session,
+              revision: prepared.revision,
+              statement: fixture.MARCUS_PUBLIC_FIRST,
+              clientTurnId: firstTurn,
+              capture: dummy,
+              profile,
+              claimed_stored_profile_id: profile.id,
+              onPrimaryComplete: firstEvidence.onPrimaryComplete,
+              onPersonalAnalysisEvent: firstEvidence.onPersonalAnalysisEvent,
+            });
+            await waitWithWatchdog(e1Entered.get(firstTurn)!.promise, "chain_first_e1");
+            await waitWithWatchdog(pfaEntered.get(firstTurn)!.promise, "chain_first_pfa");
+            e1Hold.get(firstTurn)!.release();
+            const firstPrimary = await waitWithWatchdog(
+              firstEvidence.primaryReady,
+              "chain_first_primary",
+            );
+            assert.equal(firstPrimary.session_revision, 1);
+            assert.equal(tally.e1_calls, 1);
+            assert.equal(pfaTally.calls, 1);
+            assert.equal(tally.old_primary_calls, 0);
+            assert.equal(pfaHold.get(firstTurn)!.released, false);
+            const firstCaptureEarly = captures.get(firstTurn);
+            assert.ok(firstCaptureEarly);
+            assertUploadedMarcusBirth(firstCaptureEarly?.request_body ?? null);
+            await waitUntil(
+              () =>
+                firstEvidence.evidence.analysis.some(
+                  (row) => row.type === "personal_analysis_pending",
+                ),
+              "chain_first_pending",
+            );
+            const firstPending = firstEvidence.evidence.analysis.find(
+              (row) => row.type === "personal_analysis_pending",
+            );
+            const pending = pendingFromSession(firstPrimary.session);
+            const answer = ordinaryAnswerForPending(pending);
+            const beforeFacts = factCount(firstPrimary.session);
+            const beforeAsked = budgetAsked(firstPrimary.session);
+            secondSubmit = submitOrdinary({
+              prepared: {
+                session: firstPrimary.session,
+                revision: firstPrimary.session_revision,
+                pending,
+              },
+              statement: answer.statement,
+              clientTurnId: secondTurn,
+              capture: dummy,
+              profile,
+              claimed_stored_profile_id: profile.id,
+              onPrimaryComplete: secondEvidence.onPrimaryComplete,
+              onPersonalAnalysisEvent: secondEvidence.onPersonalAnalysisEvent,
+            });
+            await waitWithWatchdog(
+              e1Entered.get(secondTurn)!.promise,
+              "chain_second_e1",
+            );
+            await waitWithWatchdog(
+              pfaEntered.get(secondTurn)!.promise,
+              "chain_second_pfa",
+            );
+            await waitWithWatchdog(
+              pfaReturned.get(secondTurn)!.promise,
+              "chain_second_pfa_returned",
+            );
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            assert.equal(secondEvidence.evidence.primary, null);
+            assert.equal(pfaHold.get(firstTurn)!.released, false);
+            e1Hold.get(secondTurn)!.release();
+            const secondPrimary = await waitWithWatchdog(
+              secondEvidence.primaryReady,
+              "chain_second_primary",
+            );
+            assert.equal(secondPrimary.session_revision, 2);
+            await waitUntil(
+              () =>
+                secondEvidence.evidence.analysis.some(
+                  (row) => row.type === "personal_analysis_completed",
+                ),
+              "chain_second_completed",
+            );
+            assert.deepEqual(secondEvidence.evidence.order.slice(0, 3), [
+              "primary_complete",
+              "personal_analysis_pending",
+              "personal_analysis_completed",
+            ]);
+            const secondResult = await secondSubmit;
+            const secondCapture = captures.get(secondTurn);
+            assert.ok(secondCapture);
+            await finishAsyncCapture(secondCapture!);
+            assert.equal(secondResult.session_revision, 2);
+            const asr = (secondResult.session.intake_answer_sources ?? []).find(
+              (row) => row.source_turn_id === secondTurn,
+            );
+            assert.ok(asr, "second round ASR must exist while first PFA is unfinished");
+            assert.equal(asr?.interpretation?.classification, "clear_answer");
+            assert.ok(factCount(secondResult.session) > beforeFacts);
+            assert.ok(budgetAsked(secondResult.session) > beforeAsked);
+            const next = secondResult.session.decision_understanding?.last_sent_question;
+            assert.ok(next?.question_text);
+            assert.notEqual(next?.question_text, pending.question_text);
+            assert.equal((lastAssistant(secondResult.session)?.options ?? []).length, 3);
+            const secondPending = secondEvidence.evidence.analysis.find(
+              (row) => row.type === "personal_analysis_pending",
+            );
+            const secondCompleted = secondEvidence.evidence.analysis.find(
+              (row) => row.type === "personal_analysis_completed",
+            );
+            assert.ok(secondPending);
+            assert.ok(secondCompleted);
+            assertAvailablePfaEvent({
+              event: secondCompleted!,
+              sourceTurnId: secondTurn,
+              assistantMessageId: lastAssistant(secondResult.session)?.client_id ?? null,
+              attemptId: secondPending?.attempt_id ?? null,
+            });
+            assertNoPfaLeak({
+              session: secondResult.session,
+              requestBody: secondCapture?.request_body ?? null,
+            });
+            assertUploadedMarcusBirth(secondCapture?.request_body ?? null);
+            assert.equal(tally.e1_calls, 2);
+            assert.equal(pfaTally.calls, 2);
+            assert.equal(
+              firstEvidence.evidence.analysis.some(
+                (row) => row.type === "personal_analysis_completed",
+              ),
+              false,
+            );
+            pfaHold.get(firstTurn)!.release();
+            const firstResult = await firstSubmit;
+            const firstCapture = captures.get(firstTurn);
+            assert.ok(firstCapture);
+            await finishAsyncCapture(firstCapture!);
+            await waitUntil(
+              () =>
+                firstEvidence.evidence.analysis.some(
+                  (row) => row.type === "personal_analysis_completed",
+                ),
+              "chain_first_completed",
+            );
+            const firstCompleted = firstEvidence.evidence.analysis.find(
+              (row) => row.type === "personal_analysis_completed",
+            );
+            assert.ok(firstCompleted);
+            assertAvailablePfaEvent({
+              event: firstCompleted!,
+              sourceTurnId: firstTurn,
+              assistantMessageId: lastAssistant(firstResult.session)?.client_id ?? null,
+              attemptId: firstPending?.attempt_id ?? null,
+            });
+            assert.notEqual(firstCompleted?.attempt_id, secondCompleted?.attempt_id);
+            assert.notEqual(
+              firstCompleted?.assistant_message_id,
+              secondCompleted?.assistant_message_id,
+            );
+            assert.equal(tally.e1_calls, 2);
+            assert.equal(pfaTally.calls, 2);
+            assert.equal(tally.old_primary_calls, 0);
+            const firstUser = pfaTally.usersByTurn.get(firstTurn);
+            const secondUser = pfaTally.usersByTurn.get(secondTurn);
+            assert.ok(firstUser);
+            assert.ok(secondUser);
+            assertPfaReceivedCompleteProfile(firstUser!, firstTurn);
+            assertPfaReceivedCompleteProfile(secondUser!, secondTurn);
+            console.log(
+              `E2C_CHAIN ${JSON.stringify({
+                first_revision: firstResult.session_revision,
+                second_revision: secondResult.session_revision,
+                e1_calls: tally.e1_calls,
+                pfa_calls: pfaTally.calls,
+                first_order: firstEvidence.evidence.order,
+                second_order: secondEvidence.evidence.order,
+                first_attempt: firstCompleted?.attempt_id ?? null,
+                second_attempt: secondCompleted?.attempt_id ?? null,
+                first_assistant: firstCompleted?.assistant_message_id ?? null,
+                second_assistant: secondCompleted?.assistant_message_id ?? null,
+                facts_after_second: factCount(secondResult.session),
+              })}`,
+            );
+          } finally {
+            releaseE2CGates([e1Hold, pfaHold]);
+            await settleE2CSubmit(secondSubmit);
+            await settleE2CSubmit(firstSubmit);
+            await finishE2CCaptures([dummy, ...captures.values()]);
+          }
+        },
+        {
+          captureForBody: (body) => {
+            const turnId =
+              typeof body?.client_turn_id === "string"
+                ? body.client_turn_id
+                : "unknown";
+            const existing = captures.get(turnId);
+            if (existing) return existing;
+            const created = emptyCapture();
+            captures.set(turnId, created);
+            return created;
+          },
+        },
+      );
+    });
+
+    await check("e2c_pfa_failure_does_not_rollback_primary", async () => {
+      const profile = buildMarcusChicagoProfile();
+      const tally = emptyCapture();
+      const capture = emptyCapture();
+      const pfaTally: E2CPfaTally = { calls: 0, usersByTurn: new Map() };
+      const firstTurn = "e2c_fail_first";
+      const hooks = d1ChartHooks(
+        createChartE1Caller({
+          tally,
+          buildOutput: e2cOpeningOrOrdinaryOutput,
+        }),
+        createChartPfaCaller({
+          tally: pfaTally,
+          throwError: "e2c_pfa_lowest_caller_failed",
+        }),
+        tally,
+      );
+      await withIsolatedRouteAsync(hooks, capture, async () => {
+        const prepared = await prepareFreshChartSession("fail", profile);
+        const evidence = createE2CTurnEvidence();
+        let submitPromise: ReturnType<typeof submitFreshFirst> | null = null;
+        try {
+          submitPromise = submitFreshFirst({
+            session: prepared.session,
+            revision: prepared.revision,
+            statement: fixture.MARCUS_PUBLIC_FIRST,
+            clientTurnId: firstTurn,
+            capture,
+            profile,
+            claimed_stored_profile_id: profile.id,
+            onPrimaryComplete: evidence.onPrimaryComplete,
+            onPersonalAnalysisEvent: evidence.onPersonalAnalysisEvent,
+          });
+          const result = await submitPromise;
+          await finishAsyncCapture(capture);
+          assert.equal(result.ok, true);
+          assert.equal(result.session_revision, 1);
+          assert.ok(evidence.evidence.primary);
+          assert.equal(evidence.evidence.order[0], "primary_complete");
+          const failed = evidence.evidence.analysis.find(
+            (row) => row.type === "personal_analysis_failed",
+          );
+          assert.ok(failed, "lowest PFA caller throw must surface personal_analysis_failed");
+          assert.equal(failed?.source_turn_id, firstTurn);
+          const asked = result.session.decision_understanding?.last_sent_question;
+          assert.ok(asked?.question_text);
+          assert.equal((lastAssistant(result.session)?.options ?? []).length, 3);
+          assert.ok(result.session.decision_context);
+          const server = await requireAuthoritativeSession(prepared.session.session_id);
+          assert.equal(server.revision, 1);
+          assert.equal(server.last_committed_turn_id, firstTurn);
+          assert.equal(tally.e1_calls, 1);
+          assert.equal(pfaTally.calls, 1);
+          assert.equal(tally.old_primary_calls, 0);
+          assertNoPfaLeak({ session: result.session, requestBody: capture.request_body });
+          console.log(
+            `E2C_FAIL ${JSON.stringify({
+              revision: result.session_revision,
+              e1_calls: tally.e1_calls,
+              pfa_calls: pfaTally.calls,
+              event_order: evidence.evidence.order,
+              fail_reason: failed?.reason ?? null,
+              asked: budgetAsked(result.session),
+              facts: factCount(result.session),
+            })}`,
+          );
+        } finally {
+          await settleE2CSubmit(submitPromise);
+          await finishE2CCaptures([capture]);
+        }
+      });
+    });
+
+    await check("e2c_cancel_before_commit_has_no_erroneous_commit", async () => {
+      const profile = buildMarcusChicagoProfile();
+      const tally = emptyCapture();
+      const capture = emptyCapture();
+      const pfaTally: E2CPfaTally = { calls: 0, usersByTurn: new Map() };
+      const firstTurn = "e2c_cancel_first";
+      const controller = new AbortController();
+      const e1Entered = new Map([[firstTurn, createE2CEnteredGate()]]);
+      const pfaEntered = new Map([[firstTurn, createE2CEnteredGate()]]);
+      const e1Hold = new Map([[firstTurn, createE2CReleaseGate()]]);
+      const pfaHold = new Map([[firstTurn, createE2CReleaseGate()]]);
+      const hooks = d1ChartHooks(
+        createChartE1Caller({
+          tally,
+          buildOutput: e2cOpeningOrOrdinaryOutput,
+          enteredByTurn: e1Entered,
+          holdByTurn: e1Hold,
+        }),
+        createChartPfaCaller({
+          tally: pfaTally,
+          enteredByTurn: pfaEntered,
+          holdByTurn: pfaHold,
+        }),
+        tally,
+      );
+      await withIsolatedRouteAsync(hooks, capture, async () => {
+        const prepared = await prepareFreshChartSession("cancel", profile);
+        const evidence = createE2CTurnEvidence();
+        let submitPromise: ReturnType<typeof submitFreshFirst> | null = null;
+        try {
+          submitPromise = submitFreshFirst({
+            session: prepared.session,
+            revision: prepared.revision,
+            statement: fixture.MARCUS_PUBLIC_FIRST,
+            clientTurnId: firstTurn,
+            capture,
+            profile,
+            claimed_stored_profile_id: profile.id,
+            signal: controller.signal,
+            onPrimaryComplete: evidence.onPrimaryComplete,
+            onPersonalAnalysisEvent: evidence.onPersonalAnalysisEvent,
+          });
+          await waitWithWatchdog(e1Entered.get(firstTurn)!.promise, "cancel_e1");
+          await waitWithWatchdog(pfaEntered.get(firstTurn)!.promise, "cancel_pfa");
+          controller.abort();
+          let thrown: unknown = null;
+          try {
+            await submitPromise;
+          } catch (err) {
+            thrown = err;
+          }
+          e1Hold.get(firstTurn)!.release();
+          pfaHold.get(firstTurn)!.release();
+          await finishAsyncCapture(capture);
+          assert.equal(evidence.evidence.primary, null);
+          assert.ok(thrown instanceof Error);
+          assert.equal(
+            thrown.name === "AbortError" || /abort/i.test(thrown.message),
+            true,
+          );
+          const server = await requireAuthoritativeSession(prepared.session.session_id);
+          assert.equal(server.revision, 0);
+          assert.equal(server.last_committed_turn_id, null);
+          console.log(
+            `E2C_CANCEL ${JSON.stringify({
+              thrown: thrown instanceof Error ? thrown.message : thrown,
+              revision: server.revision,
+              e1_calls: tally.e1_calls,
+              pfa_calls: pfaTally.calls,
+              primary_complete: evidence.evidence.primary,
+              event_order: evidence.evidence.order,
+            })}`,
+          );
+        } finally {
+          if (!controller.signal.aborted) controller.abort();
+          releaseE2CGates([e1Hold, pfaHold]);
+          await settleE2CSubmit(submitPromise);
+          await finishE2CCaptures([capture]);
+        }
+      });
+    });
+
+    await check("e2c_fresh_route_incomplete_opening_deps_rejected_before_kick", async () => {
+      const capture = emptyCapture();
+      const pfaTally: E2CPfaTally = { calls: 0, usersByTurn: new Map() };
+      await withIsolatedRoute(
+        {
+          lightInterviewPrimaryE1: {
+            lunaCaller: openingE1Caller({
+              capture,
+              volunteeredOpening: true,
+            }),
+            personalFeatureLunaCaller: createChartPfaCaller({
+              tally: pfaTally,
+            }),
+          },
+          primaryQaLunaCaller: createOldPrimaryCaller(capture),
+        },
+        capture,
+        async () => {
+          const prepared = await prepareFreshAuthoritativeSession(
+            "fresh_route_incomplete_opening_deps",
+          );
+          let thrown: unknown = null;
+          let result: Awaited<ReturnType<typeof submitFreshFirst>> | null = null;
+          try {
+            result = await submitFreshFirst({
+              session: prepared.session,
+              revision: prepared.revision,
+              statement: fixture.MARCUS_PUBLIC_FIRST,
+              clientTurnId: "e2c_fresh_route_incomplete_opening_deps",
+              capture,
+            });
+          } catch (err) {
+            thrown = err;
+          }
+          assert.equal(Boolean(capture.request_body?.profile), false);
+          assert.equal(capture.e1_calls, 0);
+          assert.equal(capture.old_primary_calls, 0);
+          assert.equal(pfaTally.calls, 0);
+          if (result) {
+            assertNoBusinessSeed(result.session, "fresh_route_incomplete_opening_deps");
+          }
+          console.log(
+            `E2C_FRESH_ROUTE_INCOMPLETE ${JSON.stringify({
+              e1_calls: capture.e1_calls,
+              old_primary_calls: capture.old_primary_calls,
+              pfa_calls: pfaTally.calls,
+              thrown: thrown instanceof Error ? thrown.message : thrown,
+              dc: result?.session.decision_context ?? null,
+            })}`,
+          );
+        },
+      );
+    });
+
+    let openingForwardDraft: Awaited<
+      ReturnType<typeof captureUnattachedOpeningDraft>
+    > | null = null;
+
+    await check("e2c_opening_forward_draft_ready", async () => {
+      openingForwardDraft = await captureUnattachedOpeningDraft(
+        "opening_forward_draft",
+      );
+    });
+
+    await check("e2c_missing_opening_capture_does_not_forward_pfa_substitute", async () => {
+      assert.ok(
+        openingForwardDraft,
+        "openingForwardDraft prepare failed; refusing to invent draft state",
+      );
+      const draft = openingForwardDraft;
+      const session = cloneJson(draft.session);
+      const capture = emptyCapture();
+      const pfaTally: E2CPfaTally = { calls: 0, usersByTurn: new Map() };
+      const pfaCaller = createChartPfaCaller({ tally: pfaTally });
+      const kicks: BridgeForwardCapture[] = [];
+      const hooks: AdaptiveTurnTestHooks = {
+        lightInterviewPrimaryE1: {
+          lunaCaller: openingE1Caller({
+            capture,
+            volunteeredOpening: true,
+          }),
+          personalFeatureLunaCaller: pfaCaller,
+        },
+        primaryQaLunaCaller: createOldPrimaryCaller(capture),
+        lightInterviewDeliveryPolicy: createLightInterviewDeliveryPolicyHook(),
+        lightInterviewD1Candidate: fixture.createLightInterviewD1CandidateHook(),
+      };
+      const result = await runAdaptiveWithObservedBridge({
+        kicks,
+        label: "missing_opening_capture",
+        run: () =>
+          runAdaptiveQuestionTurn({
+            session,
+            statement: draft.statement,
+            source_turn_id: draft.sourceTurnId,
+            now: fixture.DI21_SYNTH_NOW,
+            init_only: true,
+            locale: "en",
+            test_hooks: hooks,
+          }),
+      });
+      assertExactObservedKick({
+        kicks,
+        sourceTurnId: draft.sourceTurnId,
+        expectedCaller: undefined,
+        result,
+        label: "missing_opening_capture",
+      });
+      assert.equal(capture.e1_calls, 0);
+      assert.equal(capture.old_primary_calls, 1);
+      assert.equal(pfaTally.calls, 0);
+      console.log(
+        `E2C_MISSING_CAPTURE ${JSON.stringify({
+          kicks: kicks.map((row) => ({
+            source_turn_id: row.source_turn_id,
+            forwarded: row.testLunaCaller != null,
+          })),
+          pfa_calls: pfaTally.calls,
+          e1_calls: capture.e1_calls,
+          old_primary_calls: capture.old_primary_calls,
+          ...adaptiveTurnDiagnostic(result),
+        })}`,
+      );
+    });
+
+    await check("e2c_opening_capture_forwards_pfa_substitute_by_reference", async () => {
+      assert.ok(
+        openingForwardDraft,
+        "openingForwardDraft prepare failed; refusing to invent draft state",
+      );
+      const draft = openingForwardDraft;
+      const capture = emptyCapture();
+      const pfaTally: E2CPfaTally = { calls: 0, usersByTurn: new Map() };
+      const pfaCaller = createChartPfaCaller({ tally: pfaTally });
+      const kicks: BridgeForwardCapture[] = [];
+      const session = cloneJson(draft.session);
+      const openingCapture = emptyOpeningCapture();
+      const hooks: AdaptiveTurnTestHooks = {
+        lightInterviewPrimaryE1: {
+          lunaCaller: openingE1Caller({
+            capture,
+            volunteeredOpening: true,
+          }),
+          personalFeatureLunaCaller: pfaCaller,
+        },
+        primaryQaLunaCaller: createOldPrimaryCaller(capture),
+        lightInterviewDeliveryPolicy: createLightInterviewDeliveryPolicyHook(),
+        lightInterviewD1Candidate: fixture.createLightInterviewD1CandidateHook(),
+        lightInterviewOpeningCapture: openingCapture,
+      };
+      const result = await runAdaptiveWithObservedBridge({
+        kicks,
+        label: "opening_capture_forward",
+        run: () =>
+          runAdaptiveQuestionTurn({
+            session,
+            statement: draft.statement,
+            source_turn_id: draft.sourceTurnId,
+            now: fixture.DI21_SYNTH_NOW,
+            init_only: true,
+            locale: "en",
+            test_hooks: hooks,
+          }),
+      });
+      assertExactObservedKick({
+        kicks,
+        sourceTurnId: draft.sourceTurnId,
+        expectedCaller: pfaCaller,
+        result,
+        label: "opening_capture_forward",
+      });
+      assert.equal(kicks[0]?.testLunaCaller, pfaCaller);
+      assert.equal(capture.e1_calls, 1);
+      assert.equal(capture.old_primary_calls, 0);
+      assert.equal(
+        pfaTally.calls,
+        0,
+        "no-chart PFA may skip the substitute after a successful forward",
+      );
+      console.log(
+        `E2C_OPENING_CAPTURE_FORWARD ${JSON.stringify({
+          kicks: kicks.map((row) => ({
+            source_turn_id: row.source_turn_id,
+            forwarded_same_ref: row.testLunaCaller === pfaCaller,
+          })),
+          pfa_calls: pfaTally.calls,
+          e1_calls: capture.e1_calls,
+          old_primary_calls: capture.old_primary_calls,
+          opening_e1_ok: openingCapture.e1_ok,
+          ...adaptiveTurnDiagnostic(result),
+        })}`,
+      );
+    });
+
+    await check("e2c_ordinary_incomplete_deps_do_not_forward_pfa_substitute", async () => {
+      const prepared = await prepareLegalSentQuestion(
+        "ordinary_incomplete_pfa_forward",
+      );
+      const answer = ordinaryAnswerForPending(prepared.pending);
+      const sourceTurnId = "e2c_ordinary_incomplete_pfa_forward";
+      const inbound = fixture.appendUserAuthoredMessage(cloneJson(prepared.session), {
+        statement: answer.statement,
+        sourceTurnId,
+        timestamp: fixture.DI21_SYNTH_NOW,
+      });
+      const beforeFacts = factCount(prepared.session);
+      const beforeAsked = budgetAsked(prepared.session);
+      const sentBefore = lastSentIdentity(prepared.session);
+      const beforePlanId =
+        prepared.session.adaptive_ask_plan?.plan_id ??
+        prepared.session.decision_understanding?.next_question_plan?.plan_id ??
+        null;
+      assertNoChartSession(prepared.session, "ordinary_incomplete_pfa_forward");
+      const capture = emptyCapture();
+      const pfaTally: E2CPfaTally = { calls: 0, usersByTurn: new Map() };
+      const pfaCaller = createChartPfaCaller({ tally: pfaTally });
+      const kicks: BridgeForwardCapture[] = [];
+      const hooks: AdaptiveTurnTestHooks = {
+        lightInterviewPrimaryE1: {
+          lunaCaller: createE1Caller({
+            capture,
+            buildOutput: () => ({}),
+          }),
+          personalFeatureLunaCaller: pfaCaller,
+        },
+        primaryQaLunaCaller: createRejectingOldPrimaryCaller(capture),
+      };
+      const result = await runAdaptiveWithObservedBridge({
+        kicks,
+        label: "ordinary_incomplete_deps",
+        run: () =>
+          runAdaptiveQuestionTurn({
+            session: inbound,
+            statement: answer.statement,
+            source_turn_id: sourceTurnId,
+            now: fixture.DI21_SYNTH_NOW,
+            locale: "en",
+            test_hooks: hooks,
+          }),
+      });
+      assertExactObservedKick({
+        kicks,
+        sourceTurnId,
+        expectedCaller: undefined,
+        result,
+        label: "ordinary_incomplete_deps",
+      });
+      assert.equal(capture.e1_calls, 0);
+      assert.equal(capture.old_primary_calls, 0);
+      assert.equal(pfaTally.calls, 0);
+      assert.equal(result.outcome, "answer_interpretation_failed");
+      assert.equal(
+        result.ask_error,
+        "call_failed:light_interview_candidate_incomplete",
+      );
+      assert.equal(result.plan, null);
+      assert.equal(result.authorized_question, null);
+      assert.equal(factCount(result.session), beforeFacts);
+      assert.equal(budgetAsked(result.session), beforeAsked);
+      assert.deepEqual(lastSentIdentity(result.session), sentBefore);
+      assert.equal(
+        result.session.adaptive_ask_plan?.plan_id ??
+          result.session.decision_understanding?.next_question_plan?.plan_id ??
+          null,
+        beforePlanId,
+        "ordinary incomplete deps must not write a new plan",
+      );
+      console.log(
+        `E2C_ORDINARY_INCOMPLETE_FORWARD ${JSON.stringify({
+          kicks: kicks.map((row) => ({
+            source_turn_id: row.source_turn_id,
+            forwarded: row.testLunaCaller != null,
+          })),
+          pfa_calls: pfaTally.calls,
+          e1_calls: capture.e1_calls,
+          old_primary_calls: capture.old_primary_calls,
+          facts: factCount(result.session),
+          asked: budgetAsked(result.session),
+          ...adaptiveTurnDiagnostic(result),
+        })}`,
+      );
+    });
+
+    await check("e2c_completed_pfa_attachment_is_stripped_on_real_upload", async () => {
+      const profile = buildMarcusChicagoProfile();
+      const tally = emptyCapture();
+      const capture = emptyCapture();
+      const pfaTally: E2CPfaTally = { calls: 0, usersByTurn: new Map() };
+      const hooks = d1ChartHooks(
+        createChartE1Caller({
+          tally,
+          buildOutput: e2cOpeningOrOrdinaryOutput,
+        }),
+        createChartPfaCaller({ tally: pfaTally }),
+        tally,
+      );
+      assertLowestSubstitutesInstalled(hooks);
+      await withIsolatedRoute(hooks, capture, async () => {
+        const prepared = await prepareFreshChartSession("pfa_upload", profile);
+        const firstTurn = "e2c_pfa_upload_first";
+        const first = await submitFreshFirst({
+          session: prepared.session,
+          revision: prepared.revision,
+          statement: fixture.MARCUS_PUBLIC_FIRST,
+          clientTurnId: firstTurn,
+          capture,
+          profile,
+          claimed_stored_profile_id: profile.id,
+        });
+        assert.equal(first.ok, true);
+        assert.equal(first.session_revision, 1);
+        assert.equal(tally.e1_calls, 1);
+        assert.equal(pfaTally.calls, 1);
+        assert.equal(tally.old_primary_calls, 0);
+        const completed = capture.sse_frames.find(
+          (row) => row.type === "personal_analysis_completed",
+        );
+        const artifact = isPlainObject(completed?.artifact)
+          ? (completed.artifact as QaPersonalFeatureArtifact)
+          : null;
+        assert.ok(artifact, "first round must yield a parser-available PFA artifact");
+        assert.equal(artifact.status, "available");
+        assert.equal(artifact.plain_analysis, E2C_PFA_PLAIN);
+        assert.ok(artifact.basis_text.trim().length > 0);
+        const assistant = lastAssistant(first.session);
+        assert.ok(assistant?.client_id, "first assistant identity required");
+        const record = recordFromArtifact({
+          artifact,
+          assistant_message_id: assistant!.client_id!,
+          owner_key: first.session.session_id,
+          status: "available",
+          attempt_started_at:
+            typeof completed?.attempt_started_at === "string"
+              ? completed.attempt_started_at
+              : undefined,
+          attempt_seq:
+            typeof completed?.attempt_seq === "number"
+              ? completed.attempt_seq
+              : 1,
+        });
+        const attachedMessages = (first.session.messages ?? []).map((row) =>
+          row.role === "assistant" && row.client_id === assistant!.client_id
+            ? attachPersonalFeatureMetaToMessage(row, record)
+            : row,
+        );
+        const attachedSession: POJUSessionState = {
+          ...first.session,
+          messages: attachedMessages,
+        };
+        const attachedAssistant = lastAssistant(attachedSession);
+        assert.equal(
+          attachedAssistant?.meta?.personal_feature?.plain_analysis,
+          artifact.plain_analysis,
+        );
+        assert.equal(
+          attachedAssistant?.meta?.personal_feature?.basis_text,
+          artifact.basis_text,
+        );
+        assert.equal(
+          attachedAssistant?.meta?.personal_feature?.analysis_id,
+          artifact.analysis_id,
+        );
+        assert.equal(
+          attachedAssistant?.meta?.personal_feature_analysis_id,
+          artifact.analysis_id,
+        );
+        const historyBefore = historyIdentity(attachedSession);
+        const originalAssistant = historyBefore.find(
+          (row) => row.role === "assistant" && row.client_id === assistant!.client_id,
+        );
+        assert.ok(originalAssistant);
+        const pending = pendingFromSession(first.session);
+        const answer = ordinaryAnswerForPending(pending);
+        const beforeFacts = factCount(first.session);
+        const secondTurn = "e2c_pfa_upload_second";
+        const second = await submitOrdinary({
+          prepared: {
+            session: attachedSession,
+            revision: first.session_revision,
+            pending,
+          },
+          statement: answer.statement,
+          clientTurnId: secondTurn,
+          capture,
+          profile,
+          claimed_stored_profile_id: profile.id,
+        });
+        assert.equal(second.ok, true);
+        assert.equal(second.session_revision, 2);
+        assert.equal(tally.e1_calls, 2);
+        assert.equal(pfaTally.calls, 2);
+        assert.equal(tally.old_primary_calls, 0);
+        assertBlobHasNoPfaArtifact(
+          capture.request_body,
+          artifact,
+          "uploaded chat body",
+        );
+        assertBlobHasNoPfaArtifact(
+          tally.last_e1_request,
+          artifact,
+          "E1 request",
+        );
+        assertBlobHasNoPfaArtifact(
+          second.session.decision_context?.reality_facts ?? [],
+          artifact,
+          "authoritative facts",
+        );
+        assertBlobHasNoPfaArtifact(
+          second.session.decision_understanding?.last_sent_question ?? null,
+          artifact,
+          "question authorization",
+        );
+        const historyAfter = historyIdentity(second.session);
+        assert.deepEqual(
+          historyAfter.slice(0, historyBefore.length).map((row) => ({
+            role: row.role,
+            client_id: row.client_id,
+            content: row.content,
+          })),
+          historyBefore,
+        );
+        const preservedAssistant = historyAfter.find(
+          (row) => row.role === "assistant" && row.client_id === assistant!.client_id,
+        );
+        assert.equal(preservedAssistant?.content, originalAssistant?.content);
+        const asr = (second.session.intake_answer_sources ?? []).find(
+          (row) => row.source_turn_id === secondTurn,
+        );
+        assert.ok(asr, "second round ASR must exist after attached PFA upload");
+        assert.equal(asr?.interpretation?.classification, "clear_answer");
+        assert.ok(factCount(second.session) > beforeFacts);
+        const next = second.session.decision_understanding?.last_sent_question;
+        assert.ok(next?.question_text);
+        assert.notEqual(next?.question_text, pending.question_text);
+        const server = await requireAuthoritativeSession(prepared.session.session_id);
+        assert.equal(server.revision, 2);
+        assert.equal(server.last_committed_turn_id, secondTurn);
+        console.log(
+          `E2C_PFA_UPLOAD ${JSON.stringify({
+            first_revision: first.session_revision,
+            second_revision: second.session_revision,
+            analysis_id: artifact.analysis_id,
+            assistant_id: assistant?.client_id ?? null,
+            attached_plain: attachedAssistant?.meta?.personal_feature?.plain_analysis ?? null,
+            e1_calls: tally.e1_calls,
+            pfa_calls: pfaTally.calls,
+            facts_before: beforeFacts,
+            facts_after: factCount(second.session),
+            history_prefix: historyAfter.slice(0, historyBefore.length),
+          })}`,
+        );
+      });
     });
   }
 

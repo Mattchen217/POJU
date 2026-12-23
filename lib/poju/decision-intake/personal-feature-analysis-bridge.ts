@@ -378,6 +378,8 @@ export function kickPersonalFeatureAnalysisParallel(input: {
   signal?: AbortSignal;
   /** Intake-control Primary paths pass false — do not start Task B. */
   eligible?: boolean;
+  /** Request-scoped lowest-layer PFA substitute; production omits. */
+  testLunaCaller?: QaPersonalFeatureLunaCaller;
 }): void {
   if (input.eligible === false) return;
   const bridge = getPersonalFeatureAnalysisBridge();
@@ -390,5 +392,6 @@ export function kickPersonalFeatureAnalysisParallel(input: {
     current_question: input.current_question,
     locale: input.locale,
     signal: input.signal,
+    testLunaCaller: input.testLunaCaller,
   });
 }
