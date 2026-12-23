@@ -200,7 +200,7 @@ export type FinalReviewInterpret = (input: {
   source_turn_id: string;
   locale: string;
   references: FinalReviewEditReference[];
-}) => unknown;
+}) => unknown | Promise<unknown>;
 
 export type FinalReviewTestOnlyApply = (
   session: POJUSessionState,
@@ -2138,20 +2138,27 @@ export function createLightInterviewFinalReviewController(input: {
       review: reviewForRefs,
       d1Authenticated,
     });
-    const lightOutput = args.interpret({
-      request: built.request,
-      session,
+    const capturedInterpretInput = {
+      request: cloneJson(built.request),
+      session: cloneJson(session),
       statement,
       source_turn_id: args.source_turn_id,
       locale: args.locale,
-      references,
-    });
+      references: cloneJson(references),
+    };
+    const capturedRequest = cloneJson(built.request);
+    const capturedBinding = cloneJson(built.binding);
+    const capturedUnderstanding = cloneJson(understanding);
+    const lightOutput = await args.interpret(capturedInterpretInput);
+    if (!stillOwns()) {
+      return fail(state.destroyed ? "controller_destroyed" : "late_update_rejected", args.session);
+    }
     const parsed = parseLightSpecialInterviewOutputForFinalReview(
       lightOutput,
-      built.request,
-      session,
-      built.binding,
-      understanding,
+      capturedRequest,
+      capturedInterpretInput.session,
+      capturedBinding,
+      capturedUnderstanding,
       d1Capability,
     );
     if (!stillOwns()) {

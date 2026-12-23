@@ -64,6 +64,19 @@ import {
   createLightInterviewFreezeHandoff,
   inspectD2SummaryEligibility,
 } from "../lib/poju/decision-intake/light-interview-freeze-handoff";
+import { buildFinalReviewEditReferences } from "../lib/poju/decision-intake/light-interview-final-review";
+import {
+  createLightInterviewReviewTurn,
+  LIGHT_INTERVIEW_REVIEW_UPDATE_BUSY,
+  type LightInterviewReviewUpdateHook,
+} from "../lib/poju/decision-intake/light-interview-review-turn";
+import { correctableFinalReviewPriorAnswers } from "../lib/poju/decision-intake/answer-interpretation";
+import {
+  buildLightSpecialInterviewRequest,
+  createCFinalReviewD1Capability,
+  parseLightSpecialInterviewOutputForFinalReview,
+  type LightSpecialInterviewRequest,
+} from "../lib/poju/decision-intake/light-interview-special";
 import { deliveryConfirmButtonLabel } from "../lib/poju/delivery-confirm-reply";
 import { understandingGateConfirmButtonLabel } from "../lib/poju/understanding-gate-reply";
 import { d1ProvesReadyNoQuestion } from "../lib/poju/decision-intake/fresh-session-bootstrap";
@@ -177,6 +190,9 @@ type CapturedRouteTurn = {
   old_primary_calls: number;
   last_e1_request: LightInterviewRequest | null;
   last_e1_output: Record<string, unknown> | null;
+  last_e1_instructions: string | null;
+  last_e1_user: string | null;
+  last_e1_provider: string | null;
   last_old_user: Record<string, unknown> | null;
 };
 
@@ -382,6 +398,10 @@ function createE1Caller(input: {
   return async (call: QaGptLunaJsonCallInput) => {
     input.capture.e1_calls += 1;
     const userText = call.messages.find((row) => row.role === "user")?.content ?? "";
+    const systemText =
+      call.messages.find((row) => row.role === "system")?.content ?? "";
+    input.capture.last_e1_instructions = systemText;
+    input.capture.last_e1_user = userText;
     const parsed = JSON.parse(userText) as LightInterviewRequest;
     input.capture.last_e1_request = parsed;
     if (input.midAbort) {
@@ -400,6 +420,7 @@ function createE1Caller(input: {
     }
     if (typeof input.rawContent === "string") {
       input.capture.last_e1_output = null;
+      input.capture.last_e1_provider = null;
       return {
         content: input.rawContent,
         model: "offline-e1-stub",
@@ -411,7 +432,10 @@ function createE1Caller(input: {
     const statement = parsed.current_message?.text ?? "";
     const output = input.buildOutput(parsed, statement);
     input.capture.last_e1_output = isPlainObject(output) ? output : null;
-    return fixture.fakeLunaResult(output);
+    const result = fixture.fakeLunaResult(output);
+    input.capture.last_e1_provider =
+      typeof result.provider === "string" ? result.provider : null;
+    return result;
   };
 }
 
@@ -787,6 +811,9 @@ function emptyCapture(): CapturedRouteTurn {
     old_primary_calls: 0,
     last_e1_request: null,
     last_e1_output: null,
+    last_e1_instructions: null,
+    last_e1_user: null,
+    last_e1_provider: null,
     last_old_user: null,
   };
 }
@@ -4326,6 +4353,1017 @@ function historyIdentity(session: POJUSessionState): Array<{
     client_id: row.client_id ?? null,
     content: row.content,
   }));
+}
+
+const E3B1_SUPPLEMENT_STATEMENT =
+  "I reviewed the written Austin offer and asked my manager for a written promotion timeline.";
+const E3B1_SUPPLEMENT_QUOTE = "reviewed the written Austin offer";
+const E3B1_CORRECTION_STATEMENT =
+  "Correction: I now want a path that keeps a stable income first.";
+const E3B1_CORRECTION_QUOTE = "keeps a stable income first";
+const E3A_POST_STOP_BOUNDARY =
+  "Input kept. This review step does not confirm, freeze, or start a report.";
+const E3B1_PAST_ATTEMPT_NEED = "need:dc:DIR-PAST-ATTEMPTS";
+const E3B1_PAST_ATTEMPT_ROLE = "v1/dir/DIR-PAST-ATTEMPTS/role/past_attempt";
+const E3B1_OUTCOME_ROLE = "v1/dir/DIR-DEF-OUTCOME/role/desired_outcome";
+
+type E3B1ReviewUpdatePlan = {
+  kind: "supplement" | "correction";
+  statement: string;
+  quote: string;
+  role: string;
+  targetFactId?: string;
+};
+
+function e3b1Hooks(
+  capture: CapturedRouteTurn,
+  reviewPlan: { current: E3B1ReviewUpdatePlan | null },
+  reviewUpdate?: LightInterviewReviewUpdateHook,
+  options?: {
+    rawContent?: string;
+    abort?: boolean;
+    gate?: { wait: Promise<void>; entered?: boolean };
+    throwOnReview?: boolean;
+    buildReviewOutput?: (
+      request: LightInterviewRequest,
+      statement: string,
+    ) => unknown;
+  },
+): AdaptiveTurnTestHooks {
+  const inner = createE1Caller({
+    capture,
+    buildOutput: (request, statement) => {
+      const plan = reviewPlan.current;
+      if (plan && statement === plan.statement && options?.buildReviewOutput) {
+        const override = options.buildReviewOutput(request, statement);
+        if (override !== undefined) return override;
+      }
+      if (plan && statement === plan.statement) {
+        return fixture.syntheticLightSpecialOutput({
+          request: request as Parameters<
+            Fixture["syntheticLightSpecialOutput"]
+          >[0]["request"],
+          statement,
+          locale: "en",
+          classification:
+            plan.kind === "correction" ? "correction" : "supplement",
+          protectionKind:
+            plan.kind === "correction" ? "valid_correction" : "valid_answer",
+          askMode: "no_ask",
+          changes: [
+            e2dLocatedChange({
+              statement,
+              quote: plan.quote,
+              role: plan.role,
+              certainty: "explicit",
+            }),
+          ],
+          next: null,
+          correction:
+            plan.kind === "correction" && plan.targetFactId
+              ? {
+                  target_fact_id: plan.targetFactId,
+                  role_code: plan.role,
+                }
+              : null,
+        });
+      }
+      return e3aOpeningOrOrdinaryOutput({
+        request,
+        statement,
+        opening: {
+          statement: fixture.MARCUS_PUBLIC_FIRST,
+          volunteeredOpening: true,
+        },
+      });
+    },
+  });
+  const lunaCaller: PrimaryQaLunaCaller = async (call) => {
+    const userText =
+      call.messages.find((row) => row.role === "user")?.content ?? "";
+    let statement = "";
+    try {
+      const parsed = JSON.parse(userText) as LightInterviewRequest;
+      statement = parsed.current_message?.text ?? "";
+    } catch {
+      statement = "";
+    }
+    const plan = reviewPlan.current;
+    if (plan && statement === plan.statement) {
+      if (options?.gate) {
+        options.gate.entered = true;
+        await options.gate.wait;
+      }
+      if (options?.abort) {
+        capture.e1_calls += 1;
+        const err = new Error("aborted");
+        err.name = "AbortError";
+        throw err;
+      }
+      if (options?.throwOnReview) {
+        capture.e1_calls += 1;
+        throw new Error("e3b1_review_caller_threw");
+      }
+      if (typeof options?.rawContent === "string") {
+        capture.e1_calls += 1;
+        capture.last_e1_instructions =
+          call.messages.find((row) => row.role === "system")?.content ?? "";
+        capture.last_e1_user = userText;
+        capture.last_e1_output = null;
+        capture.last_e1_provider = null;
+        return {
+          content: options.rawContent,
+          model: "offline-e1-stub",
+          tokens_used: 0,
+          finish_reason: "stop" as const,
+          provider: null,
+        };
+      }
+    }
+    return inner(call);
+  };
+  const hooks = d1Hooks(lunaCaller, capture);
+  if (reviewUpdate) hooks.lightInterviewReviewUpdate = reviewUpdate;
+  return hooks;
+}
+
+async function e3b1ProbeReviewAdapter(): Promise<Record<string, unknown>> {
+  try {
+    const loaded = await import(
+      "../lib/poju/decision-intake/light-interview-review-turn"
+    );
+    const record = loaded as Record<string, unknown>;
+    return {
+      present: true,
+      exports: Object.keys(loaded),
+      live_handoff: e3b1LiveHandoffFromUnknown(record) ? true : false,
+    };
+  } catch (err) {
+    return {
+      present: false,
+      live_handoff: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function e3b1LiveHandoffFromUnknown(value: unknown): {
+  nextClickActionId: () => string | null;
+  confirmLatestSummary: (args: {
+    event: unknown;
+  }) => Promise<unknown>;
+} | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const candidates = [
+    record,
+    record.handoff,
+    record.d2,
+    record.reviewTurn,
+    record.liveHandoff,
+  ];
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== "object") continue;
+    const handoff = candidate as {
+      nextClickActionId?: unknown;
+      confirmLatestSummary?: unknown;
+    };
+    if (
+      typeof handoff.nextClickActionId === "function" &&
+      typeof handoff.confirmLatestSummary === "function"
+    ) {
+      return {
+        nextClickActionId: () => {
+          const actionId = (
+            handoff.nextClickActionId as () => unknown
+          )();
+          return typeof actionId === "string" && actionId.trim()
+            ? actionId
+            : null;
+        },
+        confirmLatestSummary: (args) =>
+          (
+            handoff.confirmLatestSummary as (input: {
+              event: unknown;
+            }) => Promise<unknown>
+          )(args),
+      };
+    }
+  }
+  return null;
+}
+
+async function e3b1LoadLiveReviewHandoff(): Promise<{
+  adapter: Record<string, unknown>;
+  live: ReturnType<typeof e3b1LiveHandoffFromUnknown>;
+}> {
+  const adapter = await e3b1ProbeReviewAdapter();
+  if (adapter.present !== true) {
+    return { adapter, live: null };
+  }
+  try {
+    const loaded = await import(
+      "../lib/poju/decision-intake/light-interview-review-turn"
+    );
+    return {
+      adapter,
+      live: e3b1LiveHandoffFromUnknown(loaded),
+    };
+  } catch {
+    return { adapter, live: null };
+  }
+}
+
+function e3b1EvidenceFingerprint(
+  summary:
+    | Awaited<
+        ReturnType<
+          ReturnType<typeof createLightInterviewFreezeHandoff>["buildSummary"]
+        >
+      >
+    | null
+    | undefined,
+): string | null {
+  if (!summary || !summary.ok) return null;
+  return JSON.stringify({
+    desired_outcome: summary.review.desired_outcome,
+    evidence: summary.review.evidence_refs
+      .filter((row) => row.current)
+      .map((row) => ({
+        id: row.id,
+        kind: row.kind,
+        statement: row.statement,
+        roles: [...row.roles],
+      })),
+  });
+}
+
+function e3b1SummarySnap(
+  summary:
+    | Awaited<
+        ReturnType<
+          ReturnType<typeof createLightInterviewFreezeHandoff>["buildSummary"]
+        >
+      >
+    | null
+    | undefined,
+) {
+  if (!summary || !summary.ok) {
+    return {
+      ok: false,
+      reason: summary && "reason" in summary ? summary.reason : "summary_missing",
+    };
+  }
+  return {
+    ok: true,
+    review_id: summary.review.review_id,
+    review_revision: summary.review.review_revision,
+    operation_id: summary.review.operation_id,
+    desired_outcome: summary.review.desired_outcome,
+    evidence: summary.review.evidence_refs.map((row) => ({
+      id: row.id,
+      kind: row.kind,
+      current: row.current,
+      statement: row.statement,
+      roles: [...row.roles],
+    })),
+  };
+}
+
+function e3b1IsolationSnap(input: {
+  before: POJUSessionState;
+  after: POJUSessionState | null;
+  capture: CapturedRouteTurn;
+  beforeE1: number;
+  thrown: unknown;
+}) {
+  const assistant = input.after ? lastAssistant(input.after) : null;
+  return {
+    thrown: input.thrown instanceof Error ? input.thrown.message : input.thrown,
+    assistant: assistant?.content ?? null,
+    isolated_boundary: assistant?.content === E3A_POST_STOP_BOUNDARY,
+    m1_fail_closed: assistant?.meta?.m1_fail_closed ?? null,
+    facts_before: factCount(input.before),
+    facts_after: input.after ? factCount(input.after) : null,
+    e1_before: input.beforeE1,
+    e1_after: input.capture.e1_calls,
+    old_primary_calls: input.capture.old_primary_calls,
+    asr_after: (input.after?.intake_answer_sources ?? []).map((row) => ({
+      source_turn_id: row.source_turn_id,
+      turn_kind: row.turn_kind,
+      raw_user_statement: row.raw_user_statement,
+      operation: row.final_review_update?.operation ?? null,
+    })),
+  };
+}
+
+function e3b1Utf8Bytes(value: string | null | undefined): number {
+  return Buffer.byteLength(value ?? "", "utf8");
+}
+
+function e3b1CallBytes(capture: CapturedRouteTurn): {
+  instructions_utf8: number;
+  user_utf8: number;
+  body_utf8: number;
+} {
+  return {
+    instructions_utf8: e3b1Utf8Bytes(capture.last_e1_instructions),
+    user_utf8: e3b1Utf8Bytes(capture.last_e1_user),
+    body_utf8: e3b1Utf8Bytes(
+      capture.request_body ? JSON.stringify(capture.request_body) : "",
+    ),
+  };
+}
+
+function e3b1TurnFacts(session: POJUSessionState, turnId: string) {
+  return (session.decision_context?.reality_facts ?? [])
+    .filter((row) => row.source_turn_id === turnId)
+    .map((row) => ({
+      fact_id: row.fact_id,
+      statement: row.statement,
+      status: row.status,
+      verification_level: row.verification_level,
+      user_confirmed: row.user_confirmed === true,
+      fact_roles: [...(row.fact_roles ?? [])],
+      related_dir_ids: [...(row.related_dir_ids ?? [])],
+    }));
+}
+
+function e3b1TurnAsr(session: POJUSessionState, turnId: string) {
+  const asr = (session.intake_answer_sources ?? []).find(
+    (row) => row.source_turn_id === turnId,
+  );
+  if (!asr) return null;
+  return {
+    turn_kind: asr.turn_kind ?? null,
+    raw_user_statement: asr.raw_user_statement,
+    classification: asr.interpretation?.classification ?? null,
+    writes: asr.interpretation?.writes ?? [],
+    locators: (asr.interpretation?.writes ?? []).flatMap((write) => write.locators),
+    final_review_update: asr.final_review_update ?? null,
+  };
+}
+
+async function e3b1AssertIssuedActionUnbound(input: {
+  adapter: LightInterviewReviewUpdateHook;
+  issuedActionId: string;
+  session: POJUSessionState;
+  review: {
+    review_id: string;
+    review_revision: number;
+  };
+  label: string;
+}): Promise<void> {
+  assert.equal(
+    input.adapter.nextClickActionId(),
+    null,
+    `${input.label}: nextClickActionId must return null`,
+  );
+  const consumed = await input.adapter.confirmLatestSummary({
+    event: {
+      type: "confirm_and_generate_report",
+      session_id: input.session.session_id,
+      review_id: input.review.review_id,
+      review_revision: input.review.review_revision,
+      confirmation_action_id: input.issuedActionId,
+      occurred_at: fixture.DI21_SYNTH_NOW,
+    },
+  });
+  console.log(
+    `E3B1_ACTION_UNBOUND ${JSON.stringify({
+      label: input.label,
+      issued: input.issuedActionId,
+      next: input.adapter.nextClickActionId(),
+      consumed,
+    })}`,
+  );
+  assert.equal(
+    Boolean(
+      consumed &&
+        typeof consumed === "object" &&
+        "ok" in consumed &&
+        consumed.ok === true,
+    ),
+    false,
+    `${input.label}: issued action must not confirm`,
+  );
+  assert.equal(
+    consumed && typeof consumed === "object" && "reason" in consumed
+      ? consumed.reason
+      : null,
+    "review_update_action_unbound",
+    `${input.label}: issued action must be review_update_action_unbound`,
+  );
+}
+
+function e3b1ConstraintCount(session: POJUSessionState): number {
+  return (session.decision_context?.constraints ?? []).length;
+}
+
+function e3b1CaptureIssuedClick(
+  adapter: LightInterviewReviewUpdateHook,
+  session: POJUSessionState,
+  label: string,
+): {
+  session_id: string;
+  review_id: string;
+  review_revision: number;
+  confirmation_action_id: string;
+  review: {
+    review_id: string;
+    review_revision: number;
+  };
+} {
+  const review = adapter.currentReview();
+  assert.ok(review, `${label}: same-adapter currentReview must exist at issue`);
+  const actionId = adapter.nextClickActionId();
+  assert.ok(actionId, `${label}: same-adapter action must be issued`);
+  return {
+    session_id: session.session_id,
+    review_id: review!.review_id,
+    review_revision: review!.review_revision,
+    confirmation_action_id: actionId!,
+    review: {
+      review_id: review!.review_id,
+      review_revision: review!.review_revision,
+    },
+  };
+}
+
+function e3b1ClickEvent(issued: {
+  session_id: string;
+  review_id: string;
+  review_revision: number;
+  confirmation_action_id: string;
+}) {
+  return {
+    type: "confirm_and_generate_report" as const,
+    session_id: issued.session_id,
+    review_id: issued.review_id,
+    review_revision: issued.review_revision,
+    confirmation_action_id: issued.confirmation_action_id,
+    occurred_at: fixture.DI21_SYNTH_NOW,
+  };
+}
+
+function e3b1CommittedAuthoritySnap(adapter: LightInterviewReviewUpdateHook) {
+  const session = adapter.currentCommittedSession();
+  if (!session) return null;
+  return {
+    session_id: session.session_id,
+    session_revision: session.session_revision ?? null,
+    fact_count: factCount(session),
+    asr: (session.intake_answer_sources ?? []).map((row) => ({
+      source_turn_id: row.source_turn_id,
+      raw_user_statement: row.raw_user_statement,
+      locators: (row.interpretation?.writes ?? []).flatMap((write) =>
+        (write.locators ?? []).map((locator) => ({
+          source_quote: locator.source_quote,
+          located_start: locator.located_start ?? null,
+          located_end: locator.located_end ?? null,
+        })),
+      ),
+      volunteered: (row.volunteered_bindings ?? []).map((binding) => ({
+        source_quote: binding.source_quote,
+        source_start: binding.source_start ?? null,
+        source_end: binding.source_end ?? null,
+      })),
+    })),
+    assistant: lastAssistant(session)
+      ? {
+          client_id: lastAssistant(session)?.client_id ?? null,
+          content: lastAssistant(session)?.content ?? null,
+        }
+      : null,
+  };
+}
+
+function e3b1LastAssistantMessage(session: POJUSessionState) {
+  return [...(session.messages ?? [])]
+    .reverse()
+    .find((row) => row.role === "assistant" && !row.is_rejected) ?? null;
+}
+
+function e3b1MutateReceiptBody(session: POJUSessionState): POJUSessionState {
+  const next = cloneJson(session);
+  const assistant = e3b1LastAssistantMessage(next);
+  assert.ok(assistant, "receipt body mutation requires a real assistant message");
+  assistant!.content = `${assistant!.content}\nTAMPERED_SUMMARY_APPENDIX`;
+  return next;
+}
+
+function e3b1MutateReceiptAssistantId(session: POJUSessionState): POJUSessionState {
+  const next = cloneJson(session);
+  const assistant = e3b1LastAssistantMessage(next);
+  assert.ok(assistant, "receipt assistant-id mutation requires a real assistant message");
+  assistant!.client_id = "tampered_assistant_id";
+  return next;
+}
+
+function e3b1MutateReceiptAsrLocator(session: POJUSessionState): POJUSessionState {
+  const next = cloneJson(session);
+  const writeLocator = (next.intake_answer_sources ?? [])
+    .flatMap((row) =>
+      (row.interpretation?.writes ?? []).flatMap((write) => write.locators ?? []),
+    )
+    .find((row) => typeof row.located_start === "number");
+  if (writeLocator) {
+    writeLocator.located_start = (writeLocator.located_start ?? 0) + 1;
+    return next;
+  }
+  const binding = (next.intake_answer_sources ?? [])
+    .flatMap((row) => row.volunteered_bindings ?? [])
+    .find((row) => typeof row.source_start === "number");
+  if (!binding) {
+    throw new Error(
+      "STOP: real route receipt missing a mutable ASR locator",
+    );
+  }
+  binding.source_start = (binding.source_start ?? 0) + 1;
+  return next;
+}
+
+function e3b1MutateInboundFactStatement(
+  session: POJUSessionState,
+): POJUSessionState {
+  const next = cloneJson(session);
+  const fact = (next.decision_context?.reality_facts ?? []).find(
+    (row) => typeof row.statement === "string" && row.statement.trim().length > 0,
+  );
+  if (!fact) {
+    throw new Error("STOP: accepted Marcus session missing a mutable fact statement");
+  }
+  fact.statement = `${fact.statement}x`;
+  return next;
+}
+
+function e3b1PrivateEvidenceSnap(session: POJUSessionState) {
+  return {
+    facts: (session.decision_context?.reality_facts ?? []).map((row) => ({
+      fact_id: row.fact_id,
+      statement: row.statement,
+      status: row.status,
+      source_turn_id: row.source_turn_id ?? null,
+    })),
+    constraints: (session.decision_context?.constraints ?? []).map((row) => ({
+      constraint_id: row.constraint_id,
+      statement: row.statement,
+      status: row.status,
+      source_turn_id: row.source_turn_id ?? null,
+    })),
+    asr: (session.intake_answer_sources ?? []).map((row) => ({
+      source_turn_id: row.source_turn_id,
+      raw_user_statement: row.raw_user_statement,
+      locators: (row.interpretation?.writes ?? []).flatMap((write) =>
+        (write.locators ?? []).map((locator) => ({
+          source_quote: locator.source_quote,
+          located_start: locator.located_start ?? null,
+          located_end: locator.located_end ?? null,
+        })),
+      ),
+      volunteered: (row.volunteered_bindings ?? []).map((binding) => ({
+        source_quote: binding.source_quote,
+        source_start: binding.source_start ?? null,
+        source_end: binding.source_end ?? null,
+      })),
+    })),
+  };
+}
+
+function e3b1RouteRejectLocation(err: unknown): Record<string, unknown> {
+  if (err instanceof ClientSessionAuthorityError) {
+    return {
+      kind: "ClientSessionAuthorityError",
+      code: err.body?.code ?? null,
+      message: err.message,
+      current_revision: err.body?.current_revision ?? null,
+      expected_revision: err.body?.expected_revision ?? null,
+    };
+  }
+  if (err instanceof Error) {
+    return {
+      kind: err.name || "Error",
+      message: err.message,
+    };
+  }
+  return { kind: "unknown", message: String(err) };
+}
+
+function e3b1RequireReceiptIdentity(
+  session: POJUSessionState,
+  label: string,
+): { client_id: string; content: string } {
+  const assistant = lastAssistant(session);
+  const clientId =
+    typeof assistant?.client_id === "string" ? assistant.client_id.trim() : "";
+  const content = typeof assistant?.content === "string" ? assistant.content : "";
+  if (!clientId || !content) {
+    throw new Error(
+      `STOP: ${label}: real route receipt missing assistant client_id or content`,
+    );
+  }
+  if (content === E3A_POST_STOP_BOUNDARY) {
+    throw new Error(
+      `STOP: ${label}: real route receipt did not display a summary assistant`,
+    );
+  }
+  return { client_id: clientId, content };
+}
+
+function e3b1MutateReceiptWrongRevision(
+  session: POJUSessionState,
+  wrongRevision: number,
+): { session: POJUSessionState; revision: number } {
+  const next = cloneJson(session);
+  next.session_revision = wrongRevision;
+  return { session: next, revision: wrongRevision };
+}
+
+async function e3b1AssertRejectedReceipt(input: {
+  adapter: LightInterviewReviewUpdateHook;
+  label: string;
+  baseline: ReturnType<typeof e3b1CommittedAuthoritySnap>;
+  originalClick?: ReturnType<typeof e3b1CaptureIssuedClick>;
+}): Promise<void> {
+  const nextAction = input.adapter.nextClickActionId();
+  const committed = e3b1CommittedAuthoritySnap(input.adapter);
+  let original: unknown = null;
+  if (input.originalClick) {
+    original = await input.adapter.confirmLatestSummary({
+      event: e3b1ClickEvent(input.originalClick),
+    });
+  }
+  console.log(
+    `E3B1_FU2_RECEIPT ${JSON.stringify({
+      label: input.label,
+      next_action: nextAction,
+      has_accepted_summary: input.adapter.hasAcceptedSummary(),
+      baseline: input.baseline,
+      committed,
+      original,
+    })}`,
+  );
+  assert.equal(
+    nextAction,
+    null,
+    `${input.label}: rejected receipt must not issue a new action`,
+  );
+  assert.deepEqual(
+    committed,
+    input.baseline,
+    `${input.label}: rejected receipt must not pollute the recovery baseline`,
+  );
+  if (input.originalClick) {
+    assert.equal(
+      Boolean(
+        original &&
+          typeof original === "object" &&
+          "ok" in original &&
+          original.ok === true,
+      ),
+      false,
+      `${input.label}: original issued action must stay unusable`,
+    );
+    assert.equal(
+      original && typeof original === "object" && "reason" in original
+        ? original.reason
+        : null,
+      "review_update_action_unbound",
+      `${input.label}: original issued action must be review_update_action_unbound while disabled`,
+    );
+  } else {
+    assert.equal(
+      input.adapter.hasAcceptedSummary(),
+      false,
+      `${input.label}: first-summary rejection must not publish an accepted summary`,
+    );
+    assert.equal(
+      input.adapter.currentCommittedSession(),
+      null,
+      `${input.label}: first-summary rejection must keep the committed baseline empty`,
+    );
+  }
+}
+
+function e3b1ObserveAdapter(adapter: LightInterviewReviewUpdateHook): {
+  hook: LightInterviewReviewUpdateHook;
+  observed: {
+    last: Awaited<
+      ReturnType<LightInterviewReviewUpdateHook["runPostStopUpdate"]>
+    > | null;
+  };
+} {
+  const observed: {
+    last: Awaited<
+      ReturnType<LightInterviewReviewUpdateHook["runPostStopUpdate"]>
+    > | null;
+  } = { last: null };
+  return {
+    observed,
+    hook: {
+      holdDisplayedSummary: (session) => adapter.holdDisplayedSummary(session),
+      hasAcceptedSummary: () => adapter.hasAcceptedSummary(),
+      runPostStopUpdate: async (input) => {
+        const result = await adapter.runPostStopUpdate(input);
+        observed.last = result;
+        return result;
+      },
+      acceptCommitted: (input) => adapter.acceptCommitted(input),
+      discardStaging: () => adapter.discardStaging(),
+      nextClickActionId: () => adapter.nextClickActionId(),
+      confirmLatestSummary: (args) => adapter.confirmLatestSummary(args),
+      currentReview: () => adapter.currentReview(),
+      currentCommittedSession: () => adapter.currentCommittedSession(),
+    },
+  };
+}
+
+async function e3b1RecoverLegalPastAttemptSupplement(input: {
+  adapter: LightInterviewReviewUpdateHook;
+  reviewPlan: { current: E3B1ReviewUpdatePlan | null };
+  session: POJUSessionState;
+  revision: number;
+  capture: CapturedRouteTurn;
+  label: string;
+  originalIssuedActionId: string;
+  originalReview: {
+    review_id: string;
+    review_revision: number;
+  };
+  originalSessionId: string;
+}): Promise<void> {
+  input.reviewPlan.current = {
+    kind: "supplement",
+    statement: E3B1_SUPPLEMENT_STATEMENT,
+    quote: E3B1_SUPPLEMENT_QUOTE,
+    role: E3B1_PAST_ATTEMPT_ROLE,
+  };
+  const beforeFacts = factCount(input.session);
+  const recovered = await e3b1SubmitReviewFollowup({
+    adapter: input.adapter,
+    session: input.session,
+    revision: input.revision,
+    statement: E3B1_SUPPLEMENT_STATEMENT,
+    clientTurnId: `${input.label}_recover`,
+    capture: input.capture,
+  });
+  const afterInspect = recovered.ok
+    ? await inspectE3ARound({
+        session: recovered.session,
+        revision: recovered.session_revision,
+        label: `${input.label}_recover`,
+      })
+    : null;
+  console.log(
+    `E3B1_RECOVER ${JSON.stringify({
+      label: input.label,
+      ok: recovered.ok,
+      facts: e3b1TurnFacts(recovered.session, `${input.label}_recover`),
+      asr: e3b1TurnAsr(recovered.session, `${input.label}_recover`),
+      summary: e3b1SummarySnap(afterInspect?.summary),
+      adapter: e3b1AdapterSnap(input.adapter),
+      assistant: lastAssistant(recovered.session)?.content ?? null,
+    })}`,
+  );
+  assert.equal(recovered.ok, true, `${input.label}: later legal supplement must remain reachable`);
+  assert.equal(factCount(recovered.session), beforeFacts + 1);
+  assert.equal(
+    input.capture.last_e1_request?.current_message?.text,
+    E3B1_SUPPLEMENT_STATEMENT,
+    `${input.label}: recovery caller must receive the legal supplement statement`,
+  );
+  assert.equal(
+    (input.capture.last_e1_output?.answer as { classification?: string } | undefined)
+      ?.classification,
+    "supplement",
+    `${input.label}: recovery caller must emit classification supplement`,
+  );
+  const recoveredFacts = e3b1TurnFacts(
+    recovered.session,
+    `${input.label}_recover`,
+  );
+  const recoveredAsr = e3b1TurnAsr(
+    recovered.session,
+    `${input.label}_recover`,
+  );
+  const recoveredOffsets = fixture.quoteOffsetsAgainstTrimmed(
+    E3B1_SUPPLEMENT_STATEMENT,
+    E3B1_SUPPLEMENT_QUOTE,
+  );
+  assert.equal(
+    recoveredFacts.length >= 1,
+    true,
+    `${input.label}: recovery must write a real past_attempt fact`,
+  );
+  assert.ok(recoveredAsr, `${input.label}: recovery dedicated review ASR required`);
+  assert.equal(recoveredAsr?.turn_kind, "final_review_update");
+  assert.equal(recoveredAsr?.raw_user_statement, E3B1_SUPPLEMENT_STATEMENT);
+  assert.equal(recoveredAsr?.classification, "supplement");
+  assert.equal(recoveredAsr?.final_review_update?.operation, "supplement");
+  const recoveredLocator = (recoveredAsr?.locators ?? []).find(
+    (row) => row.source_quote === E3B1_SUPPLEMENT_QUOTE,
+  );
+  assert.ok(recoveredLocator, `${input.label}: recovery locator required`);
+  assert.equal(recoveredLocator?.located_start, recoveredOffsets.source_start);
+  assert.equal(recoveredLocator?.located_end, recoveredOffsets.source_end);
+  assert.equal(
+    lastAssistant(recovered.session)?.content === E3A_POST_STOP_BOUNDARY,
+    false,
+    `${input.label}: recovered supplement must display a current summary`,
+  );
+  const recoveredAction = input.adapter.nextClickActionId();
+  assert.ok(
+    recoveredAction,
+    `${input.label}: recovered displayed summary must issue a new action`,
+  );
+  assert.notEqual(
+    recoveredAction,
+    input.originalIssuedActionId,
+    `${input.label}: recovered click action must not reuse the original issued id`,
+  );
+  const stale = await input.adapter.confirmLatestSummary({
+    event: e3b1ClickEvent({
+      session_id: input.originalSessionId,
+      review_id: input.originalReview.review_id,
+      review_revision: input.originalReview.review_revision,
+      confirmation_action_id: input.originalIssuedActionId,
+    }),
+  });
+  assert.equal(
+    Boolean(
+      stale && typeof stale === "object" && "ok" in stale && stale.ok === true,
+    ),
+    false,
+    `${input.label}: original issued action must stay unusable after recovery`,
+  );
+  assert.equal(
+    stale && typeof stale === "object" && "reason" in stale ? stale.reason : null,
+    "confirm_event_binding_mismatch",
+    `${input.label}: original same-adapter event must be confirm_event_binding_mismatch after a new summary`,
+  );
+  assertZeroE3ASideEffects(recovered.session, input.capture, `${input.label}_recover`);
+}
+
+function e3b1AdapterSnap(adapter: LightInterviewReviewUpdateHook) {
+  const review = adapter.currentReview();
+  return {
+    has_accepted_summary: adapter.hasAcceptedSummary(),
+    action_id: adapter.nextClickActionId(),
+    review: review
+      ? {
+          review_id: review.review_id,
+          review_revision: review.review_revision,
+          confirmable: review.confirmable,
+          desired_outcome: review.desired_outcome,
+        }
+      : null,
+  };
+}
+
+function e3b1PendingSnap(session: POJUSessionState) {
+  return {
+    pending_answer: session.pending_answer_resolution
+      ? {
+          status: session.pending_answer_resolution.status,
+          unresolved: (session.pending_answer_resolution.unresolved_items ?? []).map(
+            (row) => ({
+              item_id: row.item_id,
+              source_turn_id: row.source_turn_id,
+              source_quote: row.source_quote ?? null,
+              located_start: row.located_start ?? null,
+              located_end: row.located_end ?? null,
+              authorized_role_codes: [...(row.authorized_role_codes ?? [])],
+            }),
+          ),
+        }
+      : null,
+    pending_control: session.pending_intake_control
+      ? {
+          status: session.pending_intake_control.status ?? null,
+          items: (session.pending_intake_control.items ?? []).map((row) => ({
+            item_id: row.item_id,
+            kind: row.kind,
+            status: row.status,
+          })),
+        }
+      : null,
+  };
+}
+
+function e3b1HistoryPrefixKept(
+  before: POJUSessionState,
+  after: POJUSessionState,
+): boolean {
+  const left = historyIdentity(before);
+  const right = historyIdentity(after);
+  if (right.length < left.length) return false;
+  return left.every(
+    (row, index) =>
+      right[index]?.role === row.role &&
+      right[index]?.client_id === row.client_id &&
+      right[index]?.content === row.content,
+  );
+}
+
+async function e3b1SettleReview(
+  adapter: LightInterviewReviewUpdateHook | undefined,
+  result: Awaited<ReturnType<typeof submitE3AFollowup>> | null,
+): Promise<void> {
+  if (!adapter) return;
+  if (result?.ok) {
+    const accepted = await adapter.acceptCommitted({
+      session: result.session,
+      revision: result.session_revision,
+    });
+    assert.equal(
+      accepted.ok,
+      true,
+      accepted.ok ? "" : `e3b1 acceptCommitted failed: ${accepted.reason}`,
+    );
+    return;
+  }
+  adapter.discardStaging();
+}
+
+async function e3b1SubmitReviewFollowup(input: {
+  adapter?: LightInterviewReviewUpdateHook;
+  session: POJUSessionState;
+  revision: number;
+  statement: string;
+  clientTurnId: string;
+  capture: CapturedRouteTurn;
+  expectedRevision?: number;
+  signal?: AbortSignal;
+  appendMessage?: boolean;
+}): Promise<Awaited<ReturnType<typeof submitE3AFollowup>>> {
+  try {
+    const result = await submitE3AFollowup({
+      session: input.session,
+      revision: input.revision,
+      statement: input.statement,
+      clientTurnId: input.clientTurnId,
+      capture: input.capture,
+      expectedRevision: input.expectedRevision,
+      signal: input.signal,
+      appendMessage: input.appendMessage,
+    });
+    await e3b1SettleReview(input.adapter, result);
+    return result;
+  } catch (err) {
+    const busy =
+      err instanceof Error &&
+      err.message === LIGHT_INTERVIEW_REVIEW_UPDATE_BUSY;
+    if (
+      !busy &&
+      (
+        !(err instanceof ClientSessionAuthorityError) ||
+        (err as ClientSessionAuthorityError).body?.code ===
+          "server_persistence_unavailable"
+      )
+    ) {
+      input.adapter?.discardStaging();
+    }
+    throw err;
+  }
+}
+
+async function e3b1ReadyMarcus(input: {
+  label: string;
+  capture: CapturedRouteTurn;
+  adapter?: LightInterviewReviewUpdateHook;
+}): Promise<{
+  trajectory: E3ATrajectory;
+  inspected: Awaited<ReturnType<typeof inspectE3ARound>>;
+}> {
+  const trajectory = await rebuildE3AReadyMarcus(input.label, input.capture);
+  await assertE3AReadySummary({
+    trajectory,
+    capture: input.capture,
+    label: input.label,
+  });
+  if (input.adapter) {
+    const accepted = await input.adapter.acceptCommitted({
+      session: trajectory.session,
+      revision: trajectory.revision,
+    });
+    assert.equal(
+      accepted.ok,
+      true,
+      accepted.ok ? "" : `e3b1 ready acceptCommitted failed: ${accepted.reason}`,
+    );
+  }
+  const inspected = await inspectE3ARound({
+    session: trajectory.session,
+    revision: trajectory.revision,
+    label: `${input.label}_ready`,
+  });
+  if (!inspected.summary?.ok) {
+    e2dBlock("e3b1_precondition_blocked", {
+      reason: "ready_summary_missing",
+      label: input.label,
+    });
+  }
+  return { trajectory, inspected };
 }
 
 function assertBlobHasNoPfaArtifact(
@@ -11160,6 +12198,3236 @@ async function main() {
           );
         },
       );
+    });
+
+    await check("e3b1_r1_legal_past_attempt_supplement_updates_summary", async () => {
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, adapter),
+        capture,
+        async () => {
+        const ready = await e3b1ReadyMarcus({
+          label: "e3b1_r1",
+          capture,
+          adapter,
+        });
+        const review = ready.inspected.summary!.ok
+          ? ready.inspected.summary!.review
+          : null;
+        assert.ok(review, "e3b1_r1: current D2 summary required");
+        const references = buildFinalReviewEditReferences({
+          session: ready.trajectory.session,
+          review: review!,
+          d1Authenticated: true,
+        });
+        const openPastAttempt = references.filter(
+          (row) =>
+            row.kind === "open_need" &&
+            row.need_id === E3B1_PAST_ATTEMPT_NEED &&
+            row.dir_id === "DIR-PAST-ATTEMPTS" &&
+            row.fact_role === "past_attempt" &&
+            row.role_code === E3B1_PAST_ATTEMPT_ROLE,
+        );
+        if (openPastAttempt.length !== 1) {
+          e2dBlock("e3b1_precondition_blocked", {
+            reason: "canonical_past_attempt_open_need_not_unique",
+            references,
+            open_past_attempt: openPastAttempt,
+          });
+        }
+        const offsets = fixture.quoteOffsetsAgainstTrimmed(
+          E3B1_SUPPLEMENT_STATEMENT,
+          E3B1_SUPPLEMENT_QUOTE,
+        );
+        reviewPlan.current = {
+          kind: "supplement",
+          statement: E3B1_SUPPLEMENT_STATEMENT,
+          quote: E3B1_SUPPLEMENT_QUOTE,
+          role: E3B1_PAST_ATTEMPT_ROLE,
+        };
+        const beforeE1 = capture.e1_calls;
+        const beforeFacts = factCount(ready.trajectory.session);
+        let result: Awaited<ReturnType<typeof submitE3AFollowup>> | null = null;
+        let thrown: unknown = null;
+        try {
+          result = await e3b1SubmitReviewFollowup({
+            adapter,
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            clientTurnId: "e3b1_r1_supplement",
+            capture,
+          });
+        } catch (err) {
+          thrown = err;
+        }
+        const after = result?.session ?? null;
+        const asr = after
+          ? (after.intake_answer_sources ?? []).find(
+              (row) => row.source_turn_id === "e3b1_r1_supplement",
+            )
+          : null;
+        const newFact = after
+          ? (after.decision_context?.reality_facts ?? []).find(
+              (row) =>
+                row.source_turn_id === "e3b1_r1_supplement" &&
+                row.statement === E3B1_SUPPLEMENT_QUOTE,
+            )
+          : null;
+        console.log(
+          `E3B1_R1 ${JSON.stringify({
+            ready_revision: ready.trajectory.revision,
+            ready_summary: e3b1SummarySnap(ready.inspected.summary),
+            authorization: openPastAttempt,
+            source: {
+              statement: E3B1_SUPPLEMENT_STATEMENT,
+              quote: E3B1_SUPPLEMENT_QUOTE,
+              source_start: offsets.source_start,
+              source_end: offsets.source_end,
+              role: "past_attempt",
+            },
+            isolation: e3b1IsolationSnap({
+              before: ready.trajectory.session,
+              after,
+              capture,
+              beforeE1,
+              thrown,
+            }),
+            asr: asr
+              ? {
+                  turn_kind: asr.turn_kind,
+                  raw_user_statement: asr.raw_user_statement,
+                  final_review_update: asr.final_review_update ?? null,
+                  locators: asr.interpretation?.writes ?? [],
+                }
+              : null,
+            new_fact: newFact
+              ? {
+                  fact_id: newFact.fact_id,
+                  statement: newFact.statement,
+                  fact_roles: [...(newFact.fact_roles ?? [])],
+                  related_dir_ids: [...(newFact.related_dir_ids ?? [])],
+                }
+              : null,
+            bytes: e3b1CallBytes(capture),
+            caller: {
+              e1_delta: capture.e1_calls - beforeE1,
+              old_primary_calls: capture.old_primary_calls,
+              provider: capture.last_e1_provider,
+            },
+            history_prefix_kept: after
+              ? e3b1HistoryPrefixKept(ready.trajectory.session, after)
+              : false,
+          })}`,
+        );
+        const afterInspect = after && result
+          ? await inspectE3ARound({
+              session: after,
+              revision: result.session_revision,
+              label: "e3b1_r1_after",
+            })
+          : null;
+        console.log(
+          `E3B1_R1_AFTER ${JSON.stringify({
+            after_summary: e3b1SummarySnap(afterInspect?.summary),
+          })}`,
+        );
+        assert.equal(thrown, null, "e3b1_r1: supplement POST must complete");
+        assert.ok(result, "e3b1_r1: supplement must return a route result");
+        assert.equal(result?.ok, true);
+        assertRealRoute(capture);
+        assert.equal(capture.e1_calls, beforeE1 + 1);
+        assert.equal(capture.old_primary_calls, 0);
+        assert.ok(after, "e3b1_r1: supplement must return a session");
+        assert.equal(factCount(after!), beforeFacts + 1);
+        assert.ok(newFact, "e3b1_r1: past_attempt fact must be written");
+        assert.equal(
+          (newFact?.fact_roles ?? []).some(
+            (role) => fixture.bareLightInterviewRole(role) === "past_attempt",
+          ),
+          true,
+        );
+        assert.ok(asr, "e3b1_r1: dedicated review ASR required");
+        assert.equal(asr?.turn_kind, "final_review_update");
+        assert.equal(asr?.raw_user_statement, E3B1_SUPPLEMENT_STATEMENT);
+        assert.equal(asr?.final_review_update?.operation, "supplement");
+        const locator = (asr?.interpretation?.writes ?? [])
+          .flatMap((write) => write.locators)
+          .find((row) => row.source_quote === E3B1_SUPPLEMENT_QUOTE);
+        assert.ok(locator, "e3b1_r1: supplement locator required");
+        assert.equal(locator?.located_start, offsets.source_start);
+        assert.equal(locator?.located_end, offsets.source_end);
+        assert.equal(
+          E3B1_SUPPLEMENT_STATEMENT.slice(
+            offsets.source_start,
+            offsets.source_end,
+          ),
+          E3B1_SUPPLEMENT_QUOTE,
+        );
+        assert.equal(afterInspect?.summary?.ok, true);
+        assert.notEqual(
+          afterInspect?.summary && afterInspect.summary.ok
+            ? afterInspect.summary.review.review_id
+            : null,
+          review!.review_id,
+        );
+        assert.equal(
+          Boolean(
+            afterInspect?.summary &&
+              afterInspect.summary.ok &&
+              afterInspect.summary.review.evidence_refs.some(
+                (row) =>
+                  row.current && row.statement === E3B1_SUPPLEMENT_QUOTE,
+              ),
+          ),
+          true,
+          "e3b1_r1: updated summary must include the new past_attempt evidence",
+        );
+        assert.equal(
+          lastAssistant(after!)?.content === E3A_POST_STOP_BOUNDARY,
+          false,
+        );
+        assertZeroE3ASideEffects(after!, capture, "e3b1_r1");
+        const server = await requireAuthoritativeSession(after!.session_id);
+        assert.equal(server.revision, result!.session_revision);
+        assert.equal(server.last_committed_turn_id, "e3b1_r1_supplement");
+        assert.equal(server.revision, ready.trajectory.revision + 1);
+        assert.equal(
+          e3b1HistoryPrefixKept(ready.trajectory.session, after!),
+          true,
+        );
+      });
+    });
+
+    await check("e3b1_r2_legal_desired_outcome_correction_updates_summary", async () => {
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, adapter),
+        capture,
+        async () => {
+        const ready = await e3b1ReadyMarcus({
+          label: "e3b1_r2",
+          capture,
+          adapter,
+        });
+        const review = ready.inspected.summary!.ok
+          ? ready.inspected.summary!.review
+          : null;
+        assert.ok(review, "e3b1_r2: current D2 summary required");
+        const references = buildFinalReviewEditReferences({
+          session: ready.trajectory.session,
+          review: review!,
+          d1Authenticated: true,
+        });
+        const d1 = createCFinalReviewD1Capability();
+        const priors = correctableFinalReviewPriorAnswers(
+          ready.trajectory.session,
+          "e3b1_r2_correction",
+          d1,
+        );
+        const currentOutcomeEvidence = review!.evidence_refs.filter(
+          (row) =>
+            row.kind === "reality_fact" &&
+            row.current &&
+            row.roles.some(
+              (role) =>
+                fixture.bareLightInterviewRole(role) === "desired_outcome",
+            ),
+        );
+        const correctionTargets = references.filter(
+          (row) =>
+            row.kind === "correction_target" &&
+            row.fact_role === "desired_outcome" &&
+            row.dir_id === "DIR-DEF-OUTCOME",
+        );
+        const priorOutcome = priors.filter(
+          (row) => row.role_code === E3B1_OUTCOME_ROLE,
+        );
+        const uniqueIds = [
+          ...new Set(
+            correctionTargets
+              .map((row) => row.fact_id)
+              .filter((id): id is string => Boolean(id))
+              .filter((id) =>
+                currentOutcomeEvidence.some((evidence) => evidence.id === id),
+              )
+              .filter((id) =>
+                priorOutcome.some((prior) => prior.fact_ids.includes(id)),
+              ),
+          ),
+        ];
+        if (uniqueIds.length !== 1) {
+          e2dBlock("e3b1_precondition_blocked", {
+            reason: "desired_outcome_correction_target_not_unique",
+            current_outcome_evidence: currentOutcomeEvidence,
+            correction_targets: correctionTargets,
+            priors: priorOutcome,
+            unique_ids: uniqueIds,
+          });
+        }
+        const targetFactId = uniqueIds[0]!;
+        const oldFact = (
+          ready.trajectory.session.decision_context?.reality_facts ?? []
+        ).find((row) => row.fact_id === targetFactId);
+        assert.ok(oldFact, "e3b1_r2: unique desired_outcome fact required");
+        const offsets = fixture.quoteOffsetsAgainstTrimmed(
+          E3B1_CORRECTION_STATEMENT,
+          E3B1_CORRECTION_QUOTE,
+        );
+        reviewPlan.current = {
+          kind: "correction",
+          statement: E3B1_CORRECTION_STATEMENT,
+          quote: E3B1_CORRECTION_QUOTE,
+          role: E3B1_OUTCOME_ROLE,
+          targetFactId,
+        };
+        const beforeE1 = capture.e1_calls;
+        let result: Awaited<ReturnType<typeof submitE3AFollowup>> | null = null;
+        let thrown: unknown = null;
+        try {
+          result = await e3b1SubmitReviewFollowup({
+            adapter,
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            statement: E3B1_CORRECTION_STATEMENT,
+            clientTurnId: "e3b1_r2_correction",
+            capture,
+          });
+        } catch (err) {
+          thrown = err;
+        }
+        const after = result?.session ?? null;
+        const asr = after
+          ? (after.intake_answer_sources ?? []).find(
+              (row) => row.source_turn_id === "e3b1_r2_correction",
+            )
+          : null;
+        const replacement = after
+          ? (after.decision_context?.reality_facts ?? []).find(
+              (row) =>
+                row.source_turn_id === "e3b1_r2_correction" &&
+                row.statement === E3B1_CORRECTION_QUOTE,
+            )
+          : null;
+        const oldAfter = after
+          ? (after.decision_context?.reality_facts ?? []).find(
+              (row) => row.fact_id === targetFactId,
+            )
+          : null;
+        console.log(
+          `E3B1_R2 ${JSON.stringify({
+            ready_revision: ready.trajectory.revision,
+            ready_summary: e3b1SummarySnap(ready.inspected.summary),
+            definition_desired_outcome:
+              ready.trajectory.session.decision_context?.definition
+                ?.desired_outcome ?? null,
+            current_authorized_outcome: oldFact
+              ? {
+                  fact_id: oldFact.fact_id,
+                  statement: oldFact.statement,
+                  source_turn_id: oldFact.source_turn_id,
+                }
+              : null,
+            projected_desired_outcome: review!.desired_outcome,
+            authorization: {
+              correction_targets: correctionTargets,
+              priors: priorOutcome,
+              unique_target_fact_id: targetFactId,
+            },
+            source: {
+              statement: E3B1_CORRECTION_STATEMENT,
+              quote: E3B1_CORRECTION_QUOTE,
+              source_start: offsets.source_start,
+              source_end: offsets.source_end,
+            },
+            isolation: e3b1IsolationSnap({
+              before: ready.trajectory.session,
+              after,
+              capture,
+              beforeE1,
+              thrown,
+            }),
+            asr: asr
+              ? {
+                  turn_kind: asr.turn_kind,
+                  raw_user_statement: asr.raw_user_statement,
+                  final_review_update: asr.final_review_update ?? null,
+                }
+              : null,
+            replacement: replacement
+              ? {
+                  fact_id: replacement.fact_id,
+                  statement: replacement.statement,
+                  corrects_fact_ids: [...(replacement.corrects_fact_ids ?? [])],
+                }
+              : null,
+            old_fact_kept: Boolean(oldAfter),
+            after_definition_desired_outcome:
+              after?.decision_context?.definition?.desired_outcome ?? null,
+            bytes: e3b1CallBytes(capture),
+            caller: {
+              e1_delta: capture.e1_calls - beforeE1,
+              old_primary_calls: capture.old_primary_calls,
+              provider: capture.last_e1_provider,
+            },
+            history_prefix_kept: after
+              ? e3b1HistoryPrefixKept(ready.trajectory.session, after)
+              : false,
+          })}`,
+        );
+        const afterInspect = after && result
+          ? await inspectE3ARound({
+              session: after,
+              revision: result.session_revision,
+              label: "e3b1_r2_after",
+            })
+          : null;
+        console.log(
+          `E3B1_R2_AFTER ${JSON.stringify({
+            after_summary: e3b1SummarySnap(afterInspect?.summary),
+          })}`,
+        );
+        assert.equal(thrown, null, "e3b1_r2: correction POST must complete");
+        assert.ok(result);
+        assert.equal(result?.ok, true);
+        assertRealRoute(capture);
+        assert.equal(capture.e1_calls, beforeE1 + 1);
+        assert.equal(capture.old_primary_calls, 0);
+        assert.ok(after);
+        assert.ok(replacement, "e3b1_r2: correction must write the replacement fact");
+        assert.deepEqual(replacement?.corrects_fact_ids ?? [], [targetFactId]);
+        assert.ok(oldAfter, "e3b1_r2: original desired_outcome fact must remain");
+        assert.ok(asr, "e3b1_r2: dedicated review ASR required");
+        assert.equal(asr?.turn_kind, "final_review_update");
+        assert.equal(asr?.raw_user_statement, E3B1_CORRECTION_STATEMENT);
+        assert.equal(asr?.final_review_update?.operation, "correction");
+        assert.equal(afterInspect?.summary?.ok, true);
+        const afterOutcome =
+          afterInspect?.summary && afterInspect.summary.ok
+            ? afterInspect.summary.review.desired_outcome
+            : null;
+        if (afterOutcome !== E3B1_CORRECTION_QUOTE) {
+          console.log(
+            `E3B1_R2_OUTCOME_DIAG ${JSON.stringify({
+              definition:
+                after?.decision_context?.definition?.desired_outcome ?? null,
+              current_facts: (after?.decision_context?.reality_facts ?? [])
+                .filter((row) =>
+                  (row.fact_roles ?? []).some(
+                    (role) =>
+                      fixture.bareLightInterviewRole(role) === "desired_outcome",
+                  ),
+                )
+                .map((row) => ({
+                  fact_id: row.fact_id,
+                  statement: row.statement,
+                  corrects_fact_ids: [...(row.corrects_fact_ids ?? [])],
+                })),
+              projected: afterOutcome,
+            })}`,
+          );
+        }
+        assert.equal(
+          afterOutcome,
+          E3B1_CORRECTION_QUOTE,
+          "e3b1_r2: regenerated summary must show the corrected desired outcome",
+        );
+        assert.notEqual(
+          afterOutcome,
+          review!.desired_outcome,
+          "e3b1_r2: stale desired outcome must not remain the current conclusion",
+        );
+        assert.equal(
+          lastAssistant(after!)?.content === E3A_POST_STOP_BOUNDARY,
+          false,
+        );
+        assertZeroE3ASideEffects(after!, capture, "e3b1_r2");
+        const server = await requireAuthoritativeSession(after!.session_id);
+        assert.equal(server.revision, ready.trajectory.revision + 1);
+        assert.equal(server.last_committed_turn_id, "e3b1_r2_correction");
+        assert.equal(
+          e3b1HistoryPrefixKept(ready.trajectory.session, after!),
+          true,
+        );
+      });
+    });
+
+    await check("e3b1_r3_consecutive_updates_invalidate_prior_actions", async () => {
+      const loaded = await e3b1LoadLiveReviewHandoff();
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, adapter),
+        capture,
+        async () => {
+        const ready = await e3b1ReadyMarcus({
+          label: "e3b1_r3",
+          capture,
+          adapter,
+        });
+        const review = ready.inspected.summary!.ok
+          ? ready.inspected.summary!.review
+          : null;
+        assert.ok(review, "e3b1_r3: current D2 summary required");
+        const references = buildFinalReviewEditReferences({
+          session: ready.trajectory.session,
+          review: review!,
+          d1Authenticated: true,
+        });
+        const openPastAttempt = references.filter(
+          (row) =>
+            row.kind === "open_need" &&
+            row.need_id === E3B1_PAST_ATTEMPT_NEED &&
+            row.dir_id === "DIR-PAST-ATTEMPTS" &&
+            row.fact_role === "past_attempt" &&
+            row.role_code === E3B1_PAST_ATTEMPT_ROLE,
+        );
+        const d1 = createCFinalReviewD1Capability();
+        const priors = correctableFinalReviewPriorAnswers(
+          ready.trajectory.session,
+          "e3b1_r3_correction",
+          d1,
+        );
+        const correctionTargets = references.filter(
+          (row) =>
+            row.kind === "correction_target" &&
+            row.fact_role === "desired_outcome" &&
+            row.dir_id === "DIR-DEF-OUTCOME",
+        );
+        const uniqueOutcomeIds = [
+          ...new Set(
+            correctionTargets
+              .map((row) => row.fact_id)
+              .filter((id): id is string => Boolean(id))
+              .filter((id) =>
+                review!.evidence_refs.some(
+                  (evidence) =>
+                    evidence.kind === "reality_fact" &&
+                    evidence.current &&
+                    evidence.id === id,
+                ),
+              )
+              .filter((id) =>
+                priors.some(
+                  (prior) =>
+                    prior.role_code === E3B1_OUTCOME_ROLE &&
+                    prior.fact_ids.includes(id),
+                ),
+              ),
+          ),
+        ];
+        if (openPastAttempt.length !== 1 || uniqueOutcomeIds.length !== 1) {
+          e2dBlock("e3b1_precondition_blocked", {
+            reason: "r3_authorization_not_unique",
+            open_past_attempt: openPastAttempt,
+            unique_outcome_ids: uniqueOutcomeIds,
+            adapter: loaded.adapter,
+          });
+        }
+        const firstClick = e3b1CaptureIssuedClick(
+          adapter,
+          ready.trajectory.session,
+          "e3b1_r3_first",
+        );
+        const firstAction = firstClick.confirmation_action_id;
+        reviewPlan.current = {
+          kind: "supplement",
+          statement: E3B1_SUPPLEMENT_STATEMENT,
+          quote: E3B1_SUPPLEMENT_QUOTE,
+          role: E3B1_PAST_ATTEMPT_ROLE,
+        };
+        const beforeSupplementE1 = capture.e1_calls;
+        let supplemented: Awaited<ReturnType<typeof submitE3AFollowup>> | null =
+          null;
+        let supplementThrown: unknown = null;
+        try {
+          supplemented = await e3b1SubmitReviewFollowup({
+            adapter,
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            clientTurnId: "e3b1_r3_supplement",
+            capture,
+          });
+        } catch (err) {
+          supplementThrown = err;
+        }
+        const afterSupplement = supplemented?.session ?? null;
+        const secondClick =
+          afterSupplement && adapter.currentReview()
+            ? e3b1CaptureIssuedClick(
+                adapter,
+                afterSupplement,
+                "e3b1_r3_second",
+              )
+            : null;
+        const secondAction = secondClick?.confirmation_action_id ?? null;
+        reviewPlan.current = {
+          kind: "correction",
+          statement: E3B1_CORRECTION_STATEMENT,
+          quote: E3B1_CORRECTION_QUOTE,
+          role: E3B1_OUTCOME_ROLE,
+          targetFactId: uniqueOutcomeIds[0],
+        };
+        const beforeCorrectionE1 = capture.e1_calls;
+        let corrected: Awaited<ReturnType<typeof submitE3AFollowup>> | null =
+          null;
+        let correctionThrown: unknown = null;
+        if (afterSupplement && supplemented) {
+          try {
+            corrected = await e3b1SubmitReviewFollowup({
+              adapter,
+              session: afterSupplement,
+              revision: supplemented.session_revision,
+              statement: E3B1_CORRECTION_STATEMENT,
+              clientTurnId: "e3b1_r3_correction",
+              capture,
+            });
+          } catch (err) {
+            correctionThrown = err;
+          }
+        }
+        const afterCorrection = corrected?.session ?? null;
+        console.log(
+          `E3B1_R3 ${JSON.stringify({
+            adapter: loaded.adapter,
+            first_summary: e3b1SummarySnap(ready.inspected.summary),
+            first_action: firstAction,
+            supplement_isolation: e3b1IsolationSnap({
+              before: ready.trajectory.session,
+              after: afterSupplement,
+              capture,
+              beforeE1: beforeSupplementE1,
+              thrown: supplementThrown,
+            }),
+            second_action: secondAction,
+            correction_isolation: afterSupplement
+              ? e3b1IsolationSnap({
+                  before: afterSupplement,
+                  after: afterCorrection,
+                  capture,
+                  beforeE1: beforeCorrectionE1,
+                  thrown: correctionThrown,
+                })
+              : null,
+            facts_after: afterCorrection
+              ? (afterCorrection.decision_context?.reality_facts ?? []).map(
+                  (row) => ({
+                    fact_id: row.fact_id,
+                    statement: row.statement,
+                    source_turn_id: row.source_turn_id,
+                    corrects_fact_ids: [...(row.corrects_fact_ids ?? [])],
+                    fact_roles: [...(row.fact_roles ?? [])],
+                  }),
+                )
+              : [],
+          })}`,
+        );
+        const supplementInspect = afterSupplement && supplemented
+          ? await inspectE3ARound({
+              session: afterSupplement,
+              revision: supplemented.session_revision,
+              label: "e3b1_r3_supplement",
+            })
+          : null;
+        const correctionInspect = afterCorrection && corrected
+          ? await inspectE3ARound({
+              session: afterCorrection,
+              revision: corrected.session_revision,
+              label: "e3b1_r3_correction",
+            })
+          : null;
+        const firstConfirm =
+          firstAction && firstClick
+            ? await adapter.confirmLatestSummary({
+                event: e3b1ClickEvent(firstClick),
+              })
+            : null;
+        const secondConfirm = secondClick
+          ? await adapter.confirmLatestSummary({
+              event: e3b1ClickEvent(secondClick),
+            })
+          : null;
+        console.log(
+          `E3B1_R3_AFTER ${JSON.stringify({
+            supplement_summary: e3b1SummarySnap(supplementInspect?.summary),
+            correction_summary: e3b1SummarySnap(correctionInspect?.summary),
+            first_confirm: firstConfirm,
+            second_confirm: secondConfirm,
+          })}`,
+        );
+        assert.equal(supplementThrown, null);
+        assert.ok(supplemented);
+        assert.equal(supplemented?.ok, true);
+        assert.equal(correctionThrown, null);
+        assert.ok(corrected);
+        assert.equal(corrected?.ok, true);
+        assert.ok(afterSupplement);
+        assert.ok(afterCorrection);
+        assert.equal(
+          (afterCorrection?.decision_context?.reality_facts ?? []).some(
+            (row) =>
+              row.source_turn_id === "e3b1_r3_supplement" &&
+              row.statement === E3B1_SUPPLEMENT_QUOTE,
+          ),
+          true,
+          "e3b1_r3: final facts must keep the legal supplement",
+        );
+        assert.equal(
+          (afterCorrection?.decision_context?.reality_facts ?? []).some(
+            (row) =>
+              row.source_turn_id === "e3b1_r3_correction" &&
+              row.statement === E3B1_CORRECTION_QUOTE &&
+              (row.corrects_fact_ids ?? []).includes(uniqueOutcomeIds[0]!),
+          ),
+          true,
+          "e3b1_r3: final facts must keep the legal correction",
+        );
+        const firstFingerprint = e3b1EvidenceFingerprint(ready.inspected.summary);
+        const secondFingerprint = e3b1EvidenceFingerprint(
+          supplementInspect?.summary,
+        );
+        const thirdFingerprint = e3b1EvidenceFingerprint(
+          correctionInspect?.summary,
+        );
+        assert.ok(firstFingerprint);
+        assert.ok(secondFingerprint);
+        assert.ok(thirdFingerprint);
+        assert.notEqual(secondFingerprint, firstFingerprint);
+        assert.notEqual(thirdFingerprint, firstFingerprint);
+        assert.notEqual(thirdFingerprint, secondFingerprint);
+        assert.ok(
+          firstAction,
+          "e3b1_r3: first live summary action must be issued by the conversation D2",
+        );
+        assert.ok(
+          secondAction,
+          "e3b1_r3: second live summary action must be issued by the same conversation D2",
+        );
+        assert.equal(
+          Boolean(
+            firstConfirm &&
+              typeof firstConfirm === "object" &&
+              "ok" in firstConfirm &&
+              firstConfirm.ok === true,
+          ),
+          false,
+          "e3b1_r3: the first issued action must be invalid after later updates",
+        );
+        assert.equal(
+          Boolean(
+            secondConfirm &&
+              typeof secondConfirm === "object" &&
+              "ok" in secondConfirm &&
+              secondConfirm.ok === true,
+          ),
+          false,
+          "e3b1_r3: the second issued action must be invalid after the correction",
+        );
+        assert.equal(
+          firstConfirm &&
+            typeof firstConfirm === "object" &&
+            "reason" in firstConfirm
+            ? firstConfirm.reason
+            : null,
+          "confirm_event_binding_mismatch",
+          "e3b1_r3: original first same-adapter event must be confirm_event_binding_mismatch",
+        );
+        assert.equal(
+          secondConfirm &&
+            typeof secondConfirm === "object" &&
+            "reason" in secondConfirm
+            ? secondConfirm.reason
+            : null,
+          "confirm_event_binding_mismatch",
+          "e3b1_r3: original second same-adapter event must be confirm_event_binding_mismatch",
+        );
+        const thirdClick = afterCorrection
+          ? e3b1CaptureIssuedClick(
+              adapter,
+              afterCorrection,
+              "e3b1_r3_third",
+            )
+          : null;
+        assert.ok(
+          thirdClick,
+          "e3b1_r3: the latest summary must issue an independent action",
+        );
+        assert.notEqual(
+          thirdClick?.confirmation_action_id,
+          firstClick.confirmation_action_id,
+        );
+        assert.notEqual(
+          thirdClick?.confirmation_action_id,
+          secondClick?.confirmation_action_id,
+        );
+        assertZeroE3ASideEffects(afterCorrection!, capture, "e3b1_r3");
+      });
+    });
+
+    async function e3b1WaitUntil(
+      pred: () => boolean,
+      label: string,
+    ): Promise<void> {
+      for (let i = 0; i < 200; i += 1) {
+        if (pred()) return;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      throw new Error(label);
+    }
+
+    await check("e3b1_edit_wait_invalidates_issued_action_before_caller_release", async () => {
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      let releaseGate: () => void = () => undefined;
+      const gate = {
+        wait: new Promise<void>((resolve) => {
+          releaseGate = resolve;
+        }),
+        entered: false,
+      };
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, adapter, { gate }),
+        capture,
+        async () => {
+          const ready = await e3b1ReadyMarcus({
+            label: "e3b1_wait",
+            capture,
+            adapter,
+          });
+          const review = ready.inspected.summary!.ok
+            ? ready.inspected.summary!.review
+            : null;
+          assert.ok(review);
+          const issuedClick = e3b1CaptureIssuedClick(
+            adapter,
+            ready.trajectory.session,
+            "e3b1_wait",
+          );
+          const actionId = issuedClick.confirmation_action_id;
+          assert.ok(actionId, "wait: live action must be issued before edit");
+          reviewPlan.current = {
+            kind: "supplement",
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            quote: E3B1_SUPPLEMENT_QUOTE,
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          };
+          const pending = e3b1SubmitReviewFollowup({
+            adapter,
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            clientTurnId: "e3b1_wait_supplement",
+            capture,
+          });
+          await e3b1WaitUntil(
+            () => gate.entered === true,
+            "e3b1_wait: caller did not enter the wait gate",
+          );
+          const during = await adapter.confirmLatestSummary({
+            event: e3b1ClickEvent(issuedClick),
+          });
+          assert.equal(
+            Boolean(
+              during &&
+                typeof during === "object" &&
+                "ok" in during &&
+                during.ok === true,
+            ),
+            false,
+            "wait: issued action must be invalid while caller is held",
+          );
+          assert.equal(
+            during && typeof during === "object" && "reason" in during
+              ? during.reason
+              : null,
+            "review_update_action_unbound",
+            "wait: issued action must be review_update_action_unbound while caller is held",
+          );
+          assert.equal(adapter.nextClickActionId(), null);
+          releaseGate();
+          const result = await pending;
+          assert.equal(result.ok, true);
+          assert.equal(
+            factCount(result.session),
+            factCount(ready.trajectory.session) + 1,
+          );
+          const nextClick = e3b1CaptureIssuedClick(
+            adapter,
+            result.session,
+            "e3b1_wait_after",
+          );
+          assert.notEqual(
+            nextClick.confirmation_action_id,
+            issuedClick.confirmation_action_id,
+            "wait: new summary must issue an independent action",
+          );
+          const stale = await adapter.confirmLatestSummary({
+            event: e3b1ClickEvent(issuedClick),
+          });
+          assert.equal(
+            Boolean(
+              stale &&
+                typeof stale === "object" &&
+                "ok" in stale &&
+                stale.ok === true,
+            ),
+            false,
+            "wait: original issued action must stay unusable after the new summary",
+          );
+          assert.equal(
+            stale && typeof stale === "object" && "reason" in stale
+              ? stale.reason
+              : null,
+            "confirm_event_binding_mismatch",
+            "wait: original same-adapter event must be confirm_event_binding_mismatch after the new summary",
+          );
+          assertZeroE3ASideEffects(result.session, capture, "e3b1_wait");
+        },
+      );
+    });
+
+    await check("e3b1_typed_confirm_texts_never_confirm_or_freeze", async () => {
+      const texts = [
+        "yes",
+        "确认",
+        "确认并生成报告",
+        deliveryConfirmButtonLabel("en"),
+      ];
+      for (const [index, text] of texts.entries()) {
+        const capture = emptyCapture();
+        const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+          current: null,
+        };
+        const adapter = createLightInterviewReviewTurn();
+        await withIsolatedRoute(
+          e3b1Hooks(capture, reviewPlan, adapter, {
+            buildReviewOutput: (request, statement) =>
+              fixture.syntheticLightSpecialOutput({
+                request: request as Parameters<
+                  Fixture["syntheticLightSpecialOutput"]
+                >[0]["request"],
+                statement,
+                locale: "en",
+                classification: "off_topic",
+                protectionKind: "invalid_off_topic",
+                askMode: "no_ask",
+                changes: [],
+                next: null,
+              }),
+          }),
+          capture,
+          async () => {
+            const ready = await e3b1ReadyMarcus({
+              label: `e3b1_confirm_${index}`,
+              capture,
+              adapter,
+            });
+            reviewPlan.current = {
+              kind: "supplement",
+              statement: text,
+              quote: text,
+              role: E3B1_PAST_ATTEMPT_ROLE,
+            };
+            const beforeFacts = factCount(ready.trajectory.session);
+            const beforeE1 = capture.e1_calls;
+            const result = await e3b1SubmitReviewFollowup({
+              adapter,
+              session: ready.trajectory.session,
+              revision: ready.trajectory.revision,
+              statement: text,
+              clientTurnId: `e3b1_confirm_${index}_text`,
+              capture,
+            });
+            assert.equal(result.ok, true);
+            assert.equal(capture.e1_calls, beforeE1 + 1);
+            assert.equal(factCount(result.session), beforeFacts);
+            assertZeroE3ASideEffects(
+              result.session,
+              capture,
+              `e3b1_confirm_${index}`,
+            );
+          },
+        );
+      }
+    });
+
+    await check("e3b1_confirm_sentence_with_supplement_writes_fact_never_confirms", async () => {
+      const statement =
+        "Yes, I reviewed the written Austin offer and asked my manager for a written promotion timeline.";
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      await withIsolatedRoute(e3b1Hooks(capture, reviewPlan, adapter), capture, async () => {
+        const ready = await e3b1ReadyMarcus({
+          label: "e3b1_yes_supplement",
+          capture,
+          adapter,
+        });
+        reviewPlan.current = {
+          kind: "supplement",
+          statement,
+          quote: E3B1_SUPPLEMENT_QUOTE,
+          role: E3B1_PAST_ATTEMPT_ROLE,
+        };
+        const result = await e3b1SubmitReviewFollowup({
+          adapter,
+          session: ready.trajectory.session,
+          revision: ready.trajectory.revision,
+          statement,
+          clientTurnId: "e3b1_yes_supplement",
+          capture,
+        });
+        assert.equal(result.ok, true);
+        assert.equal(
+          (result.session.decision_context?.reality_facts ?? []).some(
+            (row) =>
+              row.source_turn_id === "e3b1_yes_supplement" &&
+              row.statement === E3B1_SUPPLEMENT_QUOTE,
+          ),
+          true,
+        );
+        assertZeroE3ASideEffects(result.session, capture, "e3b1_yes_supplement");
+      });
+    });
+
+    await check("e3b1_estimate_unknown_refuse_keep_original_grade", async () => {
+      const estimateStatement = "I think I reviewed the written Austin offer.";
+      const estimateQuote = "reviewed the written Austin offer";
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, adapter, {
+          buildReviewOutput: (request, statement) =>
+            fixture.syntheticLightSpecialOutput({
+              request: request as Parameters<
+                Fixture["syntheticLightSpecialOutput"]
+              >[0]["request"],
+              statement,
+              locale: "en",
+              classification: "estimate",
+              protectionKind: "valid_uncertain",
+              askMode: "no_ask",
+              changes: [
+                e2dLocatedChange({
+                  statement,
+                  quote: estimateQuote,
+                  role: E3B1_PAST_ATTEMPT_ROLE,
+                  certainty: "estimated",
+                }),
+              ],
+              next: null,
+            }),
+        }),
+        capture,
+        async () => {
+          const ready = await e3b1ReadyMarcus({
+            label: "e3b1_estimate",
+            capture,
+            adapter,
+          });
+          reviewPlan.current = {
+            kind: "supplement",
+            statement: estimateStatement,
+            quote: estimateQuote,
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          };
+          const beforePromoted = promotedFactCount(ready.trajectory.session);
+          const result = await e3b1SubmitReviewFollowup({
+            adapter,
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            statement: estimateStatement,
+            clientTurnId: "e3b1_estimate",
+            capture,
+          });
+          const afterInspect = result.ok
+            ? await inspectE3ARound({
+                session: result.session,
+                revision: result.session_revision,
+                label: "e3b1_estimate_after",
+              })
+            : null;
+          const facts = e3b1TurnFacts(result.session, "e3b1_estimate");
+          const asr = e3b1TurnAsr(result.session, "e3b1_estimate");
+          const offsets = fixture.quoteOffsetsAgainstTrimmed(
+            estimateStatement,
+            estimateQuote,
+          );
+          console.log(
+            `E3B1_GRADE ${JSON.stringify({
+              label: "estimate",
+              ok: result.ok,
+              facts,
+              asr,
+              protection_output: capture.last_e1_output?.intake_protection ?? null,
+              session_protection: result.session.intake_protection ?? null,
+              classification_output:
+                (capture.last_e1_output?.answer as { classification?: string } | undefined)
+                  ?.classification ?? null,
+              summary: e3b1SummarySnap(afterInspect?.summary),
+              adapter: e3b1AdapterSnap(adapter),
+            })}`,
+          );
+          assert.equal(result.ok, true);
+          assert.equal(promotedFactCount(result.session), beforePromoted);
+          assert.equal(facts.length >= 1, true, "estimate: bound supplement must write a graded fact");
+          for (const fact of facts) {
+            assert.equal(fact.status, "unverified");
+            assert.equal(fact.verification_level, "user_estimate");
+            assert.equal(fact.user_confirmed, false);
+            assert.notEqual(fact.verification_level, "user_asserted");
+          }
+          assert.ok(asr, "estimate: dedicated review ASR required");
+          assert.equal(asr?.turn_kind, "final_review_update");
+          assert.equal(asr?.classification, "estimate");
+          const locator = (asr?.locators ?? []).find(
+            (row) => row.source_quote === estimateQuote,
+          );
+          assert.ok(locator, "estimate: locator required");
+          assert.equal(locator?.located_start, offsets.source_start);
+          assert.equal(locator?.located_end, offsets.source_end);
+          assertZeroE3ASideEffects(result.session, capture, "e3b1_estimate");
+        },
+      );
+    });
+
+    await check("e3b1_unknown_declined_summary_supplement_rejects_without_rebinding", async () => {
+      const cases = [
+        {
+          label: "unknown_with_changes",
+          statement: "I cannot determine whether I reviewed the written Austin offer.",
+          quote: "reviewed the written Austin offer",
+          classification: "unknown" as const,
+          protectionKind: "valid_unknown",
+          changes: "quote" as const,
+          parse_reason: "boundary_answer_carries_changes",
+        },
+        {
+          label: "declined_with_changes",
+          statement: "I decline to say whether I reviewed the written Austin offer.",
+          quote: "reviewed the written Austin offer",
+          classification: "declined" as const,
+          protectionKind: "valid_declined",
+          changes: "quote" as const,
+          parse_reason: "boundary_answer_carries_changes",
+        },
+        {
+          label: "unknown_full_negative_quote",
+          statement: "I cannot determine whether I reviewed the written Austin offer.",
+          quote: "I cannot determine whether I reviewed the written Austin offer.",
+          classification: "unknown" as const,
+          protectionKind: "valid_unknown",
+          changes: "quote" as const,
+          parse_reason: "boundary_answer_carries_changes",
+        },
+        {
+          label: "declined_full_negative_quote",
+          statement: "I decline to say whether I reviewed the written Austin offer.",
+          quote: "I decline to say whether I reviewed the written Austin offer.",
+          classification: "declined" as const,
+          protectionKind: "valid_declined",
+          changes: "quote" as const,
+          parse_reason: "boundary_answer_carries_changes",
+        },
+        {
+          label: "unknown_empty_changes",
+          statement: "I cannot determine whether I reviewed the written Austin offer.",
+          quote: "reviewed the written Austin offer",
+          classification: "unknown" as const,
+          protectionKind: "valid_unknown",
+          changes: "empty" as const,
+          parse_reason: null,
+        },
+        {
+          label: "declined_empty_changes",
+          statement: "I decline to say whether I reviewed the written Austin offer.",
+          quote: "reviewed the written Austin offer",
+          classification: "declined" as const,
+          protectionKind: "valid_declined",
+          changes: "empty" as const,
+          parse_reason: null,
+        },
+      ];
+      const failures: Array<Record<string, unknown>> = [];
+      for (const row of cases) {
+        const capture = emptyCapture();
+        const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+          current: null,
+        };
+        const adapter = createLightInterviewReviewTurn();
+        const observedAdapter = e3b1ObserveAdapter(adapter);
+        try {
+          await withIsolatedRoute(
+            e3b1Hooks(capture, reviewPlan, observedAdapter.hook, {
+              buildReviewOutput: (request, statement) => {
+                if (statement !== row.statement) return undefined;
+                return fixture.syntheticLightSpecialOutput({
+                  request: request as Parameters<
+                    Fixture["syntheticLightSpecialOutput"]
+                  >[0]["request"],
+                  statement,
+                  locale: "en",
+                  classification: row.classification,
+                  protectionKind: row.protectionKind,
+                  askMode: "no_ask",
+                  changes:
+                    row.changes === "empty"
+                      ? []
+                      : [
+                          e2dLocatedChange({
+                            statement,
+                            quote: row.quote,
+                            role: E3B1_PAST_ATTEMPT_ROLE,
+                            certainty: "unclear",
+                          }),
+                        ],
+                  next: null,
+                });
+              },
+            }),
+            capture,
+            async () => {
+              const ready = await e3b1ReadyMarcus({
+                label: `e3b1_${row.label}`,
+                capture,
+                adapter,
+              });
+              const review = ready.inspected.summary!.ok
+                ? ready.inspected.summary!.review
+                : null;
+              assert.ok(review, `${row.label}: current D2 summary required`);
+              const references = buildFinalReviewEditReferences({
+                session: ready.trajectory.session,
+                review: review!,
+                d1Authenticated: true,
+              });
+              const openPastAttempt = references.filter(
+                (item) =>
+                  item.kind === "open_need" &&
+                  item.need_id === E3B1_PAST_ATTEMPT_NEED &&
+                  item.role_code === E3B1_PAST_ATTEMPT_ROLE,
+              );
+              assert.equal(
+                openPastAttempt.length,
+                1,
+                `${row.label}: unique past_attempt must not authorize unknown/declined`,
+              );
+              const issuedClick = e3b1CaptureIssuedClick(
+                adapter,
+                ready.trajectory.session,
+                row.label,
+              );
+              const issued = issuedClick.confirmation_action_id;
+              assert.ok(issued, `${row.label}: ready summary must issue an action`);
+              reviewPlan.current = {
+                kind: "supplement",
+                statement: row.statement,
+                quote: row.quote,
+                role: E3B1_PAST_ATTEMPT_ROLE,
+              };
+              const beforeFacts = factCount(ready.trajectory.session);
+              const beforeConstraints = e3b1ConstraintCount(ready.trajectory.session);
+              const beforeBudget = budgetAsked(ready.trajectory.session);
+              const beforeAsr = (ready.trajectory.session.intake_answer_sources ?? []).length;
+              const result = await e3b1SubmitReviewFollowup({
+                adapter,
+                session: ready.trajectory.session,
+                revision: ready.trajectory.revision,
+                statement: row.statement,
+                clientTurnId: `e3b1_${row.label}`,
+                capture,
+              });
+              const expectedLiveReason =
+                row.changes === "empty"
+                  ? "boundary_requires_explicit_target"
+                  : "b2_parse_invalid:boundary_answer_carries_changes";
+              assert.ok(
+                observedAdapter.observed.last,
+                `${row.label}: live post-stop result required`,
+              );
+              assert.equal(observedAdapter.observed.last?.ok, false);
+              assert.equal(
+                observedAdapter.observed.last?.reason,
+                expectedLiveReason,
+                `${row.label}: live reject reason`,
+              );
+              let parseProbe: Record<string, unknown> | null = null;
+              assert.ok(result.session.decision_understanding);
+              assert.ok(capture.last_e1_user, `${row.label}: live E1 request required`);
+              const built = buildLightSpecialInterviewRequest({
+                session: result.session,
+                understanding: result.session.decision_understanding!,
+                locale: "en",
+                init_only: false,
+                current_message: {
+                  id: `e3b1_${row.label}`,
+                  text: row.statement,
+                },
+                d1_authenticated_final_review: true,
+              });
+              assert.equal(
+                built.ok,
+                true,
+                `${row.label}: parser probe request must rebuild from the real turn`,
+              );
+              if (built.ok) {
+                const liveRequest = JSON.parse(
+                  capture.last_e1_user!,
+                ) as LightSpecialInterviewRequest;
+                const parsed = parseLightSpecialInterviewOutputForFinalReview(
+                  capture.last_e1_output,
+                  liveRequest,
+                  result.session,
+                  built.binding,
+                  result.session.decision_understanding!,
+                  createCFinalReviewD1Capability(),
+                );
+                parseProbe = {
+                  ok: parsed.ok,
+                  status: parsed.ok ? null : parsed.status,
+                  reason: parsed.ok ? null : parsed.reason,
+                  live_reason: observedAdapter.observed.last?.reason ?? null,
+                };
+                if (row.parse_reason) {
+                  assert.equal(parsed.ok, false);
+                  if (!parsed.ok) {
+                    assert.equal(parsed.status, "invalid");
+                    assert.equal(parsed.reason, row.parse_reason);
+                  }
+                } else {
+                  assert.equal(parsed.ok, true, `${row.label}: empty-changes unknown/declined must parse`);
+                  if (parsed.ok) {
+                    assert.equal(parsed.output.answer?.changes.length ?? -1, 0);
+                    assert.equal(parsed.output.next, null);
+                  }
+                }
+              }
+              console.log(
+                `E3B1_BOUNDARY_REJECT ${JSON.stringify({
+                  label: row.label,
+                  expected_parse: row.parse_reason,
+                  expected_c: expectedLiveReason,
+                  parse_probe: parseProbe,
+                  authorization: openPastAttempt,
+                  facts: e3b1TurnFacts(result.session, `e3b1_${row.label}`),
+                  asr: e3b1TurnAsr(result.session, `e3b1_${row.label}`),
+                  adapter: e3b1AdapterSnap(adapter),
+                  assistant: lastAssistant(result.session)?.content ?? null,
+                  user_kept: (result.session.messages ?? []).some(
+                    (msg) =>
+                      msg.role === "user" &&
+                      msg.client_id === `e3b1_${row.label}` &&
+                      msg.content === row.statement,
+                  ),
+                })}`,
+              );
+              assert.equal(result.ok, true);
+              assert.equal(factCount(result.session), beforeFacts);
+              assert.equal(e3b1ConstraintCount(result.session), beforeConstraints);
+              assert.equal(budgetAsked(result.session), beforeBudget);
+              assert.equal(
+                (result.session.intake_answer_sources ?? []).length,
+                beforeAsr,
+              );
+              assert.equal(e3b1TurnAsr(result.session, `e3b1_${row.label}`), null);
+              assert.equal(
+                (result.session.messages ?? []).some(
+                  (msg) =>
+                    msg.role === "user" &&
+                    msg.client_id === `e3b1_${row.label}` &&
+                    msg.content === row.statement,
+                ),
+                true,
+              );
+              assert.equal(
+                lastAssistant(result.session)?.content,
+                E3A_POST_STOP_BOUNDARY,
+              );
+              await e3b1AssertIssuedActionUnbound({
+                adapter,
+                issuedActionId: issued!,
+                session: result.session,
+                review: issuedClick.review,
+                label: row.label,
+              });
+              assertZeroE3ASideEffects(result.session, capture, `e3b1_${row.label}`);
+              await e3b1RecoverLegalPastAttemptSupplement({
+                adapter,
+                reviewPlan,
+                session: result.session,
+                revision: result.session_revision,
+                capture,
+                label: `e3b1_${row.label}`,
+                originalIssuedActionId: issued!,
+                originalReview: issuedClick.review,
+                originalSessionId: issuedClick.session_id,
+              });
+            },
+          );
+        } catch (err) {
+          const failure = {
+            label: row.label,
+            error: err instanceof Error ? err.message : String(err),
+          };
+          failures.push(failure);
+          console.error(`E3B1_BOUNDARY_FAIL ${JSON.stringify(failure)}`);
+        }
+      }
+      assert.equal(
+        failures.length,
+        0,
+        `e3b1 unknown/declined reject cases failed: ${JSON.stringify(failures)}`,
+      );
+    });
+
+    await check("e3b1_forged_target_quote_offset_and_mixed_source_reject", async () => {
+      const cases = [
+        {
+          label: "forged_target",
+          plan: {
+            kind: "correction" as const,
+            statement: E3B1_CORRECTION_STATEMENT,
+            quote: E3B1_CORRECTION_QUOTE,
+            role: E3B1_OUTCOME_ROLE,
+            targetFactId: "fact_forged_not_authorized",
+          },
+        },
+        {
+          label: "wrong_quote",
+          plan: {
+            kind: "supplement" as const,
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            quote: "not in the current message",
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          },
+        },
+        {
+          label: "wrong_offset",
+          plan: {
+            kind: "supplement" as const,
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            quote: E3B1_SUPPLEMENT_QUOTE,
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          },
+          mutate: (output: Record<string, unknown>) => {
+            const answer = output.answer as {
+              changes?: Array<{ source_start?: number; source_end?: number }>;
+            };
+            if (answer?.changes?.[0]) {
+              answer.changes[0].source_start = 0;
+              answer.changes[0].source_end = 4;
+            }
+            return output;
+          },
+        },
+        {
+          label: "mixed_source",
+          plan: {
+            kind: "supplement" as const,
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            quote: "Head of Product Operations",
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          },
+        },
+      ];
+      for (const row of cases) {
+        const capture = emptyCapture();
+        const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+          current: null,
+        };
+        const adapter = createLightInterviewReviewTurn();
+        await withIsolatedRoute(
+          e3b1Hooks(capture, reviewPlan, adapter, {
+            buildReviewOutput: (request, statement) => {
+              const output = fixture.syntheticLightSpecialOutput({
+                request: request as Parameters<
+                  Fixture["syntheticLightSpecialOutput"]
+                >[0]["request"],
+                statement,
+                locale: "en",
+                classification:
+                  row.plan.kind === "correction" ? "correction" : "supplement",
+                protectionKind:
+                  row.plan.kind === "correction"
+                    ? "valid_correction"
+                    : "valid_answer",
+                askMode: "no_ask",
+                changes: [
+                  e2dLocatedChange({
+                    statement,
+                    quote:
+                      row.label === "wrong_quote" || row.label === "mixed_source"
+                        ? E3B1_SUPPLEMENT_QUOTE
+                        : row.plan.quote,
+                    role: row.plan.role,
+                    certainty: "explicit",
+                  }),
+                ],
+                next: null,
+                correction:
+                  row.plan.kind === "correction"
+                    ? {
+                        target_fact_id: row.plan.targetFactId!,
+                        role_code: row.plan.role,
+                      }
+                    : null,
+              });
+              if (row.label === "wrong_quote" || row.label === "mixed_source") {
+                const answer = output.answer as {
+                  changes?: Array<{ source_quote?: string; text?: string }>;
+                };
+                if (answer?.changes?.[0]) {
+                  answer.changes[0].source_quote = row.plan.quote;
+                  answer.changes[0].text = row.plan.quote;
+                }
+              }
+              return row.mutate ? row.mutate(output) : output;
+            },
+          }),
+          capture,
+          async () => {
+            const ready = await e3b1ReadyMarcus({
+              label: `e3b1_${row.label}`,
+              capture,
+              adapter,
+            });
+            const review = ready.inspected.summary!.ok
+              ? ready.inspected.summary!.review
+              : null;
+            assert.ok(review, `${row.label}: current D2 summary required`);
+            const issuedClick = e3b1CaptureIssuedClick(
+              adapter,
+              ready.trajectory.session,
+              row.label,
+            );
+            const issued = issuedClick.confirmation_action_id;
+            assert.ok(issued, `${row.label}: ready summary must issue an action`);
+            reviewPlan.current = row.plan;
+            const beforeFacts = factCount(ready.trajectory.session);
+            const result = await e3b1SubmitReviewFollowup({
+              adapter,
+              session: ready.trajectory.session,
+              revision: ready.trajectory.revision,
+              statement: row.plan.statement,
+              clientTurnId: `e3b1_${row.label}`,
+              capture,
+            });
+            assert.equal(result.ok, true);
+            assert.equal(
+              (result.session.decision_context?.reality_facts ?? []).some(
+                (fact) => fact.source_turn_id === `e3b1_${row.label}`,
+              ),
+              false,
+              `${row.label}: unauthorized write must not persist`,
+            );
+            assert.equal(factCount(result.session) >= beforeFacts, true);
+            await e3b1AssertIssuedActionUnbound({
+              adapter,
+              issuedActionId: issued!,
+              session: result.session,
+              review: issuedClick.review,
+              label: `e3b1_${row.label}`,
+            });
+            assertZeroE3ASideEffects(
+              result.session,
+              capture,
+              `e3b1_${row.label}`,
+            );
+          },
+        );
+      }
+    });
+
+    await check("e3b1_vague_and_special_flow_keep_pending_without_false_summary", async () => {
+      const reexpressionStatement = "Maybe later, I am not sure about that yet.";
+      const boundVagueStatement =
+        "I might have reviewed the written Austin offer, but I am not sure.";
+      const boundVagueQuote = "reviewed the written Austin offer";
+      const specialStatement = "I now want a different decision about leaving Austin.";
+
+      {
+        const capture = emptyCapture();
+        const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+          current: null,
+        };
+        const adapter = createLightInterviewReviewTurn();
+        await withIsolatedRoute(
+          e3b1Hooks(capture, reviewPlan, adapter, {
+            buildReviewOutput: (request, statement) =>
+              fixture.syntheticLightSpecialOutput({
+                request: request as Parameters<
+                  Fixture["syntheticLightSpecialOutput"]
+                >[0]["request"],
+                statement,
+                locale: "en",
+                classification: "vague_answer",
+                protectionKind: "valid_uncertain",
+                askMode: "no_ask",
+                changes: [],
+                unresolvedAspects: ["past_attempt"],
+                next: null,
+              }),
+          }),
+          capture,
+          async () => {
+            const ready = await e3b1ReadyMarcus({
+              label: "e3b1_vague_reexpression",
+              capture,
+              adapter,
+            });
+            const review = ready.inspected.summary!.ok
+              ? ready.inspected.summary!.review
+              : null;
+            assert.ok(review, "no-target reexpression: current D2 summary required");
+            const issuedClick = e3b1CaptureIssuedClick(
+              adapter,
+              ready.trajectory.session,
+              "e3b1_vague_reexpression",
+            );
+            const beforeAction = issuedClick.confirmation_action_id;
+            assert.ok(beforeAction, "no-target reexpression: ready summary must issue an action");
+            reviewPlan.current = {
+              kind: "supplement",
+              statement: reexpressionStatement,
+              quote: reexpressionStatement,
+              role: E3B1_PAST_ATTEMPT_ROLE,
+            };
+            const beforeFacts = factCount(ready.trajectory.session);
+            const beforeE1 = capture.e1_calls;
+            const result = await e3b1SubmitReviewFollowup({
+              adapter,
+              session: ready.trajectory.session,
+              revision: ready.trajectory.revision,
+              statement: reexpressionStatement,
+              clientTurnId: "e3b1_vague_reexpression",
+              capture,
+            });
+            console.log(
+              `E3B1_VAGUE_REEXPRESSION ${JSON.stringify({
+                request: capture.last_e1_request,
+                raw_output: capture.last_e1_output,
+                adapter: e3b1AdapterSnap(adapter),
+                pending: e3b1PendingSnap(result.session),
+                facts: e3b1TurnFacts(result.session, "e3b1_vague_reexpression"),
+                asr: e3b1TurnAsr(result.session, "e3b1_vague_reexpression"),
+                assistant: lastAssistant(result.session)?.content ?? null,
+                before_action: beforeAction,
+              })}`,
+            );
+            assert.equal(result.ok, true);
+            assert.equal(capture.e1_calls, beforeE1 + 1);
+            assert.equal(capture.old_primary_calls, 0);
+            assert.equal(factCount(result.session), beforeFacts);
+            assert.equal(
+              e3b1TurnFacts(result.session, "e3b1_vague_reexpression").length,
+              0,
+              "no-target vague must not invent a fact",
+            );
+            assert.equal(
+              lastAssistant(result.session)?.content,
+              E3A_POST_STOP_BOUNDARY,
+              "no-target reexpression must not present a current summary",
+            );
+            await e3b1AssertIssuedActionUnbound({
+              adapter,
+              issuedActionId: beforeAction!,
+              session: result.session,
+              review: issuedClick.review,
+              label: "e3b1_vague_reexpression",
+            });
+            assertZeroE3ASideEffects(
+              result.session,
+              capture,
+              "e3b1_vague_reexpression",
+            );
+          },
+        );
+      }
+
+      {
+        const capture = emptyCapture();
+        const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+          current: null,
+        };
+        const adapter = createLightInterviewReviewTurn();
+        await withIsolatedRoute(
+          e3b1Hooks(capture, reviewPlan, adapter, {
+            buildReviewOutput: (request, statement) =>
+              fixture.syntheticLightSpecialOutput({
+                request: request as Parameters<
+                  Fixture["syntheticLightSpecialOutput"]
+                >[0]["request"],
+                statement,
+                locale: "en",
+                classification: "vague_answer",
+                protectionKind: "valid_uncertain",
+                askMode: "no_ask",
+                changes: [
+                  e2dLocatedChange({
+                    statement,
+                    quote: boundVagueQuote,
+                    role: E3B1_PAST_ATTEMPT_ROLE,
+                    certainty: "unclear",
+                  }),
+                ],
+                next: null,
+              }),
+          }),
+          capture,
+          async () => {
+            const ready = await e3b1ReadyMarcus({
+              label: "e3b1_bound_vague",
+              capture,
+              adapter,
+            });
+            const review = ready.inspected.summary!.ok
+              ? ready.inspected.summary!.review
+              : null;
+            assert.ok(review, "bound vague: current D2 summary required");
+            const references = buildFinalReviewEditReferences({
+              session: ready.trajectory.session,
+              review: review!,
+              d1Authenticated: true,
+            });
+            const openPastAttempt = references.filter(
+              (row) =>
+                row.kind === "open_need" &&
+                row.need_id === E3B1_PAST_ATTEMPT_NEED &&
+                row.dir_id === "DIR-PAST-ATTEMPTS" &&
+                row.fact_role === "past_attempt" &&
+                row.role_code === E3B1_PAST_ATTEMPT_ROLE,
+            );
+            if (openPastAttempt.length !== 1) {
+              e2dBlock("e3b1_precondition_blocked", {
+                reason: "bound_vague_past_attempt_open_need_not_unique",
+                references,
+                open_past_attempt: openPastAttempt,
+              });
+            }
+            const offsets = fixture.quoteOffsetsAgainstTrimmed(
+              boundVagueStatement,
+              boundVagueQuote,
+            );
+            const issuedClick = e3b1CaptureIssuedClick(
+              adapter,
+              ready.trajectory.session,
+              "e3b1_bound_vague",
+            );
+            const issued = issuedClick.confirmation_action_id;
+            assert.ok(issued, "bound vague: ready summary must issue an action");
+            reviewPlan.current = {
+              kind: "supplement",
+              statement: boundVagueStatement,
+              quote: boundVagueQuote,
+              role: E3B1_PAST_ATTEMPT_ROLE,
+            };
+            const beforeFacts = factCount(ready.trajectory.session);
+            const beforeE1 = capture.e1_calls;
+            const result = await e3b1SubmitReviewFollowup({
+              adapter,
+              session: ready.trajectory.session,
+              revision: ready.trajectory.revision,
+              statement: boundVagueStatement,
+              clientTurnId: "e3b1_bound_vague",
+              capture,
+            });
+            const pending = result.session.pending_answer_resolution;
+            const item = pending?.unresolved_items?.[0] ?? null;
+            console.log(
+              `E3B1_BOUND_VAGUE ${JSON.stringify({
+                authorization: openPastAttempt,
+                source: {
+                  statement: boundVagueStatement,
+                  quote: boundVagueQuote,
+                  source_start: offsets.source_start,
+                  source_end: offsets.source_end,
+                },
+                request: capture.last_e1_request,
+                raw_output: capture.last_e1_output,
+                adapter: e3b1AdapterSnap(adapter),
+                pending: e3b1PendingSnap(result.session),
+                facts: e3b1TurnFacts(result.session, "e3b1_bound_vague"),
+                asr: e3b1TurnAsr(result.session, "e3b1_bound_vague"),
+                assistant: lastAssistant(result.session)?.content ?? null,
+              })}`,
+            );
+            assert.equal(result.ok, true);
+            assert.equal(capture.e1_calls, beforeE1 + 1);
+            assert.equal(capture.old_primary_calls, 0);
+            assert.equal(factCount(result.session), beforeFacts);
+            assert.equal(
+              e3b1TurnFacts(result.session, "e3b1_bound_vague").length,
+              0,
+              "bound vague must not invent an explicit fact",
+            );
+            assert.ok(
+              pending,
+              "bound vague: existing C contract requires pending_answer_resolution",
+            );
+            assert.equal((pending?.unresolved_items.length ?? 0) >= 1, true);
+            assert.equal(item?.source_turn_id, "e3b1_bound_vague");
+            assert.equal(item?.source_quote, boundVagueQuote);
+            assert.equal(item?.located_start, offsets.source_start);
+            assert.equal(item?.located_end, offsets.source_end);
+            assert.equal(
+              (item?.authorized_role_codes ?? []).includes(E3B1_PAST_ATTEMPT_ROLE),
+              true,
+            );
+            const asr = e3b1TurnAsr(result.session, "e3b1_bound_vague");
+            assert.ok(asr, "bound vague: dedicated review ASR required");
+            assert.equal(asr?.turn_kind, "final_review_update");
+            assert.equal(
+              lastAssistant(result.session)?.content,
+              E3A_POST_STOP_BOUNDARY,
+            );
+            await e3b1AssertIssuedActionUnbound({
+              adapter,
+              issuedActionId: issued!,
+              session: result.session,
+              review: issuedClick.review,
+              label: "e3b1_bound_vague",
+            });
+            assertZeroE3ASideEffects(result.session, capture, "e3b1_bound_vague");
+          },
+        );
+      }
+
+      {
+        const capture = emptyCapture();
+        const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+          current: null,
+        };
+        const adapter = createLightInterviewReviewTurn();
+        const observedAdapter = e3b1ObserveAdapter(adapter);
+        await withIsolatedRoute(
+          e3b1Hooks(capture, reviewPlan, observedAdapter.hook, {
+            buildReviewOutput: (request, statement) => {
+              if (statement !== specialStatement) return undefined;
+              return fixture.syntheticLightSpecialOutput({
+                request: request as Parameters<
+                  Fixture["syntheticLightSpecialOutput"]
+                >[0]["request"],
+                statement,
+                locale: "en",
+                classification: "goal_change",
+                protectionKind: "valid_answer",
+                askMode: "no_ask",
+                changes: [],
+                next: null,
+                goal_change_target_quote: "different decision about leaving Austin",
+              });
+            },
+          }),
+          capture,
+          async () => {
+            const ready = await e3b1ReadyMarcus({
+              label: "e3b1_special_goal_change",
+              capture,
+              adapter,
+            });
+            const review = ready.inspected.summary!.ok
+              ? ready.inspected.summary!.review
+              : null;
+            assert.ok(review, "goal_change: current D2 summary required");
+            const issuedClick = e3b1CaptureIssuedClick(
+              adapter,
+              ready.trajectory.session,
+              "e3b1_special_goal_change",
+            );
+            const issued = issuedClick.confirmation_action_id;
+            assert.ok(issued, "goal_change: ready summary must issue an action");
+            reviewPlan.current = {
+              kind: "supplement",
+              statement: specialStatement,
+              quote: specialStatement,
+              role: E3B1_PAST_ATTEMPT_ROLE,
+            };
+            const beforeFacts = factCount(ready.trajectory.session);
+            const beforeE1 = capture.e1_calls;
+            const result = await e3b1SubmitReviewFollowup({
+              adapter,
+              session: ready.trajectory.session,
+              revision: ready.trajectory.revision,
+              statement: specialStatement,
+              clientTurnId: "e3b1_special_goal_change",
+              capture,
+            });
+            console.log(
+              `E3B1_SPECIAL ${JSON.stringify({
+                request: capture.last_e1_request,
+                raw_output: capture.last_e1_output,
+                live: observedAdapter.observed.last
+                  ? {
+                      ok: observedAdapter.observed.last.ok,
+                      status: observedAdapter.observed.last.status,
+                      reason: observedAdapter.observed.last.reason,
+                    }
+                  : null,
+                adapter: e3b1AdapterSnap(adapter),
+                pending: e3b1PendingSnap(result.session),
+                facts: e3b1TurnFacts(result.session, "e3b1_special_goal_change"),
+                asr: e3b1TurnAsr(result.session, "e3b1_special_goal_change"),
+                assistant: lastAssistant(result.session)?.content ?? null,
+                dc_status: result.session.decision_context?.status ?? null,
+              })}`,
+            );
+            assert.equal(result.ok, true);
+            assert.equal(capture.e1_calls, beforeE1 + 1);
+            assert.equal(capture.old_primary_calls, 0);
+            assert.equal(factCount(result.session), beforeFacts);
+            assert.equal(
+              e3b1TurnFacts(result.session, "e3b1_special_goal_change").length,
+              0,
+            );
+            assert.equal(
+              lastAssistant(result.session)?.content,
+              E3A_POST_STOP_BOUNDARY,
+              "goal_change must stay isolated without a fake summary",
+            );
+            assert.equal(
+              (capture.last_e1_output?.answer as { classification?: string } | undefined)
+                ?.classification,
+              "goal_change",
+            );
+            assert.equal(observedAdapter.observed.last?.ok, true);
+            assert.equal(observedAdapter.observed.last?.status, "special_flow");
+            assert.equal(result.session.decision_context?.status, "draft");
+            await e3b1AssertIssuedActionUnbound({
+              adapter,
+              issuedActionId: issued!,
+              session: result.session,
+              review: issuedClick.review,
+              label: "e3b1_special_goal_change",
+            });
+            assertZeroE3ASideEffects(
+              result.session,
+              capture,
+              "e3b1_special_goal_change",
+            );
+            await e3b1RecoverLegalPastAttemptSupplement({
+              adapter,
+              reviewPlan,
+              session: result.session,
+              revision: result.session_revision,
+              capture,
+              label: "e3b1_special_goal_change",
+              originalIssuedActionId: issued!,
+              originalReview: issuedClick.review,
+              originalSessionId: issuedClick.session_id,
+            });
+          },
+        );
+      }
+    });
+
+    await check("e3b1_async_invalid_json_throw_and_cancel_publish_nothing", async () => {
+      const cases: Array<{
+        label: string;
+        options: {
+          rawContent?: string;
+          throwOnReview?: boolean;
+          abort?: boolean;
+        };
+        signal?: AbortSignal;
+      }> = [
+        { label: "invalid_json", options: { rawContent: "{not-json" } },
+        { label: "caller_throw", options: { throwOnReview: true } },
+      ];
+      for (const row of cases) {
+        const capture = emptyCapture();
+        const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+          current: null,
+        };
+        const adapter = createLightInterviewReviewTurn();
+        await withIsolatedRoute(
+          e3b1Hooks(capture, reviewPlan, adapter, row.options),
+          capture,
+          async () => {
+            const ready = await e3b1ReadyMarcus({
+              label: `e3b1_${row.label}`,
+              capture,
+              adapter,
+            });
+            const review = ready.inspected.summary!.ok
+              ? ready.inspected.summary!.review
+              : null;
+            assert.ok(review, `${row.label}: current D2 summary required`);
+            const issuedClick = e3b1CaptureIssuedClick(
+              adapter,
+              ready.trajectory.session,
+              row.label,
+            );
+            const issued = issuedClick.confirmation_action_id;
+            assert.ok(issued, `${row.label}: ready summary must issue an action`);
+            reviewPlan.current = {
+              kind: "supplement",
+              statement: E3B1_SUPPLEMENT_STATEMENT,
+              quote: E3B1_SUPPLEMENT_QUOTE,
+              role: E3B1_PAST_ATTEMPT_ROLE,
+            };
+            const beforeFacts = factCount(ready.trajectory.session);
+            let result: Awaited<ReturnType<typeof submitE3AFollowup>> | null =
+              null;
+            let thrown: unknown = null;
+            try {
+              result = await e3b1SubmitReviewFollowup({
+                adapter,
+                session: ready.trajectory.session,
+                revision: ready.trajectory.revision,
+                statement: E3B1_SUPPLEMENT_STATEMENT,
+                clientTurnId: `e3b1_${row.label}`,
+                capture,
+              });
+            } catch (err) {
+              thrown = err;
+            }
+            const after = result?.session ?? ready.trajectory.session;
+            assert.equal(factCount(after), beforeFacts);
+            assert.equal(
+              (after.intake_answer_sources ?? []).some(
+                (asr) => asr.source_turn_id === `e3b1_${row.label}`,
+              ),
+              false,
+            );
+            await e3b1AssertIssuedActionUnbound({
+              adapter,
+              issuedActionId: issued!,
+              session: after,
+              review: issuedClick.review,
+              label: `e3b1_${row.label}`,
+            });
+            assertZeroE3ASideEffects(after, capture, `e3b1_${row.label}`);
+            void thrown;
+          },
+        );
+      }
+
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      const controller = new AbortController();
+      let releaseGate: () => void = () => undefined;
+      const gate = {
+        wait: new Promise<void>((resolve) => {
+          releaseGate = resolve;
+        }),
+        entered: false,
+      };
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, adapter, { gate }),
+        capture,
+        async () => {
+          const ready = await e3b1ReadyMarcus({
+            label: "e3b1_cancel_wait",
+            capture,
+            adapter,
+          });
+          const review = ready.inspected.summary!.ok
+            ? ready.inspected.summary!.review
+            : null;
+          assert.ok(review, "cancel: current D2 summary required");
+          const issuedClick = e3b1CaptureIssuedClick(
+            adapter,
+            ready.trajectory.session,
+            "e3b1_cancel_wait",
+          );
+          const issued = issuedClick.confirmation_action_id;
+          assert.ok(issued, "cancel: ready summary must issue an action");
+          reviewPlan.current = {
+            kind: "supplement",
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            quote: E3B1_SUPPLEMENT_QUOTE,
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          };
+          const pending = e3b1SubmitReviewFollowup({
+            adapter,
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            clientTurnId: "e3b1_cancel_wait",
+            capture,
+            signal: controller.signal,
+          });
+          await e3b1WaitUntil(
+            () => gate.entered === true,
+            "e3b1_cancel_wait: caller did not enter the wait gate",
+          );
+          controller.abort();
+          releaseGate();
+          let thrown: unknown = null;
+          try {
+            await pending;
+          } catch (err) {
+            thrown = err;
+          }
+          assert.ok(thrown instanceof Error);
+          const server = await requireAuthoritativeSession(
+            ready.trajectory.session.session_id,
+          );
+          assert.equal(server.revision, ready.trajectory.revision);
+          assert.equal(
+            server.last_committed_turn_id,
+            ready.trajectory.lastTurnId,
+          );
+          assert.equal(
+            factCount(ready.trajectory.session),
+            factCount(
+              adapter.currentCommittedSession() ?? ready.trajectory.session,
+            ),
+          );
+          await e3b1AssertIssuedActionUnbound({
+            adapter,
+            issuedActionId: issued!,
+            session: ready.trajectory.session,
+            review: issuedClick.review,
+            label: "e3b1_cancel_wait",
+          });
+        },
+      );
+    });
+
+    await check("e3b1_discard_staging_does_not_restore_old_actions", async () => {
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, adapter),
+        capture,
+        async () => {
+          const ready = await e3b1ReadyMarcus({
+            label: "e3b1_discard",
+            capture,
+            adapter,
+          });
+          const review = ready.inspected.summary!.ok
+            ? ready.inspected.summary!.review
+            : null;
+          assert.ok(review, "discard: current D2 summary required");
+          const issuedClick = e3b1CaptureIssuedClick(
+            adapter,
+            ready.trajectory.session,
+            "e3b1_discard",
+          );
+          const issued = issuedClick.confirmation_action_id;
+          assert.ok(issued, "discard: ready summary must issue an action");
+          adapter.discardStaging();
+          await e3b1AssertIssuedActionUnbound({
+            adapter,
+            issuedActionId: issued!,
+            session: ready.trajectory.session,
+            review: issuedClick.review,
+            label: "e3b1_discard",
+          });
+          await e3b1RecoverLegalPastAttemptSupplement({
+            adapter,
+            reviewPlan,
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            capture,
+            label: "e3b1_discard",
+            originalIssuedActionId: issued!,
+            originalReview: issuedClick.review,
+            originalSessionId: issuedClick.session_id,
+          });
+        },
+      );
+    });
+
+    await check("e3b1_concurrent_replay_and_stale_revision_are_rejected", async () => {
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      await withIsolatedRoute(e3b1Hooks(capture, reviewPlan, adapter), capture, async () => {
+        const ready = await e3b1ReadyMarcus({
+          label: "e3b1_concurrency",
+          capture,
+          adapter,
+        });
+        const originalClick = e3b1CaptureIssuedClick(
+          adapter,
+          ready.trajectory.session,
+          "e3b1_concurrency",
+        );
+        const beforeFacts = factCount(ready.trajectory.session);
+        reviewPlan.current = {
+          kind: "supplement",
+          statement: E3B1_SUPPLEMENT_STATEMENT,
+          quote: E3B1_SUPPLEMENT_QUOTE,
+          role: E3B1_PAST_ATTEMPT_ROLE,
+        };
+        const first = e3b1SubmitReviewFollowup({
+          adapter,
+          session: ready.trajectory.session,
+          revision: ready.trajectory.revision,
+          statement: E3B1_SUPPLEMENT_STATEMENT,
+          clientTurnId: "e3b1_concurrent_a",
+          capture,
+        });
+        const second = e3b1SubmitReviewFollowup({
+          adapter,
+          session: ready.trajectory.session,
+          revision: ready.trajectory.revision,
+          statement: E3B1_SUPPLEMENT_STATEMENT,
+          clientTurnId: "e3b1_concurrent_b",
+          capture,
+        });
+        const settled = await Promise.allSettled([first, second]);
+        const wins = settled.filter(
+          (row) => row.status === "fulfilled" && row.value.ok,
+        );
+        assert.equal(wins.length, 1, "same revision must have at most one success");
+        const winner = wins[0];
+        assert.ok(winner && winner.status === "fulfilled");
+        const after = winner.value.session;
+        const loser = settled.find(
+          (row) => !(row.status === "fulfilled" && row.value.ok),
+        );
+        assert.ok(loser, "ungated concurrency: loser result required");
+        assert.equal(loser?.status, "rejected");
+        const loserThrown =
+          loser && loser.status === "rejected" ? loser.reason : null;
+        const loserBusy =
+          loserThrown instanceof Error &&
+          loserThrown.message === LIGHT_INTERVIEW_REVIEW_UPDATE_BUSY;
+        const loserStaleConflict =
+          loserThrown instanceof ClientSessionAuthorityError;
+        assert.equal(
+          loserBusy || loserStaleConflict,
+          true,
+          "ungated concurrency: loser must be review_update_busy or an authoritative stale conflict",
+        );
+        const winnerTurnId =
+          after.messages.find(
+            (msg) =>
+              msg.role === "user" && msg.content === E3B1_SUPPLEMENT_STATEMENT,
+          )?.client_id ?? "";
+        assert.ok(winnerTurnId, "ungated concurrency: winner turn id required");
+        assert.equal(factCount(after), beforeFacts + 1);
+        assert.equal(
+          (after.decision_context?.reality_facts ?? []).some(
+            (row) =>
+              row.source_turn_id === winnerTurnId &&
+              row.statement === E3B1_SUPPLEMENT_QUOTE,
+          ),
+          true,
+          "ungated concurrency: winner must write the supplement fact",
+        );
+        const winnerAsr = e3b1TurnAsr(after, winnerTurnId);
+        assert.ok(winnerAsr, "ungated concurrency: winner dedicated ASR required");
+        assert.equal(winnerAsr?.turn_kind, "final_review_update");
+        assert.equal(winnerAsr?.raw_user_statement, E3B1_SUPPLEMENT_STATEMENT);
+        assert.equal(
+          lastAssistant(after)?.content === E3A_POST_STOP_BOUNDARY,
+          false,
+          "ungated concurrency: winner must display the new summary",
+        );
+        const winnerClick = e3b1CaptureIssuedClick(
+          adapter,
+          after,
+          "e3b1_concurrency_after",
+        );
+        assert.notEqual(
+          winnerClick.confirmation_action_id,
+          originalClick.confirmation_action_id,
+        );
+        const staleOriginal = await adapter.confirmLatestSummary({
+          event: e3b1ClickEvent(originalClick),
+        });
+        assert.equal(
+          Boolean(
+            staleOriginal &&
+              typeof staleOriginal === "object" &&
+              "ok" in staleOriginal &&
+              staleOriginal.ok === true,
+          ),
+          false,
+          "ungated concurrency: original action must stay unusable after the winner summary",
+        );
+        assert.equal(
+          staleOriginal &&
+            typeof staleOriginal === "object" &&
+            "reason" in staleOriginal
+            ? staleOriginal.reason
+            : null,
+          "confirm_event_binding_mismatch",
+        );
+        const replay = await submitE3AFollowup({
+          session: after,
+          revision: winner.value.session_revision,
+          statement: E3B1_SUPPLEMENT_STATEMENT,
+          clientTurnId: winnerTurnId,
+          appendMessage: false,
+          capture,
+        });
+        assert.equal(replay.turn_idempotent, true);
+        assert.equal(
+          factCount(replay.session),
+          factCount(after),
+        );
+        let stale: unknown = null;
+        try {
+          await submitE3AFollowup({
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            statement: E3B1_CORRECTION_STATEMENT,
+            clientTurnId: "e3b1_stale_correction",
+            expectedRevision: ready.trajectory.revision,
+            capture,
+          });
+        } catch (err) {
+          stale = err;
+        }
+        assert.ok(stale instanceof ClientSessionAuthorityError);
+        const server = await requireAuthoritativeSession(after.session_id);
+        assert.equal(server.revision, winner.value.session_revision);
+      });
+    });
+
+    await check("e3b1_gated_concurrent_loser_cannot_clobber_winner_staging", async () => {
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      let releaseHeld: () => void = () => undefined;
+      const gate = {
+        wait: new Promise<void>((resolve) => {
+          releaseHeld = resolve;
+        }),
+        entered: false,
+      };
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, adapter, { gate }),
+        capture,
+        async () => {
+          const ready = await e3b1ReadyMarcus({
+            label: "e3b1_gated_concurrency",
+            capture,
+            adapter,
+          });
+          const originalClick = e3b1CaptureIssuedClick(
+            adapter,
+            ready.trajectory.session,
+            "e3b1_gated_concurrency",
+          );
+          const beforeFacts = factCount(ready.trajectory.session);
+          const beforeAsr = (ready.trajectory.session.intake_answer_sources ?? [])
+            .length;
+          reviewPlan.current = {
+            kind: "supplement",
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            quote: E3B1_SUPPLEMENT_QUOTE,
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          };
+          const held = submitE3AFollowup({
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            clientTurnId: "e3b1_gated_concurrent_held",
+            capture,
+          });
+          let winner: Awaited<ReturnType<typeof submitE3AFollowup>> | null =
+            null;
+          try {
+            await e3b1WaitUntil(
+              () => gate.entered === true,
+              "e3b1_gated_concurrency: held request did not enter the route gate",
+            );
+            assert.equal(adapter.currentReview(), null);
+            assert.equal(adapter.nextClickActionId(), null);
+            const heldDuring = await adapter.confirmLatestSummary({
+              event: e3b1ClickEvent(originalClick),
+            });
+            assert.equal(
+              heldDuring &&
+                typeof heldDuring === "object" &&
+                "reason" in heldDuring
+                ? heldDuring.reason
+                : null,
+              "review_update_action_unbound",
+              "gated concurrency: original action must stay unbound while the first request is held",
+            );
+            const beforeLoser = await requireAuthoritativeSession(
+              ready.trajectory.session.session_id,
+            );
+            const beforeLoserE1 = capture.e1_calls;
+            let loserThrown: unknown = null;
+            let loser: Awaited<ReturnType<typeof submitE3AFollowup>> | null =
+              null;
+            let loserSettled = false;
+            const loserPending = submitE3AFollowup({
+              session: ready.trajectory.session,
+              revision: ready.trajectory.revision,
+              statement: E3B1_SUPPLEMENT_STATEMENT,
+              clientTurnId: "e3b1_gated_concurrent_loser",
+              capture,
+            })
+              .then((result) => {
+                loser = result;
+                loserSettled = true;
+                return result;
+              })
+              .catch((err) => {
+                loserThrown = err;
+                loserSettled = true;
+                return null;
+              });
+            await e3b1WaitUntil(
+              () => loserSettled,
+              "e3b1_gated_concurrency: second request did not settle while the owner was gated",
+            );
+            await loserPending;
+            assert.ok(
+              loserThrown,
+              "gated concurrency: second request must fail at the route while the owner is gated",
+            );
+            assert.equal(
+              Boolean(loser && loser.ok === true),
+              false,
+              "gated concurrency: second request must not commit while the owner is gated",
+            );
+            const afterLoser = await requireAuthoritativeSession(
+              ready.trajectory.session.session_id,
+            );
+            assert.equal(afterLoser.revision, beforeLoser.revision);
+            assert.equal(
+              afterLoser.last_committed_turn_id,
+              beforeLoser.last_committed_turn_id,
+            );
+            assert.equal(afterLoser.snapshot_hash, beforeLoser.snapshot_hash);
+            assert.equal(
+              capture.e1_calls,
+              beforeLoserE1,
+              "gated concurrency: rejected second request must not add a caller",
+            );
+            assert.equal(adapter.currentReview(), null);
+            assert.equal(adapter.nextClickActionId(), null);
+          } finally {
+            releaseHeld();
+          }
+          winner = await held;
+          assert.equal(winner.ok, true);
+          assert.equal(factCount(winner.session), beforeFacts + 1);
+          assert.equal(
+            (winner.session.decision_context?.reality_facts ?? []).some(
+              (row) =>
+                row.source_turn_id === "e3b1_gated_concurrent_held" &&
+                row.statement === E3B1_SUPPLEMENT_QUOTE,
+            ),
+            true,
+            "gated concurrency: owner must write the supplement fact",
+          );
+          const ownerAsr = e3b1TurnAsr(
+            winner.session,
+            "e3b1_gated_concurrent_held",
+          );
+          assert.ok(ownerAsr, "gated concurrency: owner dedicated ASR required");
+          assert.equal(ownerAsr?.turn_kind, "final_review_update");
+          assert.equal(ownerAsr?.raw_user_statement, E3B1_SUPPLEMENT_STATEMENT);
+          assert.equal(
+            lastAssistant(winner.session)?.content === E3A_POST_STOP_BOUNDARY,
+            false,
+            "gated concurrency: owner must display the new summary",
+          );
+          const server = await requireAuthoritativeSession(
+            ready.trajectory.session.session_id,
+          );
+          assert.equal(server.revision, winner.session_revision);
+          assert.equal(
+            server.last_committed_turn_id,
+            "e3b1_gated_concurrent_held",
+          );
+          const accepted = await adapter.acceptCommitted({
+            session: winner.session,
+            revision: winner.session_revision,
+          });
+          assert.equal(
+            accepted.ok,
+            true,
+            accepted.ok
+              ? ""
+              : `gated concurrency: owner acceptCommitted failed: ${accepted.reason}`,
+          );
+          const latest = adapter.currentCommittedSession();
+          assert.ok(latest, "gated concurrency: owner baseline required");
+          assert.equal(factCount(latest!), beforeFacts + 1);
+          assert.equal(
+            (latest?.intake_answer_sources ?? []).length,
+            beforeAsr + 1,
+          );
+          assert.equal(
+            (latest?.decision_context?.reality_facts ?? []).some(
+              (row) => row.source_turn_id === "e3b1_gated_concurrent_loser",
+            ),
+            false,
+            "gated concurrency: loser must not add a fact",
+          );
+          assert.equal(
+            e3b1TurnAsr(latest!, "e3b1_gated_concurrent_loser"),
+            null,
+            "gated concurrency: loser must not add ASR",
+          );
+          const ownerClick = e3b1CaptureIssuedClick(
+            adapter,
+            latest!,
+            "e3b1_gated_concurrency_after",
+          );
+          assert.notEqual(
+            ownerClick.confirmation_action_id,
+            originalClick.confirmation_action_id,
+          );
+          const staleOriginal = await adapter.confirmLatestSummary({
+            event: e3b1ClickEvent(originalClick),
+          });
+          assert.equal(
+            Boolean(
+              staleOriginal &&
+                typeof staleOriginal === "object" &&
+                "ok" in staleOriginal &&
+                staleOriginal.ok === true,
+            ),
+            false,
+            "gated concurrency: original action must stay unusable after the owner summary",
+          );
+          assert.equal(
+            staleOriginal &&
+              typeof staleOriginal === "object" &&
+              "reason" in staleOriginal
+              ? staleOriginal.reason
+              : null,
+            "confirm_event_binding_mismatch",
+          );
+        },
+      );
+    });
+
+    await check("e3b1_outer_cas_fault_does_not_publish_staged_update", async () => {
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      const armed = { current: false };
+      const sessionId = { current: "" };
+      const expectedRevision = { current: 8 };
+      const log: Array<Record<string, unknown>> = [];
+      const hits = { count: 0 };
+      const store = wrapMemoryStoreWithIntakeCasOutageLive({
+        armed,
+        sessionId,
+        expectedRevision,
+        turnId: "e3b1_cas_fault",
+        log,
+        hits,
+      });
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, adapter),
+        capture,
+        async () => {
+          const ready = await e3b1ReadyMarcus({
+            label: "e3b1_cas_fault",
+            capture,
+            adapter,
+          });
+          const issuedClick = e3b1CaptureIssuedClick(
+            adapter,
+            ready.trajectory.session,
+            "e3b1_cas_fault",
+          );
+          sessionId.current = ready.trajectory.session.session_id;
+          expectedRevision.current = ready.trajectory.revision;
+          const before = await requireAuthoritativeSession(
+            ready.trajectory.session.session_id,
+          );
+          const beforeBaseline = e3b1CommittedAuthoritySnap(adapter);
+          armed.current = true;
+          reviewPlan.current = {
+            kind: "supplement",
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            quote: E3B1_SUPPLEMENT_QUOTE,
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          };
+          let thrown: unknown = null;
+          try {
+            await e3b1SubmitReviewFollowup({
+              adapter,
+              session: ready.trajectory.session,
+              revision: ready.trajectory.revision,
+              statement: E3B1_SUPPLEMENT_STATEMENT,
+              clientTurnId: "e3b1_cas_fault",
+              capture,
+            });
+          } catch (err) {
+            thrown = err;
+          }
+          const server = await requireAuthoritativeSession(
+            ready.trajectory.session.session_id,
+          );
+          assert.ok(thrown instanceof ClientSessionAuthorityError);
+          assert.equal(hits.count, 1);
+          assert.equal(server.revision, before.revision);
+          assert.equal(server.last_committed_turn_id, before.last_committed_turn_id);
+          assert.equal(server.snapshot_hash, before.snapshot_hash);
+          assert.equal(
+            factCount(adapter.currentCommittedSession() ?? ready.trajectory.session),
+            factCount(ready.trajectory.session),
+          );
+          assert.equal(
+            adapter.nextClickActionId(),
+            null,
+            "cas fault: no action may remain after the failed write",
+          );
+          assert.deepEqual(
+            e3b1CommittedAuthoritySnap(adapter),
+            beforeBaseline,
+            "cas fault: committed authority must stay unchanged",
+          );
+          const faultClick = await adapter.confirmLatestSummary({
+            event: e3b1ClickEvent(issuedClick),
+          });
+          assert.equal(
+            Boolean(
+              faultClick &&
+                typeof faultClick === "object" &&
+                "ok" in faultClick &&
+                faultClick.ok === true,
+            ),
+            false,
+            "cas fault: original issued action must stay unusable",
+          );
+          assert.equal(
+            faultClick &&
+              typeof faultClick === "object" &&
+              "reason" in faultClick
+              ? faultClick.reason
+              : null,
+            "review_update_action_unbound",
+            "cas fault: original issued action must be review_update_action_unbound",
+          );
+          armed.current = false;
+          const retry = await e3b1SubmitReviewFollowup({
+            adapter,
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            clientTurnId: "e3b1_cas_retry",
+            capture,
+          });
+          assert.equal(retry.ok, true);
+          const retryFact = (retry.session.decision_context?.reality_facts ?? []).find(
+            (row) =>
+              row.source_turn_id === "e3b1_cas_retry" &&
+              row.statement === E3B1_SUPPLEMENT_QUOTE,
+          );
+          const retryAsr = e3b1TurnAsr(retry.session, "e3b1_cas_retry");
+          assert.ok(retryFact, "cas retry: legal supplement must write the new fact");
+          assert.ok(retryAsr, "cas retry: dedicated review ASR required");
+          assert.equal(retryAsr?.turn_kind, "final_review_update");
+          assert.equal(retryAsr?.raw_user_statement, E3B1_SUPPLEMENT_STATEMENT);
+          assert.equal(
+            lastAssistant(retry.session)?.content === E3A_POST_STOP_BOUNDARY,
+            false,
+            "cas retry: displayed summary must be regenerated",
+          );
+          const retryClick = e3b1CaptureIssuedClick(
+            adapter,
+            retry.session,
+            "e3b1_cas_retry",
+          );
+          assert.notEqual(
+            retryClick.confirmation_action_id,
+            issuedClick.confirmation_action_id,
+            "cas retry: restored summary must issue an independent action",
+          );
+          const staleAfterRetry = await adapter.confirmLatestSummary({
+            event: e3b1ClickEvent(issuedClick),
+          });
+          assert.equal(
+            Boolean(
+              staleAfterRetry &&
+                typeof staleAfterRetry === "object" &&
+                "ok" in staleAfterRetry &&
+                staleAfterRetry.ok === true,
+            ),
+            false,
+            "cas retry: original issued action must stay unusable after the new summary",
+          );
+          assert.equal(
+            staleAfterRetry &&
+              typeof staleAfterRetry === "object" &&
+              "reason" in staleAfterRetry
+              ? staleAfterRetry.reason
+              : null,
+            "confirm_event_binding_mismatch",
+            "cas retry: original same-adapter event must be confirm_event_binding_mismatch",
+          );
+        },
+        store,
+      );
+    });
+
+    async function e3b1RunReceiptMutation(input: {
+      label: string;
+      mutate: (session: POJUSessionState, revision: number) => {
+        session: POJUSessionState;
+        revision: number;
+      };
+      firstSummary: boolean;
+    }): Promise<void> {
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, adapter),
+        capture,
+        async () => {
+          if (input.firstSummary) {
+            const trajectory = await rebuildE3AReadyMarcus(
+              input.label,
+              capture,
+            );
+            await assertE3AReadySummary({
+              trajectory,
+              capture,
+              label: input.label,
+            });
+            e3b1RequireReceiptIdentity(trajectory.session, input.label);
+            assertRealRoute(capture);
+            assert.equal(adapter.currentCommittedSession(), null);
+            assert.equal(adapter.nextClickActionId(), null);
+            assert.equal(adapter.hasAcceptedSummary(), false);
+            const mutated = input.mutate(
+              trajectory.session,
+              trajectory.revision,
+            );
+            await adapter.acceptCommitted({
+              session: mutated.session,
+              revision: mutated.revision,
+            });
+            await e3b1AssertRejectedReceipt({
+              adapter,
+              label: input.label,
+              baseline: null,
+            });
+            return;
+          }
+          const ready = await e3b1ReadyMarcus({
+            label: `${input.label}_ready`,
+            capture,
+            adapter,
+          });
+          const originalClick = e3b1CaptureIssuedClick(
+            adapter,
+            ready.trajectory.session,
+            `${input.label}_ready`,
+          );
+          const baseline = e3b1CommittedAuthoritySnap(adapter);
+          assert.ok(baseline, `${input.label}: accepted first-summary baseline required`);
+          reviewPlan.current = {
+            kind: "supplement",
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            quote: E3B1_SUPPLEMENT_QUOTE,
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          };
+          const followup = await submitE3AFollowup({
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            clientTurnId: `${input.label}_supplement`,
+            capture,
+          });
+          assert.equal(followup.ok, true);
+          assertRealRoute(capture);
+          e3b1RequireReceiptIdentity(followup.session, input.label);
+          assert.equal(
+            (followup.session.decision_context?.reality_facts ?? []).some(
+              (row) =>
+                row.source_turn_id === `${input.label}_supplement` &&
+                row.statement === E3B1_SUPPLEMENT_QUOTE,
+            ),
+            true,
+            `${input.label}: real update receipt must write the supplement fact`,
+          );
+          const asr = e3b1TurnAsr(
+            followup.session,
+            `${input.label}_supplement`,
+          );
+          assert.ok(asr, `${input.label}: real update receipt must keep dedicated ASR`);
+          assert.equal(asr?.turn_kind, "final_review_update");
+          assert.equal(adapter.hasAcceptedSummary(), false);
+          assert.equal(adapter.nextClickActionId(), null);
+          assert.deepEqual(
+            e3b1CommittedAuthoritySnap(adapter),
+            baseline,
+            `${input.label}: update receipt must remain unaccepted before mutation`,
+          );
+          const mutated = input.mutate(
+            followup.session,
+            followup.session_revision,
+          );
+          await adapter.acceptCommitted({
+            session: mutated.session,
+            revision: mutated.revision,
+          });
+          await e3b1AssertRejectedReceipt({
+            adapter,
+            label: input.label,
+            baseline,
+            originalClick,
+          });
+        },
+      );
+    }
+
+    const e3b1Fu2Mutations: Array<{
+      suffix: string;
+      mutate: (session: POJUSessionState, revision: number) => {
+        session: POJUSessionState;
+        revision: number;
+      };
+    }> = [
+      {
+        suffix: "appended_body",
+        mutate: (session, revision) => ({
+          session: e3b1MutateReceiptBody(session),
+          revision,
+        }),
+      },
+      {
+        suffix: "assistant_id",
+        mutate: (session, revision) => ({
+          session: e3b1MutateReceiptAssistantId(session),
+          revision,
+        }),
+      },
+      {
+        suffix: "wrong_revision",
+        mutate: (session, revision) =>
+          e3b1MutateReceiptWrongRevision(session, revision + 7),
+      },
+      {
+        suffix: "prior_revision",
+        mutate: (session, revision) => {
+          assert.equal(
+            revision >= 1,
+            true,
+            "prior-revision mutation requires a positive authentic receipt revision",
+          );
+          return e3b1MutateReceiptWrongRevision(session, revision - 1);
+        },
+      },
+      {
+        suffix: "asr_locator",
+        mutate: (session, revision) => ({
+          session: e3b1MutateReceiptAsrLocator(session),
+          revision,
+        }),
+      },
+    ];
+
+    for (const row of e3b1Fu2Mutations) {
+      await check(`e3b1_fu2_first_summary_${row.suffix}_must_not_authorize`, async () => {
+        await e3b1RunReceiptMutation({
+          label: `e3b1_fu2_first_${row.suffix}`,
+          mutate: row.mutate,
+          firstSummary: true,
+        });
+      });
+      await check(`e3b1_fu2_update_${row.suffix}_must_not_authorize`, async () => {
+        await e3b1RunReceiptMutation({
+          label: `e3b1_fu2_update_${row.suffix}`,
+          mutate: row.mutate,
+          firstSummary: false,
+        });
+      });
+    }
+
+    await check("e3b1_fu2_first_summary_discard_during_rebuild_must_not_authorize", async () => {
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, adapter),
+        capture,
+        async () => {
+          const trajectory = await rebuildE3AReadyMarcus(
+            "e3b1_fu2_first_discard_rebuild",
+            capture,
+          );
+          await assertE3AReadySummary({
+            trajectory,
+            capture,
+            label: "e3b1_fu2_first_discard_rebuild",
+          });
+          e3b1RequireReceiptIdentity(
+            trajectory.session,
+            "e3b1_fu2_first_discard_rebuild",
+          );
+          assertRealRoute(capture);
+          const pendingAccept = adapter.acceptCommitted({
+            session: trajectory.session,
+            revision: trajectory.revision,
+          });
+          adapter.discardStaging();
+          await pendingAccept;
+          await e3b1AssertRejectedReceipt({
+            adapter,
+            label: "e3b1_fu2_first_discard_rebuild",
+            baseline: null,
+          });
+        },
+      );
+    });
+
+    await check("e3b1_fu2_update_discard_during_rebuild_must_not_authorize", async () => {
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, adapter),
+        capture,
+        async () => {
+          const ready = await e3b1ReadyMarcus({
+            label: "e3b1_fu2_update_discard_rebuild",
+            capture,
+            adapter,
+          });
+          const originalClick = e3b1CaptureIssuedClick(
+            adapter,
+            ready.trajectory.session,
+            "e3b1_fu2_update_discard_rebuild",
+          );
+          const baseline = e3b1CommittedAuthoritySnap(adapter);
+          assert.ok(
+            baseline,
+            "e3b1_fu2_update_discard_rebuild: accepted first-summary baseline required",
+          );
+          reviewPlan.current = {
+            kind: "supplement",
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            quote: E3B1_SUPPLEMENT_QUOTE,
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          };
+          const followup = await submitE3AFollowup({
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            clientTurnId: "e3b1_fu2_update_discard_rebuild_supplement",
+            capture,
+          });
+          assert.equal(followup.ok, true);
+          assertRealRoute(capture);
+          e3b1RequireReceiptIdentity(
+            followup.session,
+            "e3b1_fu2_update_discard_rebuild",
+          );
+          assert.equal(adapter.hasAcceptedSummary(), false);
+          assert.deepEqual(
+            e3b1CommittedAuthoritySnap(adapter),
+            baseline,
+            "e3b1_fu2_update_discard_rebuild: update receipt must remain unaccepted before discard",
+          );
+          const pendingAccept = adapter.acceptCommitted({
+            session: followup.session,
+            revision: followup.session_revision,
+          });
+          adapter.discardStaging();
+          await pendingAccept;
+          await e3b1AssertRejectedReceipt({
+            adapter,
+            label: "e3b1_fu2_update_discard_rebuild",
+            baseline,
+            originalClick,
+          });
+        },
+      );
+    });
+
+    async function e3b1RunInboundBaselineTamper(input: {
+      label: string;
+      mutate: (session: POJUSessionState) => POJUSessionState;
+    }): Promise<void> {
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      const observedAdapter = e3b1ObserveAdapter(adapter);
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, observedAdapter.hook),
+        capture,
+        async () => {
+          const ready = await e3b1ReadyMarcus({
+            label: input.label,
+            capture,
+            adapter,
+          });
+          const originalClick = e3b1CaptureIssuedClick(
+            adapter,
+            ready.trajectory.session,
+            input.label,
+          );
+          const baseline = e3b1CommittedAuthoritySnap(adapter);
+          const originalEvidence = e3b1PrivateEvidenceSnap(
+            ready.trajectory.session,
+          );
+          assert.ok(baseline, `${input.label}: accepted first-summary baseline required`);
+          const uploaded = input.mutate(ready.trajectory.session);
+          assert.equal(
+            uploaded.session_revision ?? ready.trajectory.revision,
+            ready.trajectory.revision,
+            `${input.label}: inbound tamper must keep the legal revision`,
+          );
+          assert.notDeepEqual(
+            e3b1PrivateEvidenceSnap(uploaded),
+            originalEvidence,
+            `${input.label}: uploaded session must actually change one existing evidence field`,
+          );
+          reviewPlan.current = {
+            kind: "supplement",
+            statement: E3B1_SUPPLEMENT_STATEMENT,
+            quote: E3B1_SUPPLEMENT_QUOTE,
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          };
+          const beforeFacts = factCount(ready.trajectory.session);
+          const beforeE1 = capture.e1_calls;
+          const beforeServer = await requireAuthoritativeSession(
+            ready.trajectory.session.session_id,
+          );
+          let thrown: unknown = null;
+          let result: Awaited<ReturnType<typeof submitE3AFollowup>> | null =
+            null;
+          try {
+            result = await submitE3AFollowup({
+              session: uploaded,
+              revision: ready.trajectory.revision,
+              statement: E3B1_SUPPLEMENT_STATEMENT,
+              clientTurnId: `${input.label}_tamper`,
+              capture,
+            });
+          } catch (err) {
+            thrown = err;
+          }
+          const afterServer = await requireAuthoritativeSession(
+            ready.trajectory.session.session_id,
+          );
+          console.log(
+            `E3B1_FU3 ${JSON.stringify({
+              label: input.label,
+              thrown: thrown ? e3b1RouteRejectLocation(thrown) : null,
+              ok: result?.ok ?? null,
+              e1_delta: capture.e1_calls - beforeE1,
+              live: observedAdapter.observed.last
+                ? {
+                    ok: observedAdapter.observed.last.ok,
+                    status: observedAdapter.observed.last.status,
+                    reason: observedAdapter.observed.last.reason,
+                  }
+                : null,
+              adapter: e3b1AdapterSnap(adapter),
+              assistant: result ? lastAssistant(result.session)?.content ?? null : null,
+              facts: result ? factCount(result.session) : null,
+              server_before: {
+                revision: beforeServer.revision,
+                last_committed_turn_id: beforeServer.last_committed_turn_id,
+                snapshot_hash: beforeServer.snapshot_hash,
+              },
+              server_after: {
+                revision: afterServer.revision,
+                last_committed_turn_id: afterServer.last_committed_turn_id,
+                snapshot_hash: afterServer.snapshot_hash,
+              },
+            })}`,
+          );
+          if (thrown) {
+            assert.equal(
+              afterServer.revision,
+              beforeServer.revision,
+              `${input.label}: early route reject must keep the remote revision`,
+            );
+            assert.equal(
+              afterServer.last_committed_turn_id,
+              beforeServer.last_committed_turn_id,
+              `${input.label}: early route reject must keep the committed turn`,
+            );
+            assert.equal(
+              afterServer.snapshot_hash,
+              beforeServer.snapshot_hash,
+              `${input.label}: early route reject must keep the remote snapshot`,
+            );
+            assert.deepEqual(
+              e3b1CommittedAuthoritySnap(adapter),
+              baseline,
+              `${input.label}: early route reject must keep the adapter baseline`,
+            );
+            return;
+          }
+          assert.ok(result, `${input.label}: accepted tamper turn must return a real route receipt`);
+          assert.equal(result!.ok, true);
+          assertRealRoute(capture);
+          assert.equal(
+            capture.e1_calls,
+            beforeE1,
+            `${input.label}: inbound evidence reject must add zero model calls`,
+          );
+          assert.equal(
+            factCount(result!.session),
+            beforeFacts,
+            `${input.label}: inbound evidence reject must add zero facts`,
+          );
+          assert.equal(
+            e3b1TurnFacts(result!.session, `${input.label}_tamper`).length,
+            0,
+            `${input.label}: tamper turn must not write a new fact`,
+          );
+          assert.equal(
+            e3b1TurnAsr(result!.session, `${input.label}_tamper`),
+            null,
+            `${input.label}: tamper turn must not write dedicated review ASR`,
+          );
+          await e3b1AssertIssuedActionUnbound({
+            adapter,
+            issuedActionId: originalClick.confirmation_action_id,
+            session: result!.session,
+            review: originalClick.review,
+            label: input.label,
+          });
+          const accepted = await adapter.acceptCommitted({
+            session: result!.session,
+            revision: result!.session_revision,
+          });
+          console.log(
+            `E3B1_FU3_ACCEPT ${JSON.stringify({
+              label: input.label,
+              accepted,
+              committed: adapter.currentCommittedSession()
+                ? e3b1PrivateEvidenceSnap(adapter.currentCommittedSession()!)
+                : null,
+              original: originalEvidence,
+            })}`,
+          );
+          const committed = adapter.currentCommittedSession();
+          assert.ok(committed, `${input.label}: recovery baseline required after inbound reject`);
+          assert.deepEqual(
+            e3b1PrivateEvidenceSnap(committed!),
+            originalEvidence,
+            `${input.label}: adapter must not admit the tampered inbound ASR or fact body`,
+          );
+          assert.equal(
+            adapter.nextClickActionId(),
+            null,
+            `${input.label}: tampered inbound receipt must not publish a new action`,
+          );
+          const confirm = await adapter.confirmLatestSummary({
+            event: e3b1ClickEvent(originalClick),
+          });
+          assert.equal(
+            Boolean(
+              confirm &&
+                typeof confirm === "object" &&
+                "ok" in confirm &&
+                confirm.ok === true,
+            ),
+            false,
+            `${input.label}: tampered inbound turn must not confirm`,
+          );
+          const recoverFrom = adapter.currentCommittedSession();
+          assert.ok(recoverFrom, `${input.label}: correct recovery session required`);
+          await e3b1RecoverLegalPastAttemptSupplement({
+            adapter,
+            reviewPlan,
+            session: recoverFrom!,
+            revision: afterServer.revision,
+            capture,
+            label: input.label,
+            originalIssuedActionId: originalClick.confirmation_action_id,
+            originalReview: originalClick.review,
+            originalSessionId: originalClick.session_id,
+          });
+        },
+      );
+    }
+
+    await check("e3b1_fu3_inbound_asr_locator_must_not_replace_recovery_baseline", async () => {
+      await e3b1RunInboundBaselineTamper({
+        label: "e3b1_fu3_inbound_asr_locator",
+        mutate: e3b1MutateReceiptAsrLocator,
+      });
+    });
+
+    await check("e3b1_fu3_inbound_fact_statement_must_not_replace_recovery_baseline", async () => {
+      await e3b1RunInboundBaselineTamper({
+        label: "e3b1_fu3_inbound_fact_statement",
+        mutate: e3b1MutateInboundFactStatement,
+      });
+    });
+
+    await check("e3b1_uninjected_candidate_path_stays_isolated", async () => {
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      await withIsolatedRoute(e3b1Hooks(capture, reviewPlan), capture, async () => {
+        const ready = await e3b1ReadyMarcus({
+          label: "e3b1_uninjected",
+          capture,
+        });
+        reviewPlan.current = {
+          kind: "supplement",
+          statement: E3B1_SUPPLEMENT_STATEMENT,
+          quote: E3B1_SUPPLEMENT_QUOTE,
+          role: E3B1_PAST_ATTEMPT_ROLE,
+        };
+        const beforeFacts = factCount(ready.trajectory.session);
+        const beforeE1 = capture.e1_calls;
+        const result = await submitE3AFollowup({
+          session: ready.trajectory.session,
+          revision: ready.trajectory.revision,
+          statement: E3B1_SUPPLEMENT_STATEMENT,
+          clientTurnId: "e3b1_uninjected_supplement",
+          capture,
+        });
+        assert.equal(result.ok, true);
+        assert.equal(factCount(result.session), beforeFacts);
+        assert.equal(capture.e1_calls, beforeE1);
+        assert.equal(
+          lastAssistant(result.session)?.content,
+          E3A_POST_STOP_BOUNDARY,
+        );
+        assertZeroE3ASideEffects(result.session, capture, "e3b1_uninjected");
+      });
     });
   }
 

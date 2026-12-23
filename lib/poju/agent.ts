@@ -9,6 +9,11 @@ import {
 import type {
   AdaptiveTurnTestHooks,
 } from "@/lib/poju/decision-intake/adaptive-turn";
+import {
+  isLightInterviewReviewUpdateBusyError,
+  isLightInterviewReviewUpdateUntrustedError,
+  type LightInterviewReviewUpdateHook,
+} from "@/lib/poju/decision-intake/light-interview-review-turn";
 import type { FormalAskAudit } from "@/lib/poju/decision-intake/types";
 import {
   finalizeCollectingAssistantTurn,
@@ -660,6 +665,22 @@ function cloneSessionJson(session: POJUSessionState): POJUSessionState {
   return JSON.parse(JSON.stringify(session)) as POJUSessionState;
 }
 
+function sessionForAuthoritativeReceiptBind(
+  session: POJUSessionState,
+  authority: HandleInput["__authoritativeLocalPrivateTurn"],
+): POJUSessionState | null {
+  if (
+    !authority ||
+    typeof authority.start_revision !== "number" ||
+    !Number.isFinite(authority.start_revision)
+  ) {
+    return null;
+  }
+  const clone = cloneSessionJson(session);
+  clone.session_revision = authority.start_revision + 1;
+  return clone;
+}
+
 function candidateSessionHasDraftAuthority(session: POJUSessionState): boolean {
   return (
     session.decision_context?.status === "draft" &&
@@ -822,7 +843,13 @@ function closeCandidateConsumedOrdinaryStop(input: {
   };
 }
 
-async function buildCandidateD2Summary(session: POJUSessionState) {
+async function buildCandidateD2Summary(
+  session: POJUSessionState,
+  reviewUpdate?: LightInterviewReviewUpdateHook,
+) {
+  if (reviewUpdate) {
+    return reviewUpdate.holdDisplayedSummary(cloneSessionJson(session));
+  }
   const { createLightInterviewFreezeHandoff } = await import(
     "@/lib/poju/decision-intake/light-interview-freeze-handoff"
   );
@@ -839,6 +866,34 @@ async function buildCandidateD2Summary(session: POJUSessionState) {
     }),
   });
   return handoff.buildSummary(loaded);
+}
+
+function reviewUpdateFailClosedSession(input: {
+  sessionBase: POJUSessionState;
+  messagesWithUser: POJUMessage[];
+}): POJUSessionState {
+  const nowBoundary = new Date().toISOString();
+  const boundaryAssistant: POJUMessage = {
+    role: "assistant",
+    content:
+      "Input kept. This review step does not confirm, freeze, or start a report.",
+    timestamp: nowBoundary,
+    client_id: safeRandomUUID(),
+    meta: {
+      conversation_provenance: provenanceForKind("system_status"),
+      m1_fail_closed: true,
+    },
+  };
+  return withSessionProfileFlags({
+    ...input.sessionBase,
+    messages: [...input.messagesWithUser, boundaryAssistant],
+    agent_v2: {
+      ...ensureAgentV2(input.sessionBase),
+      current_phase: "collecting_context",
+      stall_offer_pending: false,
+    },
+    last_interaction_at: nowBoundary,
+  });
 }
 
 function isIntakeProtectionOutcome(
@@ -1741,7 +1796,162 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
 
   // E3-A: request-scoped complete light-interview candidate isolates post-stop
   // text before old confirm labels, freeze, or supplement. Default path unchanged.
+  // E3-B1: a complete injected review-update dependency may apply a real
+  // supplement/correction against the held D2 instance.
   if (candidateInboundStop && !isOpeningSignal && Boolean(userMessage.trim())) {
+    const reviewUpdate = input.__testOnlyM1Hooks?.lightInterviewReviewUpdate;
+    const lastUser = [...messagesWithUser]
+      .reverse()
+      .find((row) => row.role === "user" && !row.is_rejected);
+    const sourceTurnId = lastUser?.client_id?.trim() ?? "";
+    if (
+      reviewUpdate &&
+      lightInterviewCompleteCandidate(input.__testOnlyM1Hooks) &&
+      (reviewUpdate.hasAcceptedSummary() ||
+        Boolean(reviewUpdate.currentCommittedSession())) &&
+      sourceTurnId
+    ) {
+      const inbound: POJUSessionState = {
+        ...sessionBase,
+        messages: messagesWithUser,
+      };
+      let updateResult: Awaited<
+        ReturnType<LightInterviewReviewUpdateHook["runPostStopUpdate"]>
+      > | null = null;
+      try {
+        updateResult = await reviewUpdate.runPostStopUpdate({
+          inbound,
+          statement: userMessage,
+          source_turn_id: sourceTurnId,
+          locale:
+            sessionBase.locked_output_locale ||
+            sessionForLlm.locked_output_locale ||
+            locale ||
+            "en",
+          lunaCaller: input.__testOnlyM1Hooks!.lightInterviewPrimaryE1!.lunaCaller,
+          signal,
+          authority: input.__authoritativeLocalPrivateTurn,
+        });
+      } catch (err) {
+        if (
+          isLightInterviewReviewUpdateBusyError(err) ||
+          isLightInterviewReviewUpdateUntrustedError(err)
+        ) {
+          throw err;
+        }
+        reviewUpdate.discardStaging();
+        updateResult = null;
+      }
+      if (signal?.aborted) {
+        reviewUpdate.discardStaging();
+        throw Object.assign(new Error("aborted"), { name: "AbortError" });
+      }
+      if (updateResult?.ok && updateResult.status === "review_ready" && updateResult.display) {
+        const nowReady = new Date().toISOString();
+        const summaryAssistant: POJUMessage = {
+          role: "assistant",
+          content: updateResult.display,
+          timestamp: nowReady,
+          client_id: safeRandomUUID(),
+          meta: {
+            conversation_provenance: provenanceForKind("system_status"),
+          },
+        };
+        const finalizedSummary = await finalizeCollectingAssistantTurn({
+          session: withSessionProfileFlags({
+            ...updateResult.session,
+            messages: [...messagesWithUser, summaryAssistant],
+            agent_v2: {
+              ...ensureAgentV2(updateResult.session),
+              current_phase: "collecting_context",
+              stall_offer_pending: false,
+            },
+            last_interaction_at: nowReady,
+          }),
+          session_id: sessionForLlm.session_id,
+          authorized_ask_displayed: false,
+          natural_reply_displayed: true,
+          mark_audit_sent: false,
+          attempt_server_sign: Boolean(input.server_invoke),
+          sign: input.__testOnlyCollectingFinalizeSign,
+        });
+        const bindSummary = sessionForAuthoritativeReceiptBind(
+          finalizedSummary,
+          input.__authoritativeLocalPrivateTurn,
+        );
+        if (bindSummary) {
+          await reviewUpdate.holdDisplayedSummary(bindSummary);
+        }
+        return finalizedSummary;
+      }
+      if (
+        updateResult?.ok &&
+        (updateResult.status === "collecting" ||
+          updateResult.status === "needs_clarification" ||
+          updateResult.status === "special_flow")
+      ) {
+        const nowHold = new Date().toISOString();
+        const holdAssistant: POJUMessage = {
+          role: "assistant",
+          content:
+            "Input kept. This review step does not confirm, freeze, or start a report.",
+          timestamp: nowHold,
+          client_id: safeRandomUUID(),
+          meta: {
+            conversation_provenance: provenanceForKind("system_status"),
+            m1_fail_closed: true,
+          },
+        };
+        const finalizedHold = await finalizeCollectingAssistantTurn({
+          session: withSessionProfileFlags({
+            ...updateResult.session,
+            messages: [...messagesWithUser, holdAssistant],
+            agent_v2: {
+              ...ensureAgentV2(updateResult.session),
+              current_phase: "collecting_context",
+              stall_offer_pending: false,
+            },
+            last_interaction_at: nowHold,
+          }),
+          session_id: sessionForLlm.session_id,
+          authorized_ask_displayed: false,
+          natural_reply_displayed: false,
+          mark_audit_sent: false,
+          attempt_server_sign: Boolean(input.server_invoke),
+          sign: input.__testOnlyCollectingFinalizeSign,
+        });
+        const bindHold = sessionForAuthoritativeReceiptBind(
+          finalizedHold,
+          input.__authoritativeLocalPrivateTurn,
+        );
+        if (bindHold) {
+          await reviewUpdate.holdDisplayedSummary(bindHold);
+        }
+        return finalizedHold;
+      }
+      const failClosedBase = updateResult?.session ?? sessionBase;
+      const failClosedMessages = updateResult?.session?.messages ?? messagesWithUser;
+      const finalizedFailClosed = await finalizeCollectingAssistantTurn({
+        session: reviewUpdateFailClosedSession({
+          sessionBase: failClosedBase,
+          messagesWithUser: failClosedMessages,
+        }),
+        session_id: sessionForLlm.session_id,
+        authorized_ask_displayed: false,
+        natural_reply_displayed: false,
+        mark_audit_sent: false,
+        attempt_server_sign: Boolean(input.server_invoke),
+        sign: input.__testOnlyCollectingFinalizeSign,
+      });
+      const bindFailClosed = sessionForAuthoritativeReceiptBind(
+        finalizedFailClosed,
+        input.__authoritativeLocalPrivateTurn,
+      );
+      if (bindFailClosed) {
+        await reviewUpdate.holdDisplayedSummary(bindFailClosed);
+      }
+      return finalizedFailClosed;
+    }
     const nowBoundary = new Date().toISOString();
     const boundaryText =
       "Input kept. This review step does not confirm, freeze, or start a report.";
@@ -2334,6 +2544,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     m1CollectingTurn?.session.decision_understanding ??
     null;
   let candidateStopDisplay: string | null = null;
+  let candidateSummaryHeld = false;
   if (candidateComplete && m1CollectingTurn && !m1HasAuthorizedQuestion) {
     const lastUserForStop = [...messagesWithUser]
       .reverse()
@@ -2375,10 +2586,16 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       inspected?.disposition === "ready_for_review" &&
       inspected.missing.length === 0
     ) {
-      const built = await buildCandidateD2Summary({
-        ...m1CollectingTurn.session,
-        messages: messagesWithUser,
-      });
+      const built = await buildCandidateD2Summary(
+        {
+          ...m1CollectingTurn.session,
+          messages: messagesWithUser,
+        },
+        input.__testOnlyM1Hooks?.lightInterviewReviewUpdate,
+      );
+      candidateSummaryHeld = Boolean(
+        built.ok && input.__testOnlyM1Hooks?.lightInterviewReviewUpdate,
+      );
       const projection = built.ok
         ? formatLightInterviewD2Projection(built.review)
         : "";
@@ -3063,6 +3280,17 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     });
 
     sessionOut = stampDecisionUnderstandingBoxOnLastUser(sessionOut);
+    if (candidateSummaryHeld) {
+      const bindFirstSummary = sessionForAuthoritativeReceiptBind(
+        sessionOut,
+        input.__authoritativeLocalPrivateTurn,
+      );
+      if (bindFirstSummary) {
+        await input.__testOnlyM1Hooks?.lightInterviewReviewUpdate?.holdDisplayedSummary(
+          bindFirstSummary,
+        );
+      }
+    }
     if (input.server_invoke?.skip_delivery_pipeline) return sessionOut;
     return sessionOut;
   }

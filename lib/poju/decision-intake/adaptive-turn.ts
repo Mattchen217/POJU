@@ -13,6 +13,7 @@
  */
 
 import type { POJUSessionState } from "@/lib/poju/types";
+import type { LightInterviewReviewUpdateHook } from "./light-interview-review-turn";
 import {
   buildIntakeCandidatesFromDc,
   INTAKE_ASK_SCORING_PATH,
@@ -1087,6 +1088,12 @@ export type AdaptiveTurnTestHooks = {
       gapNeedIds: readonly string[],
     ) => boolean;
   };
+  /**
+   * @internal Request-scoped light-interview review-update dependency.
+   * Holds one real D2 instance for a session. Production omits this.
+   * Must never be set from HTTP body, environment switches, or a global map.
+   */
+  lightInterviewReviewUpdate?: LightInterviewReviewUpdateHook;
   /**
    * @internal Test-only request-scoped light-interview delivery derivation.
    * May only return stage / gap / continue-ordinary-ask decisions computed
