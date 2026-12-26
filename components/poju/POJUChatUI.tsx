@@ -49,6 +49,7 @@ import {
   willRunDegradedDelivery,
   type PojuActivity,
 } from "@/lib/poju/activity";
+import {hasCheckpoint,previewReviewAction,recoverCheckpoint} from "@/lib/poju/session-authority/preview-checkpoint";
 import { getPojuDb } from "@/lib/db/poju-db";
 import {
   createPOJUSession,
@@ -1275,6 +1276,10 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   /** Pivot process copy (gates / delivery confirm) ? follows locked session language, not website UI. */
   /** Output language ≡ website UI locale (single SSOT). */
   const sessionLang = resolvePivotSessionLang(session, locale);
+  const interviewZh = sessionLang.startsWith("zh");
+  const handoffDone = interviewZh
+    ? "已确认。开发测试已完成交接，未生成报告。"
+    : "Confirmed. The test handoff is complete. No report was generated.";
   const processLocale = useCallback(
     (s?: POJUSessionState) => resolvePivotSessionLang(s ?? sessionRef.current, locale),
     [locale],
@@ -1290,7 +1295,49 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     intakeCooldownActive;
   const intakeContinueReady =
     intakeProtection?.status === "locked" && Number.isFinite(intakeLockedUntil) && intakeLockedUntil <= Date.now();
+  const recoveredPreview = useRef<string | null>(null);
+  const [previewDone,setPreviewDone]=useState<string|null>(null);
+  useEffect(()=>{
+    if(sending || !hasCheckpoint(session.session_id) || recoveredPreview.current===session.session_id) return;
+    let active=true;
+    void recoverCheckpoint(session).then(async result=>{
+      if(!active || !result || turnInFlightRef.current) return;
+      recoveredPreview.current=session.session_id;
+      if(result.schema) {setPreviewDone(session.session_id);return;}
+      const fresh=result.session;
+      if(fresh && (fresh.session_revision??0)>=(session.session_revision??0) &&
+          (fresh.session_revision!==session.session_revision ||
+          fresh.messages.at(-1)?.client_id!==session.messages.at(-1)?.client_id)) {
+        await mirrorAuthoritativeSessionLocally(fresh);
+        if(active && !turnInFlightRef.current) onSessionUpdate(fresh);
+      }
+    }).catch(()=>{ /* Never infer confirmation from a transport error. */ });
+    return ()=>{active=false;};
+  },[session,sending,onSessionUpdate]);
+  const [localGate, setLocalGate] = useState<{
+    id:string; revision:number; assistant:string; action:Record<string, unknown> | null;
+    status:"ready"|"busy"|"done"|"failed";
+  } | null>(null);
+  const currentBubble = session.messages.at(-1);
+  const localCurrent = localGate && localGate.id === session.session_id &&
+    localGate.revision === session.session_revision && currentBubble?.role === "assistant" &&
+    localGate.assistant === currentBubble.client_id ? localGate : null;
+  useEffect(() => {
+    if (sending || !hasCheckpoint(session.session_id) ||
+        !currentBubble?.client_id || currentBubble.role !== "assistant" ||
+        !session.decision_context || session.decision_understanding?.last_sent_question ||
+        localCurrent || session.session_revision == null) return;
+    let active = true;
+    const identity = {id:session.session_id, revision:session.session_revision, assistant:currentBubble.client_id};
+    void previewReviewAction(session).then(result => {
+      if (active && result.ok && result.schema) setPreviewDone(session.session_id);
+      if (active && result.ok && result.action) setLocalGate({...identity,action:result.action,status:"ready"});
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [session, currentBubble, sending, localCurrent]);
+
   const composerLocked =
+    previewDone===session.session_id || localCurrent?.status === "busy" || localCurrent?.status === "done" ||
     expired ||
     previewComposerBlocked ||
     jointAwaitingPass ||
@@ -4891,6 +4938,32 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
       }
     }
 
+    if(previewDone===session.session_id && lastAssistantKey) {
+      followUps[lastAssistantKey] = <small role="status">{handoffDone}</small>;
+    } else if (localCurrent && !sending && localCurrent.assistant === lastAssistantKey) {
+      const mid = localCurrent.assistant;
+      followUps[mid] = <>{followUps[mid]}
+        {localCurrent.status === "ready" && localCurrent.action ? (
+          <button type="button" disabled={composerLocked} className="my-3 rounded-full bg-emerald-900 px-5 py-3 text-white"
+            onClick={async () => {
+              if (turnInFlightRef.current || !localCurrent.action || sessionRef.current.session_revision !== localCurrent.revision) return;
+              turnInFlightRef.current = true;
+              setLocalGate({...localCurrent,status:"busy"});
+              try {
+                const result = await previewReviewAction(session,localCurrent.action);
+                if(result.ok && result.schema) setPreviewDone(session.session_id);
+                setLocalGate({...localCurrent,action:null,status:result.ok && result.schema ? "done" : "failed"});
+              } catch {
+                setLocalGate({...localCurrent,action:null,status:"failed"});
+              } finally { turnInFlightRef.current = false; }
+            }}>{interviewZh ? "确认并生成报告" : "Confirm and generate report"}</button>
+        ) : null}
+        <small role="status">{localCurrent.status === "done" ? handoffDone :
+          localCurrent.status === "failed" ? (interviewZh ? "无法确认最新状态，请勿重复提交。" : "Could not verify confirmation. Please do not submit again.") :
+          localCurrent.status === "busy" ? (interviewZh ? "正在确认…" : "Confirming…") :
+          (interviewZh ? "开发测试仅验证确认和交接，不生成报告。" : "Development test only. This checks confirmation and handoff without generating a report.")}</small>
+      </>;
+    }
     return {
       messageSlots: slots,
       bareMessageSlotIds: bareIds,
@@ -4903,6 +4976,11 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     shelfActive,
     deliveryPageActive,
     visibleMessages,
+    localCurrent,
+    previewDone,
+    interviewZh,
+    handoffDone,
+    composerLocked,
     locale,
     session.session_id,
     session.actions,

@@ -773,6 +773,9 @@ export function evaluateSessionAuthorityCas(input: {
     return { ok: false, reason: "identity" };
   }
 
+  // Only Preview records can fence a displayed action at the same revision.
+  if (current.interview_preview?.editing && nextRecord.lifecycle_status === "frozen")
+    return {ok:false, reason:"cas_conflict"};
   if (current.revision !== input.expectedRevision) {
     return { ok: false, reason: "cas_conflict" };
   }
@@ -1114,7 +1117,10 @@ async function runLuaSessionCas(
   let validatedSessionRaw = "";
   try {
     const [currentRaw] = await readRawKvValues(kv, [serverSessionKey(sessionId)]);
-    inspectStoredSessionRecord(sessionId, currentRaw);
+    const liveRecord = inspectStoredSessionRecord(sessionId, currentRaw);
+    // The Lua raw-byte comparison below also fences a concurrent edit start.
+    if (liveRecord?.interview_preview?.editing && next.lifecycle_status === "frozen")
+      return {ok:false, reason:"cas_conflict"};
     // Preserve the exact original raw string. Empty means validated-absent.
     validatedSessionRaw = currentRaw ?? "";
   } catch (error) {

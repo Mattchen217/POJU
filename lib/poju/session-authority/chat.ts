@@ -69,6 +69,7 @@ export type AuthoritativeChatSuccess = {
   ok: true;
   idempotent: boolean;
   llm: POJULLMResponse;
+  previewTicket?: string;
   session: POJUSessionState;
   envelope: AuthoritativeSessionEnvelope;
   aborted: false;
@@ -114,6 +115,7 @@ function isAbortError(error: unknown): boolean {
 export async function executeAuthoritativeChatTurn(
   body: AuthoritativeChatBody,
   opts?: {
+    interview?: import("./local-interview").WebsiteRunner;
     signal?: AbortSignal;
     /** SSE sink for GPT-6 Luna reasoning_summary_text deltas (production stream only). */
     reasoning_summary?: QaReasoningSummarySink;
@@ -128,13 +130,13 @@ export async function executeAuthoritativeChatTurn(
     onDelta: () => undefined,
   };
   return runWithQaReasoningSummarySink(sink, () =>
-    executeAuthoritativeChatTurnInner(body, { signal: opts?.signal }),
+    executeAuthoritativeChatTurnInner(body, { signal: opts?.signal, interview: opts?.interview }),
   );
 }
 
 async function executeAuthoritativeChatTurnInner(
   body: AuthoritativeChatBody,
-  opts?: { signal?: AbortSignal },
+  opts?: { signal?: AbortSignal; interview?: import("./local-interview").WebsiteRunner },
 ): Promise<AuthoritativeChatSuccess | AuthoritativeChatAbort> {
   // session already validated by outer wrapper
   if (!body.session || typeof body.session !== "object" || typeof body.session.session_id !== "string") {
@@ -174,7 +176,7 @@ async function executeAuthoritativeChatTurnInner(
 
 async function executeAuthoritativeChatTurnTimed(
   body: AuthoritativeChatBody,
-  opts: { signal?: AbortSignal } | undefined,
+  opts: { signal?: AbortSignal; interview?: import("./local-interview").WebsiteRunner } | undefined,
   timing: {
     sessionId: string;
     markTurnTiming: (name: string) => void;
@@ -192,6 +194,8 @@ async function executeAuthoritativeChatTurnTimed(
     endTurnSpan("authoritative_session_load");
   }
   markTurnTiming("authority_session_loaded");
+  if (record.interview_preview && !opts?.interview)
+    throw new SessionAuthorityError("invalid_session_request", "Preview context required", {session_id:sessionId});
 
   // Unit A: durable server snapshot is a privacy shell. Idempotency is keyed by
   // last_committed_turn_id; private content for the response comes from the client.
@@ -352,7 +356,9 @@ async function executeAuthoritativeChatTurnTimed(
     }
   };
 
-  return runWithClarificationClaimRequestScope(async () => {
+  const runTurn = (
+    interviewServices?: import("./local-interview").InterviewServices,
+  ): Promise<AuthoritativeChatSuccess | AuthoritativeChatAbort> => runWithClarificationClaimRequestScope(async () => {
     const capture: { current?: POJULLMResponse } = {};
     let sessionOut: POJUSessionState | undefined;
     // Captured before leaving the ALS frame — memory bumps must not become CAS expected.
@@ -379,7 +385,8 @@ async function executeAuthoritativeChatTurnTimed(
                     base_analysis: profileInputs.base_analysis,
                     profile: profileInputs.profile,
                   },
-                  __testOnlyM1Hooks: getAuthoritativeChatTestHooks(),
+                  interviewServices,
+                  __testOnlyM1Hooks: interviewServices ? undefined : getAuthoritativeChatTestHooks(),
                   __authoritativeLocalPrivateTurn: localPrivateTurn,
                 }),
               ),
@@ -459,6 +466,7 @@ async function executeAuthoritativeChatTurnTimed(
           }
           throwIfAborted(opts?.signal);
           committed = await commitAuthoritativeSessionUpdate({
+            preview: opts?.interview?.draft,
             sessionId,
             expectedRevision,
             expectedGeneration: record.session_generation,
@@ -524,6 +532,8 @@ async function executeAuthoritativeChatTurnTimed(
       aborted: false,
     };
   });
+  if (opts?.interview) return opts.interview(boundSession, record.session_generation, runTurn);
+  return runTurn();
 }
 
 function llmFromCommittedSession(session: POJUSessionState): POJULLMResponse {

@@ -16,6 +16,9 @@ import {
   createLightInterviewFreezeHandoff,
   d2AuthoritativeEvidenceFingerprint,
   type D2SummaryBuildResult,
+  type D2ConfirmClickEvent,
+  type D3ReportHandoffResult,
+  type LightInterviewFreezeHandoffPersist,
 } from "./light-interview-freeze-handoff";
 import type {
   FinalReviewInterpret,
@@ -31,6 +34,12 @@ import {
   PRIMARY_QA_TIMEOUT_MS,
   type PrimaryQaLunaCaller,
 } from "./primary-qa-model";
+import { locateSourceQuote } from "./answer-interpretation";
+import {
+  isActivePendingAnswerResolution,
+  isPendingClarificationPlan,
+} from "./pending-answer-resolution";
+import type { AdaptiveQuestionPlan } from "./types";
 
 export type LightInterviewReviewAuthority = {
   session_id: string;
@@ -128,16 +137,141 @@ function cloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+function clarificationPlanIdForItem(
+  reason: string,
+  sourceTurnId: string,
+  itemId: string,
+): string {
+  const prefix =
+    reason === "unclear_certainty"
+      ? "qp_certainty_clarify"
+      : reason === "estimated_constraint_not_persistable"
+        ? "qp_constraint_clarify"
+        : reason === "definition_patch_not_persistable"
+          ? "qp_defpatch_clarify"
+          : reason === "unlocated_role_code" ||
+              reason === "unauthorized_role_code" ||
+              reason === "illegal_role_code"
+            ? "qp_role_clarify"
+            : "qp_clarify";
+  return `${prefix}_${sourceTurnId}_${itemId}`.slice(0, 120);
+}
+
+/**
+ * Same-D2 clarification send is allowed only when the current pending item,
+ * dedicated C bind, locator, and existing plan identity all match.
+ */
+export function resolveFinalReviewClarificationSendPlan(input: {
+  session: POJUSessionState;
+  source_turn_id: string;
+  statement: string;
+  review_id?: string | null;
+}): AdaptiveQuestionPlan | null {
+  const pending = input.session.pending_answer_resolution;
+  if (!isActivePendingAnswerResolution(pending) || !pending) return null;
+  const bind = pending.final_review_c_bind;
+  if (!bind) return null;
+  const statement = input.statement.trim();
+  const sourceTurnId = input.source_turn_id.trim();
+  if (!statement || !sourceTurnId) return null;
+  if (pending.source_turn_id !== sourceTurnId) return null;
+  if (bind.source_turn_id !== sourceTurnId) return null;
+  if (bind.raw_user_statement.trim() !== statement) return null;
+  if (!bind.review_id.trim() || !bind.context_id.trim()) return null;
+  if (input.review_id && bind.review_id !== input.review_id) return null;
+  const update = bind.final_review_update;
+  if (!update || update.review_id !== bind.review_id) return null;
+  if (update.context_id !== bind.context_id) return null;
+  if (update.context_version !== bind.context_version) return null;
+  const dc = input.session.decision_context;
+  if (!dc || dc.context_id !== bind.context_id || dc.version !== bind.context_version) {
+    return null;
+  }
+  const asr = (input.session.intake_answer_sources ?? []).find(
+    (row) => row.source_turn_id === sourceTurnId,
+  );
+  if (!asr || asr.turn_kind !== "final_review_update") return null;
+  if (asr.raw_user_statement.trim() !== statement) return null;
+  if (!asr.final_review_update) return null;
+  if (asr.final_review_update.review_id !== bind.review_id) return null;
+  const item =
+    pending.unresolved_items.find(
+      (row) => row.item_id === pending.resolving_item_id,
+    ) ?? null;
+  if (!item || item.source_turn_id !== sourceTurnId) return null;
+  if (!pending.resolving_item_id || pending.resolving_item_id !== item.item_id) {
+    return null;
+  }
+  const quote = item.source_quote?.trim() ?? "";
+  if (!quote) return null;
+  if (
+    typeof item.located_start !== "number" ||
+    typeof item.located_end !== "number"
+  ) {
+    return null;
+  }
+  const located = locateSourceQuote(quote, statement, {
+    source_start: item.located_start,
+    source_end: item.located_end,
+  });
+  if (!located.ok) return null;
+  const plan = pending.clarification_plan;
+  if (
+    !plan ||
+    !isPendingClarificationPlan(plan) ||
+    pending.clarification_plan_id !== plan.plan_id ||
+    !plan.plan_id.trim() ||
+    !plan.question_text.trim()
+  ) {
+    return null;
+  }
+  if (plan.collection_mode && plan.collection_mode !== "clarification") {
+    return null;
+  }
+  if (
+    plan.plan_id !==
+    clarificationPlanIdForItem(item.reason, sourceTurnId, item.item_id)
+  ) {
+    return null;
+  }
+  const bindRoles = new Set(
+    (bind.role_bindings ?? []).map((row) => row.role_code),
+  );
+  const bindDirs = new Set((bind.role_bindings ?? []).map((row) => row.dir_id));
+  if (bindRoles.size === 0 || bindDirs.size === 0) return null;
+  const itemRoles = item.authorized_role_codes ?? [];
+  if (
+    itemRoles.length === 0 ||
+    !itemRoles.every((code) => bindRoles.has(code))
+  ) {
+    return null;
+  }
+  if (!(plan.fact_role_codes ?? []).some((code) => bindRoles.has(code))) {
+    return null;
+  }
+  if (!(plan.dir_ids ?? []).some((dirId) => bindDirs.has(dirId))) {
+    return null;
+  }
+  return cloneJson(plan);
+}
+
 function sameJson(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-function formatReviewProjection(review: FinalReviewProjection): string {
+export function formatReviewProjection(review: FinalReviewProjection): string {
   const lines: string[] = [];
   if (review.decision_question?.trim()) lines.push(review.decision_question.trim());
   if (review.desired_outcome?.trim()) lines.push(review.desired_outcome.trim());
   for (const detail of review.key_details) {
-    if (detail.display_text.trim()) lines.push(detail.display_text.trim());
+    const text = detail.display_text.trim();
+    // The opening seed is the verbatim (possibly truncated) start of the
+    // question. Keep the entire question once; never hide a distinct detail.
+    if (!text || text === review.desired_outcome?.trim()) continue;
+    if (review.decision_question?.trim().startsWith(text) &&
+        detail.evidence_ids.some(id => review.evidence_refs.some(ref =>
+          ref.id === id && ref.roles.includes("opening_user_statement")))) continue;
+    lines.push(text);
   }
   for (const boundary of review.information_boundaries) {
     if (boundary.trim()) lines.push(boundary.trim());
@@ -355,7 +489,20 @@ function receiptsFullyIdentical(
   );
 }
 
-export function createLightInterviewReviewTurn(): LightInterviewReviewUpdateHook {
+type PreviewReviewState = {
+  d2: ReturnType<ReturnType<typeof createLightInterviewFreezeHandoff>["exportIdleState"]>;
+  acceptedReview: FinalReviewProjection | null;
+  displayedProjection: string | null;
+  actionsEnabled: boolean;
+};
+
+export function createLightInterviewReviewTurn(options?: {
+  persistFreeze: LightInterviewFreezeHandoffPersist;
+}): LightInterviewReviewUpdateHook & {
+  confirmAndPrepare(event: D2ConfirmClickEvent): Promise<D3ReportHandoffResult>;
+  exportPreviewState(): PreviewReviewState | null;
+  restorePreviewState(session: POJUSessionState, saved: PreviewReviewState): void;
+} {
   let handoff: ReturnType<typeof createLightInterviewFreezeHandoff> | null =
     null;
   let sessionId: string | null = null;
@@ -377,6 +524,7 @@ export function createLightInterviewReviewTurn(): LightInterviewReviewUpdateHook
   let operationRunning = false;
   let operationTurnId: string | null = null;
   let operationGeneration = 0;
+  let provisionalUpdateId: number | null = null;
 
   const stillOwnsOperation = (turnId: string, generation: number) =>
     operationActive &&
@@ -398,6 +546,7 @@ export function createLightInterviewReviewTurn(): LightInterviewReviewUpdateHook
     operationActive = false;
     operationRunning = false;
     operationTurnId = null;
+    provisionalUpdateId = null;
     operationGeneration += 1;
   };
 
@@ -440,6 +589,24 @@ export function createLightInterviewReviewTurn(): LightInterviewReviewUpdateHook
             committed: false,
             error: "review_update_baseline_missing",
           };
+        }
+        if (options && expected && next.decision_context?.status === "final" &&
+            idempotencyKey.startsWith(`d2_freeze:${baseline.session_id}:`) &&
+            actionsEnabled && !operationActive && !pendingAccept && !staged &&
+            previous.session_id === baseline.session_id && next.session_id === baseline.session_id &&
+            expected.session_revision === committedRevision &&
+            expected.context_id === baseline.decision_context?.context_id &&
+            expected.context_version === baseline.decision_context?.version &&
+            expected.evidence_fingerprint === d2AuthoritativeEvidenceFingerprint(baseline)) {
+          const result = await options.persistFreeze(
+            cloneJson(previous), cloneJson(next), idempotencyKey, expected,
+          );
+          if (result.committed) {
+            actionsEnabled = false;
+            committed = cloneJson(result.session);
+            committedRevision = committed.session_revision ?? null;
+          }
+          return result;
         }
         if (!operationActive) {
           return {
@@ -642,6 +809,22 @@ export function createLightInterviewReviewTurn(): LightInterviewReviewUpdateHook
   };
 
   return {
+    exportPreviewState() {
+      if (!handoff || !committed) return null;
+      if (pendingAccept || operationActive || staged) throw new Error("preview_update_in_flight");
+      return cloneJson({ d2: handoff.exportIdleState(), acceptedReview, displayedProjection, actionsEnabled });
+    },
+    restorePreviewState(session, saved) {
+      if (handoff || committed || session.session_revision == null)
+        throw new Error("preview_invalid_restore");
+      ensureHandoff(session.session_id).restoreIdleState(saved.d2);
+      committed = cloneJson(session);
+      committedRevision = session.session_revision;
+      held = cloneJson(session);
+      acceptedReview = cloneJson(saved.acceptedReview);
+      displayedProjection = saved.displayedProjection;
+      actionsEnabled = saved.actionsEnabled;
+    },
     async holdDisplayedSummary(session) {
       const incoming = cloneJson(session);
       if (
@@ -660,12 +843,55 @@ export function createLightInterviewReviewTurn(): LightInterviewReviewUpdateHook
         };
       }
       if (!pendingAccept && committed && acceptedReview) {
-        if (lastBuiltSummary) return lastBuiltSummary;
-        return {
-          ok: false,
-          reason: "review_update_accept_without_pending",
-          session: incoming,
-        };
+        const sameEvidence =
+          d2AuthoritativeEvidenceFingerprint(incoming) ===
+          d2AuthoritativeEvidenceFingerprint(committed);
+        if (sameEvidence) {
+          if (lastBuiltSummary) return lastBuiltSummary;
+          return {
+            ok: false,
+            reason: "review_update_accept_without_pending",
+            session: incoming,
+          };
+        }
+        if (
+          isActivePendingAnswerResolution(incoming.pending_answer_resolution)
+        ) {
+          return {
+            ok: false,
+            reason: "pending_answer",
+            session: incoming,
+          };
+        }
+        // An arbitrary change to a client snapshot cannot mint a new summary.
+        // Only a reply to the adapter's own committed, displayed clarification
+        // may re-enter D2 here. D2 also checks the exact held item and result.
+        const prior = committed.pending_answer_resolution;
+        const sent = committed.decision_understanding?.last_sent_question;
+        const user = latestNonRejected(incoming, "user");
+        const reply = incoming.intake_answer_sources?.find(row => row.source_turn_id === user?.client_id);
+        if (!prior?.final_review_c_bind || !sent?.plan_id || !user?.client_id ||
+            prior.clarification_plan_id !== sent.plan_id ||
+            reply?.turn_kind !== "pending_clarification" ||
+            reply.sent_question_id !== sent.plan_id || reply.sent_question_text !== sent.question_text ||
+            reply.raw_user_statement !== user.content.trim() ||
+            incoming.session_id !== committed.session_id ||
+            !sameMessageHistory(incoming.messages.slice(0, committed.messages.length), committed.messages) ||
+            committed.intake_answer_sources?.some(row => row.source_turn_id === reply.source_turn_id)) {
+          return { ok: false, reason: "review_update_unbound_resolution", session: incoming };
+        }
+        const live = ensureHandoff(incoming.session_id);
+        held = cloneJson(incoming);
+        const built = await live.buildSummary(cloneJson(incoming));
+        lastBuiltSummary = built;
+        if (built.ok) {
+          displayedProjection = formatReviewProjection(built.review);
+          pendingAccept = true;
+          pendingKind = "summary";
+          actionsEnabled = false;
+          displayBind = null;
+        }
+        return built;
       }
       if (
         pendingAccept &&
@@ -811,7 +1037,11 @@ export function createLightInterviewReviewTurn(): LightInterviewReviewUpdateHook
         }
       }
 
-      const interpret: FinalReviewInterpret = async (args) => {
+      // A retry can bind a newly rebuilt internal review. Only the operation's
+      // own review may authorize its interpretation and its clarification.
+      provisionalUpdateId = began.operation_id;
+      const boundReview = began.bound_review;
+      const interpret: FinalReviewInterpret = async (args, recordModel) => {
         if (input.signal?.aborted) {
           const err = new Error("aborted");
           err.name = "AbortError";
@@ -822,10 +1052,10 @@ export function createLightInterviewReviewTurn(): LightInterviewReviewUpdateHook
           review_edit: {
             references: compactReferences(args.references),
             summary: {
-              review_id: acceptedReview?.review_id ?? null,
-              review_revision: acceptedReview?.review_revision ?? null,
-              desired_outcome: acceptedReview?.desired_outcome ?? null,
-              decision_question: acceptedReview?.decision_question ?? null,
+              review_id: boundReview.review_id ?? null,
+              review_revision: boundReview.review_revision ?? null,
+              desired_outcome: boundReview.desired_outcome ?? null,
+              decision_question: boundReview.decision_question ?? null,
             },
           },
         };
@@ -850,6 +1080,7 @@ export function createLightInterviewReviewTurn(): LightInterviewReviewUpdateHook
           call_type: PRIMARY_QA_CALL_TYPE,
           phase_name: "Decision Intake Primary Q&A",
         });
+        recordModel?.(luna.provider ?? null, luna.model ?? null);
         return luna.content ?? "";
       };
 
@@ -899,12 +1130,19 @@ export function createLightInterviewReviewTurn(): LightInterviewReviewUpdateHook
         pendingAccept = true;
         pendingKind = "no_summary";
         actionsEnabled = false;
+        const clarificationSession = cloneJson(staged ?? completed.session);
+        const sendPlan = resolveFinalReviewClarificationSendPlan({
+          session: clarificationSession,
+          source_turn_id: input.source_turn_id,
+          statement,
+          review_id: boundReview.review_id ?? null,
+        });
         return {
           ok: true,
           status: "needs_clarification",
-          session: cloneJson(staged ?? completed.session),
+          session: clarificationSession,
           review: null,
-          display: "",
+          display: sendPlan?.question_text ?? "",
           reason: completed.reason ?? "needs_clarification",
         };
       }
@@ -1076,12 +1314,26 @@ export function createLightInterviewReviewTurn(): LightInterviewReviewUpdateHook
 
     discardStaging() {
       if (operationRunning) return;
+      if (handoff && committed && operationTurnId && provisionalUpdateId !== null) {
+        handoff.discardUncommittedClarification(
+          cloneJson(committed), provisionalUpdateId, operationTurnId,
+        );
+      }
       clearStaging();
     },
 
     nextClickActionId() {
       if (!actionsEnabled || !handoff || pendingAccept) return null;
       return handoff.nextClickActionId();
+    },
+
+    async confirmAndPrepare(event) {
+      if (!options || !actionsEnabled || !handoff || pendingAccept || operationActive) {
+        return { ok: false, reason: "review_update_action_unbound" };
+      }
+      const confirmed = await handoff.confirmLatestSummary({ event });
+      if (!confirmed.ok) return { ok: false, reason: confirmed.reason };
+      return handoff.prepareReportHandoff();
     },
 
     async confirmLatestSummary(args) {
@@ -1101,7 +1353,6 @@ export function createLightInterviewReviewTurn(): LightInterviewReviewUpdateHook
     },
 
     currentCommittedSession() {
-      void committedRevision;
       return committed ? cloneJson(committed) : null;
     },
   };

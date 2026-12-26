@@ -325,6 +325,7 @@ export async function initializeAuthoritativeSession(input: {
    * `mintServerSessionCapabilityId()`. Predictable UUID strings are rejected.
    */
   prebound_server_mint?: string | null;
+  previewScope?: string;
   original_question?: string;
   device_id?: string;
   selected_stored_profile_id?: string | null;
@@ -382,6 +383,7 @@ export async function initializeAuthoritativeSession(input: {
     last_committed_turn_id: null,
     content_policy: SERVER_SESSION_CONTENT_POLICY,
     ...associationsFromSnapshot(durableShell),
+    ...(input.previewScope ? { interview_preview: {scope: input.previewScope, witness: null} } : {}),
   };
   let created: boolean;
   try {
@@ -793,6 +795,7 @@ export async function ensurePivotUnlockStamp(sessionId: string): Promise<
 }
 
 export async function commitAuthoritativeSessionUpdate(input: {
+  preview?: {scope:string; prior:string|null; witness:string|null; prepareOnly:boolean};
   sessionId: string;
   expectedRevision: number;
   expectedGeneration?: number;
@@ -860,6 +863,16 @@ export async function commitAuthoritativeSessionUpdate(input: {
       },
     );
   }
+  const stamp = current.interview_preview;
+  const pv = input.preview;
+  // Existing entitlement-only updates preserve the turn pointer.
+  const changesTurn = input.last_committed_turn_id !== current.last_committed_turn_id;
+  if ((pv || (stamp && changesTurn)) && (!stamp || !pv || pv.scope !== stamp.scope ||
+      pv.prior !== stamp.witness || (!pv.prepareOnly && !pv.witness))) {
+    throw new SessionAuthorityError("session_cas_conflict", "Preview authority mismatch", {
+      session_id: current.session_id, recoverable: false,
+    });
+  }
   // Commit only a still-active record. Never persist the model turn under a terminal status.
   const snapshot = applyServerExpiryToSnapshot(input.snapshot, {
     session_id: current.session_id,
@@ -893,7 +906,9 @@ export async function commitAuthoritativeSessionUpdate(input: {
     last_committed_turn_id: input.last_committed_turn_id,
     content_policy: SERVER_SESSION_CONTENT_POLICY,
     ...associationsFromSnapshot(snapshot),
+    ...(pv ? {interview_preview: {scope: pv.scope, witness: pv.witness}} : {}),
   };
+  if (pv?.prepareOnly) return next;
   let result;
   try {
     result = await getSessionAuthorityStore().compareAndSetDetailed(

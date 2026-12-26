@@ -200,7 +200,7 @@ export type FinalReviewInterpret = (input: {
   source_turn_id: string;
   locale: string;
   references: FinalReviewEditReference[];
-}) => unknown | Promise<unknown>;
+}, recordModel?: (provider: string | null, model: string | null) => void) => unknown | Promise<unknown>;
 
 export type FinalReviewTestOnlyApply = (
   session: POJUSessionState,
@@ -1539,6 +1539,8 @@ export function createLightInterviewFinalReviewController(input: {
     baseline: null,
   };
   let persistChain: Promise<void> = Promise.resolve();
+  // A new failed edit must not erase a previous committed re-expression hold.
+  let holdBeforeUpdate: ClarificationHold | null = null;
 
   const enqueuePersist = <T>(fn: () => Promise<T>): Promise<T> => {
     const run = persistChain.then(fn, fn);
@@ -1787,6 +1789,33 @@ export function createLightInterviewFinalReviewController(input: {
     return !clarificationHoldCompleted(session);
   };
 
+  const committedSessionOwnsClarificationHold = (
+    session: POJUSessionState,
+  ): boolean => {
+    const hold = state.clarification_hold;
+    if (!hold) return false;
+    return (session.messages ?? []).some(
+      (row) =>
+        row.role === "user" &&
+        !row.is_rejected &&
+        row.client_id === hold.source_turn_id,
+    );
+  };
+
+  const discardUncommittedClarificationHold = (
+    session: POJUSessionState,
+    operationId: number,
+    sourceTurnId: string,
+  ): void => {
+    if (state.destroyed || state.persisting || state.update_open) return;
+    if (state.operation_id !== operationId ||
+        state.clarification_hold?.source_turn_id !== sourceTurnId) return;
+    if (session.session_id !== state.session_id) return;
+    if (committedSessionOwnsClarificationHold(session)) return;
+    state.clarification_hold = holdBeforeUpdate;
+    holdBeforeUpdate = null;
+  };
+
   const currentSession = (session: POJUSessionState): POJUSessionState => {
     if (session.decision_understanding) return session;
     const now = nowIso();
@@ -1938,6 +1967,7 @@ export function createLightInterviewFinalReviewController(input: {
 
   const beginFinalReviewUpdate = (sessionInput: POJUSessionState): {
     ok: true;
+    bound_review: FinalReviewProjection;
     operation_id: number;
     session: POJUSessionState;
   } | FinalReviewFailure => {
@@ -1970,6 +2000,7 @@ export function createLightInterviewFinalReviewController(input: {
         ? reviewEligibleD1Sync(session, state.last_success, nowMs())
         : reviewEligible(session, state.last_success, nowMs());
       if (blocked) return fail(blocked, session);
+      holdBeforeUpdate = cloneJson(reexpressionHold);
       const boundReview = cloneJson(reexpressionHold.review);
       const snapshot = authoritySnapshot(session);
       state.operation_id += 1;
@@ -1983,7 +2014,7 @@ export function createLightInterviewFinalReviewController(input: {
         review: boundReview,
         session: cloneJson(session),
       };
-      return { ok: true, operation_id: state.operation_id, session };
+      return { ok: true, operation_id: state.operation_id, session, bound_review: cloneJson(boundReview) };
     }
     if (!state.review || !state.snapshot) {
       return fail("no_current_review", session);
@@ -2001,6 +2032,7 @@ export function createLightInterviewFinalReviewController(input: {
     if (authoritySnapshot(session) !== state.snapshot) {
       return fail("stale_authority_snapshot", session);
     }
+    holdBeforeUpdate = null;
     const boundReview = cloneJson(state.review);
     state.operation_id += 1;
     state.update_open = true;
@@ -2012,7 +2044,7 @@ export function createLightInterviewFinalReviewController(input: {
       review: boundReview,
       session: cloneJson(session),
     };
-    return { ok: true, operation_id: state.operation_id, session };
+    return { ok: true, operation_id: state.operation_id, session, bound_review: cloneJson(boundReview) };
   };
 
   const completeFinalReviewUpdate = async (args: {
@@ -2149,7 +2181,10 @@ export function createLightInterviewFinalReviewController(input: {
     const capturedRequest = cloneJson(built.request);
     const capturedBinding = cloneJson(built.binding);
     const capturedUnderstanding = cloneJson(understanding);
-    const lightOutput = await args.interpret(capturedInterpretInput);
+    let modelCall: { provider: string | null; model: string | null } | null = null;
+    const lightOutput = await args.interpret(capturedInterpretInput, (provider, model) => {
+      modelCall = { provider, model };
+    });
     if (!stillOwns()) {
       return fail(state.destroyed ? "controller_destroyed" : "late_update_rejected", args.session);
     }
@@ -2341,7 +2376,7 @@ export function createLightInterviewFinalReviewController(input: {
       source_turn_id: args.source_turn_id,
       draft,
       source_record: record,
-      model_call: { provider: null, model: "offline-synthetic-stub" },
+      model_call: modelCall,
       d1Capability,
     });
     session = recordAnswerInterpretation(session, args.source_turn_id, event, nowIso());
@@ -2715,6 +2750,19 @@ export function createLightInterviewFinalReviewController(input: {
     completeFinalReviewUpdate,
     confirmCurrentFinalReview,
     currentReview: () => (state.review ? cloneJson(state.review) : null),
+    discardUncommittedClarificationHold,
+    // Only round-trip through the authenticated Preview checkpoint.
+    exportIdleState() {
+      if (state.persisting || state.update_open || state.destroyed || state.confirm_consumed)
+        throw new Error("review_not_checkpointable");
+      return cloneJson(state);
+    },
+    restoreIdleState(saved: ControllerState) {
+      if (state.review || saved.session_id !== input.session_id || saved.persisting ||
+          saved.update_open || saved.destroyed || saved.confirm_consumed)
+        throw new Error("review_invalid_checkpoint");
+      Object.assign(state, cloneJson(saved));
+    },
     destroy: () => {
       state.destroyed = true;
       state.review = null;

@@ -292,6 +292,8 @@ export function d2AuthoritativeEvidenceFingerprint(session: POJUSessionState): s
     })),
     asr: (session.intake_answer_sources ?? []).map((row) => ({
       source_turn_id: row.source_turn_id,
+      sent_question_id: row.sent_question_id,
+      sent_question_text: row.sent_question_text,
       raw_user_statement: row.raw_user_statement,
       authorized_need_ids: [...(row.authorized_need_ids ?? [])],
       authorized_dir_ids: [...(row.authorized_dir_ids ?? [])],
@@ -725,7 +727,34 @@ function dedicatedFinalReviewSourceVerified(input: {
   if (asr.raw_user_statement !== message.trim() && asr.raw_user_statement !== message) return false;
   const binding = asr.final_review_update;
   if (binding.operation !== "supplement" && binding.operation !== "correction") return false;
-  const writes = asr.interpretation?.writes ?? [];
+  // A vague review supplement may have no original write. Only a separately
+  // audited resolution of that very item can supply its missing provenance.
+  const resolved = binding.operation !== "supplement" ? [] :
+    (input.session.intake_answer_sources ?? []).flatMap((reply) => {
+      if (reply.turn_kind !== "pending_clarification" || !reply.interpretation ||
+          !reply.sent_question_id || !reply.sent_question_text ||
+          reply.raw_user_statement !== userMessageText(input.session, reply.source_turn_id)?.trim()) return [];
+      const claims = input.session.decision_understanding?.budget.clarification_claims ?? [];
+      if (!claims.some(row => row.status === "confirmed" && row.plan_id === reply.sent_question_id)) return [];
+      const history = input.session.messages ?? [];
+      const sourceIndex = history.findIndex(row => row.role === "user" && row.client_id === input.sourceTurnId);
+      const replyIndex = history.findIndex(row => row.role === "user" && row.client_id === reply.source_turn_id);
+      if (sourceIndex < 0 || replyIndex <= sourceIndex + 1 ||
+          !history.slice(sourceIndex + 1, replyIndex).some(row => row.role === "assistant" &&
+            !row.is_rejected && row.content === reply.sent_question_text)) return [];
+      return reply.interpretation.writes.filter(write =>
+        reply.authorized_dir_ids.includes(write.dir_id) &&
+        reply.authorized_role_codes.includes(`v1/dir/${write.dir_id}/role/${write.fact_role}`) &&
+        write.locators.some(loc => {
+          if (loc.source_turn_id !== input.sourceTurnId || loc.extracted_index == null ||
+              !locatorBoundsStatement(asr.raw_user_statement, input.statement, loc)) return false;
+          const item = `${input.sourceTurnId}#${loc.extracted_index}`;
+          return asr.interpretation?.unresolved.some(u =>
+            u.reason === "unclear_certainty" && u.item_id === item &&
+            reply.sent_question_id === `qp_certainty_clarify_${input.sourceTurnId}_${item}`.slice(0, 120));
+        }));
+    });
+  const writes = [...(asr.interpretation?.writes ?? []), ...resolved];
   const matchingWrite = writes.find(
     (write) =>
       write.kind === input.kind &&
@@ -1147,7 +1176,7 @@ export function createLightInterviewFreezeHandoff(input: {
   let persistUncertain = false;
   let clickSeq = 0;
   let handoffAuthority: D3HandoffAuthority | null = null;
-  const instanceNonce = `i${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  let instanceNonce = `i${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
   const issuedClicks = new Map<
     string,
     {
@@ -1280,6 +1309,14 @@ export function createLightInterviewFreezeHandoff(input: {
     boundSnapshot = null;
     invalidateIssuedClicks();
     return completed;
+  };
+
+  const discardUncommittedClarification = (
+    session: POJUSessionState, operationId: number, sourceTurnId: string,
+  ) => {
+    reviewController.discardUncommittedClarificationHold(session, operationId, sourceTurnId);
+    boundSnapshot = null;
+    invalidateIssuedClicks();
   };
 
   const confirmLatestSummary = async (args: {
@@ -1771,6 +1808,26 @@ export function createLightInterviewFreezeHandoff(input: {
     confirmLatestSummary,
     prepareReportHandoff,
     currentReview: currentBoundReview,
+    exportIdleState() {
+      if (confirmInFlight || confirmSucceeded || persistUncertain)
+        throw new Error("freeze_not_checkpointable");
+      return cloneJson({ controller: reviewController.exportIdleState(), boundSnapshot,
+        instanceNonce, clickSeq, clicks: Array.from(issuedClicks.entries()) });
+    },
+    restoreIdleState(saved: {
+      controller: ReturnType<typeof reviewController.exportIdleState>;
+      boundSnapshot: D2ImmutableEvidenceSnapshot | null;
+      instanceNonce: string; clickSeq: number; clicks: ReturnType<typeof issuedClicks.entries> extends IterableIterator<infer T> ? T[] : never;
+    }) {
+      if (clickSeq || boundSnapshot || confirmInFlight || confirmSucceeded || persistUncertain)
+        throw new Error("freeze_invalid_checkpoint");
+      reviewController.restoreIdleState(saved.controller);
+      boundSnapshot = cloneJson(saved.boundSnapshot);
+      instanceNonce = saved.instanceNonce;
+      clickSeq = saved.clickSeq;
+      for (const [id, click] of saved.clicks) issuedClicks.set(id, cloneJson(click));
+    },
+    discardUncommittedClarification,
     currentSnapshot: () => (boundSnapshot ? cloneJson(boundSnapshot) : null),
     rejectNaturalLanguageConfirm: (session: POJUSessionState, statement: string) => ({
       ok: false as const,

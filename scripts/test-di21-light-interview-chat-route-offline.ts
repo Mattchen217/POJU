@@ -4696,6 +4696,7 @@ function e3b1TurnAsr(session: POJUSessionState, turnId: string) {
   if (!asr) return null;
   return {
     turn_kind: asr.turn_kind ?? null,
+    sent_question_id: asr.sent_question_id,
     raw_user_statement: asr.raw_user_statement,
     classification: asr.interpretation?.classification ?? null,
     writes: asr.interpretation?.writes ?? [],
@@ -5220,6 +5221,109 @@ function e3b1AdapterSnap(adapter: LightInterviewReviewUpdateHook) {
   };
 }
 
+const E3B2A_BOUND_VAGUE_STATEMENT =
+  "I might have reviewed the written Austin offer, but I am not sure.";
+const E3B2A_BOUND_VAGUE_QUOTE = "reviewed the written Austin offer";
+
+function e3b2aBoundVagueOutput(
+  request: unknown,
+  statement: string,
+  mutate?: (output: Record<string, unknown>) => Record<string, unknown>,
+  role = E3B1_PAST_ATTEMPT_ROLE,
+) {
+  const output = fixture.syntheticLightSpecialOutput({
+    request: request as Parameters<Fixture["syntheticLightSpecialOutput"]>[0]["request"],
+    statement,
+    locale: "en",
+    classification: "vague_answer",
+    protectionKind: "valid_uncertain",
+    askMode: "no_ask",
+    changes: [
+      e2dLocatedChange({
+        statement,
+        quote: E3B2A_BOUND_VAGUE_QUOTE,
+        role,
+        certainty: "unclear",
+      }),
+    ],
+    next: null,
+  }) as Record<string, unknown>;
+  return mutate ? mutate(output) : output;
+}
+
+const E3B2A_RECOVERY_ANSWER = "Yes. I reviewed the written Austin offer.";
+
+function e3b2aRecoveryHooks(
+  capture: CapturedRouteTurn,
+  adapter: LightInterviewReviewUpdateHook,
+): AdaptiveTurnTestHooks {
+  const lunaCaller = createE1Caller({
+    capture,
+    buildOutput: (request, statement) => {
+      if (statement === E3B2A_BOUND_VAGUE_STATEMENT) {
+        return e3b2aBoundVagueOutput(request, statement);
+      }
+      if (statement === E3B2A_RECOVERY_ANSWER) {
+        const specialRequest = e2dSpecialRequest(request);
+        if (specialRequest.special?.mode === "pending_answer") {
+          return e2dDedicatedStub(request, statement);
+        }
+        const reviewEdit = (request as { review_edit?: unknown }).review_edit;
+        if (reviewEdit) {
+          return fixture.syntheticLightSpecialOutput({
+            request: request as Parameters<
+              Fixture["syntheticLightSpecialOutput"]
+            >[0]["request"],
+            statement,
+            locale: "en",
+            classification: "supplement",
+            protectionKind: "valid_answer",
+            askMode: "no_ask",
+            changes: [
+              e2dLocatedChange({
+                statement,
+                quote: E3B2A_BOUND_VAGUE_QUOTE,
+                role: E3B1_PAST_ATTEMPT_ROLE,
+                certainty: "explicit",
+              }),
+            ],
+            next: null,
+          });
+        }
+      }
+      return e3aOpeningOrOrdinaryOutput({
+        request,
+        statement,
+        opening: {
+          statement: fixture.MARCUS_PUBLIC_FIRST,
+          volunteeredOpening: true,
+        },
+      });
+    },
+  });
+  const hooks = d1Hooks(lunaCaller, capture);
+  hooks.lightInterviewReviewUpdate = adapter;
+  return hooks;
+}
+
+function e3b2aClarificationWasSent(
+  session: POJUSessionState,
+  sourceTurnId: string,
+): boolean {
+  const planId =
+    session.pending_answer_resolution?.clarification_plan_id ??
+    session.decision_understanding?.last_sent_question?.plan_id ??
+    "";
+  const sent = session.decision_understanding?.last_sent_question;
+  const assistant = lastAssistant(session)?.content ?? "";
+  return Boolean(
+    planId.startsWith("qp_certainty_clarify_") &&
+      planId.includes(sourceTurnId) &&
+      sent?.plan_id === planId &&
+      sent.question_text === assistant,
+  );
+}
+
 function e3b1PendingSnap(session: POJUSessionState) {
   return {
     pending_answer: session.pending_answer_resolution
@@ -5386,6 +5490,239 @@ function assertBlobHasNoPfaArtifact(
   }
 }
 
+// Offline only. Exercise the site's normal session init, SSE, IDB and commit requests.
+async function runPreviewInterviewSmoke() {
+  const capture = emptyCapture();
+  const clean = installChatFetchProbe(capture);
+  const route = globalThis.fetch;
+  const requests: string[] = [];
+  const host="www.easternos.com";
+  const origin="https://"+host;
+  const storage=new Map<string,string>();
+  Object.assign(process.env,{VERCEL_ENV:"preview",VERCEL_URL:"generated-deployment.vercel.app"});
+  await import("fake-indexeddb/auto");
+  const storageDescriptor=Object.getOwnPropertyDescriptor(globalThis,"localStorage");
+  Object.defineProperty(globalThis,"localStorage",{configurable:true,value:{
+    getItem:(k:string)=>storage.get(k),setItem:(k:string,v:string)=>storage.set(k,v)}});
+  const {previewReviewAction,recoverCheckpoint}=await import("../lib/poju/session-authority/preview-checkpoint");
+  const {POST:init}=await import("../app/api/poju/session/route");
+  let dropped=0;
+  let duringEdit:(()=>Promise<void>)|undefined;
+
+
+  let auth="offline-user";
+  const baseAuth=require.resolve("../lib/auth/supabase-server");
+  const baseKV=require.resolve("../lib/kv/client");
+  require(baseAuth);require(baseKV);
+  const oldAuth=require.cache[baseAuth]!.exports, oldKV=require.cache[baseKV]!.exports;
+  require.cache[baseAuth]!.exports={getServerUser:async()=>auth?{id:auth}:null};
+  require.cache[baseKV]!.exports={...oldKV,durableKv:()=>({})};
+  const { projectDecisionUnderstandingBox } = await import("../lib/poju/decision-intake/ui-projection");
+  process.env.OPENROUTER_API_KEY = "local-transport-only";
+  let correctionId = "";
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("/api/poju/chat")) {
+      const opts={...init,headers:{...init?.headers,origin}};
+      const data=JSON.parse(String(init?.body));
+      if (!data.preview_op) return route(new URL(String(url),origin).href,opts);
+      const send=()=>postChat(new Request(new URL(String(url),origin),opts));
+      if(data.preview_op==="commit" && !dropped) {
+        auth="other";
+        assert.equal((await send()).status,403);
+        auth="offline-user";
+        const tamper={...data,preview_ticket:data.preview_ticket+"x"};
+        assert.equal((await postChat(new Request(new URL(String(url),origin),
+          {...opts,body:JSON.stringify(tamper)}))).status,403);
+        const applied=await send();
+        assert.equal(applied.status,200);
+        dropped++;
+        throw new Error("offline_lost_response");
+      }
+      return send();
+    }
+    assert.equal(String(url), "https://openrouter.ai/api/v1/responses");
+    if (duringEdit) { const verify=duringEdit; duringEdit=undefined; await verify(); }
+    const b = JSON.parse(String(init?.body));
+    assert.equal(b.stream,true);
+    assert.equal(b.model, "openai/gpt-6-luna");
+    assert.equal(b.reasoning.effort, "high");
+    assert.deepEqual(b.provider.only, ["azure", "openai"]);
+    assert.equal(b.provider.allow_fallbacks, false);
+    assert.equal(b.store, false);
+    const req = JSON.parse(b.input.find((m: { role: string }) => m.role === "user").content);
+    const statement = req.current_message.text;
+    const mode = req.special?.mode ?? (req.review_edit ? "review_edit" :
+      req.init_only ? "opening" : "ordinary");
+    requests.push(mode);
+    console.log("ASTRA outbound", mode, JSON.stringify({model:b.model,
+      reasoning:b.reasoning, provider:b.provider, stream:b.stream, store:b.store}));
+    const output = statement === E3B2A_BOUND_VAGUE_STATEMENT
+      ? e3b2aBoundVagueOutput(req, statement)
+      : mode === "pending_answer" ? e2dDedicatedStub(req, statement)
+      : statement === E3B1_CORRECTION_STATEMENT ? fixture.syntheticLightSpecialOutput({
+          request: req, statement, locale: "en", classification: "correction",
+          protectionKind: "valid_correction", askMode: "no_ask", next: null,
+          correction: {target_fact_id: correctionId, role_code: E3B1_OUTCOME_ROLE},
+          changes: [e2dLocatedChange({statement, quote: E3B1_CORRECTION_QUOTE,
+            role: E3B1_OUTCOME_ROLE, certainty: "explicit"})],
+        })
+      : e3aOpeningOrOrdinaryOutput({request:req, statement, opening:{
+          statement:fixture.MARCUS_PUBLIC_FIRST, volunteeredOpening:true}});
+    const response = { id:"gen-local-" + requests.length, status:"completed",
+      model:b.model, provider:"Azure", usage:{input_tokens:10,output_tokens:3,total_tokens:13},
+      output:[{type:"message",role:"assistant",content:[
+        {type:"output_text",text:JSON.stringify(output)}]}]};
+    return new Response("data: " + JSON.stringify({type:"response.completed",response}) +
+      "\n\ndata: [DONE]\n\n", {headers:{"Content-Type":"text/event-stream"}});
+  };
+  try {
+    await runWithSessionAuthorityStore(createMemorySessionAuthorityStore(),async()=>{
+      await fixture.setDi21DateClock(fixture.DI21_SYNTH_NOW);
+      const {previewScope}=await import("../lib/poju/session-authority/preview-scope");
+      const site=new Request(origin,{headers:{origin}});
+      assert.equal(await previewScope(site),undefined);
+      process.env.VERCEL_ENV="production";
+      assert.equal(await previewScope(new Request(origin)),undefined);
+      const other="https://generated-deployment.vercel.app";
+      assert.equal(await previewScope(new Request(origin,{headers:{origin:other}})),undefined);
+      assert.equal(await previewScope(new Request(other,{headers:{origin:other}})),undefined);
+      auth="";
+      assert.equal(await previewScope(site),undefined);
+      auth="offline-user";
+      assert.ok(await previewScope(site));
+      const {websiteInterview}=await import("../lib/poju/session-authority/local-interview");
+      const legacy=await initializeAuthoritativeSession({original_question:"existing",device_id:"legacy"});
+      assert.equal(await websiteInterview(site,{session:legacy.session_snapshot},true),undefined);
+      assert.equal((await requireAuthoritativeSession(legacy.session_id)).revision,legacy.revision);
+      const res=await init(new Request(origin+"/api/poju/session",{method:"POST",headers:{origin},
+        body:JSON.stringify({action:"init",original_question:fixture.MARCUS_PUBLIC_FIRST,device_id:"offline"})}));
+      assert.equal(res.status,200);
+      let session:POJUSessionState=(await res.json()).session;
+      const probe=(rev:number)=>postChat(new Request(origin+"/api/poju/chat?stream=1",{
+        method:"POST", headers:{origin},body:JSON.stringify({session:{...session,unlock_status:"unlocked"},
+          expected_revision:rev,client_turn_id:"bad",user_message:"probe"})}));
+      assert.equal((await probe(0)).status,403);
+      const {ensurePivotUnlockStamp}=await import("../lib/poju/session-authority/lifecycle");
+      assert.ok((await ensurePivotUnlockStamp(session.session_id)).ok);
+      auth="";
+      assert.equal((await probe(1)).status,403);
+      auth="offline-user";
+      const foreign=await postChat(new Request(origin+"/api/poju/chat?stream=1",{
+        method:"POST",headers:{origin:other},body:JSON.stringify({session,expected_revision:1})}));
+      assert.equal(foreign.status,403);
+      assert.equal(requests.length,0);
+      console.log("Development scope: custom host, authentication, origin, Pass, legacy isolation OK");
+      const conflict=await probe(0);
+      assert.equal(conflict.status,409);
+      assert.equal((await conflict.json()).code,"session_revision_conflict");
+      let revision=1;
+      session={...session,session_revision:revision,unlock_status:"unlocked"};
+
+      assert.ok((await requireAuthoritativeSession(session.session_id)).interview_preview);
+      const button=async()=>(await previewReviewAction(session)).action??null;
+      const click=(action:Record<string,unknown>)=>previewReviewAction(session,action);
+      async function post(statement: string) {
+        const before = requests.length;
+        const args = {session,revision,statement,clientTurnId:"local_turn_" + (revision-1),capture};
+        const response = revision === 1 ? await submitFreshFirst(args) : await submitE3AFollowup(args);
+        assert.ok(response.ok);
+        assert.ok(capture.sse_frames.some(row=>row.type==="interview_candidate"));
+        assert.equal(response.session_revision, revision+1);
+        revision = response.session_revision;
+        session = response.session;
+        const message = lastAssistant(session);
+        const question = session.decision_understanding?.last_sent_question;
+        const reading = await inspectLightInterviewDeliveryReadiness({
+          session, now:fixture.DI21_SYNTH_NOW,persist_ok:true});
+        const box = projectDecisionUnderstandingBox(session);
+        const status = { revision, mode:requests.at(-1), status:reading.disposition,
+          progress:box.progress_percent, focus:box.current_focus_label,
+          missing:reading.missing.length, options:message?.options?.length ?? 0,
+          facts:factCount(session), asked:session.decision_understanding?.budget?.session_asked_count };
+        console.log("ASTRA chat",JSON.stringify(status));
+        assert.equal(requests.length,before+1);
+        if (question && !e2dPendingActive(session)) assert.equal(status.options,3);
+        if (reading.disposition === "ready_for_review") assert.equal(status.options,0);
+        assert.equal(session.confirmation_events?.length ?? 0,0);
+        const server=await requireAuthoritativeSession(session.session_id);
+        assert.equal(server.revision,revision);
+        assert.equal(server.session_snapshot.messages.length,0);
+        assert.ok(!server.session_snapshot.decision_context);
+        assert.equal((await recoverCheckpoint(session))?.session?.session_revision,revision);
+      }
+      await post(fixture.MARCUS_PUBLIC_FIRST);
+      while (session.decision_understanding?.last_sent_question && revision < 10) {
+        assert.equal(await button(),null);
+        await post(ordinaryAnswerForPending(pendingFromSession(session)).statement);
+      }
+      assert.equal(revision,9);
+      const {sessionToPojuChatMessages}=await import("../lib/poju/chat-transcript-messages");
+      const bubbles=sessionToPojuChatMessages({session,deliveryPageActive:false,paintPendingUser:null});
+      assert.equal(bubbles.at(-1)?.id,lastAssistant(session)?.client_id);
+      assert.equal(bubbles.at(-1)?.content,lastAssistant(session)?.content);
+      const old = await button();
+      assert.ok(old);
+      duringEdit=async()=>{
+        assert.equal((await click(old)).ok,false);
+        assert.equal((await requireAuthoritativeSession(session.session_id)).interview_preview?.editing,true);
+      };
+      await post(E3B2A_BOUND_VAGUE_STATEMENT);
+      assert.equal(duringEdit,undefined);
+      assert.ok(e2dPendingActive(session));
+      assert.equal(await button(),null);
+      assert.equal((await click(old)).ok,false);
+      await post(E3B2A_RECOVERY_ANSWER);
+      assert.equal(requests.at(-1),"pending_answer");
+      assert.equal(e2dPendingActive(session),false);
+      const recovered = await button();
+      assert.ok(recovered);
+      assert.notEqual(old.confirmation_action_id,recovered.confirmation_action_id);
+      correctionId = session.decision_context?.reality_facts.find(f=>
+        f.fact_roles?.some(role=>role==="desired_outcome" || role===E3B1_OUTCOME_ROLE))?.fact_id ?? "";
+      assert.ok(correctionId);
+      await post(E3B1_CORRECTION_STATEMENT);
+      assert.equal(session.intake_answer_sources?.at(-1)?.interpretation?.model, "openai/gpt-6-luna");
+      const latest = await button();
+      assert.ok(latest);
+      assert.ok(lastAssistant(session)?.content?.includes(E3B1_CORRECTION_QUOTE));
+      assert.equal((await click(recovered)).ok,false);
+
+      const outcome = await click(latest);
+      assert.equal(outcome.schema,"m2.2-eight-page-v1");
+      const resumed=await recoverCheckpoint(session);
+      assert.equal(resumed?.schema,outcome.schema);
+      assert.equal(resumed?.session,undefined);
+      assert.equal(dropped,1);
+      const journal=await (await import("idb")).openDB("poju-preview-intake-v1",1);
+      const [entry]=await journal.getAll("turns");
+      journal.close();
+      const final={decisionContext:JSON.parse(require("node:zlib").gunzipSync(
+        Buffer.from(entry.ticket.split(".")[1],"base64url")).toString()).session.decision_context};
+      assert.equal(final.decisionContext.status,"final");
+      const frozenFacts = final.decisionContext.reality_facts;
+      const clarified = frozenFacts.filter(f => f.source_turn_id === "local_turn_8");
+      assert.equal(clarified.length,1);
+      assert.equal(clarified[0]?.statement,E3B2A_BOUND_VAGUE_QUOTE);
+      assert.equal(clarified[0]?.user_confirmed,true);
+      assert.equal(frozenFacts.find(f=>f.fact_id===correctionId)?.user_confirmed,false);
+      assert.equal(frozenFacts.find(f=>f.source_turn_id==="local_turn_10")?.user_confirmed,true);
+      assert.equal((await click(latest)).ok,false);
+      const head = await requireAuthoritativeSession(session.session_id);
+      assert.equal(head.revision,revision+1);
+      assert.equal(requests.length,revision-1);
+      console.log("ASTRA handoff",JSON.stringify({revision:head.revision,
+        schema:outcome.schema,calls:requests.length,live:0,lostResponse:dropped}));
+    });
+  } finally {
+    if (storageDescriptor) Object.defineProperty(globalThis,"localStorage",storageDescriptor);
+    else Reflect.deleteProperty(globalThis,"localStorage");
+    require.cache[baseAuth]!.exports=oldAuth;
+    require.cache[baseKV]!.exports=oldKV;
+    delete process.env.OPENROUTER_API_KEY;
+    clean();
+  }
+}
+
 async function main() {
   const b1RedOnly =
     process.argv.includes("--e2b-b1-red") ||
@@ -5399,6 +5736,14 @@ async function main() {
     process.env.POJU_AUTHORITY_SIGNING_SECRET = "di21-e2a-chat-route-test-secret";
   }
   fixture = await import("./fixtures/di21-light-interview");
+  if (process.argv.includes("--preview-interview-smoke")) {
+    try {
+      await runPreviewInterviewSmoke();
+    } finally {
+      await fixture.restoreDi21DateClock();
+    }
+    return;
+  }
 
   if (!b1RedOnly) {
   await check("normal_answer_e1_once_writes_next_ask_and_three_suggestions", async () => {
@@ -13942,6 +14287,7 @@ async function main() {
               role: E3B1_PAST_ATTEMPT_ROLE,
             };
             const beforeFacts = factCount(ready.trajectory.session);
+            const beforeAsked = budgetAsked(ready.trajectory.session);
             const beforeE1 = capture.e1_calls;
             const result = await e3b1SubmitReviewFollowup({
               adapter,
@@ -13953,6 +14299,14 @@ async function main() {
             });
             const pending = result.session.pending_answer_resolution;
             const item = pending?.unresolved_items?.[0] ?? null;
+            const plan = pending?.clarification_plan ?? null;
+            const sent =
+              result.session.decision_understanding?.last_sent_question ?? null;
+            const matchingClaim = e2dFuClaimRows(result.session).find(
+              (row) =>
+                row.plan_id === (plan?.plan_id ?? pending?.clarification_plan_id) &&
+                row.status === "confirmed",
+            );
             console.log(
               `E3B1_BOUND_VAGUE ${JSON.stringify({
                 authorization: openPastAttempt,
@@ -13996,10 +14350,26 @@ async function main() {
             const asr = e3b1TurnAsr(result.session, "e3b1_bound_vague");
             assert.ok(asr, "bound vague: dedicated review ASR required");
             assert.equal(asr?.turn_kind, "final_review_update");
+            assert.ok(
+              plan?.plan_id && plan.question_text,
+              "bound vague: legal clarification_plan required",
+            );
+            assert.equal(sent?.plan_id, plan!.plan_id);
+            assert.equal(sent?.question_text, plan!.question_text);
             assert.equal(
+              lastAssistant(result.session)?.content,
+              plan!.question_text,
+            );
+            assert.notEqual(
               lastAssistant(result.session)?.content,
               E3A_POST_STOP_BOUNDARY,
             );
+            assert.equal(budgetAsked(result.session), beforeAsked + 1);
+            assert.ok(
+              matchingClaim,
+              "bound vague: matching confirmed send claim required",
+            );
+            assert.equal(adapter.nextClickActionId(), null);
             await e3b1AssertIssuedActionUnbound({
               adapter,
               issuedActionId: issued!,
@@ -15392,6 +15762,1050 @@ async function main() {
         label: "e3b1_fu3_inbound_fact_statement",
         mutate: e3b1MutateInboundFactStatement,
       });
+    });
+
+    await check("e3b2a_bound_vague_clarification_must_be_sent", async () => {
+      const boundVagueStatement =
+        "I might have reviewed the written Austin offer, but I am not sure.";
+      const boundVagueQuote = "reviewed the written Austin offer";
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, adapter, {
+          buildReviewOutput: (request, statement) =>
+            fixture.syntheticLightSpecialOutput({
+              request: request as Parameters<
+                Fixture["syntheticLightSpecialOutput"]
+              >[0]["request"],
+              statement,
+              locale: "en",
+              classification: "vague_answer",
+              protectionKind: "valid_uncertain",
+              askMode: "no_ask",
+              changes: [
+                e2dLocatedChange({
+                  statement,
+                  quote: boundVagueQuote,
+                  role: E3B1_PAST_ATTEMPT_ROLE,
+                  certainty: "unclear",
+                }),
+              ],
+              next: null,
+            }),
+        }),
+        capture,
+        async () => {
+          const ready = await e3b1ReadyMarcus({
+            label: "e3b2a_bound_vague_send",
+            capture,
+            adapter,
+          });
+          const review = ready.inspected.summary!.ok
+            ? ready.inspected.summary!.review
+            : null;
+          assert.ok(review, "e3b2a: current D2 summary required");
+          const references = buildFinalReviewEditReferences({
+            session: ready.trajectory.session,
+            review: review!,
+            d1Authenticated: true,
+          });
+          const openPastAttempt = references.filter(
+            (row) =>
+              row.kind === "open_need" &&
+              row.need_id === E3B1_PAST_ATTEMPT_NEED &&
+              row.dir_id === "DIR-PAST-ATTEMPTS" &&
+              row.fact_role === "past_attempt" &&
+              row.role_code === E3B1_PAST_ATTEMPT_ROLE,
+          );
+          if (openPastAttempt.length !== 1) {
+            e2dBlock("e3b2a_precondition_blocked", {
+              reason: "bound_vague_past_attempt_open_need_not_unique",
+              references,
+              open_past_attempt: openPastAttempt,
+            });
+          }
+          const offsets = fixture.quoteOffsetsAgainstTrimmed(
+            boundVagueStatement,
+            boundVagueQuote,
+          );
+          const issuedClick = e3b1CaptureIssuedClick(
+            adapter,
+            ready.trajectory.session,
+            "e3b2a_bound_vague_send",
+          );
+          const issued = issuedClick.confirmation_action_id;
+          assert.ok(issued, "e3b2a: ready summary must issue an action");
+          reviewPlan.current = {
+            kind: "supplement",
+            statement: boundVagueStatement,
+            quote: boundVagueQuote,
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          };
+          const beforeFacts = factCount(ready.trajectory.session);
+          const beforeAsr = (ready.trajectory.session.intake_answer_sources ?? [])
+            .length;
+          const beforeAsked = budgetAsked(ready.trajectory.session);
+          const beforeClaims = e2dFuClaimRows(ready.trajectory.session).length;
+          const beforeSent =
+            ready.trajectory.session.decision_understanding?.last_sent_question
+              ?.plan_id ?? null;
+          const beforeE1 = capture.e1_calls;
+          const result = await e3b1SubmitReviewFollowup({
+            adapter,
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            statement: boundVagueStatement,
+            clientTurnId: "e3b2a_bound_vague_send",
+            capture,
+          });
+          const pending = result.session.pending_answer_resolution;
+          const item = pending?.unresolved_items?.[0] ?? null;
+          const plan = pending?.clarification_plan ?? null;
+          const asr = e3b1TurnAsr(result.session, "e3b2a_bound_vague_send");
+          const sent =
+            result.session.decision_understanding?.last_sent_question ?? null;
+          const claims = e2dFuClaimRows(result.session);
+          const matchingClaim = claims.find(
+            (row) =>
+              row.plan_id === (plan?.plan_id ?? pending?.clarification_plan_id) &&
+              row.status === "confirmed",
+          );
+          console.log(
+            `E3B2A_SEND ${JSON.stringify({
+              authorization: openPastAttempt,
+              source: {
+                statement: boundVagueStatement,
+                quote: boundVagueQuote,
+                source_start: offsets.source_start,
+                source_end: offsets.source_end,
+              },
+              request: capture.last_e1_request,
+              raw_output: capture.last_e1_output,
+              pending: e3b1PendingSnap(result.session),
+              clarification_plan: plan
+                ? {
+                    plan_id: plan.plan_id,
+                    question_text: plan.question_text,
+                    need_ids: [...(plan.need_ids ?? [])],
+                    dir_ids: [...(plan.dir_ids ?? [])],
+                    fact_role_codes: [...(plan.fact_role_codes ?? [])],
+                  }
+                : null,
+              clarification_plan_id: pending?.clarification_plan_id ?? null,
+              resolving_item_id: pending?.resolving_item_id ?? null,
+              final_review_c_bind: pending?.final_review_c_bind ?? null,
+              asr,
+              last_sent: sent
+                ? {
+                    plan_id: sent.plan_id,
+                    question_text: sent.question_text,
+                    dir_ids: [...(sent.dir_ids ?? [])],
+                    ddr_ids: [...(sent.ddr_ids ?? [])],
+                  }
+                : null,
+              revision_before: ready.trajectory.revision,
+              revision_after: result.session_revision,
+              asked_before: beforeAsked,
+              asked_after: budgetAsked(result.session),
+              claims_before: beforeClaims,
+              claims_after: claims.map((row) => ({
+                plan_id: row.plan_id,
+                status: row.status,
+              })),
+              assistant: lastAssistant(result.session)?.content ?? null,
+              adapter: e3b1AdapterSnap(adapter),
+            })}`,
+          );
+          assert.equal(result.ok, true);
+          const complete = assertRealRoute(capture);
+          assert.equal(
+            result.session_revision,
+            ready.trajectory.revision + 1,
+            "e3b2a: CAS must advance exactly one revision",
+          );
+          assert.equal(complete.session_revision, result.session_revision);
+          const server = await requireAuthoritativeSession(
+            result.session.session_id,
+          );
+          assert.equal(server.revision, result.session_revision);
+          assert.equal(capture.e1_calls, beforeE1 + 1);
+          assert.equal(capture.old_primary_calls, 0);
+          assert.equal(factCount(result.session), beforeFacts);
+          assert.equal(
+            e3b1TurnFacts(result.session, "e3b2a_bound_vague_send").length,
+            0,
+            "e3b2a: bound vague must not invent an explicit fact",
+          );
+          assert.ok(
+            pending,
+            "e3b2a: real pending_answer_resolution required",
+          );
+          assert.equal(pending?.status, "pending");
+          assert.equal((pending?.unresolved_items.length ?? 0) >= 1, true);
+          assert.equal(item?.source_turn_id, "e3b2a_bound_vague_send");
+          assert.equal(item?.source_quote, boundVagueQuote);
+          assert.equal(item?.located_start, offsets.source_start);
+          assert.equal(item?.located_end, offsets.source_end);
+          assert.equal(
+            (item?.authorized_role_codes ?? []).includes(E3B1_PAST_ATTEMPT_ROLE),
+            true,
+          );
+          assert.ok(asr, "e3b2a: dedicated review ASR required");
+          assert.equal(asr?.turn_kind, "final_review_update");
+          assert.equal(asr?.raw_user_statement, boundVagueStatement);
+          assert.ok(
+            asr?.final_review_update,
+            "e3b2a: dedicated review ASR bind required",
+          );
+          assert.equal(
+            (result.session.intake_answer_sources ?? []).length,
+            beforeAsr + 1,
+          );
+          assert.equal(item?.reason, "unclear_certainty");
+          assert.ok(
+            pending?.final_review_c_bind,
+            "e3b2a: real final_review_c_bind required",
+          );
+          assert.equal(
+            pending?.final_review_c_bind?.source_turn_id,
+            "e3b2a_bound_vague_send",
+          );
+          if (
+            !plan ||
+            typeof plan.plan_id !== "string" ||
+            !plan.plan_id.trim() ||
+            typeof plan.question_text !== "string" ||
+            !plan.question_text.trim() ||
+            pending?.clarification_plan_id !== plan.plan_id ||
+            pending?.resolving_item_id !== item?.item_id ||
+            plan.collection_mode !== "clarification"
+          ) {
+            throw new Error(
+              `STOP: e3b2a actual pending has no legal clarification_plan ${JSON.stringify({
+                pending_status: pending?.status ?? null,
+                clarification_plan_id: pending?.clarification_plan_id ?? null,
+                clarification_plan: plan,
+                resolving_item_id: pending?.resolving_item_id ?? null,
+                pending_authorized_dir_ids: pending?.authorized_dir_ids ?? null,
+                pending_authorized_role_codes:
+                  pending?.authorized_role_codes ?? null,
+                item,
+                item_reason: item?.reason ?? null,
+                item_authorized_dir_ids: item?.authorized_dir_ids ?? null,
+                item_authorized_ddr_ids: item?.authorized_ddr_ids ?? null,
+                last_sent: sent
+                  ? {
+                      plan_id: sent.plan_id,
+                      question_text: sent.question_text,
+                      dir_ids: [...(sent.dir_ids ?? [])],
+                      ddr_ids: [...(sent.ddr_ids ?? [])],
+                    }
+                  : null,
+                asr,
+                final_review_c_bind: pending?.final_review_c_bind ?? null,
+                assistant: lastAssistant(result.session)?.content ?? null,
+              })}`,
+            );
+          }
+          assert.equal(
+            sent?.plan_id,
+            plan.plan_id,
+            "e3b2a: clarification plan must actually be sent",
+          );
+          assert.equal(
+            sent?.question_text,
+            plan.question_text,
+            "e3b2a: sent question must reuse the existing plan text",
+          );
+          assert.notEqual(
+            sent?.plan_id,
+            beforeSent,
+            "e3b2a: clarification send must not reuse the prior sent plan",
+          );
+          assert.equal(
+            lastAssistant(result.session)?.content,
+            plan.question_text,
+            "e3b2a: assistant must display the authorized clarification question",
+          );
+          assert.notEqual(
+            lastAssistant(result.session)?.content,
+            E3A_POST_STOP_BOUNDARY,
+            "e3b2a: protection copy must not replace the clarification send",
+          );
+          assert.equal(
+            budgetAsked(result.session),
+            beforeAsked + 1,
+            "e3b2a: clarification send must consume one question budget",
+          );
+          assert.ok(
+            matchingClaim,
+            "e3b2a: matching confirmed send claim required",
+          );
+          assert.equal(
+            adapter.nextClickActionId(),
+            null,
+            "e3b2a: clarification must not issue a confirmable summary action",
+          );
+          await e3b1AssertIssuedActionUnbound({
+            adapter,
+            issuedActionId: issued!,
+            session: result.session,
+            review: issuedClick.review,
+            label: "e3b2a_bound_vague_send",
+          });
+          assertZeroE3ASideEffects(
+            result.session,
+            capture,
+            "e3b2a_bound_vague_send",
+          );
+        },
+      );
+    });
+
+    await check("e3b2a_reject_unauthorized_source_does_not_send", async () => {
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, adapter, {
+          buildReviewOutput: (request, statement) =>
+            e3b2aBoundVagueOutput(
+              request,
+              statement,
+              undefined,
+              "v1/dir/DIR-UNAUTHORIZED/role/past_attempt",
+            ),
+        }),
+        capture,
+        async () => {
+          const ready = await e3b1ReadyMarcus({
+            label: "e3b2a_reject_unauthorized",
+            capture,
+            adapter,
+          });
+          const issuedClick = e3b1CaptureIssuedClick(
+            adapter,
+            ready.trajectory.session,
+            "e3b2a_reject_unauthorized",
+          );
+          reviewPlan.current = {
+            kind: "supplement",
+            statement: E3B2A_BOUND_VAGUE_STATEMENT,
+            quote: E3B2A_BOUND_VAGUE_QUOTE,
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          };
+          const beforeAsked = budgetAsked(ready.trajectory.session);
+          const beforeClaims = e2dFuClaimRows(ready.trajectory.session).length;
+          const result = await e3b1SubmitReviewFollowup({
+            adapter,
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            statement: E3B2A_BOUND_VAGUE_STATEMENT,
+            clientTurnId: "e3b2a_reject_unauthorized",
+            capture,
+          });
+          assert.equal(result.ok, true);
+          assert.equal(
+            e3b2aClarificationWasSent(
+              result.session,
+              "e3b2a_reject_unauthorized",
+            ),
+            false,
+            "unauthorized source must not send clarification",
+          );
+          assert.equal(
+            lastAssistant(result.session)?.content,
+            E3A_POST_STOP_BOUNDARY,
+          );
+          assert.equal(budgetAsked(result.session), beforeAsked);
+          assert.equal(e2dFuClaimRows(result.session).length, beforeClaims);
+          assert.equal(adapter.nextClickActionId(), null);
+          await e3b1AssertIssuedActionUnbound({
+            adapter,
+            issuedActionId: issuedClick.confirmation_action_id!,
+            session: result.session,
+            review: issuedClick.review,
+            label: "e3b2a_reject_unauthorized",
+          });
+          assertZeroE3ASideEffects(
+            result.session,
+            capture,
+            "e3b2a_reject_unauthorized",
+          );
+        },
+      );
+    });
+
+    await check("e3b2a_reject_locator_damage_does_not_send", async () => {
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, adapter, {
+          buildReviewOutput: (request, statement) =>
+            e3b2aBoundVagueOutput(request, statement, (output) => {
+              const answer = output.answer as {
+                changes?: Array<{ source_start?: number; source_end?: number }>;
+              };
+              if (answer?.changes?.[0]) {
+                answer.changes[0].source_start = 0;
+                answer.changes[0].source_end = 4;
+              }
+              return output;
+            }),
+        }),
+        capture,
+        async () => {
+          const ready = await e3b1ReadyMarcus({
+            label: "e3b2a_reject_locator",
+            capture,
+            adapter,
+          });
+          const issuedClick = e3b1CaptureIssuedClick(
+            adapter,
+            ready.trajectory.session,
+            "e3b2a_reject_locator",
+          );
+          reviewPlan.current = {
+            kind: "supplement",
+            statement: E3B2A_BOUND_VAGUE_STATEMENT,
+            quote: E3B2A_BOUND_VAGUE_QUOTE,
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          };
+          const beforeAsked = budgetAsked(ready.trajectory.session);
+          const beforeClaims = e2dFuClaimRows(ready.trajectory.session).length;
+          const result = await e3b1SubmitReviewFollowup({
+            adapter,
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            statement: E3B2A_BOUND_VAGUE_STATEMENT,
+            clientTurnId: "e3b2a_reject_locator",
+            capture,
+          });
+          assert.equal(result.ok, true);
+          assert.equal(
+            e3b2aClarificationWasSent(result.session, "e3b2a_reject_locator"),
+            false,
+            "damaged locator must not send clarification",
+          );
+          assert.equal(
+            lastAssistant(result.session)?.content,
+            E3A_POST_STOP_BOUNDARY,
+          );
+          assert.equal(budgetAsked(result.session), beforeAsked);
+          assert.equal(e2dFuClaimRows(result.session).length, beforeClaims);
+          assert.equal(adapter.nextClickActionId(), null);
+          await e3b1AssertIssuedActionUnbound({
+            adapter,
+            issuedActionId: issuedClick.confirmation_action_id!,
+            session: result.session,
+            review: issuedClick.review,
+            label: "e3b2a_reject_locator",
+          });
+          assertZeroE3ASideEffects(
+            result.session,
+            capture,
+            "e3b2a_reject_locator",
+          );
+        },
+      );
+    });
+
+    await check("e3b2a_reject_budget_exhausted_does_not_send", async () => {
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, adapter, {
+          buildReviewOutput: (request, statement) =>
+            e3b2aBoundVagueOutput(request, statement),
+        }),
+        capture,
+        async () => {
+          const ready = await e3b1ReadyMarcus({
+            label: "e3b2a_reject_budget",
+            capture,
+            adapter,
+          });
+          const issuedClick = e3b1CaptureIssuedClick(
+            adapter,
+            ready.trajectory.session,
+            "e3b2a_reject_budget",
+          );
+          const hardLimit =
+            ready.trajectory.session.decision_understanding?.budget
+              .hard_budget_limit;
+          assert.equal(typeof hardLimit, "number");
+          const tampered = e2dFuWithBudgetPatch(
+            ready.trajectory.session,
+            (budget) => ({
+              ...budget,
+              session_asked_count: hardLimit!,
+            }),
+          );
+          reviewPlan.current = {
+            kind: "supplement",
+            statement: E3B2A_BOUND_VAGUE_STATEMENT,
+            quote: E3B2A_BOUND_VAGUE_QUOTE,
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          };
+          const beforeClaims = e2dFuClaimRows(tampered).length;
+          const result = await e3b1SubmitReviewFollowup({
+            adapter,
+            session: tampered,
+            revision: ready.trajectory.revision,
+            statement: E3B2A_BOUND_VAGUE_STATEMENT,
+            clientTurnId: "e3b2a_reject_budget",
+            capture,
+          });
+          assert.equal(result.ok, true);
+          assert.equal(
+            e3b2aClarificationWasSent(result.session, "e3b2a_reject_budget"),
+            false,
+            "exhausted budget must not send clarification",
+          );
+          assert.equal(
+            lastAssistant(result.session)?.content,
+            E3A_POST_STOP_BOUNDARY,
+          );
+          assert.equal(budgetAsked(result.session), hardLimit);
+          assert.equal(e2dFuClaimRows(result.session).length, beforeClaims);
+          assert.equal(adapter.nextClickActionId(), null);
+          await e3b1AssertIssuedActionUnbound({
+            adapter,
+            issuedActionId: issuedClick.confirmation_action_id!,
+            session: result.session,
+            review: issuedClick.review,
+            label: "e3b2a_reject_budget",
+          });
+          assertZeroE3ASideEffects(
+            result.session,
+            capture,
+            "e3b2a_reject_budget",
+          );
+        },
+      );
+    });
+
+    await check("e3b2a_reject_existing_claim_does_not_send", async () => {
+      const capture = emptyCapture();
+      const reviewPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const adapter = createLightInterviewReviewTurn();
+      const turnId = "e3b2a_reject_claimed";
+      const existingPlanId = `qp_certainty_clarify_${turnId}_${turnId}#0`;
+      await withIsolatedRoute(
+        e3b1Hooks(capture, reviewPlan, adapter, {
+          buildReviewOutput: (request, statement) =>
+            e3b2aBoundVagueOutput(request, statement),
+        }),
+        capture,
+        async () => {
+          const ready = await e3b1ReadyMarcus({
+            label: "e3b2a_reject_claimed",
+            capture,
+            adapter,
+          });
+          const issuedClick = e3b1CaptureIssuedClick(
+            adapter,
+            ready.trajectory.session,
+            "e3b2a_reject_claimed",
+          );
+          const tampered = e2dFuWithBudgetPatch(
+            ready.trajectory.session,
+            (budget) => ({
+              ...budget,
+              clarification_claims: [
+                ...(budget.clarification_claims ?? []),
+                {
+                  plan_id: existingPlanId,
+                  status: "confirmed",
+                  claimed_at: fixture.DI21_SYNTH_NOW,
+                  confirmed_at: fixture.DI21_SYNTH_NOW,
+                  send_event_id: "e3b2a_foreign_send",
+                },
+              ],
+            }),
+          );
+          reviewPlan.current = {
+            kind: "supplement",
+            statement: E3B2A_BOUND_VAGUE_STATEMENT,
+            quote: E3B2A_BOUND_VAGUE_QUOTE,
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          };
+          const beforeAsked = budgetAsked(tampered);
+          const result = await e3b1SubmitReviewFollowup({
+            adapter,
+            session: tampered,
+            revision: ready.trajectory.revision,
+            statement: E3B2A_BOUND_VAGUE_STATEMENT,
+            clientTurnId: turnId,
+            capture,
+          });
+          const kept = e2dFuClaimRows(result.session).find(
+            (row) => row.plan_id === existingPlanId,
+          );
+          assert.equal(result.ok, true);
+          assert.equal(
+            e3b2aClarificationWasSent(result.session, turnId),
+            false,
+            "existing claim must not send clarification again",
+          );
+          assert.equal(
+            lastAssistant(result.session)?.content,
+            E3A_POST_STOP_BOUNDARY,
+          );
+          assert.equal(budgetAsked(result.session), beforeAsked);
+          assert.equal(kept?.status, "confirmed");
+          assert.equal(kept?.send_event_id, "e3b2a_foreign_send");
+          assert.equal(adapter.nextClickActionId(), null);
+          await e3b1AssertIssuedActionUnbound({
+            adapter,
+            issuedActionId: issuedClick.confirmation_action_id!,
+            session: result.session,
+            review: issuedClick.review,
+            label: "e3b2a_reject_claimed",
+          });
+          assertZeroE3ASideEffects(
+            result.session,
+            capture,
+            "e3b2a_reject_claimed",
+          );
+        },
+      );
+    });
+
+    await check("e3b2a_cancel_replay_and_cas_fail_do_not_publish_send", async () => {
+      const cancelCapture = emptyCapture();
+      const cancelPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const cancelAdapter = createLightInterviewReviewTurn();
+      await withIsolatedRoute(
+        e3b1Hooks(cancelCapture, cancelPlan, cancelAdapter, {
+          buildReviewOutput: (request, statement) =>
+            e3b2aBoundVagueOutput(request, statement),
+        }),
+        cancelCapture,
+        async () => {
+          const ready = await e3b1ReadyMarcus({
+            label: "e3b2a_cancel",
+            capture: cancelCapture,
+            adapter: cancelAdapter,
+          });
+          cancelPlan.current = {
+            kind: "supplement",
+            statement: E3B2A_BOUND_VAGUE_STATEMENT,
+            quote: E3B2A_BOUND_VAGUE_QUOTE,
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          };
+          const before = await requireAuthoritativeSession(
+            ready.trajectory.session.session_id,
+          );
+          const controller = new AbortController();
+          controller.abort();
+          let thrown: unknown = null;
+          try {
+            await e3b1SubmitReviewFollowup({
+              adapter: cancelAdapter,
+              session: ready.trajectory.session,
+              revision: ready.trajectory.revision,
+              statement: E3B2A_BOUND_VAGUE_STATEMENT,
+              clientTurnId: "e3b2a_cancel",
+              capture: cancelCapture,
+              signal: controller.signal,
+            });
+          } catch (err) {
+            thrown = err;
+          }
+          const server = await requireAuthoritativeSession(
+            ready.trajectory.session.session_id,
+          );
+          assert.ok(thrown instanceof Error);
+          assert.equal(
+            cancelCapture.sse_frames.some((row) => row.type === "complete"),
+            false,
+          );
+          assert.equal(server.revision, before.revision);
+          assert.equal(server.last_committed_turn_id, before.last_committed_turn_id);
+          assert.equal(cancelAdapter.nextClickActionId(), null);
+        },
+      );
+
+      const replayCapture = emptyCapture();
+      const replayPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const replayAdapter = createLightInterviewReviewTurn();
+      await withIsolatedRoute(
+        e3b1Hooks(replayCapture, replayPlan, replayAdapter, {
+          buildReviewOutput: (request, statement) =>
+            e3b2aBoundVagueOutput(request, statement),
+        }),
+        replayCapture,
+        async () => {
+          const ready = await e3b1ReadyMarcus({
+            label: "e3b2a_replay",
+            capture: replayCapture,
+            adapter: replayAdapter,
+          });
+          replayPlan.current = {
+            kind: "supplement",
+            statement: E3B2A_BOUND_VAGUE_STATEMENT,
+            quote: E3B2A_BOUND_VAGUE_QUOTE,
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          };
+          const first = await e3b1SubmitReviewFollowup({
+            adapter: replayAdapter,
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            statement: E3B2A_BOUND_VAGUE_STATEMENT,
+            clientTurnId: "e3b2a_replay",
+            capture: replayCapture,
+          });
+          assert.equal(first.ok, true);
+          assert.equal(
+            e3b2aClarificationWasSent(first.session, "e3b2a_replay"),
+            true,
+          );
+          const askedAfterFirst = budgetAsked(first.session);
+          const claimsAfterFirst = e2dFuClaimRows(first.session).length;
+          const beforeReplayE1 = replayCapture.e1_calls;
+          const replay = await submitE3AFollowup({
+            session: first.session,
+            revision: first.session_revision,
+            statement: E3B2A_BOUND_VAGUE_STATEMENT,
+            clientTurnId: "e3b2a_replay",
+            capture: replayCapture,
+            appendMessage: false,
+          });
+          assert.equal(replay.turn_idempotent, true);
+          assert.equal(replayCapture.e1_calls, beforeReplayE1);
+          assert.equal(budgetAsked(replay.session), askedAfterFirst);
+          assert.equal(e2dFuClaimRows(replay.session).length, claimsAfterFirst);
+          const server = await requireAuthoritativeSession(
+            first.session.session_id,
+          );
+          assert.equal(server.revision, first.session_revision);
+          assert.equal(replayAdapter.nextClickActionId(), null);
+        },
+      );
+
+      const persistCapture = emptyCapture();
+      const persistPlan: { current: E3B1ReviewUpdatePlan | null } = {
+        current: null,
+      };
+      const persistAdapter = createLightInterviewReviewTurn();
+      const armed = { current: false };
+      const sessionId = { current: "" };
+      const expectedRevision = { current: 8 };
+      const log: Array<Record<string, unknown>> = [];
+      const hits = { count: 0 };
+      const store = wrapMemoryStoreWithIntakeCasOutageLive({
+        armed,
+        sessionId,
+        expectedRevision,
+        turnId: "e3b2a_cas_fault",
+        log,
+        hits,
+      });
+      await withIsolatedRoute(
+        e3b1Hooks(persistCapture, persistPlan, persistAdapter, {
+          buildReviewOutput: (request, statement) =>
+            e3b2aBoundVagueOutput(request, statement),
+        }),
+        persistCapture,
+        async () => {
+          const ready = await e3b1ReadyMarcus({
+            label: "e3b2a_cas_fault",
+            capture: persistCapture,
+            adapter: persistAdapter,
+          });
+          sessionId.current = ready.trajectory.session.session_id;
+          expectedRevision.current = ready.trajectory.revision;
+          const before = await requireAuthoritativeSession(
+            ready.trajectory.session.session_id,
+          );
+          const beforeBaseline = e3b1CommittedAuthoritySnap(persistAdapter);
+          armed.current = true;
+          persistPlan.current = {
+            kind: "supplement",
+            statement: E3B2A_BOUND_VAGUE_STATEMENT,
+            quote: E3B2A_BOUND_VAGUE_QUOTE,
+            role: E3B1_PAST_ATTEMPT_ROLE,
+          };
+          let thrown: unknown = null;
+          try {
+            await e3b1SubmitReviewFollowup({
+              adapter: persistAdapter,
+              session: ready.trajectory.session,
+              revision: ready.trajectory.revision,
+              statement: E3B2A_BOUND_VAGUE_STATEMENT,
+              clientTurnId: "e3b2a_cas_fault",
+              capture: persistCapture,
+            });
+          } catch (err) {
+            thrown = err;
+          }
+          const server = await requireAuthoritativeSession(
+            ready.trajectory.session.session_id,
+          );
+          assert.ok(thrown instanceof ClientSessionAuthorityError);
+          assert.equal(hits.count, 1);
+          assert.equal(server.revision, before.revision);
+          assert.equal(server.last_committed_turn_id, before.last_committed_turn_id);
+          assert.equal(server.snapshot_hash, before.snapshot_hash);
+          assert.equal(persistAdapter.nextClickActionId(), null);
+          assert.deepEqual(
+            e3b1CommittedAuthoritySnap(persistAdapter),
+            beforeBaseline,
+          );
+          armed.current = false;
+          const retry = await e3b1SubmitReviewFollowup({
+            adapter: persistAdapter,
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            statement: E3B2A_BOUND_VAGUE_STATEMENT,
+            clientTurnId: "e3b2a_cas_retry",
+            capture: persistCapture,
+          });
+          assert.equal(retry.ok, true);
+          assert.equal(
+            e3b2aClarificationWasSent(retry.session, "e3b2a_cas_retry"),
+            true,
+          );
+          assert.equal(persistAdapter.nextClickActionId(), null);
+        },
+        store,
+      );
+    });
+
+    await check("e3b2a_recovery_from_successful_send_pending_answer_red", async () => {
+      const capture = emptyCapture();
+      const adapter = createLightInterviewReviewTurn();
+      await withIsolatedRoute(
+        e3b2aRecoveryHooks(capture, adapter),
+        capture,
+        async () => {
+          const ready = await e3b1ReadyMarcus({
+            label: "e3b2a_recovery",
+            capture,
+            adapter,
+          });
+          const issuedClick = e3b1CaptureIssuedClick(
+            adapter,
+            ready.trajectory.session,
+            "e3b2a_recovery",
+          );
+          const send = await e3b1SubmitReviewFollowup({
+            adapter,
+            session: ready.trajectory.session,
+            revision: ready.trajectory.revision,
+            statement: E3B2A_BOUND_VAGUE_STATEMENT,
+            clientTurnId: "e3b2a_recovery_send",
+            capture,
+          });
+          const sendPending = send.session.pending_answer_resolution;
+          const sendPlan = sendPending?.clarification_plan ?? null;
+          if (
+            send.ok !== true ||
+            !e3b2aClarificationWasSent(send.session, "e3b2a_recovery_send") ||
+            !sendPlan?.question_text ||
+            sendPending?.status !== "pending" ||
+            !sendPending.final_review_c_bind
+          ) {
+            throw new Error(
+              `STOP: e3b2a recovery diagnostic requires a real successful send ${JSON.stringify({
+                send_ok: send.ok,
+                pending: e3b1PendingSnap(send.session),
+                last_sent:
+                  send.session.decision_understanding?.last_sent_question ?? null,
+                assistant: lastAssistant(send.session)?.content ?? null,
+                adapter: e3b1AdapterSnap(adapter),
+              })}`,
+            );
+          }
+          const originalItem = sendPending.unresolved_items[0] ?? null;
+          const beforeRecoveryE1 = capture.e1_calls;
+          const beforeRecoveryFacts = factCount(send.session);
+          const beforeRecoveryAsr = (send.session.intake_answer_sources ?? [])
+            .length;
+          capture.last_e1_request = null;
+          capture.last_e1_output = null;
+          let recovery: Awaited<ReturnType<typeof e3b1SubmitReviewFollowup>> | null =
+            null;
+          let thrown: unknown = null;
+          try {
+            recovery = await e3b1SubmitReviewFollowup({
+              adapter,
+              session: send.session,
+              revision: send.session_revision,
+              statement: E3B2A_RECOVERY_ANSWER,
+              clientTurnId: "e3b2a_recovery_answer",
+              capture,
+            });
+          } catch (err) {
+            thrown = err;
+          }
+          const after = recovery?.session ?? send.session;
+          const recoveryAsr = e3b1TurnAsr(after, "e3b2a_recovery_answer");
+          const originalAsr = e3b1TurnAsr(after, "e3b2a_recovery_send");
+          const boundFact = (after.decision_context?.reality_facts ?? []).find(
+            (row) => row.source_turn_id === "e3b2a_recovery_send",
+          );
+          const recoveryFact = (after.decision_context?.reality_facts ?? []).find(
+            (row) => row.source_turn_id === "e3b2a_recovery_answer",
+          );
+          const request = capture.last_e1_request as
+            | {
+                special?: { mode?: string; context?: Record<string, unknown> };
+                review_edit?: unknown;
+              }
+            | null;
+          let inspected: Awaited<ReturnType<typeof inspectE3ARound>> | null =
+            null;
+          let inspectError: string | null = null;
+          if (recovery?.ok) {
+            try {
+              inspected = await inspectE3ARound({
+                session: after,
+                revision: recovery.session_revision,
+                label: "e3b2a_recovery_after",
+              });
+            } catch (err) {
+              inspectError = err instanceof Error ? err.message : String(err);
+            }
+          }
+          const dump = {
+            send: {
+              plan_id: sendPlan.plan_id,
+              question_text: sendPlan.question_text,
+              pending_status: sendPending.status,
+              item_id: originalItem?.item_id ?? null,
+              source_turn_id: originalItem?.source_turn_id ?? null,
+              revision: send.session_revision,
+            },
+            recovery_statement: E3B2A_RECOVERY_ANSWER,
+            thrown: thrown instanceof Error ? thrown.message : thrown,
+            recovery_ok: recovery?.ok ?? false,
+            revision_after: recovery?.session_revision ?? null,
+            e1_delta: capture.e1_calls - beforeRecoveryE1,
+            old_primary_calls: capture.old_primary_calls,
+            request_special_mode: request?.special?.mode ?? null,
+            request_special_context: request?.special?.context ?? null,
+            request_has_review_edit: Boolean(request?.review_edit),
+            raw_output: capture.last_e1_output,
+            classification:
+              (capture.last_e1_output?.answer as { classification?: string } | undefined)
+                ?.classification ??
+              recoveryAsr?.classification ??
+              null,
+            pending_after: e3b1PendingSnap(after),
+            pending_status: after.pending_answer_resolution?.status ?? null,
+            recovery_asr: recoveryAsr,
+            original_asr: originalAsr,
+            asr_count_before: beforeRecoveryAsr,
+            asr_count_after: (after.intake_answer_sources ?? []).length,
+            facts_before: beforeRecoveryFacts,
+            facts_after: factCount(after),
+            bound_original_fact: boundFact
+              ? {
+                  fact_id: boundFact.fact_id,
+                  statement: boundFact.statement,
+                  source_turn_id: boundFact.source_turn_id ?? null,
+                }
+              : null,
+            recovery_turn_fact: recoveryFact
+              ? {
+                  fact_id: recoveryFact.fact_id,
+                  statement: recoveryFact.statement,
+                  source_turn_id: recoveryFact.source_turn_id ?? null,
+                }
+              : null,
+            assistant: lastAssistant(after)?.content ?? null,
+            adapter: e3b1AdapterSnap(adapter),
+            has_accepted_summary: adapter.hasAcceptedSummary(),
+            next_action: adapter.nextClickActionId(),
+            inspected_summary_ok: inspected?.summary?.ok ?? null,
+            inspect_error: inspectError,
+            last_sent:
+              after.decision_understanding?.last_sent_question?.plan_id ?? null,
+          };
+          console.log(`E3B2A_RECOVERY ${JSON.stringify(dump)}`);
+          if (thrown || !recovery?.ok) {
+            throw new Error(
+              `RED: e3b2a recovery POST did not complete ${JSON.stringify(dump)}`,
+            );
+          }
+          assertRealRoute(capture);
+          const server = await requireAuthoritativeSession(after.session_id);
+          assert.equal(server.revision, recovery.session_revision);
+          const enteredDedicatedPending =
+            dump.e1_delta === 1 &&
+            dump.old_primary_calls === 0 &&
+            dump.request_special_mode === "pending_answer";
+          if (!enteredDedicatedPending) {
+            throw new Error(
+              `RED: e3b2a recovery did not enter E2-D pending_answer E1 ${JSON.stringify(dump)}`,
+            );
+          }
+          assert.equal(
+            request?.special?.context?.item_id,
+            originalItem?.item_id,
+            `RED: pending_answer item identity mismatch ${JSON.stringify(dump)}`,
+          );
+          assert.equal(
+            request?.special?.context?.source_turn_id,
+            originalItem?.source_turn_id,
+            `RED: pending_answer source identity mismatch ${JSON.stringify(dump)}`,
+          );
+          if (!recoveryAsr) {
+            throw new Error(
+              `RED: e3b2a recovery missing dedicated ASR ${JSON.stringify(dump)}`,
+            );
+          }
+          assert.equal(recoveryAsr.raw_user_statement, E3B2A_RECOVERY_ANSWER);
+          assert.equal(recovery.session_revision, send.session_revision + 1);
+          assert.equal(recoveryAsr.sent_question_id, sendPlan.plan_id);
+          assert.equal(recoveryAsr.turn_kind, "pending_clarification");
+          assert.equal(recoveryAsr.locators[0]?.source_turn_id, "e3b2a_recovery_send");
+          assert.equal(recoveryAsr.locators[0]?.source_quote, E3B2A_BOUND_VAGUE_QUOTE);
+          assert.equal(originalAsr?.writes.length, 0);
+          assert.equal(boundFact?.statement, E3B2A_BOUND_VAGUE_QUOTE);
+          assert.equal(originalAsr?.raw_user_statement, E3B2A_BOUND_VAGUE_STATEMENT);
+          assert.equal(inspected?.summary?.ok, true);
+          if (!boundFact || e2dPendingActive(after)) {
+            throw new Error(
+              `RED: e3b2a recovery did not write the original pending item ${JSON.stringify(dump)}`,
+            );
+          }
+          if (
+            adapter.nextClickActionId() == null ||
+            adapter.hasAcceptedSummary() !== true ||
+            lastAssistant(after)?.content === E3A_POST_STOP_BOUNDARY
+          ) {
+            throw new Error(
+              `RED: e3b2a recovery D2 hold/summary/action not restored ${JSON.stringify(dump)}`,
+            );
+          }
+          assert.notEqual(
+            adapter.nextClickActionId(),
+            issuedClick.confirmation_action_id,
+            `RED: recovered summary must issue a new action ${JSON.stringify(dump)}`,
+          );
+          assertZeroE3ASideEffects(after, capture, "e3b2a_recovery");
+        },
+      );
     });
 
     await check("e3b1_uninjected_candidate_path_stays_isolated", async () => {

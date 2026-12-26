@@ -10,6 +10,7 @@ import type { POJUActionRecommendationsData } from "@/lib/archive/archive-servic
 import type { POJUSessionState } from "@/lib/poju/types";
 import type { UserProfile } from "@/lib/profile/types";
 import { POJUIntakeTerminalError } from "@/lib/poju/intake-terminal";
+import { websiteInterview } from "@/lib/poju/session-authority/local-interview";
 import { executeAuthoritativeChatTurn } from "@/lib/poju/session-authority/chat";
 import {
   SessionAuthorityError,
@@ -30,6 +31,11 @@ export async function POST(req: Request) {
   const streamMode = url.searchParams.get("stream") === "1";
 
   const body = (await req.json().catch(() => ({}))) as {
+    preview_ticket?: string;
+    preview_op?: "commit" | "status" | "confirm";
+    assistant?: unknown;
+    content?: unknown;
+    event?: unknown;
     locale?: string;
     userProfile?: UserProfile | null;
     session?: POJUSessionState;
@@ -51,8 +57,21 @@ export async function POST(req: Request) {
     );
   }
 
+  let interview;
+  try {
+    const input = {...body, session:body.session};
+    const resolved = await websiteInterview(req, input, streamMode);
+    body.session = input.session;
+    if (resolved?.reply) return NextResponse.json(resolved.reply, {headers:{"Cache-Control":"no-store"}});
+    // Preserve the authenticated browser baseline selected by the Preview gate.
+    interview = resolved;
+  } catch (error) {
+    if (error instanceof SessionAuthorityError)
+      return NextResponse.json(error.toBody(),{status:httpStatusForAuthorityError(error)});
+    return NextResponse.json({error:"interview_authority_unavailable"}, {status:403});
+  }
   if (streamMode) {
-    return createPojuChatStreamResponse(body, req.signal);
+    return createPojuChatStreamResponse(body, req.signal, interview?.run);
   }
 
   try {

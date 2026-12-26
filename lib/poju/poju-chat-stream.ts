@@ -37,7 +37,9 @@ function sseEncode(encoder: TextEncoder, payload: Record<string, unknown>): Uint
 }
 
 /** SSE stream for POJU chat — live GPT-6 Luna reasoning summary + final authoritative payload. */
-export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSignal): Response {
+export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSignal,
+  interview?: import("./session-authority/local-interview").WebsiteRunner,
+): Response {
   const encoder = new TextEncoder();
 
   const stream = new ReadableStream({
@@ -86,6 +88,7 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
           analysisBridge,
           () =>
             executeAuthoritativeChatTurn(body, {
+              interview,
               signal: reqSignal,
               reasoning_summary: {
                 onDelta: (event) => {
@@ -198,7 +201,8 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
 
         // Lifecycle A — Primary + CAS succeeded. Unlock chat HERE; do not wait for Task B.
         send({
-          type: "complete",
+          type: turn.previewTicket ? "interview_candidate" : "complete",
+          ...(turn.previewTicket ? { preview_ticket: turn.previewTicket } : {}),
           ...attachDevStateLedger(
             attestChatPayload(
               pojuLlmToChatPayload(llm, {

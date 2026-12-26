@@ -5392,6 +5392,13 @@ async function handlePendingAnswerResolutionTurn(input: {
     // Persist (or equivalent) succeeded — mark clarification turn for replay.
     current = withClarificationTurnMarked(current, input.source_turn_id);
 
+    // The supplement audit stays immutable (it had no certain write).
+    // Record the successful resolution separately, retaining the original
+    // quoted source/offsets on each write, never the clarification reply.
+    if (pending.final_review_c_bind && lightInterviewCandidateHooksComplete(input.test_hooks)) {
+      current = recordAnswerInterpretation(current, input.source_turn_id, answer_event, input.now);
+    }
+
     // Only after bind + DC persist success may this item be removed.
     const remaining = siblings;
     if (remaining.length > 0) {
@@ -5447,9 +5454,27 @@ async function handlePendingAnswerResolutionTurn(input: {
         outcome: "planned",
       });
     }
-    const bp2 = ensureDecisionBlueprint(current, { now: input.now });
-    current = bp2.session;
-    current = activateNextBlueprintPriorityBand(current, input.now);
+    // A resolved final-review edit returns to its established report scope.
+    // Do not schedule the next intake band after this dedicated clarification.
+    const baseline = pending.final_review_c_bind &&
+      lightInterviewCandidateHooksComplete(input.test_hooks)
+      ? input.test_hooks?.lightInterviewReviewUpdate?.currentCommittedSession()
+      : null;
+    const prior = baseline?.pending_answer_resolution;
+    const returningToReview = Boolean(
+      baseline && prior?.final_review_c_bind && current.decision_blueprint &&
+      baseline.session_id === current.session_id &&
+      baseline.decision_context?.context_id === current.decision_context?.context_id &&
+      prior.source_turn_id === pending.source_turn_id &&
+      prior.clarification_plan_id &&
+      prior.clarification_plan_id === pending.clarification_plan_id &&
+      baseline.decision_understanding?.last_sent_question?.plan_id === prior.clarification_plan_id &&
+      JSON.stringify(prior.final_review_c_bind) === JSON.stringify(pending.final_review_c_bind)
+    );
+    if (!returningToReview) {
+      const bp2 = ensureDecisionBlueprint(current, { now: input.now });
+      current = activateNextBlueprintPriorityBand(bp2.session, input.now);
+    }
     const understanding = input.buildUnderstanding({
       session: current,
       blueprint: current.decision_blueprint!,

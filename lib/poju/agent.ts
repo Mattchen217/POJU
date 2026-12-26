@@ -10,11 +10,16 @@ import type {
   AdaptiveTurnTestHooks,
 } from "@/lib/poju/decision-intake/adaptive-turn";
 import {
+  formatReviewProjection,
   isLightInterviewReviewUpdateBusyError,
   isLightInterviewReviewUpdateUntrustedError,
+  resolveFinalReviewClarificationSendPlan,
   type LightInterviewReviewUpdateHook,
 } from "@/lib/poju/decision-intake/light-interview-review-turn";
-import type { FormalAskAudit } from "@/lib/poju/decision-intake/types";
+import type {
+  AdaptiveQuestionPlan,
+  FormalAskAudit,
+} from "@/lib/poju/decision-intake/types";
 import {
   finalizeCollectingAssistantTurn,
   promotePendingFormalAskAuditToSent,
@@ -185,6 +190,8 @@ export interface HandleInput {
     /** Skip confirmation→delivery pipeline (LAB Stage1–3). */
     skip_delivery_pipeline?: boolean;
   };
+  /** Server-composed interview dependencies. Never copied from user input. */
+  interviewServices?: import("./session-authority/local-interview").InterviewServices;
   /** @internal Test-only fault injection for M1 adaptive-loop integration tests. */
   __testOnlyM1Hooks?: AdaptiveTurnTestHooks;
   /**
@@ -714,24 +721,6 @@ async function inspectCandidateInboundStop(
   return null;
 }
 
-function formatLightInterviewD2Projection(review: {
-  decision_question: string | null;
-  desired_outcome: string | null;
-  key_details: ReadonlyArray<{ display_text: string }>;
-  information_boundaries: ReadonlyArray<string>;
-}): string {
-  const lines: string[] = [];
-  if (review.decision_question?.trim()) lines.push(review.decision_question.trim());
-  if (review.desired_outcome?.trim()) lines.push(review.desired_outcome.trim());
-  for (const detail of review.key_details) {
-    if (detail.display_text.trim()) lines.push(detail.display_text.trim());
-  }
-  for (const boundary of review.information_boundaries) {
-    if (boundary.trim()) lines.push(boundary.trim());
-  }
-  return lines.join("\n");
-}
-
 function sameCandidateStringList(
   left: readonly string[] | undefined,
   right: readonly string[] | undefined,
@@ -866,6 +855,80 @@ async function buildCandidateD2Summary(
     }),
   });
   return handoff.buildSummary(loaded);
+}
+
+async function attachFinalReviewClarificationSend(input: {
+  session: POJUSessionState;
+  plan: AdaptiveQuestionPlan;
+  turnId: string;
+  localPrivate: boolean;
+}): Promise<{ session: POJUSessionState; sent: boolean }> {
+  if (clarificationClaimHeld(input.session, input.plan.plan_id)) {
+    return { session: input.session, sent: false };
+  }
+  if (!input.session.decision_understanding?.budget) {
+    return { session: input.session, sent: false };
+  }
+  const nowIso = new Date().toISOString();
+  const {
+    guardAndAttachAuthorizedQuestion,
+    releaseAuthorizedQuestionClaim,
+  } = await import("@/lib/poju/decision-intake/adaptive-turn");
+  const { getClarificationCasApi } = await import(
+    "@/lib/poju/decision-intake/clarification-cas-bridge"
+  );
+  const { reserveClarificationClaimCas, releaseClarificationClaimCas } =
+    getClarificationCasApi();
+  let sessionForGuard = input.session;
+  let reservation: { plan_id: string; claimed_at: string } | null = null;
+  const reserved = await reserveClarificationClaimCas({
+    session: sessionForGuard,
+    plan_id: input.plan.plan_id,
+    now: nowIso,
+  });
+  if (reserved.ok && reserved.reservation) {
+    reservation = reserved.reservation;
+    sessionForGuard = reserved.session;
+  } else if (
+    reserved.block_reason === "missing_decision_understanding" &&
+    input.localPrivate &&
+    Boolean(sessionForGuard.decision_understanding?.budget)
+  ) {
+    sessionForGuard = reserved.session;
+  } else {
+    return { session: reserved.session ?? input.session, sent: false };
+  }
+  const guarded = guardAndAttachAuthorizedQuestion(
+    sessionForGuard,
+    input.plan,
+    input.turnId,
+    nowIso,
+  );
+  const sentQuestion = guarded.session.decision_understanding?.last_sent_question;
+  if (
+    !guarded.attached ||
+    sentQuestion?.plan_id !== input.plan.plan_id ||
+    sentQuestion?.question_text !== input.plan.question_text
+  ) {
+    let after = guarded.session;
+    if (reservation) {
+      const durable = await releaseClarificationClaimCas({
+        session: after,
+        plan_id: reservation.plan_id,
+        claimed_at: reservation.claimed_at,
+        now: nowIso,
+      });
+      after = durable.session;
+    }
+    const claim = after.decision_understanding?.budget.clarification_claims?.find(
+      (row) => row.plan_id === input.plan.plan_id,
+    );
+    if (claim?.status === "claimed") {
+      after = releaseAuthorizedQuestionClaim(after, input.plan.plan_id, nowIso);
+    }
+    return { session: after, sent: false };
+  }
+  return { session: guarded.session, sent: true };
 }
 
 function reviewUpdateFailClosedSession(input: {
@@ -1597,7 +1660,8 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     skipWhenSystemTurn: false,
   });
   let sessionBase = injectionPrep.session;
-  const candidateComplete = lightInterviewCompleteCandidate(input.__testOnlyM1Hooks);
+  const interviewDeps = input.interviewServices ?? input.__testOnlyM1Hooks;
+  const candidateComplete = lightInterviewCompleteCandidate(interviewDeps);
   const candidateInboundStop = candidateComplete
     ? await inspectCandidateInboundStop(sessionBase)
     : null;
@@ -1799,14 +1863,14 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
   // E3-B1: a complete injected review-update dependency may apply a real
   // supplement/correction against the held D2 instance.
   if (candidateInboundStop && !isOpeningSignal && Boolean(userMessage.trim())) {
-    const reviewUpdate = input.__testOnlyM1Hooks?.lightInterviewReviewUpdate;
+    const reviewUpdate = interviewDeps?.lightInterviewReviewUpdate;
     const lastUser = [...messagesWithUser]
       .reverse()
       .find((row) => row.role === "user" && !row.is_rejected);
     const sourceTurnId = lastUser?.client_id?.trim() ?? "";
     if (
       reviewUpdate &&
-      lightInterviewCompleteCandidate(input.__testOnlyM1Hooks) &&
+      lightInterviewCompleteCandidate(interviewDeps) &&
       (reviewUpdate.hasAcceptedSummary() ||
         Boolean(reviewUpdate.currentCommittedSession())) &&
       sourceTurnId
@@ -1828,7 +1892,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             sessionForLlm.locked_output_locale ||
             locale ||
             "en",
-          lunaCaller: input.__testOnlyM1Hooks!.lightInterviewPrimaryE1!.lunaCaller,
+          lunaCaller: interviewDeps!.lightInterviewPrimaryE1!.lunaCaller,
           signal,
           authority: input.__authoritativeLocalPrivateTurn,
         });
@@ -1884,10 +1948,81 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         }
         return finalizedSummary;
       }
+      if (updateResult?.ok && updateResult.status === "needs_clarification") {
+        const sendPlan = resolveFinalReviewClarificationSendPlan({
+          session: updateResult.session,
+          source_turn_id: sourceTurnId,
+          statement: userMessage.trim(),
+        });
+        let clarificationSession = updateResult.session;
+        let sentPlan: AdaptiveQuestionPlan | null = null;
+        if (
+          sendPlan &&
+          updateResult.display.trim() === sendPlan.question_text.trim()
+        ) {
+          const attempted = await attachFinalReviewClarificationSend({
+            session: updateResult.session,
+            plan: sendPlan,
+            turnId: sourceTurnId,
+            localPrivate: Boolean(input.__authoritativeLocalPrivateTurn),
+          });
+          clarificationSession = attempted.session;
+          if (attempted.sent) sentPlan = sendPlan;
+        }
+        if (signal?.aborted) {
+          reviewUpdate.discardStaging();
+          throw Object.assign(new Error("aborted"), { name: "AbortError" });
+        }
+        const nowClarify = new Date().toISOString();
+        const clarifyAssistant: POJUMessage = {
+          role: "assistant",
+          content: sentPlan
+            ? sentPlan.question_text
+            : "Input kept. This review step does not confirm, freeze, or start a report.",
+          timestamp: nowClarify,
+          client_id: safeRandomUUID(),
+          meta: sentPlan
+            ? {
+                conversation_provenance: provenanceForKind(
+                  "assistant_formal_question",
+                ),
+              }
+            : {
+                conversation_provenance: provenanceForKind("system_status"),
+                m1_fail_closed: true,
+              },
+        };
+        const finalizedClarify = await finalizeCollectingAssistantTurn({
+          session: withSessionProfileFlags({
+            ...clarificationSession,
+            messages: [...messagesWithUser, clarifyAssistant],
+            agent_v2: {
+              ...ensureAgentV2(clarificationSession),
+              current_phase: "collecting_context",
+              stall_offer_pending: false,
+            },
+            last_interaction_at: nowClarify,
+          }),
+          session_id: sessionForLlm.session_id,
+          authorized_ask_displayed: Boolean(sentPlan),
+          authorized_ask_plan_id: sentPlan?.plan_id ?? null,
+          natural_reply_displayed: false,
+          mark_audit_sent: Boolean(sentPlan),
+          attempt_server_sign: Boolean(input.server_invoke),
+          sign: input.__testOnlyCollectingFinalizeSign,
+        });
+        const bindClarify = sessionForAuthoritativeReceiptBind(
+          finalizedClarify,
+          input.__authoritativeLocalPrivateTurn,
+        );
+        if (bindClarify) {
+          await reviewUpdate.holdDisplayedSummary(bindClarify);
+        }
+        return finalizedClarify;
+      }
       if (
         updateResult?.ok &&
         (updateResult.status === "collecting" ||
-          updateResult.status === "needs_clarification" ||
           updateResult.status === "special_flow")
       ) {
         const nowHold = new Date().toISOString();
@@ -2129,7 +2264,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             statement,
             source_turn_id: turnId,
             now: nowPre,
-            test_hooks: input.__testOnlyM1Hooks,
+            test_hooks: interviewDeps,
             locale: sessionOutputLocale,
             signal,
           }));
@@ -2343,7 +2478,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         // or an independently validated Primary natural reply (DI21-G). Anything
         // else fails closed instead of falling back to free asking.
         const injectedNoDcOpeningProtection =
-          Boolean(input.__testOnlyM1Hooks?.lightInterviewPrimaryE1) &&
+          Boolean(interviewDeps?.lightInterviewPrimaryE1) &&
           !hasDraftDc &&
           isIntakeProtectionOutcome(m1CollectingTurn.outcome);
         if (
@@ -2463,7 +2598,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       },
     };
     const injectedNoDcOpeningProtection =
-      Boolean(input.__testOnlyM1Hooks?.lightInterviewPrimaryE1) &&
+      Boolean(interviewDeps?.lightInterviewPrimaryE1) &&
       !(
         sessionForLlm.decision_context?.status === "draft" ||
         sessionForLlm.decision_context?.status === "final"
@@ -2591,13 +2726,13 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           ...m1CollectingTurn.session,
           messages: messagesWithUser,
         },
-        input.__testOnlyM1Hooks?.lightInterviewReviewUpdate,
+        interviewDeps?.lightInterviewReviewUpdate,
       );
       candidateSummaryHeld = Boolean(
-        built.ok && input.__testOnlyM1Hooks?.lightInterviewReviewUpdate,
+        built.ok && interviewDeps?.lightInterviewReviewUpdate,
       );
       const projection = built.ok
-        ? formatLightInterviewD2Projection(built.review)
+        ? formatReviewProjection(built.review)
         : "";
       candidateStopDisplay =
         [m1NaturalReplyText, projection].filter(Boolean).join("\n\n") ||
@@ -2690,7 +2825,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     const suggested =
       m1CollectingTurn.suggested_replies?.map((r) => r.value.trim()).filter(Boolean) ?? [];
     const replyOptions =
-      suggested.length === 3
+      !candidateStopDisplay && suggested.length === 3
         ? suggested
         : undefined;
     // Provisional message — auth flags / provenance / attestation applied by
@@ -3286,7 +3421,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         input.__authoritativeLocalPrivateTurn,
       );
       if (bindFirstSummary) {
-        await input.__testOnlyM1Hooks?.lightInterviewReviewUpdate?.holdDisplayedSummary(
+        await interviewDeps?.lightInterviewReviewUpdate?.holdDisplayedSummary(
           bindFirstSummary,
         );
       }

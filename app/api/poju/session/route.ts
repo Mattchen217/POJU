@@ -37,7 +37,9 @@ export async function POST(req: Request) {
     if (action === "init") {
       // DI21-E-FU4 — never adopt client-proposed session_id as a bearer capability.
       // Server always mints; browser adopts the returned id.
+      const { previewScope } = await import("@/lib/poju/session-authority/preview-scope");
       const record = await initializeAuthoritativeSession({
+        previewScope: await previewScope(req),
         original_question: body.original_question,
         device_id: body.device_id ?? undefined,
         selected_stored_profile_id: body.selected_stored_profile_id,

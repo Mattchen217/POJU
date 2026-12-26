@@ -1,5 +1,5 @@
 /**
- * Production Q&A JSON call via OpenRouter Responses API (GPT-6 Luna Pro).
+ * Production Q&A JSON call via OpenRouter Responses API. Primary interview uses Luna High; shared callers retain Pro.
  * No model-level fallback. Providers: Azure → OpenAI only.
  */
 
@@ -73,27 +73,29 @@ function inferProfile(phase_name: string | undefined): PojuReasoningProfile {
   return "general_interview";
 }
 
-/**
- * Fixed-model Responses JSON call for production Q&A / shared Luna Pro callers.
- */
+// Only the internal Primary operation (including its dedicated clarification
+// and review calls) may use Luna. Neither phase text nor client settings select it.
+const PRIMARY_INTERVIEW = "decision_intake_primary_qa";
+const INTERVIEW_MODEL = "openai/gpt-6-luna" as const;
+
 export async function callQaGptLunaJson(
   input: QaGptLunaJsonCallInput,
 ): Promise<QaGptLunaJsonCallResult> {
-  const model = resolvePojuQaGptLunaModel();
-  if (model !== "openai/gpt-6-luna-pro") {
-    throw new Error(
-      `qa_luna_model_blocked: refused to send model=${model}; required openai/gpt-6-luna-pro`,
-    );
-  }
+  const primary = input.call_type === PRIMARY_INTERVIEW;
   const phase_name = input.phase_name?.trim() || "qa";
   const profile = input.profile ?? inferProfile(phase_name);
   const mode = input.mode ?? "production";
-  const policy = getPojuReasoningPolicy(profile, mode);
-  if (policy.model !== "openai/gpt-6-luna-pro") {
-    throw new Error(
-      `qa_luna_policy_model_blocked: refused policy.model=${policy.model}`,
-    );
+  if (primary && (profile !== "general_interview" || mode !== "production")) {
+    throw new Error("qa_luna_primary_policy_mismatch");
   }
+  const shared = getPojuReasoningPolicy(profile, mode);
+  const model = primary ? INTERVIEW_MODEL : resolvePojuQaGptLunaModel();
+  if (!primary && (model !== "openai/gpt-6-luna-pro" || shared.model !== model)) {
+    throw new Error("qa_luna_policy_model_blocked");
+  }
+  const policy = primary
+    ? { ...shared, model: INTERVIEW_MODEL, effort: "high" as const }
+    : shared;
   const call_id = newCallId();
   const request_id = input.session_id?.trim() || call_id;
   const emit = input.emit_summary !== false && isQaGptLunaTurnActive();
@@ -127,7 +129,7 @@ export async function callQaGptLunaJson(
       provider_order: provider?.order ?? null,
       allow_fallbacks: provider?.allow_fallbacks ?? null,
       api_endpoint_type: "openrouter_responses",
-      route_decision: "luna_pro_responses",
+      route_decision: primary ? "luna_responses" : "luna_pro_responses",
       luna_turn_active: isQaGptLunaTurnActive(),
       emit_summary: emit,
     }),

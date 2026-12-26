@@ -1,3 +1,4 @@
+import {hasCheckpoint, checkpointForTurn, acceptCandidate} from "./preview-checkpoint";
 /**
  * Browser transport for the server-authoritative DI2 chat path.
  * The UI must not run Answer Interpretation / adaptive planning locally.
@@ -502,10 +503,19 @@ export async function readSseAuthoritativeChat(
           if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
         }
         if (dataLines.length === 0) continue;
-        try {
-          handleEvent(JSON.parse(dataLines.join("\n")) as Record<string, unknown>);
-        } catch {
-          /* ignore malformed frame */
+        let parsed:Record<string,unknown>;
+        try { parsed=JSON.parse(dataLines.join("\n")); } catch {continue;}
+        if(parsed?.type==="interview_candidate") {
+          if(primarySuccess || input.signal?.aborted || typeof parsed.preview_ticket!=="string" ||
+              parsed.session_revision!==input.expected_revision+1)
+            throw new Error("preview_invalid_frame");
+          const receipt=await acceptCandidate(input.session.session_id,parsed.preview_ticket,
+            parsed.session_revision, (parsed.session_authority as AuthoritativeSessionEnvelope).expires_at);
+          if(!receipt.session || receipt.schema) throw new Error("preview_invalid_session");
+          handleEvent({...parsed,type:"complete",authoritative_session:receipt.session,
+            session_authority:receipt.envelope});
+        } else {
+          try {handleEvent(parsed);} catch { /* preserve legacy event handling */ }
         }
       }
     }
@@ -567,12 +577,16 @@ export async function submitAuthoritativeChatTurn(
   input: AuthoritativeChatClientInput,
 ): Promise<AuthoritativeChatClientSuccess> {
   const body = buildRequestBody(input);
+  if(hasCheckpoint(input.session.session_id)) {
+    body.preview_ticket=await checkpointForTurn(input.session.session_id,input.expected_revision);
+  }
 
   const response = await fetch(AUTHORITATIVE_CHAT_STREAM_ROUTE, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Accept: "text/event-stream",
+
     },
     credentials: "same-origin",
     body: JSON.stringify(body),
