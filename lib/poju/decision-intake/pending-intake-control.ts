@@ -290,10 +290,89 @@ export function hasResolvedProposedDecisionTarget(
   return Boolean(item.proposed_decision_target?.trim());
 }
 
+const controlCopy = {
+  en: {
+    goal: "What new decision would you like to focus on?",
+    switch: "Which decision should guide the remaining questions?",
+    adopt: "Switch to the proposed decision",
+    keep: "Keep the current decision",
+    scope: "Should the remaining questions cover these topics?",
+    accept: "Accept the proposed scope",
+    retain: "Keep the current scope",
+    mismatch: "What would you change about this interpretation?",
+    shorter: "This answer is too long to record in full. Could you send the key point in a shorter message?",
+    detail: "One more detail would help with the comparison.",
+    clarify: "Could you say more about this point?",
+  },
+  es: {
+    goal: "¿En qué nueva decisión quieres centrarte?",
+    switch: "¿Qué decisión debe guiar las siguientes preguntas?",
+    adopt: "Cambiar a la decisión propuesta",
+    keep: "Mantener la decisión actual",
+    scope: "¿Quieres que las siguientes preguntas aborden estos temas?",
+    accept: "Aceptar el alcance propuesto",
+    retain: "Mantener el alcance actual",
+    mismatch: "¿Qué cambiarías de esta interpretación?",
+    shorter: "La respuesta es demasiado larga para registrarla completa. ¿Puedes resumir lo esencial?",
+    detail: "Un detalle más ayudaría a comparar las opciones.",
+    clarify: "¿Puedes ampliar este punto?",
+  },
+  fr: {
+    goal: "Sur quelle nouvelle décision souhaitez-vous vous concentrer ?",
+    switch: "Quelle décision doit guider les prochaines questions ?",
+    adopt: "Passer à la décision proposée",
+    keep: "Conserver la décision actuelle",
+    scope: "Souhaitez-vous aborder ces sujets dans les prochaines questions ?",
+    accept: "Accepter le périmètre proposé",
+    retain: "Conserver le périmètre actuel",
+    mismatch: "Que changeriez-vous dans cette interprétation ?",
+    shorter: "La réponse est trop longue pour être enregistrée en entier. Pouvez-vous résumer le point essentiel ?",
+    detail: "Une précision aiderait à comparer les options.",
+    clarify: "Pouvez-vous préciser ce point ?",
+  },
+  de: {
+    goal: "Um welche neue Entscheidung soll es gehen?",
+    switch: "Welche Entscheidung soll für die nächsten Fragen maßgeblich sein?",
+    adopt: "Zur vorgeschlagenen Entscheidung wechseln",
+    keep: "Bei der bisherigen Entscheidung bleiben",
+    scope: "Sollen die nächsten Fragen diese Themen behandeln?",
+    accept: "Vorgeschlagenen Umfang übernehmen",
+    retain: "Bisherigen Umfang beibehalten",
+    mismatch: "Was würden Sie an dieser Einschätzung ändern?",
+    shorter: "Die Antwort ist zu lang, um sie vollständig zu speichern. Können Sie den Kernpunkt kurz zusammenfassen?",
+    detail: "Ein weiteres Detail würde den Vergleich erleichtern.",
+    clarify: "Können Sie diesen Punkt näher erläutern?",
+  },
+};
+
 function questionTextForItem(
   item: IntakeControlItem,
   originalTarget: string | null,
+  locale: string,
 ): string {
+  const lang = locale.toLowerCase().split(/[-_]/)[0];
+  if (lang !== "zh") {
+    const copy = controlCopy[lang === "es" || lang === "fr" || lang === "de" ? lang : "en"];
+    if (item.kind === "goal_change") {
+      if (!hasResolvedProposedDecisionTarget(item)) return copy.goal;
+      return [
+        copy.switch,
+        "1. " + copy.adopt + " — " + item.proposed_decision_target!.trim(),
+        "2. " + copy.keep + (originalTarget ? " — " + originalTarget : ""),
+      ].join("\n\n");
+    }
+    if (item.kind === "topic_reassessment") {
+      return [copy.scope, item.topic_reassessment_binding?.validated_topic_codes?.join(", "),
+        "1. " + copy.accept, "2. " + copy.retain].filter(Boolean).join("\n\n");
+    }
+    if (item.kind === "insight_mismatch") return item.text + "\n\n" + copy.mismatch;
+    if (item.text === LONG_ANSWER_ASPECT_TEXT) return copy.shorter;
+    const aspect = item.text.trim();
+    if (!aspect || /[\u3400-\u9fff]/u.test(aspect)) return copy.clarify;
+    return /[?？؟]$/u.test(aspect)
+      ? copy.detail + "\n\n" + aspect
+      : aspect + "\n\n" + copy.clarify;
+  }
   if (item.kind === "goal_change") {
     const current = originalTarget?.trim() || "（当前目标未单独记录）";
     if (!hasResolvedProposedDecisionTarget(item)) {
@@ -349,7 +428,7 @@ function questionTextForItem(
   if (item.text === LONG_ANSWER_ASPECT_TEXT) {
     return `${LONG_ANSWER_ASPECT_TEXT}。这次的回答尚未写入决策上下文。`;
   }
-  return `关于「${item.text}」，刚才的回答还不够明确。请补充说明这一点。`;
+  return `为了更准确地比较，还需要了解一点。\n\n${item.text}`;
 }
 
 export function controlSourceTurnIds(control: PendingIntakeControl): string[] {
@@ -634,6 +713,7 @@ export function buildIntakeControlPlan(input: {
     question_text: questionTextForItem(
       item,
       input.control.original_decision_target ?? originalDecisionTargetOf(input.session),
+      input.session.locked_output_locale ?? "en",
     ),
     built_at: input.now,
     scoring_path: `pending_intake_control→deterministic_${item.kind}`,

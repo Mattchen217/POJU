@@ -628,7 +628,8 @@ export function buildLightSpecialInterviewInstructions(
   const pendingControlCertainties = PENDING_CONTROL_INTENT_CERTAINTIES.join(",");
   const conflictResolutions = CONFLICT_CLARIFICATION_RESOLUTIONS.join(",");
   const conflictCertainties = CONFLICT_CLARIFICATION_INTENT_CERTAINTIES.join(",");
-  const structure = lightInterviewPublicOutputStructureLines(true);
+  const conversational = flow === "opening" || flow === "ordinary";
+  const structure = lightInterviewPublicOutputStructureLines(true, conversational);
   const base = [
     "You help the user clarify the decision they face, the result they want, and the information still needed for a reliable judgment.",
     "Read the complete effective conversation and understand what is new this turn. Do not repeat questions about information that is already clear. Distinguish user statements, estimates, unconfirmed items, and unknowns.",
@@ -639,8 +640,15 @@ export function buildLightSpecialInterviewInstructions(
     "Read the whole conversation and judge this turn by meaning. Short wording, spelling mistakes, hesitation, or mixed languages are not invalid by themselves. If the user still gives substantial decision information, understand the valid content first.",
     lightInterviewPublicClassificationGuidance(),
     ...structure,
-    `Reply language follows the user. Session language hint: ${language}.`,
+    `All displayed prose, answer choices and clarification questions use the current website language. Preserve verbatim source quotes. Website language: ${language}.`,
   ];
+  if (conversational) {
+    base.push(
+      "acknowledgment: one short, warm observation connecting this user's actual circumstances or latest answer to the choice. No generic thanks, recap, questions, requests or previews. Only next.question asks anything: one focused, answerable question in the user's language.",
+      "Establish the decision and desired outcome first. Extract volunteered_evidence for clear goals, options and applicable details even on opening; preserve qualifiers. Never infer a ranking, confirmation or certainty. Choose the next material gap after those facts.",
+      "Give three distinct, specific, immediately usable first-person answers. Each complete_answer MUST fully answer next.question on its own, including any requested order, conditions or limit. Imagine the user submitted it unchanged. If you would call it vague or need to ask the same thing again, rewrite it now. No 'other', promises to elaborate, blanks or instructions. Before sending, check each value would be sufficient as-is. Narrow the question if necessary.",
+    );
+  }
   if (flow === "opening") {
     base.push(
       "This is the opening turn. answer and intake_protection stay null. next may select one eligible need when a formal question is required.",
@@ -651,6 +659,7 @@ export function buildLightSpecialInterviewInstructions(
   }
   if (flow === "ordinary") {
     base.push(
+      "last_question.matches_option means the user supplied one of your offered answers verbatim. Assess it at the scope actually asked. Quote the full answer including conditions. Do not call it vague merely because further detail might help. Use next for another applicable missing need. Preserve every genuinely unresolved requirement in unresolved_aspects as a concise standalone follow-up question in the user language. Ask for the missing detail without blame. Keep genuine ambiguity, estimates, unknowns, refusal and conflicts intact. Write any clarification notes in the conversation language.",
       "This is an ordinary answer turn. Classify the current message. You may identify a uniquely bindable correction, a contradiction, or a goal change.",
       "A correction returns classification correction, intake_protection valid_correction, exactly one current-message replacement fact, and correction: {target_fact_id, role_code} taken from correctable_prior_answers. Do not batch-correct by role. Do not withdraw without a replacement fact. Do not overwrite a constraint directly.",
       "A contradiction keeps both statements. Do not choose which fact is true. Do not resolve a conflict on this turn.",
@@ -1015,17 +1024,34 @@ function parseLightSpecialInterviewOutputCore(
   });
   if (stale) return stale;
 
-  let value = raw;
+  let decoded = raw;
   if (typeof raw === "string") {
     try {
-      value = JSON.parse(raw) as unknown;
+      decoded = JSON.parse(raw) as unknown;
     } catch {
       return fail("invalid", "invalid_json");
     }
   }
-  if (!isLightInterviewPlainObject(value)) return fail("invalid", "root_not_object");
+  if (!isLightInterviewPlainObject(decoded)) return fail("invalid", "root_not_object");
 
+  const value = { ...decoded };
   const flow = binding.flow_mode;
+  // Only translate the two presentation fields. Keep older replies readable;
+  // no model choice is generated, ranked or replaced by the adapter.
+  if (flow === "opening" || flow === "ordinary") {
+    if ("acknowledgment" in value) {
+      if ("reply" in value) return fail("invalid", "duplicate_acknowledgment");
+      value.reply = value.acknowledgment;
+      delete value.acknowledgment;
+    }
+    if (Array.isArray(value.suggestions)) {
+      value.suggestions = value.suggestions.map(row => {
+        if (!isLightInterviewPlainObject(row) || !("complete_answer" in row)) return row;
+        if ("value" in row) return null;
+        return { label: row.label, value: row.complete_answer };
+      });
+    }
+  }
   const peekedClassification = dedicatedClassificationOf(value);
   if (
     dedicatedModeOf(flow) &&

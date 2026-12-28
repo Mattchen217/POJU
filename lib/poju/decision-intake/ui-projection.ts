@@ -541,6 +541,8 @@ function projectCurrentFocusLabel(session: POJUSessionState): string | null {
       decision_value: null,
     });
 
+  if (!isZh && session.locked_output_locale !== "en") return formal;
+  if (!isZh && focusSource && /[\u3400-\u9fff]/u.test(focusSource)) return formal;
   if (focusSource && isDisplayableNeedLabel(focusSource)) {
     return isZh
       ? `了解${focusSource.replace(/^了解/, "")}`

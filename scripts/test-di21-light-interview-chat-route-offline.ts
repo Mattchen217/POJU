@@ -5522,6 +5522,91 @@ const maxOpening = {
   ],
   "opening": {"disposition":"usable","evidence_summary":"You are deciding whether to stay in your stable Chicago role or relocate to Austin for a higher-paid, broader startup role. A possible Director opportunity at your current company is unconfirmed, and you want career development without unnecessary risk."}
 };
+// MAX's two production outputs that match the visible opening and ranking turn.
+// The subsequent clarification output was not captured.
+const max3First = {
+  "answer": null,
+  "understanding": "You’re weighing a higher-paid Head of Product Operations role at an Austin startup, which requires relocating, against staying at your established Chicago employer, where a Director opportunity has been mentioned but is unconfirmed. You want long-term career development without taking risk that isn’t justified. The promotion possibility is uncertain, and the factors that should carry the most weight in your choice are not yet clear.",
+  "next": {
+    "need_id": "need:dc:DIR-DEF-PRIORITIES",
+    "question": "When comparing these paths, which factors matter most to you, and how would you rank them—for example, career growth, stability, compensation, the work itself, or relocating?",
+    "reason": "Knowing your priorities will help assess which opportunity better fits your actual circumstances rather than assuming that title or salary should decide."
+  },
+  "reply": "What matters most to you in this decision, and how would you rank those factors?",
+  "suggestions": [
+    {"label":"Career growth first","value":"Career growth matters most, followed by compensation, then stability or location."},
+    {"label":"Stability first","value":"Stability matters most, followed by career growth, then compensation or location."},
+    {"label":"Tell you my own ranking","value":"My priorities are different; I’ll describe and rank them."}
+  ],
+  "intake_protection": null,
+  "need_opinions": [],
+  "opening": {
+    "disposition": "usable",
+    "evidence_summary": "The user is deciding whether to accept an Austin startup offer or stay at their current Chicago employer, seeking long-term career development while avoiding unnecessary risk."
+  }
+};
+const max3Second = {
+  "answer": {
+    "classification": "clear_answer",
+    "changes": [
+      {
+        "kind": "reality_fact",
+        "source_quote": "Career growth matters most, followed by compensation, then stability or location.",
+        "role_code_hint": "v1/dir/DIR-DEF-PRIORITIES/role/goal_priority",
+        "certainty": "explicit"
+      }
+    ]
+  },
+  "understanding": "You are weighing whether to stay in your established Chicago role or take a higher-paid Head of Product Operations role at an Austin startup. You rank career growth first, compensation second, and stability or location after those.",
+  "next": {
+    "need_id": "need:dc:DIR-RISK-TOLERANCE",
+    "question": "What is the worst realistic outcome you could tolerate if you took the startup role—for example, needing to find another job within a year, a pay cut, or having to move back?",
+    "reason": "Your concern about taking an unnecessary risk makes your acceptable downside important for comparing the startup offer with your current role."
+  },
+  "reply": "Thanks—that makes your priorities clear. What is the worst realistic outcome you could tolerate if you took the startup role?",
+  "suggestions": [
+    {"label":"I could handle finding another job within a year","value":"I could tolerate needing to find another job within a year."},
+    {"label":"I could handle a temporary pay cut","value":"I could tolerate a temporary pay cut if the role ended."},
+    {"label":"I could not tolerate a major setback","value":"I could not tolerate a major career or financial setback."}
+  ],
+  "intake_protection": {
+    "kind": "valid_answer",
+    "evidence_summary": "The user ranked career growth first, compensation second, and stability or location after those."
+  },
+  "need_opinions": []
+};
+const contractProbe = process.argv.includes("--conversation-contract");
+const schoolInput = "Should I transfer my daughter to a smaller school or keep her where she is?";
+const schoolTurn = {
+  opening:{disposition:"usable",evidence_summary:"The parent is considering changing schools."},
+  understanding:"You are deciding whether to transfer your daughter to a smaller school.",
+  answer:null,intake_protection:null,need_opinions:[],
+  acknowledgment:"A smaller class could offer more attention, while staying would preserve familiar routines.",
+  next:{need_id:OUTCOME_NEED,question:"What would you most like school to give your daughter this year?",
+    reason:"The desired change will guide the comparison."},
+  suggestions:[
+    {label:"Support",complete_answer:"I want her to get individual help when she struggles."},
+    {label:"Friendships",complete_answer:"I want her to build lasting friendships."},
+    {label:"Confidence",complete_answer:"I want her to feel confident participating in class."},
+  ],
+};
+const schoolAnswer = schoolTurn.suggestions[0].complete_answer;
+const schoolFollowup = {
+  understanding:"You want timely individual support when your daughter struggles.",
+  answer:{classification:"clear_answer",changes:[{kind:"reality_fact",source_quote:schoolAnswer,
+    role_code_hint:"v1/dir/DIR-DEF-OUTCOME/role/desired_outcome",certainty:"explicit"}]},
+  intake_protection:{kind:"valid_answer",evidence_summary:schoolAnswer},need_opinions:[],
+  acknowledgment:"What matters here is whether someone can notice a difficulty and step in quickly, whatever the class size.",
+  next:{need_id:"need:dc:DIR-OPT-ON-TABLE",question:"Which enrollment options are actually open to you?",
+    reason:"A comparison depends on whether both schools have a place for her."},
+  suggestions:[
+    {label:"Both",complete_answer:"She has a place at either school."},
+    {label:"Waitlist",complete_answer:"She can stay, but the smaller school has a waitlist."},
+    {label:"Transfer only",complete_answer:"Only the smaller school can guarantee her a place."},
+  ],
+};
+const edited = process.argv.includes("--max-edited");
+const replayQuality = edited || process.argv.includes("--max-quality");
 const replayMax = process.argv.includes("--max-replay");
 
 async function runPreviewInterviewSmoke() {
@@ -5603,7 +5688,20 @@ async function runPreviewInterviewSmoke() {
     requests.push(mode);
     console.log("ASTRA outbound", mode, JSON.stringify({model:b.model,
       reasoning:b.reasoning, provider:b.provider, stream:b.stream, store:b.store}));
-    const output = replayMax && mode === "opening" ? maxOpening : statement === E3B2A_BOUND_VAGUE_STATEMENT
+    if (contractProbe) {
+      assert.equal(statement,requests.length === 1 ? schoolInput : schoolAnswer);
+      if (requests.length === 2) assert.equal(req.last_question?.matches_option,true);
+      assert.match(JSON.stringify(b),/complete_answer/);
+      assert.match(JSON.stringify(b),/acknowledgment/);
+    }
+    const output = contractProbe ? (requests.length === 1 ? schoolTurn : schoolFollowup) : replayQuality && requests.length===1 ? max3First
+      : replayQuality && requests.length===2 ? max3Second
+      : replayQuality ? fixture.d1BuildOrdinarySyntheticTurn({
+          request:req,statement,locale:"en",classification:"clear_answer",protectionKind:"valid_answer",
+          changes:[e2dLocatedChange({statement,quote:statement,role:req.last_question!.role_codes[0],certainty:"explicit"})],
+          authorizedNeedIds:req.last_question!.need_ids,authorizedRoleCodes:req.last_question!.role_codes,
+        })
+      : replayMax && mode === "opening" ? maxOpening : statement === E3B2A_BOUND_VAGUE_STATEMENT
       ? e3b2aBoundVagueOutput(req, statement)
       : mode === "pending_answer" ? e2dDedicatedStub(req, statement)
       : statement === E3B1_CORRECTION_STATEMENT ? fixture.syntheticLightSpecialOutput({
@@ -5615,7 +5713,7 @@ async function runPreviewInterviewSmoke() {
         })
       : e3aOpeningOrOrdinaryOutput({request:req, statement, opening:{
           statement:fixture.MARCUS_PUBLIC_FIRST, volunteeredOpening:true}});
-    if (!replayMax && mode === "opening") {
+    if (!contractProbe && !replayQuality && !replayMax && mode === "opening") {
       const rows = (output as {volunteered_evidence:Record<string,unknown>[]}).volunteered_evidence;
       assert.equal(rows.length,3);
       // The text is real, but the model counted offsets incorrectly.
@@ -5625,12 +5723,22 @@ async function runPreviewInterviewSmoke() {
       delete rows[1].source_end;
       rows.push({...rows[0],source_quote:"absent quote 77291"}, {...rows[1],source_quote:"the"});
     }
-    if (!replayMax && mode === "ordinary" && requests.length === 2) {
+    if (!contractProbe && !replayQuality && !replayMax && mode === "ordinary" && requests.length === 2) {
       const {changes} = (output as {answer:{changes:Record<string,unknown>[]}}).answer;
       assert.equal(changes.length,1);
       changes[0].source_start = 1;
       changes[0].source_end = 2;
       changes.push({...changes[0],source_quote:"absent quote 77291"});
+    }
+    if (replayQuality && requests.length>1) {
+      assert.equal(req.last_question?.matches_option, edited && requests.length === 3 ? undefined : true);
+      if(requests.length===3) {
+        // Synthetic adverse case: the model asks for precision beyond the answer.
+        Object.assign((output as {answer:object}).answer,{
+          changes:[e2dLocatedChange({statement,quote:statement,role:req.last_question!.role_codes[0],certainty:"explicit"})],
+          unresolved_aspects:["What scenario you mean by the role ending, and how large or long a temporary pay cut you could tolerate."],
+        });
+      }
     }
     const response = { id:"gen-local-" + requests.length, status:"completed",
       model:b.model, provider:"Azure", usage:{input_tokens:10,output_tokens:3,total_tokens:13},
@@ -5659,7 +5767,7 @@ async function runPreviewInterviewSmoke() {
       assert.equal(await websiteInterview(site,{session:legacy.session_snapshot},true),undefined);
       assert.equal((await requireAuthoritativeSession(legacy.session_id)).revision,legacy.revision);
       const res=await init(new Request(origin+"/api/poju/session",{method:"POST",headers:{origin},
-        body:JSON.stringify({action:"init",original_question:fixture.MARCUS_PUBLIC_FIRST,device_id:"offline",
+        body:JSON.stringify({action:"init",original_question:contractProbe ? schoolInput : fixture.MARCUS_PUBLIC_FIRST,device_id:"offline",
           selected_stored_profile_id:replayMax?E2C_MARCUS_PROFILE_ID:undefined})}));
       assert.equal(res.status,200);
       let session:POJUSessionState=(await res.json()).session;
@@ -5715,7 +5823,38 @@ async function runPreviewInterviewSmoke() {
           facts:factCount(session), asked:session.decision_understanding?.budget?.session_asked_count };
         console.log("ASTRA chat",JSON.stringify(status));
         assert.equal(requests.length,before+1);
-        if (question && !e2dPendingActive(session)) assert.equal(status.options,3);
+        if (replayQuality) {
+          assert.ok(!/[\u3400-\u9fff]/u.test(box.current_focus_label ?? ""));
+          if (requests.length === 3) {
+            assert.equal(reading.disposition,"dedicated_flow");
+            const control = session.pending_intake_control;
+            assert.ok(control?.items.some(item => item.text.includes("temporary pay cut")));
+            assert.match(message!.content,/temporary pay cut/);
+            assert.match(message!.content,/Could you say more/);
+            assert.equal(await button(), null);
+            assert.equal(status.progress,17);
+            const {buildIntakeControlPlan}=await import("../lib/poju/decision-intake/pending-intake-control");
+            for (const [language, prompt] of [["es","¿Puedes ampliar"],["fr","Pouvez-vous préciser"],["de","Können Sie"],["zh","比较"]] as const) {
+              const plan=buildIntakeControlPlan({
+                session:{...session,locked_output_locale:language} as POJUSessionState,
+                control:{...control!,clarification_plan:null},now:fixture.DI21_SYNTH_NOW,
+              });
+              assert.ok(plan?.question_text.includes(prompt), language);
+            }
+            assert.doesNotMatch(message!.content,/[\u3400-\u9fff]/u);
+            assert.equal(box.formal_question_sent,question?.question_text);
+          } else {
+            assert.equal(reading.disposition,"continue_collecting");
+            assert.equal(status.options,3);
+            assert.equal(new Set(message?.options).size,3);
+            assert.ok(question && message?.content.includes(question.question_text));
+            const captured = requests.length === 1 ? max3First : max3Second;
+            assert.equal(question.question_text,captured.next.question);
+            // Historical deferral remains a bad model answer. No invented ranking.
+            assert.deepEqual(message.options,captured.suggestions.map(row=>row.value));
+            assert.equal(message.content.split("\n\n")[0],captured.understanding);
+          }
+        } else if (question && !e2dPendingActive(session)) assert.equal(status.options,3);
         if (reading.disposition === "ready_for_review") assert.equal(status.options,0);
         assert.equal(session.confirmation_events?.length ?? 0,0);
         const server=await requireAuthoritativeSession(session.session_id);
@@ -5724,7 +5863,45 @@ async function runPreviewInterviewSmoke() {
         assert.ok(!server.session_snapshot.decision_context);
         assert.equal((await recoverCheckpoint(session))?.session?.session_revision,revision);
       }
+      if (contractProbe) {
+        await post(schoolInput);
+        const msg = lastAssistant(session)!;
+        assert.equal(msg.content,schoolTurn.acknowledgment+"\n\n"+schoolTurn.next.question);
+        assert.deepEqual(msg.options,schoolTurn.suggestions.map(o=>o.complete_answer));
+        await post(msg.options![0]);
+        const following = lastAssistant(session)!;
+        assert.equal(following.content,schoolFollowup.acknowledgment+"\n\n"+schoolFollowup.next.question);
+        assert.deepEqual(following.options,schoolFollowup.suggestions.map(o=>o.complete_answer));
+        assert.equal(session.decision_context!.reality_facts.filter(f=>f.statement===schoolAnswer && !f.user_confirmed).length,1);
+        assert.equal(requests.length,2);
+        return;
+      }
       await post(fixture.MARCUS_PUBLIC_FIRST);
+      if (replayQuality) {
+        const turns=[lastAssistant(session)!];
+        console.log("Q3_FIRST",turns[0].content,turns[0].options);
+        await post(turns[0].options![0]);
+        turns.push(lastAssistant(session)!);
+        console.log("Q3_SECOND",turns[1].content,turns[1].options);
+        assert.equal(turns[0].options![0],max3Second.answer.changes[0].source_quote);
+        assert.equal(turns[1].options![1],max3Second.suggestions[1].value);
+        await post(turns[1].options![1]+(edited ? " Depending on the terms." : ""));
+        turns.push(lastAssistant(session)!);
+        console.log("Q3_THIRD",turns[2].content,turns[2].options);
+        if (edited) return;
+        assert.match(turns[0].content.split("\n")[0],/Austin.*Chicago/);
+        assert.match(turns[1].content.split("\n")[0],/career growth first/);
+        assert.equal(turns[0].options![2],max3First.suggestions[2].value);
+        for (const value of [turns[0].options![0],turns[1].options![1]]) {
+          assert.equal(session.decision_context!.reality_facts.filter(f=> f.statement===value && !f.user_confirmed).length,1);
+        }
+        for(const turn of turns.slice(0,2)){
+          assert.equal((turn.content.match(/[?？]/g)??[]).length,1);
+          assert.equal(turn.options?.length,3);
+          assert.ok(!/[一-鿿]/.test(turn.content));
+        }
+        return;
+      }
       const openingAsk = session.decision_understanding?.last_sent_question;
       if (replayMax) {
         const facts=session.decision_context?.reality_facts ?? [];

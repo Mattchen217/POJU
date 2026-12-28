@@ -557,18 +557,89 @@ export function buildDefinitionPatchQuestionText(
   ].join("\n");
 }
 
+const answerCopy = {
+  en: {
+    role: "Which part of the previous question does this refer to?",
+    certainty: "How certain is this detail?",
+    fact: "A definite fact",
+    constraint: "How firm is this constraint?",
+    limit: "A definite limit",
+    estimate: "My estimate",
+    unsure: "I can’t tell yet",
+    record: "Should I record this as a fact instead of changing the decision?",
+    add: "Record it as a fact",
+    omit: "Leave it out",
+    skip: "You can also say you’re unsure or prefer not to answer.",
+  },
+  es: {
+    role: "¿A qué parte de la pregunta anterior se refiere?",
+    certainty: "¿Qué grado de certeza tienes sobre este dato?",
+    fact: "Un hecho cierto",
+    constraint: "¿Hasta qué punto es firme este límite?",
+    limit: "Un límite firme",
+    estimate: "Mi estimación",
+    unsure: "Aún no lo sé",
+    record: "¿Quieres registrar esto como un hecho sin cambiar la decisión?",
+    add: "Registrarlo como un hecho",
+    omit: "No incluirlo",
+    skip: "También puedes indicar que tienes dudas o que prefieres no responder.",
+  },
+  fr: {
+    role: "À quelle partie de la question précédente cela se rapporte-t-il ?",
+    certainty: "Quel est votre degré de certitude sur ce point ?",
+    fact: "Un fait certain",
+    constraint: "Dans quelle mesure cette limite est-elle ferme ?",
+    limit: "Une limite ferme",
+    estimate: "Mon estimation",
+    unsure: "Je ne sais pas encore",
+    record: "Souhaitez-vous enregistrer ce fait sans changer la décision ?",
+    add: "Enregistrer ce fait",
+    omit: "Ne pas l’inclure",
+    skip: "Vous pouvez aussi indiquer que vous hésitez ou préférez ne pas répondre.",
+  },
+  de: {
+    role: "Auf welchen Teil der vorherigen Frage bezieht sich die Aussage?",
+    certainty: "Wie sicher ist diese Angabe?",
+    fact: "Eine sichere Tatsache",
+    constraint: "Wie verbindlich ist diese Grenze?",
+    limit: "Eine feste Grenze",
+    estimate: "Meine Einschätzung",
+    unsure: "Das weiß ich noch nicht",
+    record: "Soll ich dies als Tatsache festhalten, ohne die Entscheidung zu ändern?",
+    add: "Als Tatsache festhalten",
+    omit: "Weglassen",
+    skip: "Sie können auch sagen, dass Sie unsicher sind oder nicht antworten möchten.",
+  },
+};
+
 export function clarificationQuestionTextForItem(input: {
   session: POJUSessionState;
   pending: PendingAnswerResolution;
   item: UnresolvedAnswerItem;
 }): string | null {
   const item = input.item;
+  const lang = (input.session.locked_output_locale ?? "en").toLowerCase().split(/[-_]/)[0];
+  const copy = lang === "zh" ? null : answerCopy[lang === "es" || lang === "fr" || lang === "de" ? lang : "en"];
+  const format = (question: string, choices: string[]) =>
+    ["“" + item.text + "”", question, choices.map((v, i) => (i + 1) + ". " + v).join("\n"), copy?.skip].join("\n\n");
+  if (copy && item.reason === "unclear_certainty") {
+    return format(copy.certainty, [copy.fact, copy.estimate, copy.unsure]);
+  }
+  if (copy && item.reason === "estimated_constraint_not_persistable") {
+    return format(copy.constraint, [copy.limit, copy.estimate, copy.unsure]);
+  }
+  if (copy && item.reason === "definition_patch_not_persistable") {
+    return format(copy.record, [copy.add, copy.omit]);
+  }
   if (isRoleBindingReason(item.reason)) {
     const codes =
       item.authorized_role_codes.length > 0
         ? item.authorized_role_codes
         : [];
     const options = authorizedRoleOptions(input.session, codes);
+    if (copy && options.length) {
+      return ["“" + item.text + "”", copy.role, copy.skip].join("\n\n");
+    }
     return buildRoleClarificationQuestionText(input.pending, options, item);
   }
   if (item.reason === "unclear_certainty") {

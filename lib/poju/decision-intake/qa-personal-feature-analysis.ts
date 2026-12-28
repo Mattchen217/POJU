@@ -775,6 +775,7 @@ export async function generateQaPersonalFeatureAnalysis(
 
     const parsed = parseQaPersonalFeatureModelOutput(luna.content ?? "");
     if (!parsed.ok) {
+      console.warn("[qa-pfa] rejected", "parse", parsed.reason);
       return finish(
         baseArtifact({
           session: input.session,
@@ -806,6 +807,7 @@ export async function generateQaPersonalFeatureAnalysis(
       allowed_term_manifest: payload.personal_profile.allowed_term_manifest ?? [],
     });
     if (!validated.ok) {
+      console.warn("[qa-pfa] rejected", "validation", validated.reason);
       return finish(
         baseArtifact({
           session: input.session,
@@ -868,6 +870,7 @@ export async function generateQaPersonalFeatureAnalysis(
       allowed: allowedMap,
     });
     if (!composed.ok) {
+      console.warn("[qa-pfa] rejected", "composition", composed.reason);
       return finish(
         baseArtifact({
           session: input.session,
@@ -901,6 +904,7 @@ export async function generateQaPersonalFeatureAnalysis(
       composed.basis_text_marked.replace(/⟦t:[^⟧]+⟧/g, " "),
     );
     if (bareMarked) {
+      console.warn("[qa-pfa] rejected", "final_basis", "bare_term");
       return finish(
         baseArtifact({
           session: input.session,
@@ -958,6 +962,7 @@ export async function generateQaPersonalFeatureAnalysis(
       },
     );
   } catch (e) {
+    console.warn("[qa-pfa] generation or processing exception");
     return finish(
       baseArtifact({
         session: input.session,

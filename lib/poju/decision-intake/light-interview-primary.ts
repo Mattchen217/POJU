@@ -249,6 +249,19 @@ export async function generateLightInterviewPrimaryTurn(
   const request = cloneJson(built.request);
   const binding = cloneJson(built.binding);
   const instructions = built.instructions;
+  const last = request.last_question;
+  if (built.flow === "ordinary" && last) {
+    const messages = input.session.messages;
+    const current = messages.at(-1);
+    const prior = current?.role === "user" ? messages.at(-2) : current;
+    if (prior?.role === "assistant" && !prior.is_rejected &&
+        prior.meta?.di2_authorized_ask_displayed === true &&
+        prior.meta.di2_authorized_ask_plan_id === last.plan_id &&
+        prior.content.includes(last.text) && prior.options?.length === 3 &&
+        prior.options.includes(request.current_message.text)) {
+      last.matches_option = true;
+    }
+  }
   const user_json = lightSpecialRequestJson(request);
   byproducts.flow = built.flow;
   byproducts.request = request;
@@ -331,6 +344,13 @@ export async function generateLightInterviewPrimaryTurn(
     return fail(`light_special_${parsed.status}`, parsed.reason);
   }
 
+  // Keep the complete model-authored context as a fallback if the lead
+  // duplicates the question slot. Never extract sentences or invent answers.
+  const turn = parsed.output;
+  if ((built.flow === "opening" || built.flow === "ordinary") && turn.next &&
+      /[?？؟]/u.test(turn.reply) && !/[?？؟]/u.test(turn.understanding)) {
+    turn.reply = turn.understanding;
+  }
   byproducts.light_output = cloneJson(parsed.output);
 
   const adapted = adaptLightSpecialInterviewOutput({
