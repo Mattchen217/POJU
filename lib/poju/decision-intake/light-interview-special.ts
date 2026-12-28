@@ -651,6 +651,7 @@ export function buildLightSpecialInterviewInstructions(
   }
   if (flow === "opening") {
     base.push(
+      "Prefer a remaining need not covered by your volunteered_evidence. Background can be relevant without answering the question. Only ask for a distinct missing detail if it changes the comparison; explain that gap in next.reason. Never ask for a fact already supplied or offer the user's existing statement as a new answer.",
       "This is the opening turn. answer and intake_protection stay null. next may select one eligible need when a formal question is required.",
       "When a formal question is needed, choose one real need_id from inquiry.catalog where formal_selection_eligible is true. Do not ask when inquiry.can_ask is false. When inquiry.must_ask is true, a formal question is required.",
       'Also return opening: {disposition, evidence_summary}. disposition is usable, off_topic, or unusable. usable means the opening is a real decision question or usable decision context. off_topic means the message is unrelated to any decision. unusable means noise that cannot form an opening. Do not invent a second model pass.',

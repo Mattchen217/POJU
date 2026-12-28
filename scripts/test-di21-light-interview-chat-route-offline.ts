@@ -5575,6 +5575,63 @@ const max3Second = {
   },
   "need_opinions": []
 };
+// Captured response, replayed at the transport boundary without changing any field.
+const contextProbe=process.argv.includes("--context-probe");
+const repeated=process.argv.includes("--repeat-context");
+const contextInput="We currently rent our equipment. Should we buy the machines or keep renting? We need reliable access while keeping cash available.";
+const contextTurn={
+  answer:null, intake_protection:null, need_opinions:[],
+  opening:{disposition:"usable",evidence_summary:"Deciding whether to buy or continue renting equipment."},
+  acknowledgment:"Ownership could make access more predictable, but it would tie up cash.",
+  understanding:"You need reliable equipment access without putting too much pressure on cash flow.",
+  next:{need_id:"need:dc:DIR-STATUS-QUO",
+    question:repeated?"Do you rent or own your equipment?":"How often do you use the equipment now?",
+    reason:"The current use pattern affects the cost comparison."},
+  suggestions:repeated ? [
+    {label:"Rent",complete_answer:"We currently rent our equipment."},
+    {label:"Own",complete_answer:"We own the equipment."},
+    {label:"Both",complete_answer:"We use a mix of rented and owned equipment."}
+  ] : [
+    {label:"Daily",complete_answer:"We use it every working day."},
+    {label:"Weekly",complete_answer:"We use it once a week."},
+    {label:"Seasonal",complete_answer:"We only use it in high season."}
+  ],
+  volunteered_evidence:[
+    {need_id:"need:dc:DIR-STATUS-QUO",role_code:"status_quo",kind:"reality_fact",source_quote:"We currently rent our equipment.",certainty:"explicit"},
+    {need_id:"need:dc:DIR-DEF-OUTCOME",role_code:"desired_outcome",kind:"reality_fact",source_quote:"We need reliable access while keeping cash available.",certainty:"explicit"}
+  ]
+};
+const familyReplay = process.argv.includes("--family-replay");
+const familyInput = `I'm 38 and live in Minneapolis with my husband and our two children. My father has been living alone since my mother passed away last year. Lately, I've been worried about him and feel guilty that I can't be there more often.
+
+I'm considering asking him to move into our home, but I'm also wondering whether it would be better for him to have his own apartment nearby. I want to support him without taking away his independence or putting too much strain on my marriage and family.
+
+I feel torn and don't know what arrangement would be best for everyone. Can you help me figure out what I should do?`;
+const familyTurn = {
+  "answer": null,
+  "understanding": "You’re weighing whether your widowed father should move into your home or live in a nearby apartment. You’re worried about him and feel guilty that you can’t be there more often, while wanting to support him, preserve his independence, and protect your marriage and family from too much strain.",
+  "next": {
+    "need_id": "need:dc:DIR-STATUS-QUO",
+    "question": "What is your father currently managing on his own, and what help, if any, does he need regularly?",
+    "reason": "Knowing his current day-to-day support needs will help assess which living arrangement could realistically work."
+  },
+  "acknowledgment": "You’re trying to care for your father while also protecting the independence and well-being of your household.",
+  "suggestions": [
+    {"label":"He’s managing independently","complete_answer":"My father is managing his daily tasks on his own and doesn’t currently need regular help."},
+    {"label":"He needs some routine help","complete_answer":"My father manages most things independently but needs some regular help with daily tasks."},
+    {"label":"He needs substantial support","complete_answer":"My father needs substantial, ongoing help with daily tasks and can’t manage safely on his own."}
+  ],
+  "intake_protection": null,
+  "need_opinions": [],
+  "volunteered_evidence": [
+    {"need_id":"need:dc:DIR-STATUS-QUO","role_code":"status_quo","kind":"reality_fact","source_quote":"I'm 38 and live in Minneapolis with my husband and our two children.","certainty":"explicit"},
+    {"need_id":"need:dc:DIR-STATUS-QUO","role_code":"status_quo","kind":"reality_fact","source_quote":"My father has been living alone since my mother passed away last year.","certainty":"explicit"},
+    {"need_id":"need:dc:DIR-OPT-ON-TABLE","role_code":"option","kind":"reality_fact","source_quote":"I'm considering asking him to move into our home","certainty":"explicit"},
+    {"need_id":"need:dc:DIR-OPT-ON-TABLE","role_code":"option","kind":"reality_fact","source_quote":"whether it would be better for him to have his own apartment nearby.","certainty":"explicit"},
+    {"need_id":"need:dc:DIR-DEF-OUTCOME","role_code":"desired_outcome","kind":"reality_fact","source_quote":"I want to support him without taking away his independence or putting too much strain on my marriage and family.","certainty":"explicit"}
+  ],
+  "opening":{"disposition":"usable","evidence_summary":"The user is deciding between having her father live in her home and helping him get a nearby apartment. She is worried about him and feels guilty about limited visits, and wants to support him while preserving his independence and avoiding excessive strain on her family."}
+};
 const contractProbe = process.argv.includes("--conversation-contract");
 const schoolInput = "Should I transfer my daughter to a smaller school or keep her where she is?";
 const schoolTurn = {
@@ -5694,9 +5751,17 @@ async function runPreviewInterviewSmoke() {
       assert.match(JSON.stringify(b),/complete_answer/);
       assert.match(JSON.stringify(b),/acknowledgment/);
     }
-    const output = contractProbe ? (requests.length === 1 ? schoolTurn : schoolFollowup) : replayQuality && requests.length===1 ? max3First
+    if (familyReplay) {
+      assert.equal(statement,requests.length === 1 ? familyInput : familyTurn.suggestions[1].complete_answer);
+      if (requests.length === 2) {
+        assert.equal(req.last_question.matches_option,true);
+        assert.equal(req.last_question.text,familyTurn.next.question);
+        assert.ok(!req.inquiry.material_gaps.includes(familyTurn.next.need_id));
+      }
+    }
+    const output = contextProbe ? contextTurn : familyReplay && requests.length === 1 ? familyTurn : contractProbe ? (requests.length === 1 ? schoolTurn : schoolFollowup) : replayQuality && requests.length===1 ? max3First
       : replayQuality && requests.length===2 ? max3Second
-      : replayQuality ? fixture.d1BuildOrdinarySyntheticTurn({
+      : replayQuality || familyReplay ? fixture.d1BuildOrdinarySyntheticTurn({
           request:req,statement,locale:"en",classification:"clear_answer",protectionKind:"valid_answer",
           changes:[e2dLocatedChange({statement,quote:statement,role:req.last_question!.role_codes[0],certainty:"explicit"})],
           authorizedNeedIds:req.last_question!.need_ids,authorizedRoleCodes:req.last_question!.role_codes,
@@ -5713,7 +5778,7 @@ async function runPreviewInterviewSmoke() {
         })
       : e3aOpeningOrOrdinaryOutput({request:req, statement, opening:{
           statement:fixture.MARCUS_PUBLIC_FIRST, volunteeredOpening:true}});
-    if (!contractProbe && !replayQuality && !replayMax && mode === "opening") {
+    if (!contextProbe && !familyReplay && !contractProbe && !replayQuality && !replayMax && mode === "opening") {
       const rows = (output as {volunteered_evidence:Record<string,unknown>[]}).volunteered_evidence;
       assert.equal(rows.length,3);
       // The text is real, but the model counted offsets incorrectly.
@@ -5723,7 +5788,7 @@ async function runPreviewInterviewSmoke() {
       delete rows[1].source_end;
       rows.push({...rows[0],source_quote:"absent quote 77291"}, {...rows[1],source_quote:"the"});
     }
-    if (!contractProbe && !replayQuality && !replayMax && mode === "ordinary" && requests.length === 2) {
+    if (!contextProbe && !familyReplay && !contractProbe && !replayQuality && !replayMax && mode === "ordinary" && requests.length === 2) {
       const {changes} = (output as {answer:{changes:Record<string,unknown>[]}}).answer;
       assert.equal(changes.length,1);
       changes[0].source_start = 1;
@@ -5767,7 +5832,7 @@ async function runPreviewInterviewSmoke() {
       assert.equal(await websiteInterview(site,{session:legacy.session_snapshot},true),undefined);
       assert.equal((await requireAuthoritativeSession(legacy.session_id)).revision,legacy.revision);
       const res=await init(new Request(origin+"/api/poju/session",{method:"POST",headers:{origin},
-        body:JSON.stringify({action:"init",original_question:contractProbe ? schoolInput : fixture.MARCUS_PUBLIC_FIRST,device_id:"offline",
+        body:JSON.stringify({action:"init",original_question:contextProbe ? contextInput : familyReplay ? familyInput : contractProbe ? schoolInput : fixture.MARCUS_PUBLIC_FIRST,device_id:"offline",
           selected_stored_profile_id:replayMax?E2C_MARCUS_PROFILE_ID:undefined})}));
       assert.equal(res.status,200);
       let session:POJUSessionState=(await res.json()).session;
@@ -5862,6 +5927,57 @@ async function runPreviewInterviewSmoke() {
         assert.equal(server.session_snapshot.messages.length,0);
         assert.ok(!server.session_snapshot.decision_context);
         assert.equal((await recoverCheckpoint(session))?.session?.session_revision,revision);
+      }
+      if (contextProbe) {
+        await post(contextInput);
+        const msg=lastAssistant(session)!;
+        assert.equal(requests.length,1);
+        assert.equal(await button(),null);
+        if (repeated) {
+          assert.equal(msg.meta?.m1_ask_error,"business_result_illegal");
+          assertNoBusinessSeed(session,"repeat_context");
+          assert.ok(!msg.content.includes(contextTurn.next.question));
+        } else {
+          assert.equal(msg.content,contextTurn.acknowledgment+"\n\n"+contextTurn.next.question);
+          assert.deepEqual(msg.options,contextTurn.suggestions.map(row=>row.complete_answer));
+          assert.equal(msg.meta?.di2_authorized_ask_displayed,true);
+          assert.equal(session.decision_understanding?.budget?.session_asked_count,1);
+        }
+        return;
+      }
+      if (familyReplay) {
+        await post(familyInput);
+        const msg = lastAssistant(session)!;
+        assert.equal(msg.content,familyTurn.acknowledgment+"\n\n"+familyTurn.next.question);
+        assert.deepEqual(msg.options,familyTurn.suggestions.map(row=>row.complete_answer));
+        assert.equal(msg.meta?.di2_authorized_ask_displayed,true);
+        assert.equal(session.decision_understanding?.last_sent_question?.question_text,familyTurn.next.question);
+        for(const item of familyTurn.volunteered_evidence) {
+          assert.equal(session.decision_context!.reality_facts.filter(row=>
+            row.statement===item.source_quote && row.status==="unverified" && !row.user_confirmed).length,1);
+        }
+        assert.equal(await button(),null);
+        assert.equal(requests.length,1);
+        const opening=session.intake_answer_sources?.find(row=>row.turn_kind==="opening");
+        assert.equal(opening?.raw_user_statement,familyInput);
+        assert.equal(opening?.volunteered_bindings?.length,familyTurn.volunteered_evidence.length);
+        for (const row of opening!.volunteered_bindings!) {
+          assert.equal(familyInput.slice(row.source_start,row.source_end),row.source_quote);
+        }
+        const first=session.decision_understanding!.last_sent_question!;
+        const chosen=msg.options![1];
+        await post(chosen);
+        const record=session.intake_answer_sources?.find(row=>row.turn_kind==="ordinary_answer");
+        assert.equal(record?.sent_question_id,first.plan_id);
+        assert.deepEqual(record?.authorized_need_ids,[familyTurn.next.need_id]);
+        assert.equal(record?.raw_user_statement,chosen);
+        assert.equal(session.decision_context!.reality_facts.filter(row=>row.statement===chosen &&
+          row.source_turn_id===record?.source_turn_id && !row.user_confirmed).length,1);
+        assert.deepEqual(session.intake_answer_sources?.find(row=>row.turn_kind==="opening"),opening);
+        assert.equal(requests.length,2);
+        assert.equal(session.decision_understanding?.budget?.session_asked_count,2);
+        assert.equal(await button(),null);
+        return;
       }
       if (contractProbe) {
         await post(schoolInput);

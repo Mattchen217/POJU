@@ -30,6 +30,7 @@ import { bindPersonalAnalysisProfile } from "./personal-analysis-profile";
 import { seedOpeningAssertedFacts } from "./opening-asserted-facts";
 import type { AdaptiveTurnResult, UnderstandingState } from "./types";
 import {
+  type AuthorizedVolunteeredEvidence,
   applyLightInterviewOpeningVolunteeredEvidence,
 } from "./light-interview-evidence";
 import {
@@ -37,6 +38,7 @@ import {
   lightInterviewNeedAllowedByCurrentGaps,
 } from "./light-interview-delivery-readiness";
 import {
+  type LightSpecialInterviewOutput,
   applyLightSpecialOpeningAcceptProtection,
   applyLightSpecialOpeningDiscard,
   buildLightSpecialOpeningSeedCopy,
@@ -496,6 +498,63 @@ export function d1ProvesReadyNoQuestion(input: {
   return input.inspected.missing.length === 0;
 }
 
+/**
+ * A first question may seek a missing detail of a contextual report need
+ * even when the opening supplies background for that same role. A match on
+ * role alone is not a previous answer to a question that has never been sent.
+ * Never reopen a ranking input, prior answer, resolved DIR or closed budget.
+ */
+async function openingContextStillAskable(input: {
+  turn: AdaptiveTurnResult;
+  session: POJUSessionState;
+  now: string;
+  source: string;
+  selected: string;
+  failure: string;
+  accepted: readonly AuthorizedVolunteeredEvidence[];
+  model: LightSpecialInterviewOutput | null;
+}): Promise<boolean> {
+  const { turn, session, source, selected, model } = input;
+  const plan = turn.plan;
+  const before = turn.session;
+  const dc = session.decision_context;
+  const id = plan?.dir_ids[0];
+  const dir = dc?.dirs.find(row => row.dir_id === id);
+  if (!id || !dc || !plan || plan.dir_ids.length !== 1 || plan.need_ids?.length !== 1 ||
+      !dir || dir.may_affect_p5_ranking !== false || dir.id_lifecycle !== "active" ||
+      dir.current_state === "conflict" || input.failure !== "dir_answered_for_intake:" + id ||
+      before.decision_understanding?.last_sent_question ||
+      before.decision_understanding?.budget?.session_asked_count !== 0 ||
+      model?.next?.need_id !== selected || model.next.question !== plan.question_text ||
+      !model.next.reason.trim() || turn.authorized_question !== plan.question_text) return false;
+
+  const rows = input.accepted.filter(row => row.dir_id === id);
+  if (!rows.length || rows.some(row => row.need_id !== selected ||
+      row.item.kind !== "reality_fact" || row.item.certainty !== "explicit" ||
+      !plan.fact_role_codes.includes("v1/dir/" + id + "/role/" + row.role_code))) return false;
+  const facts = dc.reality_facts.filter(fact => fact.related_dir_ids?.includes(id));
+  if (facts.length !== rows.length || facts.some(fact =>
+      fact.source_stage !== "opening" || fact.source_turn_id !== source ||
+      fact.status !== "unverified" || fact.verification_level !== "user_asserted" ||
+      fact.user_confirmed || !rows.some(row => row.quote === fact.statement))) return false;
+
+  // This extra scope cannot be used to solicit an answer already present
+  // verbatim in the opening, or to ask the user's own question back.
+  const opening = session.intake_answer_sources?.find(row =>
+    row.turn_kind === "opening" && row.source_turn_id === source);
+  if (!opening || opening.raw_user_statement.includes(plan.question_text) ||
+      model.suggestions.some(choice => opening.raw_user_statement.includes(choice.value))) return false;
+
+  const initial = await inspectLightInterviewDeliveryReadiness({
+    session: before, now: input.now, persist_ok: true,
+  });
+  return initial.can_send_another_ordinary_question &&
+    initial.material_gap_need_ids.includes(selected) &&
+    evaluatePrimaryNeedStructuralEligibility({
+      need_id: selected, blueprint: session.decision_blueprint, dc: before.decision_context,
+    }).eligible;
+}
+
 async function bootstrapLightInterviewOpeningCandidate(input: {
   session: POJUSessionState;
   statement: string;
@@ -681,6 +740,7 @@ async function bootstrapLightInterviewOpeningCandidate(input: {
   }
 
   let candidate = turn.session;
+  let openingFacts: AuthorizedVolunteeredEvidence[] = [];
   if (
     openingCapture.volunteered_evidence.length > 0 &&
     candidate.decision_context
@@ -693,6 +753,7 @@ async function bootstrapLightInterviewOpeningCandidate(input: {
       items: openingCapture.volunteered_evidence,
     });
     candidate = applied.session;
+    openingFacts = applied.accepted;
   }
 
   candidate = rebaseBlueprintFromInitialTopicHypothesis(
@@ -709,22 +770,17 @@ async function bootstrapLightInterviewOpeningCandidate(input: {
       })
     : null;
   const selected = turn.plan?.need_ids?.[0] ?? null;
-  const structuralEligible =
-    selected != null &&
-    evaluatePrimaryNeedStructuralEligibility({
-      need_id: selected,
-      blueprint: candidate.decision_blueprint,
-      dc: candidate.decision_context ?? null,
-    }).eligible;
-  const stillOpen =
-    selected != null &&
-    inspected != null &&
-    structuralEligible === true &&
-    lightInterviewNeedAllowedByCurrentGaps(
-      selected,
-      inspected.material_gap_need_ids,
-    ) &&
-    inspected.can_send_another_ordinary_question;
+  const structural = selected && evaluatePrimaryNeedStructuralEligibility({
+    need_id: selected, blueprint: candidate.decision_blueprint, dc: candidate.decision_context,
+  });
+  const stillOpen = Boolean(selected && inspected?.can_send_another_ordinary_question &&
+    structural && (structural.eligible
+      ? lightInterviewNeedAllowedByCurrentGaps(selected, inspected.material_gap_need_ids)
+      : await openingContextStillAskable({
+          turn, session: candidate, selected, now: input.now,
+          source: input.source_turn_id, failure: structural.reason, accepted: openingFacts,
+          model: openingCapture.light_output as LightSpecialInterviewOutput | null,
+        })));
   const authorized =
     selected && turn.plan?.question_text
       ? decideOrdinaryFormalAskAuthorization({
