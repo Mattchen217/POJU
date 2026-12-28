@@ -4393,7 +4393,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   const showIntakeBanner = Boolean(
     intakeProtection && (intakeSessionBlocked || intakeContinueReady || intakeProtection.status === "warned"),
   );
-  const showUnderstandingDock = Boolean(session.agent_v2) && !di2ReportSurfaceActive;
+  const showUnderstandingDock = !di2ReportSurfaceActive;
   // Fixed welcome stays in scrollHeader; Decision Understanding is per user turn
   // (messageAfterUser) so transcript order is welcome → user → box → assistant.
   const scrollHeaderNode = (

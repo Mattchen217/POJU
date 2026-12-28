@@ -1,5 +1,5 @@
 /**
- * Production Q&A JSON call via OpenRouter Responses API. Primary interview uses Luna High; shared callers retain Pro.
+ * Production Q&A JSON call via OpenRouter Responses API. Primary interview uses Luna Medium; shared callers retain Pro.
  * No model-level fallback. Providers: Azure → OpenAI only.
  */
 
@@ -94,7 +94,7 @@ export async function callQaGptLunaJson(
     throw new Error("qa_luna_policy_model_blocked");
   }
   const policy = primary
-    ? { ...shared, model: INTERVIEW_MODEL, effort: "high" as const }
+    ? { ...shared, model: INTERVIEW_MODEL, effort: "medium" as const }
     : shared;
   const call_id = newCallId();
   const request_id = input.session_id?.trim() || call_id;

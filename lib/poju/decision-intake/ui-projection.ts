@@ -778,9 +778,28 @@ export function projectDecisionUnderstandingBox(
  */
 export function stampDecisionUnderstandingBoxOnLastUser(
   session: POJUSessionState,
+  failedAttempt = false,
 ): POJUSessionState {
-  if (!session.decision_understanding) return session;
-  const box = projectDecisionUnderstandingBox(session);
+  if (!session.decision_understanding && !failedAttempt) return session;
+  // A failed attempt adds no coverage and sends no new formal question.
+  const previous = failedAttempt ? findLatestDecisionUnderstandingBox(session.messages) : null;
+  const snapshot: DecisionUnderstandingBoxView = previous ?? (session.decision_understanding
+    ? projectDecisionUnderstandingBox(session)
+    : {
+        progress_percent: 0, progress_complete: false,
+        current_understanding: null, already_understood: [],
+        still_need: [], still_need_groups: [], conflicts: [],
+        personal_pattern_insights: [], show_personal_pattern: false,
+        current_intake_layer: "problem_understanding",
+        current_focus_label: null, current_question: null, formal_question_sent: null,
+      });
+  const box = failedAttempt
+    ? {
+        ...snapshot,
+        progress_percent: snapshot.progress_percent ?? (session.decision_context ? null : 0),
+        current_focus_label: null, current_question: null, formal_question_sent: null,
+      }
+    : snapshot;
   const messages = session.messages.slice();
   let stampedIndex = -1;
   for (let i = messages.length - 1; i >= 0; i -= 1) {

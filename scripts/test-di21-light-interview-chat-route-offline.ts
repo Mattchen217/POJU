@@ -5545,7 +5545,8 @@ async function runPreviewInterviewSmoke() {
     const b = JSON.parse(String(init?.body));
     assert.equal(b.stream,true);
     assert.equal(b.model, "openai/gpt-6-luna");
-    assert.equal(b.reasoning.effort, "high");
+    assert.equal(b.reasoning.effort, "medium");
+    assert.equal(b.max_output_tokens, 20_000);
     assert.deepEqual(b.provider.only, ["azure", "openai"]);
     assert.equal(b.provider.allow_fallbacks, false);
     assert.equal(b.store, false);
@@ -5568,6 +5569,23 @@ async function runPreviewInterviewSmoke() {
         })
       : e3aOpeningOrOrdinaryOutput({request:req, statement, opening:{
           statement:fixture.MARCUS_PUBLIC_FIRST, volunteeredOpening:true}});
+    if (mode === "opening") {
+      const rows = (output as {volunteered_evidence:Record<string,unknown>[]}).volunteered_evidence;
+      assert.equal(rows.length,3);
+      // The text is real, but the model counted offsets incorrectly.
+      rows[0].source_start = 0;
+      rows[0].source_end = 2;
+      delete rows[1].source_start;
+      delete rows[1].source_end;
+      rows.push({...rows[0],source_quote:"absent quote 77291"}, {...rows[1],source_quote:"the"});
+    }
+    if (mode === "ordinary" && requests.length === 2) {
+      const {changes} = (output as {answer:{changes:Record<string,unknown>[]}}).answer;
+      assert.equal(changes.length,1);
+      changes[0].source_start = 1;
+      changes[0].source_end = 2;
+      changes.push({...changes[0],source_quote:"absent quote 77291"});
+    }
     const response = { id:"gen-local-" + requests.length, status:"completed",
       model:b.model, provider:"Azure", usage:{input_tokens:10,output_tokens:3,total_tokens:13},
       output:[{type:"message",role:"assistant",content:[
@@ -5651,11 +5669,26 @@ async function runPreviewInterviewSmoke() {
         assert.equal((await recoverCheckpoint(session))?.session?.session_revision,revision);
       }
       await post(fixture.MARCUS_PUBLIC_FIRST);
+      const openingAsk = session.decision_understanding?.last_sent_question;
+      assert.ok(openingAsk && lastAssistant(session)?.meta?.di2_authorized_ask_displayed);
+      assert.equal(lastAssistant(session)?.meta?.di2_natural_reply_displayed,true);
+      const verified = assertOpeningVolunteeredBindings({session,sourceTurnId:"local_turn_0",
+        statement:fixture.MARCUS_PUBLIC_FIRST,minCount:3});
+      assert.equal(verified.length,3);
+      const stamp = session.messages.find(m=>m.role==="user")?.meta?.decision_understanding_box;
+      assert.ok(stamp && stamp.current_intake_layer);
+      assert.equal(stamp.progress_percent,session.decision_understanding?.readiness_progress?.percent);
+      assert.equal(stamp.formal_question_sent,openingAsk.question_text);
+      console.log("FAST opening",stamp.progress_percent,stamp.current_intake_layer,verified.length);
       while (session.decision_understanding?.last_sent_question && revision < 10) {
         assert.equal(await button(),null);
         await post(ordinaryAnswerForPending(pendingFromSession(session)).statement);
       }
       assert.equal(revision,9);
+      const secondFacts = session.decision_context!.reality_facts.filter(
+        row=>row.source_turn_id==="local_turn_1");
+      assert.equal(secondFacts.length,1);
+      assert.equal(secondFacts[0].statement,"cost stable income and career development opportunities");
       const {sessionToPojuChatMessages}=await import("../lib/poju/chat-transcript-messages");
       const bubbles=sessionToPojuChatMessages({session,deliveryPageActive:false,paintPendingUser:null});
       assert.equal(bubbles.at(-1)?.id,lastAssistant(session)?.client_id);
@@ -6178,6 +6211,10 @@ async function main() {
         assert.equal(capture.e1_calls, 1);
         assert.equal(capture.old_primary_calls, 0);
         const assistant = lastAssistant(result.session);
+        const failedBox = result.session.messages.filter(m=>m.role==="user").at(-1)?.meta?.decision_understanding_box;
+        assert.ok(failedBox);
+        assert.equal(failedBox.formal_question_sent,null);
+        assert.equal(failedBox.progress_percent,prepared.session.decision_understanding?.readiness_progress?.percent);
         assert.equal(assistant?.meta?.m1_fail_closed, true);
         assert.equal(assistant?.meta?.m1_outcome, "answer_interpretation_invalid_schema");
         assert.equal((assistant?.options ?? []).length, 0);
@@ -7164,6 +7201,10 @@ async function main() {
           );
           assert.equal(assistant?.meta?.di2_authorized_ask_displayed, false);
           assert.equal(assistant?.meta?.di2_natural_reply_displayed, false);
+          const stopped = result.session.messages.find(m=>m.role==="user")?.meta?.decision_understanding_box;
+          assert.equal(stopped?.progress_percent,0);
+          assert.equal(stopped?.formal_question_sent,null);
+          assert.equal(stopped?.already_understood.length,0);
           jsonMode = "legal";
           const recovered = await submitFreshFirst({
             session: result.session,

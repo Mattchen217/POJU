@@ -1662,6 +1662,10 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
   let sessionBase = injectionPrep.session;
   const interviewDeps = input.interviewServices ?? input.__testOnlyM1Hooks;
   const candidateComplete = lightInterviewCompleteCandidate(interviewDeps);
+  const finalizeFailedTurn = async (args: Parameters<typeof finalizeCollectingAssistantTurn>[0]) => {
+    const failed = await finalizeCollectingAssistantTurn(args);
+    return candidateComplete ? stampDecisionUnderstandingBoxOnLastUser(failed, true) : failed;
+  };
   const candidateInboundStop = candidateComplete
     ? await inspectCandidateInboundStop(sessionBase)
     : null;
@@ -2294,7 +2298,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             m1CollectingTurn.outcome,
             m1CollectingTurn.ask_error,
           );
-          return finalizeCollectingAssistantTurn({
+          return finalizeFailedTurn({
             session: withSessionProfileFlags({
               ...sessionForLlm,
               ...m1AuditFields(m1CollectingTurn.session, sessionForLlm),
@@ -2338,7 +2342,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             m1CollectingTurn.outcome,
             m1CollectingTurn.persist_error,
           );
-          return finalizeCollectingAssistantTurn({
+          return finalizeFailedTurn({
             session: withSessionProfileFlags({
               ...sessionForLlm,
               ...m1AuditFields(m1CollectingTurn.session, sessionForLlm),
@@ -2436,7 +2440,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             "[agent] M1 planner_blocked (nonterminal; no confirm / no free-ask)",
             blockReason,
           );
-          return finalizeCollectingAssistantTurn({
+          return finalizeFailedTurn({
             session: withSessionProfileFlags({
               ...blockedSession,
               messages: [...messagesWithUser, blockAssistant],
@@ -2507,7 +2511,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             },
           };
           console.warn("[agent] M1 turn without authorized question (fail-closed)", noPlanReason);
-          return finalizeCollectingAssistantTurn({
+          return finalizeFailedTurn({
             session: withSessionProfileFlags({
               ...m1CollectingTurn.session,
               messages: [...messagesWithUser, noPlanAssistant],

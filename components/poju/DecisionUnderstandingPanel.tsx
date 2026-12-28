@@ -69,7 +69,9 @@ export function DecisionUnderstandingPanel({
     : null;
   const focusLabel =
     formalQuestionSent && box.current_focus_label?.trim()
-      ? box.current_focus_label.trim()
+      ? !isZh && /[\u3400-\u9fff]/.test(box.current_focus_label)
+        ? formalQuestionSent
+        : box.current_focus_label.trim()
       : null;
   const focusHint = focusLabel ? `${focusTitle}\uff1a${focusLabel}` : null;
   const confirmHint =
@@ -80,7 +82,7 @@ export function DecisionUnderstandingPanel({
         : "If this understanding is accurate, choose confirm in the input box below. To point out a gap or add something, type it directly in the input box."
       : null;
   // Coverage meter is separate from the understanding narrative.
-  // Opening-only turns project null — never dress coverage as "理解 0%".
+  // Use the stamped percentage, including zero after a failed opening.
   const percent = box.progress_percent;
   const needGroups =
     box.still_need_groups?.length > 0
@@ -125,6 +127,16 @@ export function DecisionUnderstandingPanel({
     >
       <div className="pchat__understanding-box__summary">
         <div className="pchat__understanding-box__title">{title}</div>
+        {box.current_intake_layer && (
+          <div className="pchat__understanding-box__hint">
+            {({
+              problem_understanding: isZh ? "了解决策问题" : "Understanding the decision",
+              desired_outcome: isZh ? "了解期望" : "Identifying your goal",
+              report_details: isZh ? "收集决策细节" : "Gathering decision details",
+              final_understanding_review: isZh ? "核对总结" : "Reviewing your summary",
+            } as Record<string, string>)[box.current_intake_layer]}
+          </div>
+        )}
         {percent != null ? (
           <div className="pchat__understanding-box__readiness">
             <div className="pchat__understanding-box__title pchat__understanding-box__title--readiness">

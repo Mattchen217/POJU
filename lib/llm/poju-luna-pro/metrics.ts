@@ -18,7 +18,7 @@ export type LunaProCostSource = "usage_cost" | "token_estimate" | "unavailable";
 export type LunaProCallMetrics = {
   model_id: string;
   provider_actual: string;
-  reasoning_effort: PojuLunaProReasoningEffort;
+  reasoning_effort: PojuLunaProReasoningEffort | "medium";
   policy_version: string;
   profile?: PojuReasoningProfile;
   mode?: PojuReasoningMode;
@@ -59,7 +59,7 @@ export function logLunaProCallMetrics(meta: LunaProCallMetrics): void {
 export function buildLunaProCallMetrics(input: {
   model_id: string;
   served_provider: string | null | undefined;
-  effort: PojuLunaProReasoningEffort;
+  effort: PojuLunaProReasoningEffort | "medium";
   profile?: PojuReasoningProfile;
   mode?: PojuReasoningMode;
   time_to_first_event_ms: number | null;

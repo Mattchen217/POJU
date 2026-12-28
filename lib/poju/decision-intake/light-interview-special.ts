@@ -626,7 +626,7 @@ export function buildLightSpecialInterviewInstructions(
   const pendingControlCertainties = PENDING_CONTROL_INTENT_CERTAINTIES.join(",");
   const conflictResolutions = CONFLICT_CLARIFICATION_RESOLUTIONS.join(",");
   const conflictCertainties = CONFLICT_CLARIFICATION_INTENT_CERTAINTIES.join(",");
-  const structure = lightInterviewPublicOutputStructureLines();
+  const structure = lightInterviewPublicOutputStructureLines(true);
   const base = [
     "You help the user clarify the decision they face, the result they want, and the information still needed for a reliable judgment.",
     "Read the complete effective conversation and understand what is new this turn. Do not repeat questions about information that is already clear. Distinguish user statements, estimates, unconfirmed items, and unknowns.",
@@ -1033,8 +1033,40 @@ function parseLightSpecialInterviewOutputCore(
     return fail("unsupported", peekedClassification);
   }
 
+  const input = stripSpecialKeys(value);
+  // Model coordinates are not evidence. Derive spans from the bound user
+  // message before validation. Never repair stored ASRs or persisted bindings.
+  const source = request.current_message.text.trim();
+  const locate = (item: unknown) => {
+    if (!isLightInterviewPlainObject(item) || typeof item.source_quote !== "string") return item;
+    const quote = item.source_quote.trim();
+    const start = source.indexOf(quote);
+    if (!quote || start < 0 || source.indexOf(quote, start + 1) >= 0) return undefined;
+    const span = { source_start: start, source_end: start + quote.length };
+    const checked = locateSourceQuote(quote, source, span);
+    return checked.ok && checked.text === quote ? { ...item, source_quote: quote, ...span } : undefined;
+  };
+  const ordinaryAnswer = flow === "ordinary" && correctionMode === "ordinary" &&
+    (peekedClassification === "clear_answer" || peekedClassification === "supplement" ||
+      peekedClassification === "partial_answer");
+  const usableOpening = flow === "opening" && isLightInterviewPlainObject(value.opening) &&
+    value.opening.disposition === "usable";
+  if ((usableOpening || ordinaryAnswer) && Array.isArray(input.volunteered_evidence)) {
+    input.volunteered_evidence = input.volunteered_evidence.map(locate).filter(row => row !== undefined);
+  }
+  if (isLightInterviewPlainObject(input.answer) && Array.isArray(input.answer.changes)) {
+    const changes = input.answer.changes.map(locate);
+    const grounded = changes.filter(row => row !== undefined);
+    // Never downgrade corrections, dedicated decisions or an entire missing
+    // answer to an empty change list (which could imply a whole-message write).
+    if (grounded.length !== changes.length && (!ordinaryAnswer || !grounded.length)) {
+      return fail("invalid", "change_source_quote_unlocated");
+    }
+    input.answer.changes = grounded;
+  }
+
   const ordinary = parseLightInterviewOutput(
-    stripSpecialKeys(value),
+    input,
     request,
     session,
     {
