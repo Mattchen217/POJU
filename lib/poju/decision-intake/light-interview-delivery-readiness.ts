@@ -617,6 +617,21 @@ export async function inspectLightInterviewDeliveryReadiness(
         }
         continue;
       }
+      // Intake cannot ask an already answered non-ranking role again.
+      // Keep a verified, volunteered estimate as an explicit information
+      // boundary only. It never enters the confirmation target set.
+      if (!dirUnknownAffectsP5Ranking(dir) && dc.reality_facts.some(fact =>
+        factHasRole(fact, dir.dir_id, role) &&
+        fact.status === "unverified" && fact.verification_level === "user_estimate" &&
+        !fact.user_confirmed && !factHasBeenCorrected(dc, fact.fact_id) &&
+        findValidatedVolunteeredBinding({
+          session, source_turn_id: fact.source_turn_id ?? "", dir_id: dir.dir_id,
+          role: parseBareRole(role), statement: fact.statement, fact,
+        }) !== null
+      )) {
+        if (!boundaryDirIds.includes(dir.dir_id)) boundaryDirIds.push(dir.dir_id);
+        continue;
+      }
       const companionTurn =
         dc.reality_facts.find((fact) => factHasRole(fact, dir.dir_id, role))?.source_turn_id ??
         dc.constraints.find((row) => (row.related_dir_ids ?? []).includes(dir.dir_id))

@@ -81,6 +81,8 @@ export type AuthoritativeChatClientInput = {
    * Must unlock compose here; do not wait for stream close / analysis.
    */
   onPrimaryComplete?: (success: AuthoritativeChatClientSuccess) => void;
+  /** Resolve the UI send at journal commit, keeping the SSE reader alive for analysis. */
+  releaseOnPrimary?: boolean;
   /**
    * DI21-D Lifecycle B — personal analysis events after Primary complete.
    * Must not flip a successful Primary into failure.
@@ -602,6 +604,19 @@ export async function submitAuthoritativeChatTurn(
   }
 
   if (isSse) {
+    if (input.releaseOnPrimary && input.onPrimaryComplete) {
+      // Only the journal-backed website may detach. The existing reader
+      // notifies after the browser has committed and verified the receipt.
+      return new Promise((resolve, reject) => {
+        void readSseAuthoritativeChat(response, {
+          ...input,
+          onPrimaryComplete(success) {
+            if (hasCheckpoint(success.session.session_id)) resolve(success);
+            input.onPrimaryComplete?.(success);
+          },
+        }).then(resolve, reject);
+      });
+    }
     return readSseAuthoritativeChat(response, input);
   }
 

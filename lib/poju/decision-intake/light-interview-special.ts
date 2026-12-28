@@ -19,6 +19,8 @@ import {
   type CFinalReviewD1Capability,
 } from "./answer-interpretation";
 import {
+  compactLightInterviewCatalogRoleMapping,
+  parseLightInterviewVolunteeredEvidence,
   d1CorrectableFactIds,
   d1CorrectablePriorAnswers,
   findValidatedVolunteeredBinding,
@@ -1051,8 +1053,27 @@ function parseLightSpecialInterviewOutputCore(
       peekedClassification === "partial_answer");
   const usableOpening = flow === "opening" && isLightInterviewPlainObject(value.opening) &&
     value.opening.disposition === "usable";
-  if ((usableOpening || ordinaryAnswer) && Array.isArray(input.volunteered_evidence)) {
-    input.volunteered_evidence = input.volunteered_evidence.map(locate).filter(row => row !== undefined);
+  if ((usableOpening || ordinaryAnswer) && input.volunteered_evidence != null) {
+    // Optional leads cannot reject the independently checked answer or question.
+    // Unusable rows stay in user history only and cannot satisfy a gap.
+    const rows = Array.isArray(input.volunteered_evidence) ? input.volunteered_evidence : [];
+    const selected = isLightInterviewPlainObject(input.next) ? input.next.need_id : null;
+    input.volunteered_evidence = rows.flatMap(row => {
+      const parsed = parseLightInterviewVolunteeredEvidence([locate(row)], source);
+      if (!parsed.ok) return [];
+      const item = parsed.items[0]!;
+      if (!request.inquiry.catalog.some(need => need.need_id === item.need_id)) return [];
+      const matches = compactLightInterviewCatalogRoleMapping(item.need_id).filter(
+        ref => ref.fact_role === item.role_code ||
+          item.role_code === `v1/dir/${ref.dir_id}/role/${ref.fact_role}`,
+      );
+      if (matches.length !== 1) return [];
+      const ref = matches[0]!;
+      // A stated preference is not an established ranking while the model
+      // explicitly asks the user to rank those goals. Leave that role open.
+      if (ref.fact_role === "goal_priority" && selected === item.need_id) return [];
+      return [item];
+    });
   }
   if (isLightInterviewPlainObject(input.answer) && Array.isArray(input.answer.changes)) {
     const changes = input.answer.changes.map(locate);

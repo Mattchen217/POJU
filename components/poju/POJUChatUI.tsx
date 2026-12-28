@@ -1799,6 +1799,10 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
       // Lifecycle / DC / Freeze / CAS remain server-authoritative.
       const profileBundle = await loadSessionProfileBundle(baseSession);
       const chatLocale = processLocale(baseSession);
+      let journalTurn = false;
+      let primaryAssistant: string | undefined;
+      let analysisAttempt: string | undefined;
+      let analysisWrites = Promise.resolve();
       const onPersonalAnalysisEvent = (event: {
         type: string;
         source_turn_id: string | null;
@@ -1812,6 +1816,17 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         reason?: string | null;
       }) => {
         const mid = event.assistant_message_id?.trim();
+        if (journalTurn) {
+          if (!mid || mid !== primaryAssistant || event.source_turn_id !== clientTurnId ||
+              !event.attempt_id || baseSession.session_id !== sessionRef.current.session_id) return;
+          if (event.type === "personal_analysis_pending" && !analysisAttempt) {
+            analysisAttempt = event.attempt_id;
+          }
+          if (event.attempt_id !== analysisAttempt) return;
+          const artifact = event.artifact as {session_id?:string; source_turn_id?:string; attempt_id?:string} | null;
+          if (artifact && (artifact.session_id !== baseSession.session_id ||
+              artifact.source_turn_id !== clientTurnId || artifact.attempt_id !== analysisAttempt)) return;
+        }
         if (mid && event.type === "personal_analysis_pending") {
           livePersonalFeatureMessageIdsRef.current.add(mid);
         }
@@ -1824,7 +1839,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         ) {
           livePersonalFeatureMessageIdsRef.current.delete(mid);
         }
-        void applyPersonalFeatureSseEventToLocalStore({
+        analysisWrites = analysisWrites.then(() => applyPersonalFeatureSseEventToLocalStore({
           session_id: baseSession.session_id,
           type: event.type,
           source_turn_id: event.source_turn_id,
@@ -1836,10 +1851,16 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           status: event.status,
           artifact: event.artifact,
           reason: event.reason,
-        })
+        }))
           .then((index) => {
-            if (gen !== sendGenerationRef.current) return;
-            setPersonalFeatureByMessageId(index);
+            if (!journalTurn) {
+              if (gen === sendGenerationRef.current) setPersonalFeatureByMessageId(index);
+              return;
+            }
+            if (!mid || sessionRef.current.session_id !== baseSession.session_id) return;
+            const record = index[mid];
+            if (record?.attempt_id !== analysisAttempt || record?.source_turn_id !== clientTurnId) return;
+            setPersonalFeatureByMessageId(prev => ({ ...prev, [mid]: record }));
           })
           .catch(() => undefined);
       };
@@ -1853,6 +1874,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         base_analysis: profileBundle.base_analysis,
         claimed_stored_profile_id: profileBundle.resolved_profile_id,
         onPersonalAnalysisEvent,
+        releaseOnPrimary: true,
         ...reasoningSummaryStreamHandlers,
       } as const;
       resetReasoningSummaryStream();
@@ -1864,7 +1886,34 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         // DI21-D-FU1: never apply a stale turn's Primary snapshot after gen advanced.
         if (ac.signal.aborted) return;
         if (gen !== sendGenerationRef.current) return;
+        // The first checkpoint is created by acceptCandidate, not at send.
+        journalTurn = hasCheckpoint(success.session.session_id);
         const earlySession = preserveClientUnlockStatus(baseSession, success.session);
+        if (journalTurn) {
+          if (sessionRef.current.session_id !== earlySession.session_id) return;
+          const assistant = earlySession.messages.at(-1);
+          primaryAssistant = assistant?.role === "assistant"
+            ? assistant.client_id ?? assistant.timestamp : undefined;
+          // The old reader now owns only its analysis. A later Stop must
+          // only target the current, not-yet-committed primary.
+          if (sendAbortRef.current === ac) sendAbortRef.current = null;
+          turnInFlightRef.current = false;
+          activeTurnKeyRef.current = null;
+          stopWaitCopyCarousel();
+          awaitingActivityDismissRef.current = false;
+          skipActivityRenderReadyRef.current = true;
+          flushSync(() => {
+            sessionRef.current = earlySession;
+            onSessionUpdate(earlySession);
+            setSending(false);
+            setSlotActivity(null);
+            setSlotActivityFading(false);
+            setThinkingLiveLine(null);
+            setLiveReasoningSummary(null);
+            setTypewritingMessageId(null);
+          });
+          return;
+        }
         onSessionUpdate(earlySession);
         const activityForReveal = resolveActivityForSend(baseSession);
         if (!willRunDegradedDelivery(earlySession)) {
@@ -2028,17 +2077,18 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
       }
 
       const activityForReveal = resolveActivityForSend(baseSession);
-      onSessionUpdate(toPersist);
+      if (!primaryAssistant) onSessionUpdate(toPersist);
       const runDegraded = willRunDegradedDelivery(toPersist);
       if (runDegraded) {
         skipActivityRenderReadyRef.current = true;
       } else {
         // Reply is ready: bubble + stream immediately; drop the spinner row.
-        revealReplyFromActivity(activityForReveal, { messages: toPersist.messages });
+        if (!primaryAssistant) revealReplyFromActivity(activityForReveal, { messages: toPersist.messages });
       }
       syncDebugStateLedger(toPersist);
       // Adopt the committed server snapshot into the local mirror (exact revisions).
       toPersist = await mirrorAuthoritativeSessionLocally(toPersist);
+      if (gen !== sendGenerationRef.current || sessionRef.current.session_id !== toPersist.session_id) return;
       onSessionUpdate(toPersist);
       // DI21-E F19 — authoritative snapshot must not wipe local analysis; re-merge index.
       void remergePersonalFeatureUiAfterAuthoritativeSession({

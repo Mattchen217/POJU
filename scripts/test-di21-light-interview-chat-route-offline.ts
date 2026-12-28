@@ -625,6 +625,7 @@ async function submitFreshFirst(input: {
   appendMessage?: boolean;
   profile?: UserProfile | null;
   claimed_stored_profile_id?: string | null;
+  releaseOnPrimary?: boolean;
   onPrimaryComplete?: (success: AuthoritativeChatClientSuccess) => void;
   onPersonalAnalysisEvent?: NonNullable<
     Parameters<typeof submitAuthoritativeChatTurn>[0]["onPersonalAnalysisEvent"]
@@ -659,6 +660,7 @@ async function submitFreshFirst(input: {
     profile: input.profile,
     userProfile: input.profile,
     claimed_stored_profile_id: input.claimed_stored_profile_id,
+    releaseOnPrimary: input.releaseOnPrimary,
     onPrimaryComplete: input.onPrimaryComplete,
     onPersonalAnalysisEvent: input.onPersonalAnalysisEvent,
   });
@@ -5491,9 +5493,44 @@ function assertBlobHasNoPfaArtifact(
 }
 
 // Offline only. Exercise the site's normal session init, SSE, IDB and commit requests.
+const maxOpening = {
+  "answer": null,
+  "understanding": "You are weighing an Austin startup role with higher pay and broader responsibilities against your stable Chicago job, where a possible Director opportunity has been mentioned but not confirmed. You want long-term career development without taking risk for its own sake. The specific tradeoff you would prioritize is still unclear.",
+  "next": {
+    "need_id": "need:dc:DIR-DEF-PRIORITIES",
+    "question": "If career growth and security pull in different directions, what would you most want your next few years to deliver, and which tradeoff would you be least willing to make?",
+    "reason": "Your broad aims are clear, but knowing how you rank them will help assess which option fits your circumstances."
+  },
+  "reply": "You’ve described the central tension clearly: a bigger role and higher salary versus stability and an uncertain possibility of advancement where you are. To compare those paths meaningfully, I’d like to understand how you weigh growth against security.",
+  "suggestions": [
+    {"label":"Prioritize career growth","value":"I’d accept more uncertainty for a stronger growth opportunity."},
+    {"label":"Prioritize security","value":"I’d rather protect stability unless the new role’s risks are clearly limited."},
+    {"label":"Balance both","value":"I’d consider either path, depending on how the risks and growth prospects compare."}
+  ],
+  "intake_protection": null,
+  "need_opinions": [
+    {"need_id":"need:dc:DIR-DEF-OUTCOME","status":"relevant_now","rationale":"You want long-term career development while avoiding unnecessary risk; what success specifically means to you remains open."},
+    {"need_id":"need:dc:DIR-DEF-PRIORITIES","status":"relevant_now","rationale":"The choice involves a potential tradeoff between growth and stability, and their relative importance is not yet clear."},
+    {"need_id":"need:dc:DIR-RISK-TOLERANCE","status":"relevant_later","rationale":"Your acceptable downside may matter once the risks of each path are clearer."}
+  ],
+  "volunteered_evidence": [
+    {"need_id":"need:dc:DIR-DEF-OUTCOME","role_code":"desired_outcome","kind":"reality_fact","source_quote":"I want to make a decision that supports my long-term career development","certainty":"explicit"},
+    {"need_id":"need:dc:DIR-DEF-PRIORITIES","role_code":"goal_priority","kind":"reality_fact","source_quote":"I don't want to take an unnecessary risk just because a new opportunity looks attractive.","certainty":"explicit"},
+    {"need_id":"need:dc:DIR-OPT-ON-TABLE","role_code":"option","kind":"reality_fact","source_quote":"I'm torn between staying where I am and taking the new opportunity.","certainty":"explicit"},
+    {"need_id":"need:dc:DIR-STATUS-QUO","role_code":"status_quo","kind":"reality_fact","source_quote":"I've been working at the same established software company for about six years, where I currently manage product operations.","certainty":"estimated"},
+    {"need_id":"need:dc:DIR-OPT-ON-TABLE","role_code":"option","kind":"reality_fact","source_quote":"My current manager has mentioned that I may have an opportunity to become a Director sometime in the first half of 2027, but nothing has been formally confirmed.","certainty":"unclear"}
+  ],
+  "opening": {"disposition":"usable","evidence_summary":"You are deciding whether to stay in your stable Chicago role or relocate to Austin for a higher-paid, broader startup role. A possible Director opportunity at your current company is unconfirmed, and you want career development without unnecessary risk."}
+};
+const replayMax = process.argv.includes("--max-replay");
+
 async function runPreviewInterviewSmoke() {
   const capture = emptyCapture();
-  const clean = installChatFetchProbe(capture);
+  const clean = installChatFetchProbe(capture,{asyncSse: replayMax});
+  const held = createE2CReleaseGate();
+  const drains:Promise<unknown[]>[]=[];
+  const events = [createE2CTurnEvidence(),createE2CTurnEvidence()];
+  let pfaCalls=0;
   const route = globalThis.fetch;
   const requests: string[] = [];
   const host="www.easternos.com";
@@ -5544,6 +5581,15 @@ async function runPreviewInterviewSmoke() {
     if (duringEdit) { const verify=duringEdit; duringEdit=undefined; await verify(); }
     const b = JSON.parse(String(init?.body));
     assert.equal(b.stream,true);
+    if (replayMax && b.model === "openai/gpt-6-luna-pro") {
+      assert.equal(b.reasoning.effort,"high");
+      const user=JSON.parse(b.input.find((m:{role:string})=>m.role==="user").content);
+      if (++pfaCalls===1) await held.promise;
+      const response={id:"gen-pfa-"+pfaCalls,status:"completed",model:b.model,provider:"Azure",
+        output:[{type:"message",role:"assistant",content:[{type:"output_text",text:JSON.stringify(pfaAvailableFromUser(user))}]}]};
+      return new Response("data: "+JSON.stringify({type:"response.completed",response})+
+        "\n\ndata: [DONE]\n\n",{headers:{"Content-Type":"text/event-stream"}});
+    }
     assert.equal(b.model, "openai/gpt-6-luna");
     assert.equal(b.reasoning.effort, "medium");
     assert.equal(b.max_output_tokens, 20_000);
@@ -5557,7 +5603,7 @@ async function runPreviewInterviewSmoke() {
     requests.push(mode);
     console.log("ASTRA outbound", mode, JSON.stringify({model:b.model,
       reasoning:b.reasoning, provider:b.provider, stream:b.stream, store:b.store}));
-    const output = statement === E3B2A_BOUND_VAGUE_STATEMENT
+    const output = replayMax && mode === "opening" ? maxOpening : statement === E3B2A_BOUND_VAGUE_STATEMENT
       ? e3b2aBoundVagueOutput(req, statement)
       : mode === "pending_answer" ? e2dDedicatedStub(req, statement)
       : statement === E3B1_CORRECTION_STATEMENT ? fixture.syntheticLightSpecialOutput({
@@ -5569,7 +5615,7 @@ async function runPreviewInterviewSmoke() {
         })
       : e3aOpeningOrOrdinaryOutput({request:req, statement, opening:{
           statement:fixture.MARCUS_PUBLIC_FIRST, volunteeredOpening:true}});
-    if (mode === "opening") {
+    if (!replayMax && mode === "opening") {
       const rows = (output as {volunteered_evidence:Record<string,unknown>[]}).volunteered_evidence;
       assert.equal(rows.length,3);
       // The text is real, but the model counted offsets incorrectly.
@@ -5579,7 +5625,7 @@ async function runPreviewInterviewSmoke() {
       delete rows[1].source_end;
       rows.push({...rows[0],source_quote:"absent quote 77291"}, {...rows[1],source_quote:"the"});
     }
-    if (mode === "ordinary" && requests.length === 2) {
+    if (!replayMax && mode === "ordinary" && requests.length === 2) {
       const {changes} = (output as {answer:{changes:Record<string,unknown>[]}}).answer;
       assert.equal(changes.length,1);
       changes[0].source_start = 1;
@@ -5613,7 +5659,8 @@ async function runPreviewInterviewSmoke() {
       assert.equal(await websiteInterview(site,{session:legacy.session_snapshot},true),undefined);
       assert.equal((await requireAuthoritativeSession(legacy.session_id)).revision,legacy.revision);
       const res=await init(new Request(origin+"/api/poju/session",{method:"POST",headers:{origin},
-        body:JSON.stringify({action:"init",original_question:fixture.MARCUS_PUBLIC_FIRST,device_id:"offline"})}));
+        body:JSON.stringify({action:"init",original_question:fixture.MARCUS_PUBLIC_FIRST,device_id:"offline",
+          selected_stored_profile_id:replayMax?E2C_MARCUS_PROFILE_ID:undefined})}));
       assert.equal(res.status,200);
       let session:POJUSessionState=(await res.json()).session;
       const probe=(rev:number)=>postChat(new Request(origin+"/api/poju/chat?stream=1",{
@@ -5642,9 +5689,18 @@ async function runPreviewInterviewSmoke() {
       async function post(statement: string) {
         const before = requests.length;
         const args = {session,revision,statement,clientTurnId:"local_turn_" + (revision-1),capture};
-        const response = revision === 1 ? await submitFreshFirst(args) : await submitE3AFollowup(args);
+        const response = replayMax ? await waitWithWatchdog(submitFreshFirst({
+          ...args, releaseOnPrimary:true,profile:buildMarcusChicagoProfile(),
+          claimed_stored_profile_id:E2C_MARCUS_PROFILE_ID,
+          onPrimaryComplete:events[before].onPrimaryComplete,
+          onPersonalAnalysisEvent:events[before].onPersonalAnalysisEvent,
+        }),"primary_before_stream_close") : revision === 1 ? await submitFreshFirst(args) : await submitE3AFollowup(args);
         assert.ok(response.ok);
-        assert.ok(capture.sse_frames.some(row=>row.type==="interview_candidate"));
+        if (replayMax) {
+          const stream = capture.sse_collect!;
+          drains.push(stream.then(()=>capture.sse_frames.map(row=>row.type)));
+          assert.equal(events[before].evidence.primary?.session_revision,revision+1);
+        } else assert.ok(capture.sse_frames.some(row=>row.type==="interview_candidate"));
         assert.equal(response.session_revision, revision+1);
         revision = response.session_revision;
         session = response.session;
@@ -5670,6 +5726,46 @@ async function runPreviewInterviewSmoke() {
       }
       await post(fixture.MARCUS_PUBLIC_FIRST);
       const openingAsk = session.decision_understanding?.last_sent_question;
+      if (replayMax) {
+        const facts=session.decision_context?.reality_facts ?? [];
+        const reply=lastAssistant(session)!;
+        console.log("MAX2",JSON.stringify({content:reply.content,roles:facts.map(x=>[x.fact_roles,x.verification_level]),ask:openingAsk?.need_ids,options:reply.options?.length}));
+        assert.equal(openingAsk?.question_text,maxOpening.next.question);
+        assert.ok(reply.content.includes(maxOpening.reply));
+        assert.equal(reply.options?.length,3);
+        assert.equal(requests.length,1);
+        assert.equal(await button(),null);
+        const box=session.messages.find(m=>m.role==="user")?.meta?.decision_understanding_box;
+        assert.ok(box?.current_understanding && box.progress_percent && box.already_understood.length);
+        for (const [idx,row] of maxOpening.volunteered_evidence.entries()) {
+          assert.ok(fixture.MARCUS_PUBLIC_FIRST.includes(row.source_quote));
+          const fact=facts.find(x=>x.statement===row.source_quote);
+          if (idx===1 || idx===4) assert.equal(fact,undefined);
+          else assert.equal(fact?.verification_level,idx===3?"user_estimate":"user_asserted");
+        }
+        const firstDrain=capture.sse_collect!;
+        assert.equal(pfaCalls,1);
+        assert.equal(events[0].evidence.primary?.session_revision,2);
+        assert.equal(events[0].evidence.analysis[0]?.type,"personal_analysis_pending");
+        await post(ordinaryAnswerForPending(pendingFromSession(session)).statement);
+        await capture.sse_collect;
+        assert.equal(events[1].evidence.primary?.session_revision,3);
+        assert.equal(events[0].evidence.analysis.length,1);
+        held.release();
+        await firstDrain;
+        for (const stream of drains) assert.ok((await stream).includes("interview_candidate"));
+        for(const [idx,{evidence}] of events.entries()){
+          const [pending,completed]=evidence.analysis;
+          assertAvailablePfaEvent({event:completed,sourceTurnId:"local_turn_"+idx,
+            assistantMessageId:lastAssistant(evidence.primary!.session)!.client_id!,attemptId:pending.attempt_id});
+          assert.ok(isPlainObject(completed.artifact));
+          assert.equal(completed.artifact.attempt_id,pending.attempt_id);
+          assert.equal(completed.artifact.session_id,session.session_id);
+          assert.equal(completed.artifact.source_turn_id,"local_turn_"+idx);
+        }
+        console.log("MAX2 primary rev2, rev3 before first PFA; both attempts matched");
+        return;
+      }
       assert.ok(openingAsk && lastAssistant(session)?.meta?.di2_authorized_ask_displayed);
       assert.equal(lastAssistant(session)?.meta?.di2_natural_reply_displayed,true);
       const verified = assertOpeningVolunteeredBindings({session,sourceTurnId:"local_turn_0",
@@ -5751,6 +5847,7 @@ async function runPreviewInterviewSmoke() {
     else Reflect.deleteProperty(globalThis,"localStorage");
     require.cache[baseAuth]!.exports=oldAuth;
     require.cache[baseKV]!.exports=oldKV;
+    held.release();
     delete process.env.OPENROUTER_API_KEY;
     clean();
   }
