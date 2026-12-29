@@ -18,6 +18,7 @@ import {
 } from "./answer-interpretation-model";
 import { inspectLightInterviewDeliveryReadiness } from "./light-interview-delivery-readiness";
 import {
+  applyLightInterviewOpeningVolunteeredEvidence,
   compactLightInterviewCatalogRoleMapping,
   type LightInterviewVolunteeredEvidenceItem,
 } from "./light-interview-evidence";
@@ -357,9 +358,9 @@ export async function generateLightInterviewPrimaryTurn(
   }
 
   // Keep optional presentation proposals separate from the evidence-bearing turn.
-  const envelope = (built.flow === "ordinary" || built.flow === "pending_answer") && typeof raw === "object" && !Array.isArray(raw)
+  const envelope = (built.flow === "opening" || built.flow === "ordinary" || built.flow === "pending_answer") && typeof raw === "object" && !Array.isArray(raw)
     ? { ...raw } as Record<string, unknown> : null;
-  const alternative = built.flow === "ordinary" ? envelope?.alternative : null;
+  const alternative = built.flow === "ordinary" || built.flow === "opening" ? envelope?.alternative : null;
   const clarification = built.flow === "ordinary" ? envelope?.clarification : null;
   if (built.flow === "ordinary" && envelope) delete envelope.clarification;
   const continuation = envelope?.continuation;
@@ -446,8 +447,9 @@ export async function generateLightInterviewPrimaryTurn(
 
   if (envelope && alternative && typeof alternative === "object" && !Array.isArray(alternative) &&
       turn.next && request.inquiry.material_gaps.includes(turn.next.need_id) &&
-      turn.answer && ["clear_answer", "partial_answer", "supplement", "estimate"].includes(turn.answer.classification) &&
-      !turn.answer.unresolved_aspects?.length && !turn.correction && turn.intake_protection?.kind !== "valid_skip") {
+      ((built.flow === "opening" && turn.opening?.disposition === "usable" && turn.volunteered_evidence?.length) ||
+       (turn.answer && ["clear_answer", "partial_answer", "supplement", "estimate"].includes(turn.answer.classification) &&
+        !turn.answer.unresolved_aspects?.length && !turn.correction && turn.intake_protection?.kind !== "valid_skip"))) {
     const alt = alternative as Record<string, unknown>;
     const parsedAlt = parseLightSpecialInterviewOutput(
       { ...envelope, next: alt.next, suggestions: alt.suggestions },
@@ -464,10 +466,39 @@ export async function generateLightInterviewPrimaryTurn(
       });
       const checked = proposal.ok && parsePrimaryQaModelOutput(proposal.primary, validationOptions);
       if (checked && checked.ok && checked.output.response.suggested_replies.length === 3) {
-        byproducts.alternative = {
-          investigation_path: checked.output.investigation_path,
-          response: checked.output.response,
-        };
+        if (built.flow === "opening") {
+          // Forecast only. Bootstrap still applies the original evidence, then
+          // rechecks the chosen proposal and commits through the normal gates.
+          const source = input.source_turn_id;
+          const selected = turn.next.need_id;
+          if (source && parsedAlt.output.opening_direct_choices &&
+              turn.volunteered_evidence?.some(item => item.need_id === selected)) {
+            const projected = applyLightInterviewOpeningVolunteeredEvidence({
+              session: cloneJson(input.session), statement: user_statement, source_turn_id: source,
+              now: input.now, items: turn.volunteered_evidence,
+            });
+            const after = await inspectLightInterviewDeliveryReadiness({
+              session: projected.session, now: input.now, persist_ok: true,
+            });
+            if (after.can_send_another_ordinary_question &&
+                projected.accepted.some(row => row.need_id === selected) &&
+                !after.material_gap_need_ids.includes(turn.next.need_id) &&
+                after.material_gap_need_ids.includes(parsedAlt.output.next.need_id) &&
+                !user_statement.includes(parsedAlt.output.next.question) &&
+                !parsedAlt.output.suggestions.some(item => user_statement.includes(item.value))) {
+              byproducts.light_output = cloneJson({
+                ...turn, next: parsedAlt.output.next, suggestions: parsedAlt.output.suggestions,
+              });
+              validated.output.investigation_path = checked.output.investigation_path;
+              validated.output.response = checked.output.response;
+            }
+          }
+        } else {
+          byproducts.alternative = {
+            investigation_path: checked.output.investigation_path,
+            response: checked.output.response,
+          };
+        }
       }
     }
   }

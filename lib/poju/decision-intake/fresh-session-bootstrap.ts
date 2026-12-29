@@ -502,7 +502,7 @@ export function d1ProvesReadyNoQuestion(input: {
  * A first question may seek a missing detail of a contextual report need
  * even when the opening supplies background for that same role. A match on
  * role alone is not a previous answer to a question that has never been sent.
- * Never reopen a ranking input, prior answer, resolved DIR or closed budget.
+ * Never reopen a prior answer, resolved DIR or closed budget.
  */
 async function openingContextStillAskable(input: {
   turn: AdaptiveTurnResult;
@@ -521,13 +521,34 @@ async function openingContextStillAskable(input: {
   const id = plan?.dir_ids[0];
   const dir = dc?.dirs.find(row => row.dir_id === id);
   if (!id || !dc || !plan || plan.dir_ids.length !== 1 || plan.need_ids?.length !== 1 ||
-      !dir || dir.may_affect_p5_ranking !== false || dir.id_lifecycle !== "active" ||
+      !dir || dir.id_lifecycle !== "active" ||
       dir.current_state === "conflict" || input.failure !== "dir_answered_for_intake:" + id ||
       before.decision_understanding?.last_sent_question ||
       before.decision_understanding?.budget?.session_asked_count !== 0 ||
       model?.next?.need_id !== selected || model.next.question !== plan.question_text ||
       !model.next.reason.trim() || turn.authorized_question !== plan.question_text) return false;
 
+  // Ranking impact governs downstream use, not whether a broad aim specifies
+  // success. Allow one first elicitation of that definition, never a re-ranking
+  // or a new limit. All ordinary pre/post gates and source checks still apply.
+  if (dir.may_affect_p5_ranking !== false) {
+    if (dir.may_affect_p5_ranking !== true || id !== "DIR-DEF-OUTCOME" ||
+        !model.opening_direct_choices || plan.fact_role_codes.length !== 1 ||
+        plan.fact_role_codes[0] !== "v1/dir/" + id + "/role/desired_outcome" ||
+        turn.suggested_replies?.length !== 3 ||
+        turn.suggested_replies.some((answer,i) =>
+          answer.value !== model.suggestions[i]?.value ||
+          answer.label !== model.suggestions[i]?.label)) return false;
+    // Cosmetic changes do not make a quoted answer or question new.
+    const fold = (text:string) => text.normalize("NFKC").toLowerCase()
+      .replace(/[\p{P}\s]+/gu, "");
+    const choices = model.suggestions.map(choice => fold(choice.value));
+    const original = fold(session.intake_answer_sources?.find(row =>
+      row.turn_kind === "opening" && row.source_turn_id === source)?.raw_user_statement ?? "");
+    if (!original || new Set(choices).size !== 3 || original.includes(fold(plan.question_text)) ||
+        choices.some(value => original.includes(value)) ||
+        fold(model.next.reason) === fold(plan.question_text)) return false;
+  }
   const rows = input.accepted.filter(row => row.dir_id === id);
   if (!rows.length || rows.some(row => row.need_id !== selected ||
       row.item.kind !== "reality_fact" || row.item.certainty !== "explicit" ||
@@ -826,6 +847,28 @@ async function bootstrapLightInterviewOpeningCandidate(input: {
   const businessOk = plannedLegal === true || readyNoQuestionLegal === true;
 
   if (businessOk !== true) {
+    // A rejected proposal is not a failed model call. Keep only an independently
+    // validated acknowledgment. No draft, choices, sent plan or readiness grant.
+    const parsed = openingCapture.light_output as LightSpecialInterviewOutput | null;
+    const lead = turn.model_response_text?.trim();
+    if (turn.outcome === "planned" && revalidationFailed && persistReady &&
+        turn.primary_partial?.natural_response === "validated" &&
+        parsed?.opening_direct_choices && lead && lead === parsed.reply.trim() &&
+        !/[?？؟]/u.test(lead) && !lead.includes(turn.plan!.question_text)) {
+      const rejection = structural && !structural.eligible
+        ? structural.reason : "opening_need_not_authorized_after_evidence";
+      return {
+        session: inbound, outcome: "ask_authorization_rejected",
+        answer_event: null, understanding: null, plan: null, authorized_question: null,
+        model_response_text: lead, suggested_replies: [],
+        primary_partial: {...turn.primary_partial, post_dc_candidate_validation:"rejected", formal_ask:"rejected"},
+        formal_ask_audit: turn.formal_ask_audit ? {
+          ...turn.formal_ask_audit, stage:"need_resolution", status:"rejected", reason:rejection,
+        } : undefined,
+        ask_error: "business_result_illegal", understanding_model_status:"model_success",
+        bootstrapped:false, bootstrap_error:"business_result_illegal",
+      };
+    }
     const parseFailed =
       turn.outcome === "understanding_model_failed" ||
       openingCapture.primary_parse_ok !== true;

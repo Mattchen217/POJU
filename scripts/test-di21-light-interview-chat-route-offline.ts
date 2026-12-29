@@ -5583,7 +5583,7 @@ const max3Second = {
 const contextProbe=process.argv.includes("--context-probe");
 const repeated=process.argv.includes("--repeat-context");
 const contextInput="We currently rent our equipment. Should we buy the machines or keep renting? We need reliable access while keeping cash available.";
-const contextTurn={
+const contextBase={
   answer:null, intake_protection:null, need_opinions:[],
   opening:{disposition:"usable",evidence_summary:"Deciding whether to buy or continue renting equipment."},
   acknowledgment:"Ownership could make access more predictable, but it would tie up cash.",
@@ -5605,13 +5605,36 @@ const contextTurn={
     {need_id:"need:dc:DIR-DEF-OUTCOME",role_code:"desired_outcome",kind:"reality_fact",source_quote:"We need reliable access while keeping cash available.",certainty:"explicit"}
   ]
 };
-const familyReplay = process.argv.includes("--family-replay");
+const goalProbe=process.argv.includes("--goal-detail");
+const alternateProbe=process.argv.find(arg=>arg.startsWith("--opening-alternate="))?.split("=")[1];
+const equipmentDetail={
+  next:{need_id:"need:dc:DIR-DEF-OUTCOME",question:"What would reliable access look like in practice?",
+    reason:"A target for downtime makes the reliability goal measurable."},
+  suggestions:[
+    {label:"Same day",complete_answer:repeated?"We need reliable access while keeping cash available!":"I need a replacement the same day."},
+    {label:"One day",complete_answer:"I can wait one working day."},
+    {label:"Longer",complete_answer:"I can schedule work around a two-day delay."}
+  ]
+};
+const backup={
+  next:{need_id:alternateProbe==="outside"?"need:dc:DIR-PAST-ATTEMPTS":"need:dc:DIR-DEF-STAKES",
+    question:"What would downtime cost you?",reason:"The consequences of delays affect the decision."},
+  suggestions:alternateProbe==="malformed"?[]:[
+    {label:"Orders",complete_answer:"I would lose orders."},
+    {label:"Staff",complete_answer:"I would still have to pay idle staff."},
+    {label:"Time",complete_answer:"I would only lose time."}
+  ]
+};
+const contextTurn=goalProbe ? {...contextBase,...equipmentDetail,
+  ...(alternateProbe?{alternative:backup}:{})} : contextBase;
+const outcomeReplay=process.argv.includes("--outcome-replay");
+const familyReplay = outcomeReplay || process.argv.includes("--family-replay");
 const familyInput = `I'm 38 and live in Minneapolis with my husband and our two children. My father has been living alone since my mother passed away last year. Lately, I've been worried about him and feel guilty that I can't be there more often.
 
 I'm considering asking him to move into our home, but I'm also wondering whether it would be better for him to have his own apartment nearby. I want to support him without taking away his independence or putting too much strain on my marriage and family.
 
 I feel torn and don't know what arrangement would be best for everyone. Can you help me figure out what I should do?`;
-const familyTurn = {
+const familyBackground = {
   "answer": null,
   "understanding": "You’re weighing whether your widowed father should move into your home or live in a nearby apartment. You’re worried about him and feel guilty that you can’t be there more often, while wanting to support him, preserve his independence, and protect your marriage and family from too much strain.",
   "next": {
@@ -5635,6 +5658,20 @@ const familyTurn = {
     {"need_id":"need:dc:DIR-DEF-OUTCOME","role_code":"desired_outcome","kind":"reality_fact","source_quote":"I want to support him without taking away his independence or putting too much strain on my marriage and family.","certainty":"explicit"}
   ],
   "opening":{"disposition":"usable","evidence_summary":"The user is deciding between having her father live in her home and helping him get a nearby apartment. She is worried about him and feels guilty about limited visits, and wants to support him while preserving his independence and avoiding excessive strain on her family."}
+};
+const familyTurn = !outcomeReplay ? familyBackground : {
+  answer:null,
+  understanding:"You’re weighing having your widowed father move into your Minneapolis home against helping him find an apartment nearby. You want to support him while preserving his independence and protecting your marriage and family life. You’re worried about him and feel guilty that you can’t be there more often.",
+  next:{need_id:"need:dc:DIR-DEF-OUTCOME",question:"If either arrangement worked well, what would you most want it to achieve for your father and your household?",reason:"You’ve named important aims, but clarifying what success would look like will help compare the two arrangements in a way that reflects what matters most to both your father and your family."},
+  acknowledgment:"You’re trying to care for your father while also making room for your husband and children’s needs.",
+  suggestions:[
+    {label:"Connection and independence",complete_answer:"I’d want Dad to feel supported and connected while keeping as much independence as possible, and for our household to remain stable."},
+    {label:"More day-to-day support",complete_answer:"I’d want Dad to have regular company and practical help, while making sure the arrangement doesn’t put too much strain on my marriage or children."},
+    {label:"A sustainable balance",complete_answer:"I’d want us to find a sustainable balance where Dad feels cared for, our family life stays manageable, and we can adjust if the arrangement isn’t working."}
+  ],
+  intake_protection:null,need_opinions:[],
+  volunteered_evidence:familyBackground.volunteered_evidence,
+  opening:{disposition:"usable",evidence_summary:"The user is deciding between inviting their widowed father to live with their family or helping him live in a nearby apartment. They want to support him, preserve his independence, and avoid undue strain on their marriage and family."}
 };
 const contractProbe = process.argv.includes("--conversation-contract");
 const firmness = process.argv.find(x=>x.startsWith("--firmness="))?.split("=")[1];
@@ -6068,10 +6105,17 @@ async function runPreviewInterviewSmoke() {
         if (repeated) {
           assert.equal(msg.meta?.m1_ask_error,"business_result_illegal");
           assertNoBusinessSeed(session,"repeat_context");
+          assert.ok(msg.content.includes(contextTurn.acknowledgment),msg.content);
+          assert.equal(msg.meta?.di2_authorized_ask_displayed,false);
+          assert.equal(msg.meta?.di2_natural_reply_displayed,true);
+          assert.equal(msg.options?.length??0,0);
           assert.ok(!msg.content.includes(contextTurn.next.question));
         } else {
-          assert.equal(msg.content,contextTurn.acknowledgment+"\n\n"+contextTurn.next.question);
-          assert.deepEqual(msg.options,contextTurn.suggestions.map(row=>row.complete_answer));
+          const expected=alternateProbe==="valid"?backup:contextTurn;
+          assert.equal(msg.content,contextTurn.acknowledgment+"\n\n"+expected.next.question);
+          assert.deepEqual(msg.options,expected.suggestions.map(row=>row.complete_answer));
+          assert.deepEqual(session.decision_understanding?.last_sent_question?.need_ids,[expected.next.need_id]);
+          assert.equal(session.intake_answer_sources?.find(row=>row.turn_kind==="opening")?.volunteered_bindings?.length,2);
           assert.equal(msg.meta?.di2_authorized_ask_displayed,true);
           assert.equal(session.decision_understanding?.budget?.session_asked_count,1);
         }
@@ -6081,6 +6125,9 @@ async function runPreviewInterviewSmoke() {
         await post(familyInput);
         const msg = lastAssistant(session)!;
         assert.equal(msg.content,familyTurn.acknowledgment+"\n\n"+familyTurn.next.question);
+        assert.equal(msg.meta?.di2_natural_reply_displayed,true);
+        assert.equal(session.decision_understanding?.budget?.session_asked_count,1);
+        assert.deepEqual(session.decision_understanding?.last_sent_question?.need_ids,[familyTurn.next.need_id]);
         assert.deepEqual(msg.options,familyTurn.suggestions.map(row=>row.complete_answer));
         assert.equal(msg.meta?.di2_authorized_ask_displayed,true);
         assert.equal(session.decision_understanding?.last_sent_question?.question_text,familyTurn.next.question);

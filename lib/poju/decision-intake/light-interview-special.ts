@@ -190,6 +190,8 @@ export type LightSpecialCorrectionBinding = {
 };
 
 export type LightSpecialInterviewOutput = LightInterviewOutput & {
+  /** Derived from the bound response, never an input flag or a fact. */
+  opening_direct_choices?: true;
   pending_answer_resolution: PendingAnswerResolutionJudgment | null;
   pending_control_resolution: PendingControlResolution | null;
   conflict_clarification_resolution: ConflictClarificationResolution | null;
@@ -652,6 +654,7 @@ export function buildLightSpecialInterviewInstructions(
   if (flow === "opening") {
     base.push(
       "Prefer a remaining need not covered by your volunteered_evidence. Background can be relevant without answering the question. Only ask for a distinct missing detail if it changes the comparison; explain that gap in next.reason. Never ask for a fact already supplied or offer the user's existing statement as a new answer.",
+      "If your proposed need also has volunteered evidence, explain precisely what is still missing in next.reason. For broad aims ask only for a new success criterion, never repeat the stated aim. Prefer a different material gap when the aim is clear. If coverage is ambiguous you may include one alternative:{next:{need_id,question,reason},suggestions:[{label,complete_answer} x3]} on a different remaining material gap. Keep the acknowledgment independent. Only one question will be shown.",
       "This is the opening turn. answer and intake_protection stay null. next may select one eligible need when a formal question is required.",
       "When a formal question is needed, choose one real need_id from inquiry.catalog where formal_selection_eligible is true. Do not ask when inquiry.can_ask is false. When inquiry.must_ask is true, a formal question is required.",
       'Also return opening: {disposition, evidence_summary}. disposition is usable, off_topic, or unusable. usable means the opening is a real decision question or usable decision context. off_topic means the message is unrelated to any decision. unusable means noise that cannot form an opening. Do not invent a second model pass.',
@@ -1349,6 +1352,12 @@ function parseLightSpecialInterviewOutputCore(
     ok: true,
     output: {
       ...ordinary.output,
+      ...(usableOpening && typeof decoded.acknowledgment === "string" &&
+        decoded.acknowledgment.trim() && Array.isArray(decoded.suggestions) &&
+        decoded.suggestions.length === 3 && decoded.suggestions.every((choice,index) =>
+          isLightInterviewPlainObject(choice) && typeof choice.complete_answer === "string" &&
+          choice.complete_answer.trim() === ordinary.output.suggestions[index]?.value
+        ) ? {opening_direct_choices: true as const} : {}),
       pending_answer_resolution,
       pending_control_resolution,
       conflict_clarification_resolution,
