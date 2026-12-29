@@ -773,6 +773,9 @@ export function evaluateSessionAuthorityCas(input: {
     return { ok: false, reason: "identity" };
   }
 
+  // The first retry takes an exclusive fence at the failed revision.
+  if (current.interview_preview?.retrying && nextRecord.revision === current.revision)
+    return {ok:false, reason:"cas_conflict"};
   // Only Preview records can fence a displayed action at the same revision.
   if (current.interview_preview?.editing && nextRecord.lifecycle_status === "frozen")
     return {ok:false, reason:"cas_conflict"};
@@ -1118,6 +1121,8 @@ async function runLuaSessionCas(
   try {
     const [currentRaw] = await readRawKvValues(kv, [serverSessionKey(sessionId)]);
     const liveRecord = inspectStoredSessionRecord(sessionId, currentRaw);
+    if (liveRecord?.interview_preview?.retrying && next.revision === liveRecord.revision)
+      return {ok:false, reason:"cas_conflict"};
     // The Lua raw-byte comparison below also fences a concurrent edit start.
     if (liveRecord?.interview_preview?.editing && next.lifecycle_status === "frozen")
       return {ok:false, reason:"cas_conflict"};

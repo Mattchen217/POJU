@@ -5673,6 +5673,7 @@ const familyTurn = !outcomeReplay ? familyBackground : {
   volunteered_evidence:familyBackground.volunteered_evidence,
   opening:{disposition:"usable",evidence_summary:"The user is deciding between inviting their widowed father to live with their family or helping him live in a nearby apartment. They want to support him, preserve his independence, and avoid undue strain on their marriage and family."}
 };
+const retryProbe=process.argv.find(v=>v.startsWith("--retry="))?.split("=")[1];
 const contractProbe = process.argv.includes("--conversation-contract");
 const firmness = process.argv.find(x=>x.startsWith("--firmness="))?.split("=")[1];
 const timelinePrompt = {need_id:"need:dc:DIR-TIMING-WINDOW",question:"When do you need to decide?", reason:"Planning depends on the deadline."};
@@ -5762,6 +5763,7 @@ async function runPreviewInterviewSmoke() {
   const {POST:init}=await import("../app/api/poju/session/route");
   let dropped=0;
   let duringEdit:(()=>Promise<void>)|undefined;
+  let retryGate:E2CReleaseGate|undefined;
 
 
   let auth="offline-user";
@@ -5778,7 +5780,7 @@ async function runPreviewInterviewSmoke() {
     if (String(url).includes("/api/poju/chat")) {
       const opts={...init,headers:{...init?.headers,origin}};
       const data=JSON.parse(String(init?.body));
-      if (!data.preview_op) return route(new URL(String(url),origin).href,opts);
+      if (!data.preview_op || data.preview_op==="retry") return route(new URL(String(url),origin).href,opts);
       const send=()=>postChat(new Request(new URL(String(url),origin),opts));
       if(data.preview_op==="commit" && data.expected_revision===3 && failures<2 &&
          (fault==="before-cas" || fault==="lost-receipt")) {
@@ -5824,9 +5826,10 @@ async function runPreviewInterviewSmoke() {
     const mode = req.special?.mode ?? (req.review_edit ? "review_edit" :
       req.init_only ? "opening" : "ordinary");
     requests.push(mode);
+    if(retryGate) await waitWithWatchdog(retryGate.promise,"retry_held");
     console.log("ASTRA outbound", mode, JSON.stringify({model:b.model,
       reasoning:b.reasoning, provider:b.provider, stream:b.stream, store:b.store}));
-    if (contractProbe) {
+    if (contractProbe && !retryProbe) {
       assert.equal(statement,requests.length === 1 ? schoolInput : requests.length === 2
         ? schoolAnswer : schoolFollowup.suggestions[1].complete_answer);
       if (requests.length > 1) {
@@ -5840,7 +5843,7 @@ async function runPreviewInterviewSmoke() {
       assert.match(JSON.stringify(b),/complete_answer/);
       assert.match(JSON.stringify(b),/acknowledgment/);
     }
-    if (familyReplay) {
+    if (familyReplay && !retryProbe) {
       assert.equal(statement,requests.length === 1 ? familyInput : familyTurn.suggestions[1].complete_answer);
       if (requests.length === 2) {
         assert.equal(req.last_question.matches_option,true);
@@ -5848,7 +5851,9 @@ async function runPreviewInterviewSmoke() {
         assert.ok(!req.inquiry.material_gaps.includes(familyTurn.next.need_id));
       }
     }
-    const output = firmness && statement === roughLimit ? fixture.d1BuildOrdinarySyntheticTurn({
+    const failing = retryProbe && requests.length >= (retryProbe.startsWith("follow")?2:1) &&
+      requests.length < (retryProbe.startsWith("follow")?2:1)+(retryProbe.endsWith("reload")?2:1);
+    const output = retryProbe ? (outcomeReplay ? familyTurn : mode==="opening"?schoolTurn:schoolFollowup) : firmness && statement === roughLimit ? fixture.d1BuildOrdinarySyntheticTurn({
       request:req,statement,locale:"en",classification:"estimate",protectionKind:"valid_uncertain",
       changes:[e2dLocatedChange({statement,quote:statement,role:req.last_question!.role_codes[0],certainty:"estimated"})],
       authorizedNeedIds:req.last_question!.need_ids,authorizedRoleCodes:req.last_question!.role_codes,
@@ -5890,7 +5895,7 @@ async function runPreviewInterviewSmoke() {
         evidence_summary:statement,
       });
     }
-    if (contractProbe && requests.length === 3) {
+    if (!retryProbe && contractProbe && requests.length === 3) {
       const {next,suggestions}=staleFollowupForTiming;
       Object.assign(output,{next,suggestions,reply:"The waitlist makes timing relevant."});
     }
@@ -5934,7 +5939,10 @@ async function runPreviewInterviewSmoke() {
     const response = { id:"gen-local-" + requests.length, status:"completed",
       model:b.model, provider:"Azure", usage:{input_tokens:10,output_tokens:3,total_tokens:13},
       output:[{type:"message",role:"assistant",content:[
-        {type:"output_text",text:JSON.stringify(output)}]}]};
+        {type:"output_text",text:failing ? outcomeReplay ? JSON.stringify({
+          ...familyTurn, acknowledgment:undefined, reply:familyTurn.acknowledgment,
+          suggestions:familyTurn.suggestions.map(({label,complete_answer})=>({label,value:complete_answer})),
+        }) : "{" :JSON.stringify(output)}]}]};
     return new Response("data: " + JSON.stringify({type:"response.completed",response}) +
       "\n\ndata: [DONE]\n\n", {headers:{"Content-Type":"text/event-stream"}});
   };
@@ -6088,7 +6096,7 @@ async function runPreviewInterviewSmoke() {
           assert.equal(status.focus,null);
           assert.equal(status.asked,3);
           assert.equal(status.options,0);
-        } else if (question && !e2dPendingActive(session)) assert.equal(status.options,3);
+        } else if (!retryProbe && question && !e2dPendingActive(session)) assert.equal(status.options,3);
         if (reading.disposition === "ready_for_review") assert.equal(status.options,0);
         assert.equal(session.confirmation_events?.length ?? 0,0);
         const server=await requireAuthoritativeSession(session.session_id);
@@ -6096,6 +6104,172 @@ async function runPreviewInterviewSmoke() {
         assert.equal(server.session_snapshot.messages.length,0);
         assert.ok(!server.session_snapshot.decision_context);
         assert.equal((await recoverCheckpoint(session))?.session?.session_revision,revision);
+      }
+      if(retryProbe) {
+        const {failedIntakePair,rewindIntake,ownsIntakeHistory,claimReload,reusableAnalysis}=await import("../lib/poju/session-authority/interview-retry");
+        const ordinary=retryProbe.startsWith("follow");
+        const reload=retryProbe.endsWith("reload");
+        const opening=outcomeReplay?familyInput:schoolInput;
+        await post(opening);
+        if(ordinary) await post(schoolAnswer);
+        const message=ordinary?schoolAnswer:opening;
+        const initial=revision;
+        const failed=await recoverCheckpoint(session);
+        const before=session;
+        console.log("FAILURE",lastAssistant(session)?.meta?.m1_outcome,session.agent_v2?.current_phase,
+          failed?.retryAssistant,session.intake_answer_sources?.length);
+        assert.ok(failed?.retryAssistant);
+        assert.ok(ownsIntakeHistory(session));
+        const {sessionToPojuChatMessages}=await import("../lib/poju/chat-transcript-messages");
+        const {finalizeSegment2JobFailure}=await import("../lib/poju/phases/segment2/control");
+        const polluted=finalizeSegment2JobFailure({session:structuredClone(session),locale:"en",reason:"llm_timeout"});
+        assert.equal(polluted.messages.at(-1)?.meta?.core_generation_failed,true);
+        assert.equal(sessionToPojuChatMessages({session}).at(-1)?.id,failed.retryAssistant);
+        assert.ok(ownsIntakeHistory(polluted));
+        assert.equal(claimReload(session,session,true,true),false);
+        assert.equal(claimReload({...session,messages:[...session.messages,session.messages.at(-2)!]},session,true),false);
+        assert.equal(claimReload(outcomeReplay?polluted:session,session,reload),reload);
+        assert.equal(claimReload(session,session,reload),false);
+        const pair=failedIntakePair(session)!;
+        const attempt={session:rewindIntake(session)!,retryAssistant:failed.retryAssistant,
+          user_message:message,locale:"en",client_turn_id:pair.userId,expected_revision:revision};
+        assert.equal(attempt.session.messages.at(-1)?.content,message);
+        assert.equal(sessionToPojuChatMessages(attempt).at(-1)?.id,pair.userId);
+        await assert.rejects(submitAuthoritativeChatTurn({...attempt,user_message:"changed"}));
+        assert.equal(requests.length,initial-1);
+        await assert.rejects(submitAuthoritativeChatTurn({...attempt,retryAssistant:"not-current"}));
+        await assert.rejects(submitAuthoritativeChatTurn({...attempt,retryAssistant:undefined,client_turn_id:"copy"}));
+        assert.equal(requests.length,initial-1);
+        retryGate=createE2CReleaseGate();
+        const running=Promise.allSettled([submitAuthoritativeChatTurn(attempt),submitAuthoritativeChatTurn(attempt)]);
+        try {
+          await waitUntil(()=>requests.length>=initial,"retry_entered");
+          const busy=await recoverCheckpoint(session);
+          assert.equal(busy?.retryInFlight,true);
+          assert.equal(busy?.retryAssistant,undefined);
+          await assert.rejects(submitAuthoritativeChatTurn(attempt));
+          assert.equal(requests.length,initial);
+        } finally { retryGate.release(); }
+        const results=await running;
+        const wins=results.filter(x=>x.status==="fulfilled");
+        assert.equal(wins.length,1,JSON.stringify(results.map(x=>x.status==="rejected"?String(x.reason):"ok")));
+        let completed=wins[0].value.session;
+        assert.equal(requests.length,initial);
+        assert.equal(completed.messages.length,before.messages.length);
+        assert.ok(!completed.messages.some(m=>m.client_id===pair.assistantId));
+        assert.equal(completed.messages.filter(m=>m.client_id===pair.userId && m.content===message).length,1);
+        if(reload) {
+          const again=await recoverCheckpoint(completed);
+          assert.ok(again?.retryAssistant);
+          assert.equal(claimReload(completed,completed,true),false);
+          const second=await submitAuthoritativeChatTurn({...attempt,session:rewindIntake(completed)!,
+            retryAssistant:again.retryAssistant,expected_revision:initial+1});
+          assert.ok(!second.session.messages.some(m=>m.client_id===again.retryAssistant));
+          completed=second.session;
+        }
+        const fresh=await recoverCheckpoint(before);
+        assert.equal(fresh?.retryAssistant,undefined);
+        assert.deepEqual(fresh?.session?.messages,completed.messages);
+        assert.equal(completed.messages.length,before.messages.length);
+        assert.equal(completed.unlock_status,"unlocked");
+        assert.equal(completed.decision_understanding?.budget?.session_asked_count,ordinary?2:1);
+        assert.equal(lastAssistant(completed)?.options?.length,3);
+        assert.equal(failedIntakePair(completed),undefined);
+        const bubbles=sessionToPojuChatMessages({session:completed});
+        assert.equal(bubbles.at(-1)?.id,lastAssistant(completed)?.client_id);
+        assert.equal(bubbles.filter(b=>b.id===pair.userId).length,1);
+        assert.ok(!bubbles.some(b=>b.id===pair.assistantId || b.content===polluted.messages.at(-1)?.content));
+        assert.ok(projectDecisionUnderstandingBox(completed).progress_percent>projectDecisionUnderstandingBox(before).progress_percent);
+        assert.equal(claimReload(completed,completed,true),false);
+        const prior={status:"available",session_id:before.session_id,source_turn_id:pair.userId,
+          assistant_message_id:pair.assistantId,analysis_id:"old",attempt_id:"analysis"};
+        const mid=lastAssistant(completed)!.client_id!;
+        assert.equal(reusableAnalysis(completed,mid,{[pair.assistantId]:prior}),prior);
+        assert.equal(reusableAnalysis(completed,mid,{old:{...prior,source_turn_id:"different"}}),undefined);
+        assert.equal(reusableAnalysis(completed,mid,{old:{...prior,session_id:"different"}}),undefined);
+        // The progress projection moves to the latest user message.
+        const transcript=(s:POJUSessionState)=>structuredClone(s.messages.slice(0,-2)).map(m=>{
+          if(m.meta) delete m.meta.decision_understanding_box;
+          return m;
+        });
+        assert.deepEqual(transcript(completed),transcript(before));
+        assert.ok(completed.messages.at(-2)?.meta?.decision_understanding_box);
+        if(ordinary) {
+          assert.equal(completed.intake_answer_sources?.filter(r=>r.source_turn_id===pair.userId).length,1);
+          assert.equal(completed.decision_context!.reality_facts.filter(x=>x.statement===message).length,1);
+        }
+        assert.equal(completed.confirmation_events?.length??0,0);
+        await assert.rejects(submitAuthoritativeChatTurn(attempt));
+        assert.equal(requests.length,initial+Number(reload));
+        const {analysisLineage}=await import("../lib/poju/session-authority/interview-retry");
+        const chain=analysisLineage(completed,mid)!;
+        assert.equal(chain.source,pair.userId);
+        assert.equal(chain.ids.at(-1),pair.assistantId);
+        assert.equal(chain.ids.length,reload?3:2);
+        const {installIntakeR6TestGlobals}=await import("./fixtures/test-browser-globals");
+        installIntakeR6TestGlobals("qa9-offline");
+        const store=await import("../lib/poju/decision-intake/personal-feature-analysis-local-store");
+        const opts={session_id:completed.session_id,source_turn_id:chain.source,assistant_message_id:mid};
+        const current=async()=>reusableAnalysis(completed,mid,
+          store.indexPersonalFeatureLocalByMessage(await store.listPersonalFeatureLocalBySession(opts.session_id)));
+        const reserve=(prior:Parameters<typeof store.beginLocalPersonalFeatureRetryAttempt>[0]["prior"])=>
+          store.beginLocalPersonalFeatureRetryAttempt({...opts,prior,retryLineage:chain.ids});
+        assert.equal(await current(),undefined);
+        if(!ordinary && !reload) {
+          const both=await Promise.allSettled([reserve(null),reserve(null)]);
+          assert.equal(both.filter(x=>x.status==="fulfilled").length,1);
+          assert.equal((await current())?.assistant_message_id,mid);
+          assert.equal((await current())?.status,"pending");
+        } else {
+          const pending=await store.beginLocalPersonalFeatureRetryAttempt({...opts,assistant_message_id:pair.assistantId});
+          assert.equal((await current())?.status,"pending");
+          await assert.rejects(reserve(null),/analysis_attempt_changed/);
+          const terminal={...pending,status:ordinary?"failed" as const:"interrupted" as const};
+          await store.upsertPersonalFeatureLocalRecord(terminal);
+          assert.equal((await current())?.status,terminal.status);
+          if(ordinary && reload) {
+            await store.upsertPersonalFeatureLocalRecord({...pending,status:"available",analysis_id:"late",
+              plain_analysis:"Offline analysis",basis_text:"Offline basis"});
+            assert.equal((await current())?.status,"available");
+            await assert.rejects(reserve(terminal),/analysis_attempt_changed/);
+          } else {
+            const next=await reserve(terminal);
+            assert.equal(next.assistant_message_id,mid);
+            assert.equal(next.source_turn_id,pair.userId);
+            assert.equal((await current())?.attempt_id,next.attempt_id);
+            await assert.rejects(reserve(terminal),/analysis_attempt_changed/);
+          }
+        }
+        assert.equal(requests.length,initial+Number(reload));
+        if(!ordinary && !reload) {
+          const {handlePersonalFeatureRetryPost,authorizePersonalFeatureRetry}=
+            await import("../lib/poju/decision-intake/personal-feature-analysis-retry-gate");
+          const pending=(await current())!;
+          const postAnalysis=async(assistant_message_id:string)=>handlePersonalFeatureRetryPost(
+            new Request(origin+"/api/poju/personal-feature-analysis",{method:"POST",
+              headers:{origin,host:new URL(origin).host,"content-type":"application/json"},body:JSON.stringify({
+                ...opts,assistant_message_id,session:store.stripPersonalFeatureAnalysisFromSession(completed),
+                expected_revision:completed.session_revision,attempt_id:pending.attempt_id,
+                attempt_started_at:pending.attempt_started_at,attempt_seq:pending.attempt_seq,locale:"en",
+              })}),{
+              authorize:input=>authorizePersonalFeatureRetry({...input,assertRateLimitFn:async()=>({ok:true})}),
+              generate:async(input)=>{
+                assert.equal(input.source_turn_id,pair.userId);
+                throw new Error("offline_manual_failure");
+              },
+            });
+          assert.equal((await postAnalysis(pair.assistantId)).status,403);
+          const response=await postAnalysis(mid);
+          const event=await response.json();
+          assert.equal(event.reason,"offline_manual_failure",JSON.stringify(event));
+          assert.equal(event.assistant_message_id,mid);
+          assert.equal(event.session_cas_written,false);
+          assert.equal((await requireAuthoritativeSession(completed.session_id)).revision,completed.session_revision);
+          console.log("PFA_MANUAL_GATE",event.type,event.session_cas_written);
+        }
+        console.log("PFA_RETRY",chain.ids.length,(await current())?.status);
+        console.log("RETRY_OK",retryProbe,completed.session_revision,requests.length);
+        return;
       }
       if (contextProbe) {
         await post(contextInput);
@@ -6198,6 +6372,8 @@ async function runPreviewInterviewSmoke() {
             const restored=await checkpoint.recoverCheckpoint(beforeSecond);
             assert.equal(checkpoint.hasCheckpoint(session.session_id),true);
             assert.ok(restored?.session);
+            assert.equal(restored.retryAssistant,undefined);
+            if(interrupted) assert.equal(restored.wasPending,true);
             if(interrupted) {
               session=restored.session;
               revision=restored.session.session_revision!;

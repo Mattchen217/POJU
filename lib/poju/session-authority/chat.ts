@@ -205,7 +205,7 @@ async function executeAuthoritativeChatTurnTimed(
       : null;
   if (
     explicitTurnId &&
-    record.last_committed_turn_id === explicitTurnId &&
+    !opts?.interview?.retry && record.last_committed_turn_id === explicitTurnId &&
     sessionHasLocalPrivateContent(body.session!)
   ) {
     const idempotentSession = applyServerOwnedSessionFields(body.session!, record);

@@ -2,7 +2,7 @@ import type {POJUSessionState} from "../types";
 import type {AuthoritativeSessionEnvelope} from "./types";
 
 type Saved = {id:string; ticket:string; revision:number; expires:number; committed:boolean};
-type Reply = {ok:boolean; action?:Record<string,unknown>; schema?:string; ticket?:string;
+type Reply = {ok:boolean; wasPending?:boolean; retryInFlight?:boolean; retryAssistant?:string; action?:Record<string,unknown>; schema?:string; ticket?:string;
   revision?:number; envelope?:AuthoritativeSessionEnvelope; session?:POJUSessionState};
 const url = "/api/poju/chat";
 const marker = (id:string) => "poju.interview.v1."+id;
@@ -138,7 +138,7 @@ export async function recoverCheckpoint(session:POJUSessionState):Promise<Reply|
   for(const row of await rows(session.session_id)) {
     if(row.revision < (session.session_revision??0)) continue;
     const result=await settle(row);
-    if(result.ok) return result;
+    if(result.ok) return {...result,wasPending:!row.committed};
   }
 }
 

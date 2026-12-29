@@ -84,6 +84,8 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
         });
         let emittedModelOutputStarted = false;
         analysisBridge = createPersonalFeatureAnalysisBridge();
+        // Replaying the same signed input only replaces the failed Primary.
+        if (interview?.retry) analysisBridge.beginParallel = () => {};
         const turn = await runWithPersonalFeatureAnalysisBridgeAsync(
           analysisBridge,
           () =>

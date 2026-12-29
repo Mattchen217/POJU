@@ -178,6 +178,8 @@ export interface POJUMessage {
     content_hash?: string | null;
     /** M1-R — DC persist fail-closed assistant turn (no free-ask fallback). */
     m1_fail_closed?: boolean;
+    /** Prior Primary identities for the same retried input, newest first. */
+    m1_retry_assistant_ids?: string[];
     m1_planner_blocked?: boolean;
     m1_outcome?:
       | "persist_failed"

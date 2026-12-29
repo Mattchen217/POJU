@@ -23,6 +23,7 @@ export const AUTHORITATIVE_CHAT_ROUTE = "/api/poju/chat";
 export const AUTHORITATIVE_CHAT_STREAM_ROUTE = "/api/poju/chat?stream=1";
 
 export type AuthoritativeChatClientInput = {
+  retryAssistant?: string;
   onCheckpointQuota?: () => Promise<boolean>;
   session: POJUSessionState;
   user_message: string;
@@ -133,6 +134,7 @@ function buildRequestBody(input: AuthoritativeChatClientInput): Record<string, u
     // Client snapshot is only for turn identity / revision hint. The server
     // loads its own stored Session and binds the turn onto that snapshot.
     session: sessionForUpload,
+    ...(input.retryAssistant ? {preview_op:"retry",assistant:input.retryAssistant} : {}),
     user_message: input.user_message,
     client_turn_id: input.client_turn_id,
     expected_revision: input.expected_revision,

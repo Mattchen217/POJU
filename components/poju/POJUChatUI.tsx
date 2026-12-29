@@ -49,6 +49,7 @@ import {
   willRunDegradedDelivery,
   type PojuActivity,
 } from "@/lib/poju/activity";
+import {analysisLineage,claimReload,suppressReload,failedIntakePair,ownsIntakeHistory,rewindIntake,reusableAnalysis} from "@/lib/poju/session-authority/interview-retry";
 import {hasCheckpoint,mirrorVerifiedCheckpoint,previewReviewAction,recoverCheckpoint} from "@/lib/poju/session-authority/preview-checkpoint";
 import { getPojuDb } from "@/lib/db/poju-db";
 import {
@@ -349,6 +350,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   const [personalFeatureByMessageId, setPersonalFeatureByMessageId] = useState<
     Record<string, PersonalFeatureLocalRecord>
   >({});
+  const [analysisLoaded,setAnalysisLoaded]=useState<string|null>(null);
   const [personalFeatureRetryBusyId, setPersonalFeatureRetryBusyId] = useState<string | null>(
     null,
   );
@@ -1295,6 +1297,28 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     intakeCooldownActive;
   const intakeContinueReady =
     intakeProtection?.status === "locked" && Number.isFinite(intakeLockedUntil) && intakeLockedUntil <= Date.now();
+  const initialPage = useRef(session);
+  const [retryReady,setRetryReady]=useState<{id:string; rev:number; assistant:string} | null>(null);
+  const [checkingRetry,setCheckingRetry]=useState<string|null>(null);
+  const retryAssistantId=retryReady?.id===session.session_id &&
+    retryReady.rev===session.session_revision &&
+    retryReady.assistant===failedIntakePair(session)?.assistantId ? retryReady.assistant : null;
+
+  function retryFailedTurn(s: POJUSessionState, assistant:string) {
+    const current=sessionRef.current;
+    if(turnInFlightRef.current || current.session_id!==s.session_id ||
+        (current.session_revision??0)>(s.session_revision??0) || s.unlock_status!=="unlocked" ||
+        isSessionExpired(s.expires_at) || intakeSessionBlocked || sending) return;
+    const pair=failedIntakePair(s);
+    const clean=rewindIntake(s);
+    if(!clean || pair?.assistantId!==assistant) return;
+    setRetryReady(null);
+    setCheckingRetry(s.session_id);
+    sessionRef.current=clean;
+    onSessionUpdate(clean);
+    // Bypass send/new-session, Pass and infra resubmission. Keep the original turn id.
+    void runUserTurn(clean,pair.text,undefined,assistant);
+  }
   const recoveredPreview = useRef<string | null>(null);
   const [previewDone,setPreviewDone]=useState<string|null>(null);
   useEffect(()=>{
@@ -1304,16 +1328,34 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
       if(!active || turnInFlightRef.current) return;
       if(!result) return;
       if(result.schema) {setPreviewDone(session.session_id);return;}
-      const fresh=result.session;
+      const signed=result.session;
+      const fresh=signed && result.retryInFlight ? rewindIntake(signed) : signed;
       if(fresh && (fresh.session_revision??0)>=(session.session_revision??0) &&
           (fresh.session_revision!==session.session_revision ||
           fresh.messages.at(-1)?.client_id!==session.messages.at(-1)?.client_id)) {
-        await mirrorVerifiedCheckpoint(fresh,mirrorAuthoritativeSessionLocally);
+        if(!result.retryInFlight) await mirrorVerifiedCheckpoint(fresh,mirrorAuthoritativeSessionLocally);
         if(!active || turnInFlightRef.current || sessionRef.current.session_id!==fresh.session_id) return;
         onSessionUpdate(fresh);
       }
+      if(!fresh || sessionRef.current.session_id!==fresh.session_id ||
+          (sessionRef.current.session_revision??0)>(fresh.session_revision??0)) return;
       recoveredPreview.current=session.session_id;
-    }).catch(()=>{ /* Never infer confirmation from a transport error. */ });
+      setCheckingRetry(result.retryInFlight ? session.session_id : null);
+      const pair=failedIntakePair(fresh);
+      if(pair && result.retryAssistant===pair.assistantId) {
+        setRetryReady({id:fresh.session_id,rev:fresh.session_revision!,assistant:pair.assistantId});
+        // A receipt recovered from a pending journal entry only gets restored.
+        // Never turn later state changes or a remount into another paid attempt.
+        if(claimReload(initialPage.current,fresh,
+            (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined)?.type==="reload",
+            result.wasPending))
+          retryFailedTurn(fresh,pair.assistantId);
+      } else setRetryReady(null);
+    }).catch(()=>{
+      // No receipt is not an invitation to send the same input again.
+      if(active && !turnInFlightRef.current && hasCheckpoint(session.session_id) &&
+          failedIntakePair(session)) setCheckingRetry(session.session_id);
+    });
     return ()=>{active=false;};
   },[session,sending,onSessionUpdate]);
   const [localGate, setLocalGate] = useState<{
@@ -1339,6 +1381,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   }, [session, currentBubble, sending, localCurrent]);
 
   const composerLocked =
+    checkingRetry===session.session_id || !!retryAssistantId ||
     previewDone===session.session_id || localCurrent?.status === "busy" || localCurrent?.status === "done" ||
     expired ||
     previewComposerBlocked ||
@@ -1555,6 +1598,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         });
         if (cancelled) return;
         setPersonalFeatureByMessageId(index);
+        setAnalysisLoaded(sid);
       } catch (e) {
         console.warn("[di21-e] load personal feature local store failed", e);
       }
@@ -1658,6 +1702,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   }, [session.session_id, hasUserMessage, sending, pipelineBusy, processLocale]);
 
   function handleStopGeneration() {
+    if(checkingRetry===session.session_id) recoveredPreview.current=null;
     sendGenerationRef.current += 1;
     sendAbortRef.current?.abort();
     sendAbortRef.current = null;
@@ -1729,6 +1774,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     baseSession: POJUSessionState,
     userMessage: string,
     errorRestore?: TurnErrorRestore,
+    retryAssistant?:string,
   ) {
     if (turnInFlightRef.current) return;
 
@@ -1737,6 +1783,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
 
     turnInFlightRef.current = true;
     activeTurnKeyRef.current = turnKey;
+    suppressReload(baseSession.session_id);
 
     const liveMsgs = sessionRef.current.messages;
     const lastUserMsg = [...liveMsgs].reverse().find((m) => m.role === "user" && !m.is_rejected);
@@ -1867,6 +1914,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           .catch(() => undefined);
       };
       const chatTurnInput = {
+        retryAssistant,
         onCheckpointQuota: async () => {
           const current = () => !ac.signal.aborted && gen===sendGenerationRef.current &&
             sessionRef.current.session_id===baseSession.session_id;
@@ -1924,6 +1972,9 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           awaitingActivityDismissRef.current = false;
           skipActivityRenderReadyRef.current = true;
           flushSync(() => {
+            if(failedIntakePair(earlySession)) recoveredPreview.current=null;
+            setRetryReady(null);
+            setCheckingRetry(null);
             sessionRef.current = earlySession;
             onSessionUpdate(earlySession);
             setSending(false);
@@ -1961,6 +2012,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           onPrimaryComplete,
         });
       } catch (authErr) {
+        if(retryAssistant) throw authErr;
         if (
           !(authErr instanceof ClientSessionAuthorityError) ||
           !isRecoverableSessionAuthorityCode(authErr.body.code, {
@@ -2063,7 +2115,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         .reverse()
         .find((m) => m.role === "assistant" && !m.is_rejected);
       const softInfraFailure =
-        Boolean(errorRestore) &&
+        !journalTurn && Boolean(errorRestore) &&
         Boolean(lastAssistantPreview) &&
         (lastAssistantPreview?.meta?.kind === "infra_busy" ||
           lastAssistantPreview?.meta?.kind === "generation_empty" ||
@@ -2180,8 +2232,8 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
       }
     } catch (err) {
       stopWaitCopyCarousel();
-      if (err instanceof Error && err.name === "AbortError") return;
-      if (err instanceof Error && err.message==="preview_reload_required") {
+      if (!retryAssistant && err instanceof Error && err.name === "AbortError") return;
+      if (retryAssistant || (err instanceof Error && err.message==="preview_reload_required")) {
         // A signed pending/newer turn takes precedence over any optimistic local echo.
         // Let the recovery effect verify its receipt; do not resubmit the user's text.
         if(gen!==sendGenerationRef.current || sessionRef.current.session_id!==baseSession.session_id) return;
@@ -3417,7 +3469,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   const di2Segment2PurgeRef = useRef<string | null>(null);
   useEffect(() => {
     if (!isDecisionIntakeV2Session(session)) return;
-    if (di2Segment2PurgeRef.current === session.session_id) return;
+    if (hasCheckpoint(session.session_id) || di2Segment2PurgeRef.current === session.session_id) return;
     const pollutedMsgs = session.messages.some(
       (m) =>
         m.meta?.segment2_analysis ||
@@ -3448,7 +3500,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   /** Resume Segment-2 Call A/B poll after refresh / reopen (job id in local IndexedDB session). */
   useEffect(() => {
     // DI2 owns collecting via Adaptive Question — never resume legacy Segment-2 here.
-    if (isDecisionIntakeV2Session(session)) return;
+    if (isDecisionIntakeV2Session(session) || ownsIntakeHistory(session) || hasCheckpoint(session.session_id)) return;
     const pending = session.pending_segment2_job_id?.trim() || "";
     const stage = session.pending_segment2_stage;
     if (!pending || (stage !== "report" && stage !== "agenda")) return;
@@ -3488,7 +3540,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     if (segment2JobId) return;
     if (session.pending_segment2_job_id?.trim()) return;
     // DI2 collecting_context is healthy without breakthrough_core — do not treat as stuck Call A.
-    if (isDecisionIntakeV2Session(session)) return;
+    if (isDecisionIntakeV2Session(session) || ownsIntakeHistory(session) || hasCheckpoint(session.session_id)) return;
     const agent = session.agent_v2;
     if (!agent || agent.current_phase !== "collecting_context") return;
 
@@ -4595,8 +4647,12 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   ]);
 
   const handlePersonalFeatureRetry = useCallback(
-    async (messageId: string, prior: PersonalFeatureLocalRecord) => {
-      if (personalFeatureRetryBusyId) return;
+    async (messageId: string, prior: PersonalFeatureLocalRecord | null) => {
+      const chain=analysisLineage(session,messageId);
+      if (personalFeatureRetryBusyId || (!prior && !chain) ||
+          livePersonalFeatureMessageIdsRef.current.has(messageId) ||
+          chain?.ids.some(id=>livePersonalFeatureMessageIdsRef.current.has(id))) return;
+      const source=chain?.source ?? prior?.source_turn_id ?? null;
       setPersonalFeatureRetryBusyId(messageId);
       livePersonalFeatureMessageIdsRef.current.add(messageId);
       let pendingAttempt: PersonalFeatureLocalRecord | null = null;
@@ -4611,9 +4667,10 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         pendingAttempt = await beginLocalPersonalFeatureRetryAttempt({
           session_id: session.session_id,
           assistant_message_id: messageId,
-          source_turn_id: prior.source_turn_id,
+          source_turn_id: source,
           locale: processLocale(session),
           prior,
+          retryLineage:chain?.ids,
         });
         setPersonalFeatureByMessageId((prev) => ({
           ...prev,
@@ -4628,7 +4685,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
             session_id: session.session_id,
             expected_revision: session.session_revision ?? null,
             assistant_message_id: messageId,
-            source_turn_id: prior.source_turn_id,
+            source_turn_id: source,
             attempt_id: pendingAttempt.attempt_id,
             attempt_started_at: pendingAttempt.attempt_started_at,
             attempt_seq: pendingAttempt.attempt_seq,
@@ -4654,7 +4711,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
               : res.ok
                 ? "personal_analysis_completed"
                 : "personal_analysis_failed",
-          source_turn_id: prior.source_turn_id,
+          source_turn_id: source,
           analysis_id:
             (typeof data?.analysis_id === "string" && data.analysis_id) || null,
           attempt_id: pendingAttempt.attempt_id,
@@ -4667,14 +4724,23 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           artifact: data?.artifact,
           reason: data?.reason ?? (res.ok ? null : "retry_failed"),
         });
-        setPersonalFeatureByMessageId(index);
+        if(sessionRef.current.session_id===session.session_id) setPersonalFeatureByMessageId(index);
       } catch (e) {
         console.warn("[di21-e] personal feature retry failed", e);
-        const failTarget = pendingAttempt ?? prior;
+        if (!pendingAttempt) {
+          // No local reservation means no request and no failure event.
+          const latest=await loadPersonalFeatureUiIndexForSession(session.session_id,{
+            liveAssistantMessageIds:new Set([...livePersonalFeatureMessageIdsRef.current,...(chain?.ids??[])]),
+          }).catch(()=>null);
+          if(latest && sessionRef.current.session_id===session.session_id)
+            setPersonalFeatureByMessageId(latest);
+          return;
+        }
+        const failTarget = pendingAttempt;
         const index = await applyPersonalFeatureSseEventToLocalStore({
           session_id: session.session_id,
           type: "personal_analysis_failed",
-          source_turn_id: prior.source_turn_id,
+          source_turn_id: source,
           analysis_id: failTarget.analysis_id || null,
           attempt_id: failTarget.attempt_id,
           attempt_started_at: failTarget.attempt_started_at,
@@ -4683,7 +4749,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           status: "failed",
           reason: e instanceof Error ? e.message : "retry_failed",
         });
-        setPersonalFeatureByMessageId(index);
+        if(sessionRef.current.session_id===session.session_id) setPersonalFeatureByMessageId(index);
       } finally {
         livePersonalFeatureMessageIdsRef.current.delete(messageId);
         setPersonalFeatureRetryBusyId((cur) => (cur === messageId ? null : cur));
@@ -4876,6 +4942,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         m.role === "assistant" &&
         !m.is_rejected &&
         mid === lastAssistantKey &&
+        !ownsIntakeHistory(session) && !hasCheckpoint(session.session_id) &&
         m.meta?.segment2_agenda_bridge_failed
       ) {
         followUps[mid] = (
@@ -4889,6 +4956,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         m.role === "assistant" &&
         !m.is_rejected &&
         mid === lastAssistantKey &&
+        !ownsIntakeHistory(session) && !hasCheckpoint(session.session_id) &&
         (m.meta?.core_generation_failed ||
           (SHOW_SEGMENT2_TEST_REGENERATE && looksLikeSegment2Delivery))
       ) {
@@ -4900,7 +4968,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         );
       }
       if (
-        m.meta?.understanding_generation_failed &&
+        !hasCheckpoint(session.session_id) && m.meta?.understanding_generation_failed &&
         m.role === "assistant" &&
         !m.is_rejected &&
         mid === lastAssistantKey
@@ -4913,7 +4981,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         );
       }
       if (m.role === "assistant" && !m.is_rejected) {
-        const pfa = personalFeatureByMessageId[mid];
+        const pfa = reusableAnalysis(session,mid,personalFeatureByMessageId);
         if (pfa) {
           followUps[mid] = (
             <>
@@ -4930,6 +4998,31 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
               />
             </>
           );
+        }
+        if(!pfa && analysisLoaded===session.session_id && analysisLineage(session,mid)) {
+          followUps[mid]=<>
+            {followUps[mid]}
+            <button type="button" className="pchat__pfa-corner__retry"
+              disabled={!!personalFeatureRetryBusyId}
+              onClick={()=>void handlePersonalFeatureRetry(mid,null)}>
+              {({
+                zh:"本地未找到个人分析，点击重新请求",
+                es:"No hay análisis personal local. Solicitar análisis",
+                fr:"Aucune analyse personnelle locale. Demander une analyse",
+                de:"Keine lokale persönliche Analyse. Analyse anfordern",
+              } as Record<string,string>)[sessionLang.split("-")[0]] ??
+                "No personal analysis saved locally. Request analysis"}
+            </button>
+          </>;
+        }
+        if(!sending && retryAssistantId===mid && !expired && !intakeSessionBlocked) {
+          followUps[mid]=<>
+            {followUps[mid]}
+            <button type="button" className="my-3 rounded-full bg-emerald-900 px-5 py-3 text-white"
+              onClick={()=>retryFailedTurn(session,mid)}>
+              {({zh:"重试本轮",es:"Reintentar este turno",fr:"Réessayer ce tour",de:"Erneut versuchen"} as Record<string,string>)[sessionLang.split("-")[0]] ?? "Retry this turn"}
+            </button>
+          </>;
         }
         const below: ReactNode[] = [];
         if (showStateDebug && m.meta?.llm_debug) {
@@ -5098,6 +5191,10 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     showUnderstandingDock,
     paintPendingUser,
     personalFeatureByMessageId,
+    analysisLoaded,
+    retryAssistantId,
+    expired,
+    intakeSessionBlocked,
     personalFeatureRetryBusyId,
     handlePersonalFeatureRetry,
   ]);
@@ -5457,6 +5554,17 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           onError={(error, reason) => void handleSynthesisJobError(error, reason)}
         />
       ) : null}
+      {!sending && checkingRetry===session.session_id && (
+        <p role="status" className="px-4 py-2 text-sm">
+          {({
+            zh:"正在核对本轮结果。请勿重发，稍后刷新以恢复已保存的回复。",
+            es:"El resultado está pendiente. No lo reenvíes. Actualiza más tarde para recuperar la respuesta guardada.",
+            fr:"Résultat en attente. Ne renvoyez pas le message. Actualisez plus tard pour récupérer la réponse enregistrée.",
+            de:"Ergebnis noch offen. Nicht erneut senden. Später aktualisieren, um die gespeicherte Antwort abzurufen.",
+          } as Record<string,string>)[sessionLang.split("-")[0]] ??
+            "This turn is still unverified. Please don’t resend it. Refresh later to recover the saved reply."}
+        </p>
+      )}
       <PojuChat
         chrome={workspaceOpening ? "workspace" : "full"}
         sessions={pojuSessions}

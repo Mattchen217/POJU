@@ -32,7 +32,7 @@ export async function POST(req: Request) {
 
   const body = (await req.json().catch(() => ({}))) as {
     preview_ticket?: string;
-    preview_op?: "commit" | "status" | "confirm";
+    preview_op?: "commit" | "status" | "confirm" | "retry";
     assistant?: unknown;
     content?: unknown;
     event?: unknown;

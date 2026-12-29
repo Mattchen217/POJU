@@ -1,4 +1,5 @@
 import "server-only";
+import {failedIntakePair, rewindIntake} from "./interview-retry";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { signAuthorityDomain, verifyAuthorityDomain } from "../decision-authority/server/signing";
 import { toAuthoritativeEnvelope } from "./lifecycle";
@@ -147,16 +148,17 @@ function createInterview(draft: Draft) {
 }
 
 type Interview = ReturnType<typeof createInterview>;
-export type WebsiteRunner = Interview["run"] & {draft:Draft};
+export type WebsiteRunner = Interview["run"] & {draft:Draft; retry:boolean};
 const domain = "poju-interview-preview-v1";
 type Candidate = {
   scope: string; generation: number; prior: string | null; turn: string;
   session: POJUSessionState; review: ReturnType<Interview["checkpoint"]>;
+  retry?:true;
   action: ReturnType<Interview["button"]>; schema?: string;
 };
 type RequestBody = {
   session: POJUSessionState; user_message?: string|null; expected_revision?: number | null; client_turn_id?: string | null;
-  preview_ticket?: string; preview_op?: "commit"|"status"|"confirm";
+  preview_ticket?: string; preview_op?: "commit"|"status"|"confirm"|"retry"; attachment?:unknown;
   assistant?: unknown; content?: unknown; event?: unknown;
 };
 function ensure(condition: unknown): asserts condition {
@@ -207,6 +209,7 @@ export async function websiteInterview(req: Request, body: RequestBody, stream: 
     ensure(!stream && saved && witness && saved.session.session_revision === body.expected_revision);
     let head = record;
     if (!matches(head)) {
+      ensure(Boolean(stamp.retrying) === Boolean(saved.retry));
       ensure(saved.prior === stamp.witness && saved.session.session_revision === record.revision + 1);
       await assertRecordAllowsIntake(record, record.revision, Date.now());
       try {
@@ -220,13 +223,17 @@ export async function websiteInterview(req: Request, body: RequestBody, stream: 
       }
     }
     ensure(matches(head));
-    return { reply:{ok:true, envelope:toAuthoritativeEnvelope(head), schema:saved.schema,
+    const failed = failedIntakePair(saved.session);
+    const retryAssistant = !head.interview_preview?.retrying && !saved.schema && !saved.action &&
+      !saved.review && failed?.userId === saved.turn ? failed.assistantId : undefined;
+    return { reply:{ok:true, retryAssistant, retryInFlight:!!head.interview_preview?.retrying, envelope:toAuthoritativeEnvelope(head), schema:saved.schema,
       session:saved.schema ? undefined : applyServerOwnedSessionFields(saved.session,head)} };
   }
   if (stream) await assertRecordAllowsIntake(record,body.expected_revision??null,Date.now());
   ensure(record.revision === body.expected_revision);
   if (stamp.witness) ensure(saved && matches(record));
   else ensure(!saved && !record.last_committed_turn_id);
+  ensure(!stamp.retrying);
   if (saved?.schema) {
     ensure(!stream && body.preview_op === "status" && record.lifecycle_status === "frozen");
     return {reply:{ok:true, schema:saved.schema}};
@@ -236,7 +243,8 @@ export async function websiteInterview(req: Request, body: RequestBody, stream: 
   const live = createInterview(draft);
   if (saved) live.restore(saved.session, generation, saved.review);
   const base = {scope,generation,prior:stamp.witness};
-  if (body.preview_op) {
+  const retry = body.preview_op === "retry";
+  if (body.preview_op && !retry) {
     ensure(!stream && saved && saved.action && !stamp.editing);
     const last = saved.session.messages.at(-1);
     ensure(last?.role === "assistant" && last.client_id && last.client_id === body.assistant &&
@@ -255,9 +263,19 @@ export async function websiteInterview(req: Request, body: RequestBody, stream: 
 
   const turn = body.client_turn_id?.trim();
   ensure(stream && turn && !req.signal.aborted);
-  if (saved) {
+  if (retry) {
+    ensure(saved && !saved.review && !saved.action && !stamp.editing && !body.attachment);
+    const pair = failedIntakePair(saved.session);
+    const replay = rewindIntake(saved.session);
+    ensure(pair && replay && pair.userId === turn && turn === saved.turn &&
+      pair.assistantId === body.assistant && pair.text === body.user_message);
+    body.session = replay;
+  } else if (saved) {
     ensure(!saved.session.messages.some(m=>m.client_id === turn));
+    // A duplicate with a new client id must use the same retry fence.
+    const failure = failedIntakePair(saved.session);
     ensure(typeof body.user_message === "string" && body.user_message.trim());
+    ensure(!failure || failure.text.trim() !== body.user_message.trim());
     // All historical content/authority comes from the signed browser copy.
     body.session = saved.session;
     if (saved.action && !stamp.editing) {
@@ -288,13 +306,42 @@ export async function websiteInterview(req: Request, body: RequestBody, stream: 
     session: POJUSessionState, gen:number, call:Run,
   ):Promise<Turn> => {
     ensure(gen === generation && session.session_id === id);
+    if (retry) {
+      // Same-revision single winner, bound to the current signed head. Never
+      // time out an uncertain execution into another paid call.
+      const claim = await getSessionAuthorityStore().compareAndSetDetailed(
+        id, record.revision, {...record,interview_preview:{...stamp,retrying:true}},
+        {intakeCommit:true,nowIso:new Date().toISOString()});
+      ensure(claim.ok);
+    }
+    const previous = session.decision_blueprint ? structuredClone(session) : undefined;
     const result = await live.run(session, gen, call);
     if (!result.ok) return result;
     ensure(!result.idempotent && result.envelope.revision === record.revision+1 &&
       result.session.decision_context?.status !== "final");
     const action = live.button();
-    result.previewTicket = seal({...base,session:result.session,turn,action,review:live.checkpoint()});
+    const reviewState = live.checkpoint();
+    const failure = failedIntakePair(result.session);
+    if (previous && failure?.userId === turn && !action && !reviewState &&
+        previous.messages.at(-1)?.client_id === turn &&
+        JSON.stringify(previous.decision_context) === JSON.stringify(result.session.decision_context)) {
+      // Keep the exact pre-interpretation control plane and budget. The failure
+      // is still visible until the authenticated retry begins.
+      result.session = {...previous, session_revision:result.envelope.revision,
+        last_interaction_at:result.session.last_interaction_at,
+        messages:[...previous.messages,result.session.messages.at(-1)!]};
+    }
+    if (retry && saved) {
+      const prior = saved.session.messages.at(-1)!;
+      const replacement = result.session.messages.at(-1)!;
+      ensure(replacement.role==="assistant" && replacement.client_id &&
+        result.session.messages.at(-2)?.client_id===turn && prior.client_id && replacement.meta);
+      replacement.meta={...replacement.meta,
+        m1_retry_assistant_ids:[prior.client_id,...(prior.meta?.m1_retry_assistant_ids ?? [])]};
+    }
+    result.previewTicket = seal({...base,session:result.session,turn,action,review:reviewState,
+      ...(retry ? {retry:true as const} : {})});
     return result;
-  },{draft});
+  },{draft,retry});
   return { run };
 }

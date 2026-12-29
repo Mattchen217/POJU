@@ -534,6 +534,7 @@ export async function beginLocalPersonalFeatureRetryAttempt(input: {
   source_turn_id?: string | null;
   locale?: string;
   prior?: PersonalFeatureLocalRecord | null;
+  retryLineage?: string[];
 }): Promise<PersonalFeatureLocalRecord> {
   if (typeof window === "undefined") {
     throw new Error("beginLocalPersonalFeatureRetryAttempt requires browser IndexedDB");
@@ -551,6 +552,27 @@ export async function beginLocalPersonalFeatureRetryAttempt(input: {
       const sameMessage = rows
         .filter((r) => r.owner_key === ownerKey)
         .map(normalizePersonalFeatureLocalRecord);
+      if (input.retryLineage) {
+        // Re-read inside this write transaction so another tab or a late
+        // completion wins over a stale Retry button.
+        let latest:PersonalFeatureLocalRecord | undefined;
+        for (const id of input.retryLineage) {
+          const candidates = id===input.assistant_message_id ? sameMessage :
+            (await db.personal_feature_analysis_local.where("[session_id+assistant_message_id]")
+              .equals([input.session_id,id]).toArray())
+              .filter(r=>r.owner_key===ownerKey).map(normalizePersonalFeatureLocalRecord);
+          const current=pickCurrentPersonalFeatureLocalForMessage(candidates,id);
+          if (!current) continue;
+          if (current.source_turn_id!==input.source_turn_id ||
+              current.status==="pending" || current.status==="available")
+            throw new Error("analysis_attempt_changed");
+          latest ??= current;
+        }
+        if (latest?.attempt_id!==input.prior?.attempt_id ||
+            latest?.assistant_message_id!==input.prior?.assistant_message_id ||
+            (latest && latest.status!=="failed" && latest.status!=="interrupted"))
+          throw new Error("analysis_attempt_changed");
+      }
       const attempt_id = mintPersonalFeatureAttemptId();
       const attempt_started_at = new Date().toISOString();
       const attempt_seq = nextPersonalFeatureAttemptSeq(sameMessage);
