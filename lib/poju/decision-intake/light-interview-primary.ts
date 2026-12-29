@@ -260,14 +260,17 @@ export async function generateLightInterviewPrimaryTurn(
   // Do not mutate the pending session or use this forecast as authority.
   const pending = input.session.pending_answer_resolution;
   let forecast: readonly string[] = [];
-  if (built.flow === "pending_answer" && pending && !pending.final_review_c_bind &&
-      pending.unresolved_items.length === 1) {
+  const control=input.session.pending_intake_control;
+  const resolvingAspect=built.flow==="pending_control" && !!control &&
+    control.items.some(i=>i.item_id===control.resolving_item_id && i.kind==="unresolved_aspect");
+  if (resolvingAspect || (built.flow === "pending_answer" && pending && !pending.final_review_c_bind &&
+      pending.unresolved_items.length === 1)) {
     const projected = await inspectLightInterviewDeliveryReadiness({
-      session:{...input.session, pending_answer_resolution:null},
+      session:resolvingAspect ? {...input.session,pending_intake_control:null} : {...input.session, pending_answer_resolution:null},
       persist_ok:true, now:input.now, answered_source_turn_id:input.source_turn_id,
     });
     forecast = projected.material_gap_need_ids.filter(id =>
-      !pending.authorized_dir_ids?.some(dir => id === "need:dc:" + dir));
+      !(resolvingAspect ? request.last_question?.dir_ids : pending?.authorized_dir_ids)?.some(dir => id === "need:dc:" + dir));
     if (forecast.length) {
       instructions += "\nOnly if this reply resolves the single pending item, prepare a conditional proposal in an extra root key continuation:{need_id,question,reason}. Use one different still-needed direction from " +
         JSON.stringify(forecast) +
@@ -275,6 +278,7 @@ export async function generateLightInterviewPrimaryTurn(
     }
   }
   const last = request.last_question;
+  let priorChoices:string[]|undefined;
   if (built.flow === "ordinary" && last) {
     const messages = input.session.messages;
     const current = messages.at(-1);
@@ -282,9 +286,9 @@ export async function generateLightInterviewPrimaryTurn(
     if (prior?.role === "assistant" && !prior.is_rejected &&
         prior.meta?.di2_authorized_ask_displayed === true &&
         prior.meta.di2_authorized_ask_plan_id === last.plan_id &&
-        prior.content.includes(last.text) && prior.options?.length === 3 &&
-        prior.options.includes(request.current_message.text)) {
-      last.matches_option = true;
+        prior.content.includes(last.text) && prior.options?.length === 3) {
+      priorChoices=prior.options;
+      if(prior.options.includes(request.current_message.text)) last.matches_option = true;
     }
   }
   const user_json = lightSpecialRequestJson(request);
@@ -358,15 +362,15 @@ export async function generateLightInterviewPrimaryTurn(
   }
 
   // Keep optional presentation proposals separate from the evidence-bearing turn.
-  const envelope = (built.flow === "opening" || built.flow === "ordinary" || built.flow === "pending_answer") && typeof raw === "object" && !Array.isArray(raw)
+  const envelope = (built.flow === "opening" || built.flow === "ordinary" || built.flow === "pending_answer" || resolvingAspect) && typeof raw === "object" && !Array.isArray(raw)
     ? { ...raw } as Record<string, unknown> : null;
   const alternative = built.flow === "ordinary" || built.flow === "opening" ? envelope?.alternative : null;
-  const clarification = built.flow === "ordinary" ? envelope?.clarification : null;
+  let clarification = built.flow === "ordinary" ? envelope?.clarification : null;
   if (built.flow === "ordinary" && envelope) delete envelope.clarification;
   const continuation = envelope?.continuation;
-  if (envelope && built.flow === "pending_answer") delete envelope.continuation;
+  if (envelope && (built.flow === "pending_answer" || resolvingAspect)) delete envelope.continuation;
   else if (envelope) delete envelope.alternative;
-  const parsed = parseLightSpecialInterviewOutput(
+  let parsed = parseLightSpecialInterviewOutput(
     envelope ?? raw,
     request,
     input.session,
@@ -374,6 +378,33 @@ export async function generateLightInterviewPrimaryTurn(
     input.understanding,
     true,
   );
+  // An unlocatable proposal conveys no write authority. Route the input
+  // through normal unresolved-aspect control, never an empty clear answer.
+  if (!parsed.ok && (parsed.reason==="change_source_quote_unlocated" ||
+      parsed.reason==="vague_answer_missing_unresolved_or_unclear") &&
+      built.flow==="ordinary" && envelope && last && priorChoices) {
+    const a=envelope.answer as Record<string,unknown>|null;
+    const protection=envelope.intake_protection as Record<string,unknown>|null;
+    if (a && typeof a.classification==="string" &&
+        ["partial_answer","clear_answer","supplement","estimate","contradiction","vague_answer"].includes(a.classification) &&
+        (protection?.kind==="valid_answer" || protection?.kind==="valid_uncertain") &&
+        !envelope.correction) {
+      const aspects=a.unresolved_aspects;
+      const proposed=clarification as {aspect?:unknown;suggestions?:unknown}|undefined;
+      const specific=Array.isArray(aspects) && typeof aspects[0]==="string" &&
+        proposed?.aspect===aspects[0] && Array.isArray(proposed?.suggestions) && proposed.suggestions.length===3;
+      // The only fallback choices we can safely pair are the ones actually
+      // sent with this exact question. Never borrow the next gap's choices.
+      if (!specific) clarification={aspect:last.text,suggestions:priorChoices.map((value,i)=>({label:String(i+1),value}))};
+      envelope.next=null;
+      envelope.suggestions=(clarification as {suggestions:unknown}).suggestions;
+      envelope.answer={classification:"vague_answer",changes:[],unresolved_aspects:specific?aspects:[last.text]};
+      envelope.intake_protection={...protection,kind:"valid_uncertain"};
+      envelope.need_opinions=[];
+      delete envelope.volunteered_evidence;
+      parsed=parseLightSpecialInterviewOutput(envelope,request,input.session,binding,input.understanding,true);
+    }
+  }
   if (!parsed.ok) {
     return fail(`light_special_${parsed.status}`, parsed.reason);
   }

@@ -423,17 +423,17 @@ export function intakeProtectionUserMessage(
   const zh = locale.toLowerCase().startsWith("zh");
   const question = originalQuestion?.trim();
   switch (decision.action) {
-    case "warn_and_reask":
-      return zh
-        ? ["刚才的输入与当前问题无关，或无法形成有效回答。请针对下面的问题重新回答。", question ? `当前问题：${question}` : ""]
-            .filter(Boolean)
-            .join("\n")
-        : [
-            "That input is off-topic or cannot form a valid answer. Please answer the original question.",
-            question ? `Current question: ${question}` : "",
-          ]
-            .filter(Boolean)
-            .join("\n");
+    case "warn_and_reask": {
+      const prompts:Record<string,[string,string]>={
+        zh:["我没能读懂这条消息，请重新输入。","为了让分析符合你的实际情况，请认真回答当前问题。不确定也可以直接说。"],
+        en:["I couldn’t read that message. Please enter your answer again.","Please focus on this question so the analysis reflects your situation. It’s fine to say you’re unsure."],
+        es:["No pude entender el mensaje. Vuelve a escribir tu respuesta.","Por favor, céntrate en esta pregunta para que el análisis refleje tu situación. Puedes decir que no lo sabes."],
+        fr:["Je n’ai pas compris ce message. Saisissez à nouveau votre réponse.","Pour que l’analyse reflète votre situation, répondez à cette question. Vous pouvez dire que vous hésitez."],
+        de:["Ich konnte die Nachricht nicht verstehen. Bitte gib deine Antwort erneut ein.","Bitte bleib bei dieser Frage, damit die Analyse zu deiner Situation passt. Du kannst auch sagen, dass du unsicher bist."],
+      };
+      const copy=prompts[locale.toLowerCase().split("-")[0]] ?? prompts.en;
+      return [copy[decision.kind==="invalid_off_topic"?1:0],question].filter(Boolean).join("\n\n");
+    }
     case "lock":
     case "reject_locked": {
       const until = decision.state.lockout_until

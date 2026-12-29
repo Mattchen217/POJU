@@ -1207,6 +1207,7 @@ function overlayUnderstandingForDelivery(
 type Di21PrimaryRequestScope = {
   primaryOutput: PrimaryQaModelOutput | null;
   continuation?: PrimaryQaModelOutput;
+  committedAspectTurn?:string;
   clarificationLead?: string;
   clarification?: LightInterviewPrimaryTurnResult["clarification"];
   alternative?: LightInterviewPrimaryTurnResult["alternative"];
@@ -1474,8 +1475,9 @@ export async function runAdaptiveQuestionTurn(
     const resume = primaryScope.continuation;
     if (resume && input.source_turn_id && closed.understanding &&
         (!closed.persist_error || closed.persist_error === "pending_answer_resolution_rejected") &&
-        closed.session.decision_context_idempotency_keys?.includes(
-          pendingAnswerClarificationTurnKey(closed.session.session_id,input.source_turn_id)) &&
+        ((primaryScope.committedAspectTurn===input.source_turn_id && !closed.persist_error) ||
+          closed.session.decision_context_idempotency_keys?.includes(
+            pendingAnswerClarificationTurnKey(closed.session.session_id,input.source_turn_id))) &&
         !isActivePendingAnswerResolution(closed.session.pending_answer_resolution) &&
         !isActivePendingIntakeControl(closed.session.pending_intake_control) &&
         !closed.plan?.conflict_clarification && !isPendingClarificationPlan(closed.plan) &&
@@ -5869,6 +5871,7 @@ async function handlePendingIntakeControlTurn(input: {
    * (answer_interpretation + joint understanding/preferences + pending_control_resolution).
    * Goal/topic confirm polarity is Primary-owned; code only authorizes Apply.
    */
+  let conditionalAsk:LightInterviewPrimaryTurnResult["continuation"];
   const interpret = async (): Promise<
     | { ok: true; event: AnswerEvent; draft: Extract<ModelInterpretationResult, { ok: true }>["draft"] }
     | { ok: false; result: AdaptiveTurnResult }
@@ -5982,6 +5985,7 @@ async function handlePendingIntakeControlTurn(input: {
       return { ok: false, result: controlProtection.result };
     }
     current = controlProtection.session;
+    conditionalAsk=primary.continuation;
     // Stash for possible ordinary enrich after control item closes; cleared if
     // the turn stays on a control/pending clarification surface.
     stashPrimaryOutput(input.primaryScope, primary.output);
@@ -6436,6 +6440,19 @@ async function handlePendingIntakeControlTurn(input: {
     });
   }
   current = persisted.session;
+  // Only a committed answer to this specific clarification can advance.
+  const primary=input.primaryScope.primaryOutput;
+  if (resolving.kind==="unresolved_aspect" && persisted.kind==="committed" &&
+      conditionalAsk && primary && lightInterviewCandidateHooksComplete(input.test_hooks)) {
+    input.primaryScope.committedAspectTurn=input.source_turn_id;
+    input.primaryScope.continuation={
+      ...primary,
+      investigation_path:syncInvestigationPathToNeed({
+        path:emptyInvestigationPath(),need_id:conditionalAsk.need_id,
+        formal_question:conditionalAsk.question,reason:conditionalAsk.reason,
+      }),
+    };
+  }
   if (answer_event.classification === "unknown" || answer_event.classification === "declined") {
     current = refundSentQuestion(current);
   }

@@ -5699,6 +5699,22 @@ const schoolTurn = {
   ],
 };
 const schoolAnswer = schoolTurn.suggestions[0].complete_answer;
+const editProbe=process.argv.find(v=>v.startsWith("--edit="))?.slice(7);
+// Public input supplied by the user. Only the input is historical; model output below is synthetic.
+const careInput="He lives alone, I see him about once a week, and he currently manages most day-to-day tasks without regular help.He lives alone and manages most day-to-day tasks without regular help. I call him several times a week and visit him about once a month.";
+const careAspect="How often do you see him in person, apart from phone calls?";
+const careReplies=[
+  {label:"Weekly",complete_answer:"I visit him in person about once a week."},
+  {label:"Monthly",complete_answer:"I visit him in person about once a month."},
+  {label:"Varies",complete_answer:"My visits vary and I can't give a regular frequency."},
+];
+const editedStatement=schoolAnswer+" I want group work first. "+schoolAnswer;
+const editedAspect="Which should take priority when individual and group activities compete for time?";
+const editedChoices=[
+  {label:"Individual",complete_answer:"I want individual help to come first."},
+  {label:"Group",complete_answer:"I want group activities to come first."},
+  {label:"Depends",complete_answer:"I want individual help only when group work is not enough."},
+];
 const schoolFollowup = {
   understanding:"You want timely individual support when your daughter struggles.",
   answer:{classification:"clear_answer",changes:[{kind:"reality_fact",source_quote:schoolAnswer,
@@ -5829,7 +5845,7 @@ async function runPreviewInterviewSmoke() {
     if(retryGate) await waitWithWatchdog(retryGate.promise,"retry_held");
     console.log("ASTRA outbound", mode, JSON.stringify({model:b.model,
       reasoning:b.reasoning, provider:b.provider, stream:b.stream, store:b.store}));
-    if (contractProbe && !retryProbe) {
+    if (contractProbe && !retryProbe && !editProbe) {
       assert.equal(statement,requests.length === 1 ? schoolInput : requests.length === 2
         ? schoolAnswer : schoolFollowup.suggestions[1].complete_answer);
       if (requests.length > 1) {
@@ -5843,7 +5859,7 @@ async function runPreviewInterviewSmoke() {
       assert.match(JSON.stringify(b),/complete_answer/);
       assert.match(JSON.stringify(b),/acknowledgment/);
     }
-    if (familyReplay && !retryProbe) {
+    if (familyReplay && !retryProbe && !editProbe) {
       assert.equal(statement,requests.length === 1 ? familyInput : familyTurn.suggestions[1].complete_answer);
       if (requests.length === 2) {
         assert.equal(req.last_question.matches_option,true);
@@ -5853,7 +5869,14 @@ async function runPreviewInterviewSmoke() {
     }
     const failing = retryProbe && requests.length >= (retryProbe.startsWith("follow")?2:1) &&
       requests.length < (retryProbe.startsWith("follow")?2:1)+(retryProbe.endsWith("reload")?2:1);
-    const output = retryProbe ? (outcomeReplay ? familyTurn : mode==="opening"?schoolTurn:schoolFollowup) : firmness && statement === roughLimit ? fixture.d1BuildOrdinarySyntheticTurn({
+    const noisy=editProbe==="noise" || editProbe==="offtopic";
+    const output = editProbe && (mode==="pending_control" || (noisy && requests.length===2))
+      ? fixture.syntheticLightSpecialOutput({
+        request:req,statement,locale:"en",
+        classification:noisy?(editProbe==="noise"?"invalid_input":"off_topic"):"clear_answer",
+        protectionKind:noisy?(editProbe==="noise"?"invalid_unusable":"invalid_off_topic"):"valid_answer",
+        changes:noisy?[]:[e2dLocatedChange({statement,quote:statement,role:req.last_question.role_codes[0],certainty:"explicit"})],
+      }) : retryProbe ? (outcomeReplay ? familyTurn : mode==="opening"?schoolTurn:schoolFollowup) : firmness && statement === roughLimit ? fixture.d1BuildOrdinarySyntheticTurn({
       request:req,statement,locale:"en",classification:"estimate",protectionKind:"valid_uncertain",
       changes:[e2dLocatedChange({statement,quote:statement,role:req.last_question!.role_codes[0],certainty:"estimated"})],
       authorizedNeedIds:req.last_question!.need_ids,authorizedRoleCodes:req.last_question!.role_codes,
@@ -5876,6 +5899,41 @@ async function runPreviewInterviewSmoke() {
         })
       : e3aOpeningOrOrdinaryOutput({request:req, statement, opening:{
           statement:fixture.MARCUS_PUBLIC_FIRST, volunteeredOpening:true}});
+    if(editProbe && mode==="pending_control") {
+      assert.match(JSON.stringify(b),/continuation/);
+      Object.assign(output,{continuation:timelinePrompt,suggestions:timelineReplies,
+        reply:"Individual help matters most when those activities compete for time."});
+    }
+    if(editProbe==="care" && requests.length===2) {
+      assert.equal(statement,careInput);
+      assert.ok(!req.last_question.matches_option);
+      Object.assign(output,{
+        acknowledgment:"Your calls and visits are two different ways of supporting him.",
+        understanding:"You stay in touch by phone, and the frequency of visits remains uncertain.",
+        answer:{classification:"partial_answer",changes:[{kind:"reality_fact",certainty:"explicit",
+          role_code_hint:req.last_question.role_codes[0],source_quote:"manages most day-to-day tasks without regular help."}],
+          unresolved_aspects:[careAspect]},
+        clarification:{aspect:careAspect,suggestions:careReplies},
+        next:null,suggestions:careReplies,
+        intake_protection:{kind:"valid_uncertain",evidence_summary:"Two different visit frequencies were given."}
+      });
+      delete (output as {reply?:string}).reply;
+    } else if(editProbe && !noisy && requests.length===2) {
+      assert.equal(statement,editedStatement);
+      assert.ok(!req.last_question.matches_option);
+      const detail=editProbe!=="missing";
+      Object.assign(output,{
+        acknowledgment:"The two activities can place different demands on the same class time.",
+        understanding:"The balance between individual support and group work remains open.",
+        answer:{classification:editProbe==="ambiguous"?"vague_answer":"partial_answer",
+          changes:[{...schoolFollowup.answer.changes[0],certainty:editProbe==="ambiguous"?"unclear":"explicit",
+            source_quote:editProbe==="ambiguous"?schoolAnswer:"I want individual help every week."},
+            ...(editProbe==="mixed"?[{...schoolFollowup.answer.changes[0],source_quote:"I want group work first."}]:[])],
+          unresolved_aspects:detail?[editedAspect]:[]},
+        intake_protection:{kind:"valid_uncertain",evidence_summary:"The tradeoff needs clarification."},
+        ...(detail?{clarification:{aspect:editedAspect,suggestions:editedChoices}}:{}),
+      });
+    }
     if (firmness && statement===roughLimit) Object.assign(output,{reply:limitLead});
     if (firmness && mode==="pending_answer") {
       assert.match(JSON.stringify(b),/continuation/);
@@ -5895,7 +5953,7 @@ async function runPreviewInterviewSmoke() {
         evidence_summary:statement,
       });
     }
-    if (!retryProbe && contractProbe && requests.length === 3) {
+    if (!editProbe && !retryProbe && contractProbe && requests.length === 3) {
       const {next,suggestions}=staleFollowupForTiming;
       Object.assign(output,{next,suggestions,reply:"The waitlist makes timing relevant."});
     }
@@ -6096,7 +6154,7 @@ async function runPreviewInterviewSmoke() {
           assert.equal(status.focus,null);
           assert.equal(status.asked,3);
           assert.equal(status.options,0);
-        } else if (!retryProbe && question && !e2dPendingActive(session)) assert.equal(status.options,3);
+        } else if (!retryProbe && question && !e2dPendingActive(session) && !(editProbe && message?.meta?.m1_outcome==="intake_warned")) assert.equal(status.options,3);
         if (reading.disposition === "ready_for_review") assert.equal(status.options,0);
         assert.equal(session.confirmation_events?.length ?? 0,0);
         const server=await requireAuthoritativeSession(session.session_id);
@@ -6297,6 +6355,19 @@ async function runPreviewInterviewSmoke() {
       }
       if (familyReplay) {
         await post(familyInput);
+        if(editProbe==="care") {
+          const before=session;
+          await post(careInput);
+          const msg=lastAssistant(session)!;
+          assert.ok(msg.meta?.di2_authorized_ask_displayed);
+          assert.ok(msg.content.includes(careAspect));
+          assert.deepEqual(msg.options,careReplies.map(x=>x.complete_answer));
+          assert.deepEqual(session.decision_context?.reality_facts,before.decision_context?.reality_facts);
+          assert.equal(projectDecisionUnderstandingBox(session).progress_percent,projectDecisionUnderstandingBox(before).progress_percent);
+          assert.equal(session.messages.at(-2)?.content,careInput);
+          assert.equal(requests.length,2);
+          return;
+        }
         const msg = lastAssistant(session)!;
         assert.equal(msg.content,familyTurn.acknowledgment+"\n\n"+familyTurn.next.question);
         assert.equal(msg.meta?.di2_natural_reply_displayed,true);
@@ -6338,6 +6409,39 @@ async function runPreviewInterviewSmoke() {
         assert.equal(msg.content,schoolTurn.acknowledgment+"\n\n"+schoolTurn.next.question);
         assert.deepEqual(msg.options,schoolTurn.suggestions.map(o=>o.complete_answer));
         const beforeSecond=session;
+        if(editProbe) {
+          const noisy=editProbe==="noise" || editProbe==="offtopic";
+          await post(noisy?(editProbe==="noise"?"g%^&/z*4098":"Tell me a joke about cats."):editedStatement);
+          const answer=lastAssistant(session)!;
+          console.log("EDIT",answer.meta?.m1_outcome,answer.content,answer.options);
+          assert.ok(!answer.meta?.m1_fail_closed);
+          if(noisy) {
+            assert.equal(answer.meta?.m1_outcome,"intake_warned");
+            assert.match(answer.content,editProbe==="noise"?/enter your answer again/:/focus on this question/);
+            assert.ok(answer.content.includes(schoolTurn.next.question));
+            assert.equal(session.intake_protection?.last_kind,editProbe==="noise"?"invalid_unusable":"invalid_off_topic");
+            assert.equal(budgetAsked(session),budgetAsked(beforeSecond));
+            assert.deepEqual(session.decision_context?.reality_facts,beforeSecond.decision_context?.reality_facts);
+            return;
+          }
+          assert.ok(answer.meta?.di2_authorized_ask_displayed);
+          assert.ok(session.pending_intake_control);
+          assert.ok(answer.content.includes(editProbe==="missing"?schoolTurn.next.question:editedAspect));
+          assert.deepEqual(answer.options,(editProbe==="missing"?schoolTurn.suggestions:editedChoices).map(x=>x.complete_answer));
+          assert.deepEqual(session.decision_context?.reality_facts,beforeSecond.decision_context?.reality_facts);
+          assert.deepEqual(session.decision_context?.constraints,beforeSecond.decision_context?.constraints);
+          assert.equal(projectDecisionUnderstandingBox(session).progress_percent,projectDecisionUnderstandingBox(beforeSecond).progress_percent);
+          assert.equal(requests.length,2);
+          if(editProbe==="ambiguous") {
+            await post(answer.options![0]);
+            assert.equal(requests.at(-1),"pending_control");
+            assert.equal(requests.length,3);
+            assert.equal(session.decision_understanding?.last_sent_question?.question_text,timelinePrompt.question);
+            assert.deepEqual(lastAssistant(session)?.options,timelineReplies.map(row=>row.value));
+            assert.equal(session.decision_context?.reality_facts.filter(f=>f.statement===answer.options![0]).length,1);
+          }
+          return;
+        }
         const proto=IDBObjectStore.prototype;
         const put=proto.put;
         if (fault) proto.put=function(this:IDBObjectStore,value,key) {

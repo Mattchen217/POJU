@@ -668,6 +668,7 @@ export function buildLightSpecialInterviewInstructions(
       "If unresolved_aspects contains a follow-up question, add clarification:{aspect,suggestions} at the root. Copy the first question exactly into aspect. Supply three distinct {label,complete_answer} replies directly answering that question only. Never mix them with the normal next question's suggestions.",
       "This is an ordinary answer turn. Classify the current message. You may identify a uniquely bindable correction, a contradiction, or a goal change.",
       "A correction returns classification correction, intake_protection valid_correction, exactly one current-message replacement fact, and correction: {target_fact_id, role_code} taken from correctable_prior_answers. Do not batch-correct by role. Do not withdraw without a replacement fact. Do not overwrite a constraint directly.",
+      "Treat edited choices as new input. Compare the whole current message, not just its first or last clause. If statements within it disagree and the user has not clearly replaced one, ask which applies. Put the conflict in unresolved_aspects and clarification, not in changes. Use vague_answer with valid_uncertain and changes:[] if nothing else is safe. For partial_answer only extract independent facts using unique contiguous verbatim quotes, never merge, repair punctuation, or pick a side.",
       "A contradiction keeps both statements. Do not choose which fact is true. Do not resolve a conflict on this turn.",
       "A goal change returns classification goal_change. Put the exact current-message span of the proposed new decision target in goal_change_target_quote, or null when no reliable target can be isolated. A proposal does not change the formal goal.",
       "When a formal question is needed, choose one real need_id from inquiry.catalog where formal_selection_eligible is true. Do not ask when inquiry.can_ask is false. When inquiry.must_ask is true, a formal question is required unless protection makes the reply invalid.",
@@ -1113,8 +1114,17 @@ function parseLightSpecialInterviewOutputCore(
     const grounded = changes.filter(row => row !== undefined);
     // Never downgrade corrections, dedicated decisions or an entire missing
     // answer to an empty change list (which could imply a whole-message write).
-    if (grounded.length !== changes.length && (!ordinaryAnswer || !grounded.length)) {
-      return fail("invalid", "change_source_quote_unlocated");
+    if (grounded.length !== changes.length) {
+      // Never let a dropped span silently choose the surviving side of
+      // the same answer. Only independently bound roles can be separated.
+      const role=(row:unknown)=>isLightInterviewPlainObject(row) &&
+        typeof row.role_code_hint==="string" ? row.role_code_hint.trim() : "";
+      const kept=new Set(grounded.map(role));
+      const overlaps=input.answer.changes.some((row,i)=>changes[i]===undefined &&
+        (!role(row) || kept.has("") || kept.has(role(row))));
+      if (!ordinaryAnswer || !grounded.length || overlaps) {
+        return fail("invalid", "change_source_quote_unlocated");
+      }
     }
     input.answer.changes = grounded;
   }
