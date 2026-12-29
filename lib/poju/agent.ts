@@ -2834,6 +2834,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         : undefined;
     // Provisional message — auth flags / provenance / attestation applied by
     // finalizeCollectingAssistantTurn after guard + final content settle.
+    let ordinaryOptionsPlanId: string | null = null;
     let authorizedAskDisplayed = false;
     /** Plan id of the formal ask actually placed into finalContent (D1-FU2). */
     let displayedAskPlanId: string | null = null;
@@ -2846,7 +2847,6 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       content: finalContent,
       timestamp: nowIso,
       client_id: safeRandomUUID(),
-      ...(replyOptions ? { options: replyOptions } : {}),
       meta: {
         m1_skipped_generic_chat_llm: true,
         ...(m1CollectingTurn.model_response_text
@@ -2953,6 +2953,10 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       const plan = m1EffectivePlan;
       const keepClarificationAsk =
         isPendingClarificationPlan(plan) || isIntakeControlPlan(plan);
+      if (!keepClarificationAsk && !plan.conflict_clarification &&
+          m1EffectiveAuthorized === plan.question_text.trim()) {
+        ordinaryOptionsPlanId = plan.plan_id;
+      }
       let sessionForGuard = sessionOut;
       let clarificationReservation: { plan_id: string; claimed_at: string } | null =
         null;
@@ -3405,6 +3409,25 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       displayedAskPlanId.trim().length > 0
         ? displayedAskPlanId
         : null;
+    // Publish the answer choices with the exact question that survived the send guard.
+    const displayed = sessionOut.messages.at(-1);
+    if (replyOptions && finalizePlanId && ordinaryOptionsPlanId === finalizePlanId &&
+        sessionOut.decision_understanding?.last_sent_question?.plan_id === finalizePlanId &&
+        displayed?.role === "assistant" && displayed.client_id === assistantMessage.client_id &&
+        m1EffectiveAuthorized && displayed.content.includes(m1EffectiveAuthorized)) {
+      sessionOut = {
+        ...sessionOut,
+        messages: [...sessionOut.messages.slice(0, -1), { ...displayed, options: replyOptions }],
+      };
+    }
+    if (!finalizePlanId && m1CollectingTurn.ask_error?.startsWith("ask_authorization_rejected:")) {
+      const code = m1CollectingTurn.ask_error.split(":")[1];
+      console.warn("[di2-primary-qa] formal ask withheld", {
+        stage: formalAskAuditForMeta?.stage,
+        reason: /^(selected_need_outside_current_report_gaps|dir_answered_for_intake|must_ask_without_primary_selection|need_not_eligible|unknown_need_id)$/.test(code)
+          ? code : "other",
+      });
+    }
     sessionOut = await finalizeCollectingAssistantTurn({
       session: sessionOut,
       session_id: sessionForLlm.session_id,

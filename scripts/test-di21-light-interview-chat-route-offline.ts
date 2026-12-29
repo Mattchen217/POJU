@@ -5662,6 +5662,25 @@ const schoolFollowup = {
     {label:"Transfer only",complete_answer:"Only the smaller school can guarantee her a place."},
   ],
 };
+const postWrite = process.argv.find(v=>v.startsWith("--post-write="))?.split("=")[1];
+const staleFollowupForTiming = {
+    next:{need_id:"need:dc:DIR-TIMING-WINDOW",question:"When is enrollment due?",reason:"The deadline affects the choice."},
+    suggestions:[
+      {label:"Soon",complete_answer:"We have to register this week."},
+      {label:"Later",complete_answer:"We have until next term."},
+      {label:"Flexible",complete_answer:"Both accept enrollment at any time."},
+    ],
+  };
+const staleFollowup = postWrite === "prefer-primary" ? {
+  ...schoolFollowup,
+  alternative: staleFollowupForTiming,
+} : {
+  ...schoolFollowup, next:schoolTurn.next, suggestions:schoolTurn.suggestions,
+  ...(postWrite === "absent" ? {} : {alternative:{
+    next:postWrite==="outside" ? {...schoolFollowup.next,need_id:"need:dc:DIR-PAST-ATTEMPTS"} : schoolFollowup.next,
+    suggestions:postWrite==="invalid" ? schoolFollowup.suggestions.slice(1) : schoolFollowup.suggestions,
+  }}),
+};
 const edited = process.argv.includes("--max-edited");
 const replayQuality = edited || process.argv.includes("--max-quality");
 const replayMax = process.argv.includes("--max-replay");
@@ -5746,8 +5765,16 @@ async function runPreviewInterviewSmoke() {
     console.log("ASTRA outbound", mode, JSON.stringify({model:b.model,
       reasoning:b.reasoning, provider:b.provider, stream:b.stream, store:b.store}));
     if (contractProbe) {
-      assert.equal(statement,requests.length === 1 ? schoolInput : schoolAnswer);
-      if (requests.length === 2) assert.equal(req.last_question?.matches_option,true);
+      assert.equal(statement,requests.length === 1 ? schoolInput : requests.length === 2
+        ? schoolAnswer : schoolFollowup.suggestions[1].complete_answer);
+      if (requests.length > 1) {
+        assert.equal(req.last_question?.matches_option,true);
+        assert.match(JSON.stringify(b),/alternative/);
+      }
+      if (requests.length === 3) {
+        assert.equal(req.last_question.text,schoolFollowup.next.question);
+        assert.deepEqual(req.last_question.need_ids,[schoolFollowup.next.need_id]);
+      }
       assert.match(JSON.stringify(b),/complete_answer/);
       assert.match(JSON.stringify(b),/acknowledgment/);
     }
@@ -5759,9 +5786,9 @@ async function runPreviewInterviewSmoke() {
         assert.ok(!req.inquiry.material_gaps.includes(familyTurn.next.need_id));
       }
     }
-    const output = contextProbe ? contextTurn : familyReplay && requests.length === 1 ? familyTurn : contractProbe ? (requests.length === 1 ? schoolTurn : schoolFollowup) : replayQuality && requests.length===1 ? max3First
+    const output = contextProbe ? contextTurn : familyReplay && requests.length === 1 ? familyTurn : contractProbe && requests.length <= 2 ? (requests.length === 1 ? schoolTurn : postWrite ? staleFollowup : schoolFollowup) : replayQuality && requests.length===1 ? max3First
       : replayQuality && requests.length===2 ? max3Second
-      : replayQuality || familyReplay ? fixture.d1BuildOrdinarySyntheticTurn({
+      : replayQuality || familyReplay || contractProbe ? fixture.d1BuildOrdinarySyntheticTurn({
           request:req,statement,locale:"en",classification:"clear_answer",protectionKind:"valid_answer",
           changes:[e2dLocatedChange({statement,quote:statement,role:req.last_question!.role_codes[0],certainty:"explicit"})],
           authorizedNeedIds:req.last_question!.need_ids,authorizedRoleCodes:req.last_question!.role_codes,
@@ -5778,6 +5805,10 @@ async function runPreviewInterviewSmoke() {
         })
       : e3aOpeningOrOrdinaryOutput({request:req, statement, opening:{
           statement:fixture.MARCUS_PUBLIC_FIRST, volunteeredOpening:true}});
+    if (contractProbe && requests.length === 3) {
+      const {next,suggestions}=staleFollowupForTiming;
+      Object.assign(output,{next,suggestions,reply:"The waitlist makes timing relevant."});
+    }
     if (!contextProbe && !familyReplay && !contractProbe && !replayQuality && !replayMax && mode === "opening") {
       const rows = (output as {volunteered_evidence:Record<string,unknown>[]}).volunteered_evidence;
       assert.equal(rows.length,3);
@@ -5882,6 +5913,11 @@ async function runPreviewInterviewSmoke() {
         const reading = await inspectLightInterviewDeliveryReadiness({
           session, now:fixture.DI21_SYNTH_NOW,persist_ok:true});
         const box = projectDecisionUnderstandingBox(session);
+        for (const c of session.decision_context?.constraints ?? []) {
+          if (c.status !== "unverified" || c.verification_level !== "user_asserted") continue;
+          assert.ok(box.already_understood.some(row => row.label===c.statement && row.status==="asserted"));
+          console.log("ASSERTED_CONSTRAINT_VISIBLE",revision);
+        }
         const status = { revision, mode:requests.at(-1), status:reading.disposition,
           progress:box.progress_percent, focus:box.current_focus_label,
           missing:reading.missing.length, options:message?.options?.length ?? 0,
@@ -5919,6 +5955,30 @@ async function runPreviewInterviewSmoke() {
             assert.deepEqual(message.options,captured.suggestions.map(row=>row.value));
             assert.equal(message.content.split("\n\n")[0],captured.understanding);
           }
+        } else if (postWrite && requests.length===2) {
+          console.log("POST_WRITE",JSON.stringify({status,error:message?.meta?.m1_ask_error,
+            sent:message?.meta?.di2_authorized_ask_displayed,areas:box.still_need}));
+          assert.ok(message?.content.includes(schoolFollowup.acknowledgment));
+          assert.ok(!message?.content.includes(schoolTurn.next.question));
+          assert.equal(session.decision_context!.reality_facts.filter(f=>f.statement===schoolAnswer && !f.user_confirmed).length,1);
+          if (postWrite!=="valid" && postWrite!=="prefer-primary") {
+            assert.equal(status.options,0);
+            assert.equal(status.asked,1);
+            assert.equal(box.current_focus_label,null);
+            assert.equal(message?.meta?.di2_authorized_ask_displayed,false);
+          } else {
+            assert.equal(status.asked,2);
+            assert.equal(question?.question_text,schoolFollowup.next.question);
+            assert.equal(message?.meta?.di2_authorized_ask_displayed,true);
+          }
+          assert.equal(status.progress,17);
+          assert.ok(box.still_need.length>0);
+          for (const [locale,title] of [["de","Deine Situation"],["fr","Votre situation"],["es","Tu situación"]] as const) {
+            const translated = projectDecisionUnderstandingBox({...session,locked_output_locale:locale});
+            assert.ok(translated.still_need_groups.some(group=>group.title===title));
+            assert.doesNotMatch(JSON.stringify(translated.still_need_groups),/[\u3400-\u9fff]/u);
+          }
+          assert.doesNotMatch(JSON.stringify(box.still_need_groups),/[\u3400-\u9fff]/u);
         } else if (question && !e2dPendingActive(session)) assert.equal(status.options,3);
         if (reading.disposition === "ready_for_review") assert.equal(status.options,0);
         assert.equal(session.confirmation_events?.length ?? 0,0);
@@ -5985,11 +6045,24 @@ async function runPreviewInterviewSmoke() {
         assert.equal(msg.content,schoolTurn.acknowledgment+"\n\n"+schoolTurn.next.question);
         assert.deepEqual(msg.options,schoolTurn.suggestions.map(o=>o.complete_answer));
         await post(msg.options![0]);
+        if (postWrite && postWrite!=="valid" && postWrite!=="prefer-primary") {
+          assert.equal(requests.length,2);
+          return;
+        }
         const following = lastAssistant(session)!;
         assert.equal(following.content,schoolFollowup.acknowledgment+"\n\n"+schoolFollowup.next.question);
         assert.deepEqual(following.options,schoolFollowup.suggestions.map(o=>o.complete_answer));
         assert.equal(session.decision_context!.reality_facts.filter(f=>f.statement===schoolAnswer && !f.user_confirmed).length,1);
         assert.equal(requests.length,2);
+        if (postWrite==="valid") {
+          const selected = following.options![1];
+          await post(selected);
+          assert.equal(requests.length,3);
+          assert.ok(lastAssistant(session)?.content.includes(staleFollowupForTiming.next.question));
+          assert.equal(session.decision_context!.reality_facts.filter(f =>
+            f.statement===selected && !f.user_confirmed &&
+            f.fact_roles?.some(code => code==="option" || code.endsWith("/role/option"))).length,1);
+        }
         return;
       }
       await post(fixture.MARCUS_PUBLIC_FIRST);

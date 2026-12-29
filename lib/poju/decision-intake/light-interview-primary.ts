@@ -61,6 +61,7 @@ export type LightInterviewPrimaryTurnInput = {
 };
 
 export type LightInterviewPrimaryByproducts = {
+  alternative?: Pick<Extract<PrimaryQaResult, { ok: true }>["output"], "investigation_path" | "response">;
   flow: LightSpecialFlowMode | null;
   request: LightSpecialInterviewRequest | null;
   instructions: string | null;
@@ -332,8 +333,13 @@ export async function generateLightInterviewPrimaryTurn(
     return fail("invalid_json");
   }
 
+  // Keep optional presentation proposals separate from the evidence-bearing turn.
+  const envelope = built.flow === "ordinary" && typeof raw === "object" && !Array.isArray(raw)
+    ? { ...raw } as Record<string, unknown> : null;
+  const alternative = envelope?.alternative;
+  if (envelope) delete envelope.alternative;
   const parsed = parseLightSpecialInterviewOutput(
-    raw,
+    envelope ?? raw,
     request,
     input.session,
     binding,
@@ -378,7 +384,7 @@ export async function generateLightInterviewPrimaryTurn(
     blueprint: input.session.decision_blueprint,
     dc: input.session.decision_context,
   });
-  const validated = parsePrimaryQaModelOutput(adapted.primary, {
+  const validationOptions = {
     legalCandidateIds: new Set<string>(),
     readinessCanAsk,
     mustAsk,
@@ -387,7 +393,8 @@ export async function generateLightInterviewPrimaryTurn(
     session: input.session,
     codeLayer: input.understanding.current_intake_layer ?? null,
     init_only,
-  });
+  };
+  const validated = parsePrimaryQaModelOutput(adapted.primary, validationOptions);
   if (!validated.ok) {
     return {
       ok: false,
@@ -408,6 +415,34 @@ export async function generateLightInterviewPrimaryTurn(
       volunteered_evidence: [],
       correction: null,
     };
+  }
+
+  if (envelope && alternative && typeof alternative === "object" && !Array.isArray(alternative) &&
+      turn.next && request.inquiry.material_gaps.includes(turn.next.need_id) &&
+      turn.answer && ["clear_answer", "partial_answer", "supplement", "estimate"].includes(turn.answer.classification) &&
+      !turn.answer.unresolved_aspects?.length && !turn.correction && turn.intake_protection?.kind !== "valid_skip") {
+    const alt = alternative as Record<string, unknown>;
+    const parsedAlt = parseLightSpecialInterviewOutput(
+      { ...envelope, next: alt.next, suggestions: alt.suggestions },
+      request, input.session, binding, input.understanding, true,
+    );
+    if (parsedAlt.ok && parsedAlt.output.next &&
+        parsedAlt.output.next.need_id !== turn.next.need_id &&
+        parsedAlt.output.next.question.trim() !== turn.next.question.trim() &&
+        request.inquiry.material_gaps.includes(parsedAlt.output.next.need_id)) {
+      const proposal = adaptLightSpecialInterviewOutput({
+        parsed: { ...turn, next: parsedAlt.output.next, suggestions: parsedAlt.output.suggestions },
+        request, session: input.session, understanding: input.understanding, binding,
+        d1VolunteeredCorrection: true,
+      });
+      const checked = proposal.ok && parsePrimaryQaModelOutput(proposal.primary, validationOptions);
+      if (checked && checked.ok && checked.output.response.suggested_replies.length === 3) {
+        byproducts.alternative = {
+          investigation_path: checked.output.investigation_path,
+          response: checked.output.response,
+        };
+      }
+    }
   }
 
   byproducts.volunteered_evidence = cloneJson(

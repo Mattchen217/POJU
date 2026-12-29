@@ -1205,6 +1205,7 @@ function overlayUnderstandingForDelivery(
  */
 type Di21PrimaryRequestScope = {
   primaryOutput: PrimaryQaModelOutput | null;
+  alternative?: LightInterviewPrimaryTurnResult["alternative"];
   /** True after generatePrimaryQaTurn was attempted (success or failure). */
   invoked: boolean;
 };
@@ -1422,6 +1423,7 @@ function stashPrimaryOutput(
 function discardPrimaryOutput(scope: Di21PrimaryRequestScope): void {
   scope.invoked = true;
   scope.primaryOutput = null;
+  delete scope.alternative;
 }
 
 type AdaptiveTurnInput = {
@@ -1926,7 +1928,22 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
   // primaryScope is request-scoped (passed from runAdaptiveQuestionTurn), never a module Map.
   // Never invent a second Primary when this turn was an idempotent / early-exit path,
   // or when a special-path Primary was already invoked and then discarded.
-  const stashed = primaryScope.primaryOutput;
+  let stashed = primaryScope.primaryOutput;
+  const alternative = primaryScope.alternative;
+  const alternateId = alternative?.investigation_path.selected_need_id;
+  // Only reselect when the current answer closed a previously open gap.
+  // This chooses a proposal, never a plan. All normal authorization still follows.
+  if (stashed && alternative && alternateId && preAskPolicy?.continue_ordinary_ask &&
+      !result.persist_error && !result.plan?.conflict_clarification &&
+      !isPendingClarificationPlan(result.plan) && !isIntakeControlPlan(result.plan) &&
+      preAskPolicy.material_gap_need_ids.includes(alternateId) &&
+      d1NeedOutsideCurrentGaps({
+        selected_need_id: stashed.investigation_path.selected_need_id,
+        gap_need_ids: preAskPolicy.material_gap_need_ids,
+        hooks: input.test_hooks, dedicated: false,
+      })) {
+    stashed = { ...stashed, ...alternative };
+  }
   if (stashed) {
     const readinessCanAsk = understanding.readiness.can_ask !== false;
     const assessmentItems = stashed.report_need_assessment ?? [];
@@ -3487,6 +3504,7 @@ async function runAdaptiveQuestionTurnInner(
         lunaCaller: e1Hook.lunaCaller,
       });
       if (e1.ok) {
+        primaryScope.alternative = e1.alternative;
         e1VerifiedByproducts = {
           volunteered_evidence: e1.volunteered_evidence,
           correction: e1.correction,

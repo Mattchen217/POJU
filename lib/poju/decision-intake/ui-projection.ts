@@ -147,6 +147,35 @@ function looksLikeDesiredOutcome(statement: string, factRoles?: string[] | null)
   );
 }
 
+// Only localize the catalog inventory, never quotes or model-authored questions.
+const areaLabels: Record<string, readonly string[]> = {
+  "DIR-DEF-QUESTION": ["The decision to make","Decisión que tomar","Décision à prendre","Anstehende Entscheidung"],
+  "DIR-DEF-OUTCOME": ["Desired outcome","Resultado deseado","Résultat souhaité","Gewünschtes Ergebnis"],
+  "DIR-DEF-STAKES": ["What you could lose","Qué podrías perder","Ce que vous pourriez perdre","Was auf dem Spiel steht"],
+  "DIR-DEF-PRIORITIES": ["Your priorities","Tus prioridades","Vos priorités","Deine Prioritäten"],
+  "DIR-DEF-UNACCEPTABLE": ["Unacceptable outcomes","Resultados inaceptables","Résultats inacceptables","Inakzeptable Ergebnisse"],
+  "DIR-OPT-ON-TABLE": ["Available options","Opciones disponibles","Options possibles","Verfügbare Möglichkeiten"],
+  "DIR-STATUS-QUO": ["Your current situation","Situación actual","Situation actuelle","Aktuelle Situation"],
+  "DIR-OPT-CONSTRAINTS": ["Limits on time, money and responsibilities","Límites de tiempo, dinero y obligaciones","Limites de temps, de budget et de disponibilité","Grenzen bei Zeit, Geld und Verpflichtungen"],
+  "DIR-OPT-IRREV": ["What would be hard to reverse","Qué sería difícil de revertir","Ce qui serait difficile à annuler","Schwer umkehrbare Folgen"],
+  "DIR-PAST-ATTEMPTS": ["Past attempts and lessons","Intentos anteriores y aprendizajes","Essais passés et enseignements","Bisherige Versuche und Erkenntnisse"],
+  "DIR-TIMING-WINDOW": ["Decision deadline","Plazo para decidir","Délai de décision","Entscheidungsfrist"],
+  "DIR-RISK-TOLERANCE": ["Worst outcome you could tolerate","Peor resultado tolerable","Pire résultat acceptable","Schlimmster tragbarer Ausgang"],
+  "DIR-EXIT-CRITERIA": ["When to stop or change course","Cuándo parar o cambiar de rumbo","Quand arrêter ou changer de cap","Wann ein Wechsel oder Ausstieg nötig ist"],
+  "DIR-VALIDATION-CAPACITY": ["What you can check at low cost","Qué puedes comprobar a bajo coste","Ce que vous pouvez vérifier à peu de frais","Was sich günstig prüfen lässt"],
+  "DIR-STAKEHOLDERS": ["People affected","Personas afectadas","Personnes concernées","Betroffene Personen"],
+  "DIR-REL-DYNAMICS": ["Relationship dynamics","Dinámica de las relaciones","Dynamique des relations","Beziehungsdynamik"],
+  "DIR-JOB-OFFER": ["Job offer details","Detalles de la oferta laboral","Détails de l’offre d’emploi","Details zum Stellenangebot"],
+  "DIR-BIZ-MODEL": ["Business model","Modelo de negocio","Modèle économique","Geschäftsmodell"],
+  "DIR-LOCALE-MOVE": ["Relocation details","Detalles de la mudanza","Détails du déménagement","Umzugsdetails"],
+  "DIR-EDU-PATH": ["Education options","Opciones educativas","Parcours possibles","Bildungswege"],
+};
+
+function localizedArea(id: string | null | undefined, locale?: string | null): string {
+  const index = ["en", "es", "fr", "de"].indexOf(locale?.toLowerCase().split("-")[0] ?? "");
+  return areaLabels[id ?? ""]?.[Math.max(0, index)] ?? "";
+}
+
 function localeIsZh(session: POJUSessionState): boolean {
   return (session.locked_output_locale ?? "zh").toLowerCase().startsWith("zh");
 }
@@ -217,7 +246,9 @@ function projectUserAssertedFacts(
   ).toLowerCase();
   const out: AlreadyUnderstoodItem[] = [];
   const seen = new Set<string>();
+  const replaced = new Set(facts.flatMap(f => f.corrects_fact_ids ?? []));
   for (const f of facts) {
+    if (replaced.has(f.fact_id)) continue;
     if (f.verification_level !== "user_asserted") continue;
     if (f.status === "declined" || f.status === "unknown") continue;
     // Skip the raw full-question blob — discrete opening claims use fact_open_*.
@@ -247,6 +278,17 @@ function projectUserAssertedFacts(
       status: f.status === "confirmed" || f.user_confirmed ? "known" : "asserted",
       kind,
     });
+  }
+  // Constraints have their own collection. Display only actual user assertions.
+  for (const c of session.decision_context?.constraints ?? []) {
+    if (c.verification_level !== "user_asserted" ||
+        (c.status !== "confirmed" && c.status !== "unverified")) continue;
+    const label = userFacingText(c.statement);
+    if (!label || seen.has(label)) continue;
+    seen.add(label);
+    const confirmed = c.status === "confirmed" || c.user_confirmed;
+    out.push({ label, status: confirmed ? "known" : "asserted",
+      kind: confirmed ? "reality" : "user_asserted" });
   }
   return out;
 }
@@ -289,7 +331,12 @@ function stillNeedGroupFromCluster(
   return "face";
 }
 
-function stillNeedGroupTitle(id: StillNeedGroupId, isZh: boolean): string {
+function stillNeedGroupTitle(id: StillNeedGroupId, locale?: string | null): string {
+  const lang = (locale ?? "zh").toLowerCase().split("-")[0];
+  if (lang === "es") return {want:"Tus objetivos", face:"Tu situación", bear:"Tus límites"}[id];
+  if (lang === "fr") return {want:"Vos objectifs", face:"Votre situation", bear:"Vos limites"}[id];
+  if (lang === "de") return {want:"Deine Ziele", face:"Deine Situation", bear:"Deine Grenzen"}[id];
+  const isZh = lang === "zh";
   if (id === "want") return isZh ? "你真正想要什么" : "What you really want";
   if (id === "bear") return isZh ? "你能够承受什么" : "What you can bear";
   return isZh ? "你目前面临什么" : "What you are facing";
@@ -298,7 +345,7 @@ function stillNeedGroupTitle(id: StillNeedGroupId, isZh: boolean): string {
 /** Presentation grouping only — backend need inventory stays unchanged. */
 function buildStillNeedGroups(
   items: Array<{ label: string; collection_cluster: ReportCollectionCluster | null }>,
-  isZh: boolean,
+  locale?: string | null,
 ): StillNeedGroupView[] {
   const buckets: Record<StillNeedGroupId, string[]> = {
     want: [],
@@ -313,7 +360,7 @@ function buildStillNeedGroups(
     .filter((id) => buckets[id].length > 0)
     .map((id) => ({
       id,
-      title: stillNeedGroupTitle(id, isZh),
+      title: stillNeedGroupTitle(id, locale),
       items: buckets[id],
     }));
 }
@@ -725,7 +772,9 @@ export function projectDecisionUnderstandingBox(
   const seenLabels = new Set<string>();
   const stillNeedDetailsFiltered = ui.need_details
     .map((item) => {
-      const label = sanitizeNeedLabel(item.label);
+      const raw = sanitizeNeedLabel(item.label);
+      const label = !isZh && /[\u3400-\u9fff]/u.test(raw)
+        ? localizedArea(item.dir_id, session.locked_output_locale) : raw;
       if (!label) return null;
       return { ...item, label };
     })
@@ -734,21 +783,14 @@ export function projectDecisionUnderstandingBox(
       const key = item.label.toLowerCase();
       if (seenLabels.has(key)) return false;
       if (understoodSet.has(key)) return false;
-      if (
-        hasDesiredOutcome &&
-        /期望达成|目标优先级|希望改变|desired\s+outcome|goal\s+priorit/i.test(
-          item.label,
-        )
-      ) {
-        return false;
-      }
+      if (hasDesiredOutcome && item.dir_id === "DIR-DEF-OUTCOME") return false;
       seenLabels.add(key);
       return true;
     })
     // Cap inventory dump — prioritize earlier (already P0/P1 sorted) items.
     .slice(0, 8);
   const stillNeedFiltered = stillNeedDetailsFiltered.map((i) => i.label);
-  const stillNeedGroups = buildStillNeedGroups(stillNeedDetailsFiltered, isZh);
+  const stillNeedGroups = buildStillNeedGroups(stillNeedDetailsFiltered, session.locked_output_locale);
   const formalQuestionSent = ui.formal_question_sent;
   const currentFocusLabel = projectCurrentFocusLabel(session);
   const conflicts = ui.open_conflicts
