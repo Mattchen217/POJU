@@ -662,6 +662,7 @@ export function buildLightSpecialInterviewInstructions(
     base.push(
       "last_question.matches_option means the user supplied one of your offered answers verbatim. Assess it at the scope actually asked. Quote the full answer including conditions. Do not call it vague merely because further detail might help. Use next for another applicable missing need. Preserve every genuinely unresolved requirement in unresolved_aspects as a concise standalone follow-up question in the user language. Ask for the missing detail without blame. Keep genuine ambiguity, estimates, unknowns, refusal and conflicts intact. Write any clarification notes in the conversation language.",
       "Choose next from material_gaps AFTER accounting for all facts in this answer. Skip already answered needs and aliases. Prioritize an unclear decision or desired outcome. If this answer may close the proposed need, one optional extra root key is allowed, alternative: {next:{need_id,question,reason},suggestions:[{label,complete_answer} x3]} for a different remaining relevant gap. Same rules, one self-contained question, three direct answers. Only one set can be shown. Keep acknowledgment independent of either question.",
+      "If unresolved_aspects contains a follow-up question, add clarification:{aspect,suggestions} at the root. Copy the first question exactly into aspect. Supply three distinct {label,complete_answer} replies directly answering that question only. Never mix them with the normal next question's suggestions.",
       "This is an ordinary answer turn. Classify the current message. You may identify a uniquely bindable correction, a contradiction, or a goal change.",
       "A correction returns classification correction, intake_protection valid_correction, exactly one current-message replacement fact, and correction: {target_fact_id, role_code} taken from correctable_prior_answers. Do not batch-correct by role. Do not withdraw without a replacement fact. Do not overwrite a constraint directly.",
       "A contradiction keeps both statements. Do not choose which fact is true. Do not resolve a conflict on this turn.",
@@ -681,6 +682,7 @@ export function buildLightSpecialInterviewInstructions(
   if (flow === "pending_answer") {
     base.push(
       `Return pending_answer_resolution: {item_id, source_turn_id, resolution, role_code, evidence_summary} bound to special.context.item_id and special.context.source_turn_id. resolution must be one of: ${pendingAnswerResolutions}. role_code is required only for select_role and must otherwise be null.`,
+      "For estimated_constraint_not_persistable: use confirm_constraint only for a definite limit, keep_estimate to preserve an estimate, still_uncertain if the user cannot tell. For unclear_certainty: use explicit, estimated or cannot_determine respectively. The quoted original item is not itself evidence of a new confirmation.",
       "Do not return pending_control_resolution, conflict_clarification_resolution, correction, goal_change_target_quote, or opening.",
       "Do not emit ordinary fact writes on this dedicated turn.",
     );

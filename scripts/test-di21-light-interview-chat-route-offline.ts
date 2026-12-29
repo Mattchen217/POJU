@@ -5633,6 +5633,15 @@ const familyTurn = {
   "opening":{"disposition":"usable","evidence_summary":"The user is deciding between having her father live in her home and helping him get a nearby apartment. She is worried about him and feels guilty about limited visits, and wants to support him while preserving his independence and avoiding excessive strain on her family."}
 };
 const contractProbe = process.argv.includes("--conversation-contract");
+const firmness = process.argv.find(x=>x.startsWith("--firmness="))?.split("=")[1];
+const timelinePrompt = {need_id:"need:dc:DIR-TIMING-WINDOW",question:"When do you need to decide?", reason:"Planning depends on the deadline."};
+const timelineReplies = [
+  {label:"This week",value:"I need to decide this week."},
+  {label:"Next month",value:"I have until the end of next month."},
+  {label:"Flexible",value:"There is no fixed deadline."},
+];
+const roughLimit = "I could probably spare about ten hours each week.";
+const limitLead = "That leaves some time available, but the amount is still an estimate.";
 const schoolInput = "Should I transfer my daughter to a smaller school or keep her where she is?";
 const schoolTurn = {
   opening:{disposition:"usable",evidence_summary:"The parent is considering changing schools."},
@@ -5786,7 +5795,11 @@ async function runPreviewInterviewSmoke() {
         assert.ok(!req.inquiry.material_gaps.includes(familyTurn.next.need_id));
       }
     }
-    const output = contextProbe ? contextTurn : familyReplay && requests.length === 1 ? familyTurn : contractProbe && requests.length <= 2 ? (requests.length === 1 ? schoolTurn : postWrite ? staleFollowup : schoolFollowup) : replayQuality && requests.length===1 ? max3First
+    const output = firmness && statement === roughLimit ? fixture.d1BuildOrdinarySyntheticTurn({
+      request:req,statement,locale:"en",classification:"estimate",protectionKind:"valid_uncertain",
+      changes:[e2dLocatedChange({statement,quote:statement,role:req.last_question!.role_codes[0],certainty:"estimated"})],
+      authorizedNeedIds:req.last_question!.need_ids,authorizedRoleCodes:req.last_question!.role_codes,
+    }) : contextProbe ? contextTurn : familyReplay && requests.length === 1 ? familyTurn : contractProbe && requests.length <= 2 ? (requests.length === 1 ? schoolTurn : postWrite ? staleFollowup : schoolFollowup) : replayQuality && requests.length===1 ? max3First
       : replayQuality && requests.length===2 ? max3Second
       : replayQuality || familyReplay || contractProbe ? fixture.d1BuildOrdinarySyntheticTurn({
           request:req,statement,locale:"en",classification:"clear_answer",protectionKind:"valid_answer",
@@ -5805,6 +5818,25 @@ async function runPreviewInterviewSmoke() {
         })
       : e3aOpeningOrOrdinaryOutput({request:req, statement, opening:{
           statement:fixture.MARCUS_PUBLIC_FIRST, volunteeredOpening:true}});
+    if (firmness && statement===roughLimit) Object.assign(output,{reply:limitLead});
+    if (firmness && mode==="pending_answer") {
+      assert.match(JSON.stringify(b),/continuation/);
+      Object.assign(output, {
+        reply:"That distinction matters for your planning.",
+        continuation:firmness==="outside" ? {...timelinePrompt,need_id:"need:dc:DIR-PAST-ATTEMPTS"} : timelinePrompt,
+        suggestions:timelineReplies,
+      });
+      assert.equal(req.special.context.unresolved_reason,"estimated_constraint_not_persistable");
+      const dedicated = output as {answer:object;intake_protection:object;pending_answer_resolution:object};
+      if (firmness==="keep_estimate" || firmness==="still_uncertain") {
+        Object.assign(dedicated.answer,{classification:firmness==="keep_estimate"?"estimate":"unknown"});
+        Object.assign(dedicated.intake_protection,{kind:firmness==="keep_estimate"?"valid_uncertain":"valid_unknown"});
+      }
+      Object.assign(dedicated.pending_answer_resolution,{
+        resolution:firmness==="mismatch" ? "confirm_constraint" : firmness==="outside" ? "keep_estimate" : firmness,
+        evidence_summary:statement,
+      });
+    }
     if (contractProbe && requests.length === 3) {
       const {next,suggestions}=staleFollowupForTiming;
       Object.assign(output,{next,suggestions,reply:"The waitlist makes timing relevant."});
@@ -5829,7 +5861,17 @@ async function runPreviewInterviewSmoke() {
     if (replayQuality && requests.length>1) {
       assert.equal(req.last_question?.matches_option, edited && requests.length === 3 ? undefined : true);
       if(requests.length===3) {
-        // Synthetic adverse case: the model asks for precision beyond the answer.
+        // The aspect is a different question from the proposed ordinary ask.
+        Object.assign(output,{reply:"You have some flexibility, with a limit on how long it can last.",
+          clarification:{
+            aspect:"What scenario you mean by the role ending, and how large or long a temporary pay cut you could tolerate.",
+            suggestions:[
+              {label:"Short gap",complete_answer:"If laid off, I could manage a 10% pay cut for three months."},
+              {label:"Longer gap",complete_answer:"If laid off, I could handle 5% less for six months."},
+              {label:"Uncertain",complete_answer:"If the company closed, I do not know how much less I could manage."},
+            ],
+          },
+        });
         Object.assign((output as {answer:object}).answer,{
           changes:[e2dLocatedChange({statement,quote:statement,role:req.last_question!.role_codes[0],certainty:"explicit"})],
           unresolved_aspects:["What scenario you mean by the role ending, and how large or long a temporary pay cut you could tolerate."],
@@ -5932,6 +5974,8 @@ async function runPreviewInterviewSmoke() {
             assert.ok(control?.items.some(item => item.text.includes("temporary pay cut")));
             assert.match(message!.content,/temporary pay cut/);
             assert.match(message!.content,/Could you say more/);
+            assert.equal(message!.options?.length,3);
+            assert.match(message!.options![0],/10% pay cut/);
             assert.equal(await button(), null);
             assert.equal(status.progress,17);
             const {buildIntakeControlPlan}=await import("../lib/poju/decision-intake/pending-intake-control");
@@ -5979,6 +6023,12 @@ async function runPreviewInterviewSmoke() {
             assert.doesNotMatch(JSON.stringify(translated.still_need_groups),/[\u3400-\u9fff]/u);
           }
           assert.doesNotMatch(JSON.stringify(box.still_need_groups),/[\u3400-\u9fff]/u);
+        } else if (firmness==="outside" && requests.at(-1)==="pending_answer") {
+          // last_sent can still identify the prior clarification. No new send.
+          assert.ok(!message?.meta?.di2_authorized_ask_displayed);
+          assert.equal(status.focus,null);
+          assert.equal(status.asked,3);
+          assert.equal(status.options,0);
         } else if (question && !e2dPendingActive(session)) assert.equal(status.options,3);
         if (reading.disposition === "ready_for_review") assert.equal(status.options,0);
         assert.equal(session.confirmation_events?.length ?? 0,0);
@@ -6144,6 +6194,59 @@ async function runPreviewInterviewSmoke() {
       console.log("FAST opening",stamp.progress_percent,stamp.current_intake_layer,verified.length);
       while (session.decision_understanding?.last_sent_question && revision < 10) {
         assert.equal(await button(),null);
+        if (firmness && pendingFromSession(session).fact_role_codes.some(role=>role.endsWith("/hard_constraint"))) {
+          await post(roughLimit);
+          const msg=lastAssistant(session)!;
+          const sent=session.decision_understanding?.last_sent_question!;
+          const item=session.pending_answer_resolution?.unresolved_items[0];
+          const {deriveActiveComposerOptions}=await import("../lib/poju/composer-options");
+          const {filterVisibleChatMessages}=await import("../lib/poju/chat-transcript-messages");
+          const chips=deriveActiveComposerOptions({visibleMessages:filterVisibleChatMessages(session),composerLocked:false,
+            sending:false,understandingGatePending:false,deliveryConfirmPending:false});
+          console.log("LIMIT",msg.content, chips, item?.reason);
+          assert.equal(item?.reason,"estimated_constraint_not_persistable");
+          assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,sent.question_text);
+          assert.equal(projectDecisionUnderstandingBox(session).current_focus_label,sent.question_text);
+          assert.equal(sent.plan_id,msg.meta?.di2_authorized_ask_plan_id);
+          assert.equal(msg.content,limitLead+"\n\n"+sent.question_text);
+          assert.ok(sent.question_text.includes(roughLimit));
+          assert.doesNotMatch(sent.question_text,/1\. |2\. |3\. /);
+          assert.equal(chips?.length,3);
+          assert.equal(msg.meta?.di2_natural_reply_displayed,true);
+          assert.deepEqual(chips,["A definite limit","My estimate","I can’t tell yet"]);
+          const choice=firmness==="mismatch" || firmness==="outside" ? 1 : ["confirm_constraint","keep_estimate","still_uncertain"].indexOf(firmness);
+          await post(chips![choice]);
+          const facts=session.decision_context!.reality_facts.filter(f=>f.statement===roughLimit);
+          const constraints=session.decision_context!.constraints.filter(c=>c.statement===roughLimit);
+          console.log("BOUND",facts.map(f=>f.verification_level),constraints.length,lastAssistant(session)?.content);
+          assert.equal(requests.at(-1),"pending_answer");
+          assert.equal(requests.length,4);
+          if (firmness==="mismatch") {
+            assert.equal(facts.length+constraints.length,0);
+            assert.equal(session.pending_answer_resolution?.resolving_item_id,item.item_id);
+            assert.ok(e2dPendingActive(session));
+            assert.ok(!lastAssistant(session)?.content.includes(timelinePrompt.question));
+            return;
+          }
+          if (firmness==="outside") {
+            assert.equal(constraints.length,0);
+            assert.equal(facts[0]?.verification_level,"user_estimate");
+            assert.ok(!lastAssistant(session)?.content.includes(timelinePrompt.question));
+            assert.ok(!lastAssistant(session)?.options?.length);
+            return;
+          }
+          assert.equal(lastAssistant(session)?.content,"That distinction matters for your planning.\n\n"+timelinePrompt.question);
+          assert.deepEqual(lastAssistant(session)?.options,timelineReplies.map(row=>row.value));
+          assert.equal(constraints.length,choice===0?1:0);
+          assert.ok([...facts,...constraints].every(row=>row.source_turn_id===item.source_turn_id &&
+            row.status!=="confirmed" && !row.user_confirmed));
+          if (choice===2) assert.equal(facts.length,0);
+          if (choice===1) assert.equal(facts.length,1);
+          assert.equal(await button(),null);
+          assert.equal(facts.filter(f=>f.verification_level==="user_estimate"&&!f.user_confirmed).length,choice===1?1:0);
+          assert.ok(!e2dPendingActive(session));
+          return;
+        }
         await post(ordinaryAnswerForPending(pendingFromSession(session)).statement);
       }
       assert.equal(revision,9);

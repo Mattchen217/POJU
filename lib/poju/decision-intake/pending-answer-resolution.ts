@@ -612,6 +612,38 @@ const answerCopy = {
   },
 };
 
+// Closed clarification protocol. These are certainty/consent controls, not
+// proposed facts. Only the existing Primary judgment can resolve the item.
+function closedClarification(session: POJUSessionState, item: UnresolvedAnswerItem) {
+  const lang = (session.locked_output_locale ?? "en").toLowerCase().split(/[-_]/)[0];
+  const copy = lang === "zh" ? {
+    certainty:"这条信息有多确定？", fact:"这是确定的事实", constraint:"这项限制确定了吗？",
+    limit:"这是确定的限制", estimate:"这只是我的估计", unsure:"目前还无法确定",
+  } : answerCopy[lang === "es" || lang === "fr" || lang === "de" ? lang : "en"];
+  const format = (question: string, options: string[], resolutions: string[]) => ({
+    question: "“" + item.text + "”\n\n" + question, options, resolutions,
+  });
+  switch (item.reason) {
+    case "unclear_certainty":
+      return format(copy.certainty,[copy.fact,copy.estimate,copy.unsure],["explicit","estimated","cannot_determine"]);
+    case "estimated_constraint_not_persistable":
+      return format(copy.constraint,[copy.limit,copy.estimate,copy.unsure],["confirm_constraint","keep_estimate","still_uncertain"]);
+    default: return null;
+  }
+}
+
+export function sentAnswerControls(session: POJUSessionState, planId: string) {
+  const pending = session.pending_answer_resolution;
+  const sent = session.decision_understanding?.last_sent_question;
+  if (!pending || pending.status !== "pending" || pending.clarification_plan_id !== planId ||
+      pending.clarification_plan?.plan_id !== planId || sent?.plan_id !== planId) return null;
+  const item = nextResolvingItem(pending);
+  if (!item || item.item_id !== pending.resolving_item_id || planIdForItem(pending,item) !== planId) return null;
+  const controls = closedClarification(session,item);
+  return controls && controls.question === sent.question_text &&
+    controls.question === pending.clarification_plan.question_text ? controls : null;
+}
+
 export function clarificationQuestionTextForItem(input: {
   session: POJUSessionState;
   pending: PendingAnswerResolution;
@@ -622,12 +654,8 @@ export function clarificationQuestionTextForItem(input: {
   const copy = lang === "zh" ? null : answerCopy[lang === "es" || lang === "fr" || lang === "de" ? lang : "en"];
   const format = (question: string, choices: string[]) =>
     ["“" + item.text + "”", question, choices.map((v, i) => (i + 1) + ". " + v).join("\n"), copy?.skip].join("\n\n");
-  if (copy && item.reason === "unclear_certainty") {
-    return format(copy.certainty, [copy.fact, copy.estimate, copy.unsure]);
-  }
-  if (copy && item.reason === "estimated_constraint_not_persistable") {
-    return format(copy.constraint, [copy.limit, copy.estimate, copy.unsure]);
-  }
+  const closed = closedClarification(input.session, item);
+  if (closed) return closed.question;
   if (copy && item.reason === "definition_patch_not_persistable") {
     return format(copy.record, [copy.add, copy.omit]);
   }
@@ -641,12 +669,6 @@ export function clarificationQuestionTextForItem(input: {
       return ["“" + item.text + "”", copy.role, copy.skip].join("\n\n");
     }
     return buildRoleClarificationQuestionText(input.pending, options, item);
-  }
-  if (item.reason === "unclear_certainty") {
-    return buildCertaintyClarificationQuestionText(item);
-  }
-  if (item.reason === "estimated_constraint_not_persistable") {
-    return buildConstraintConfirmQuestionText(item);
   }
   if (item.reason === "definition_patch_not_persistable") {
     return buildDefinitionPatchQuestionText(item);

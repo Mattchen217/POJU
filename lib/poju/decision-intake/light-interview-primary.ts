@@ -61,6 +61,11 @@ export type LightInterviewPrimaryTurnInput = {
 };
 
 export type LightInterviewPrimaryByproducts = {
+  clarification?: {
+    aspect: string;
+    suggestions: Extract<PrimaryQaResult, {ok:true}>["output"]["response"]["suggested_replies"];
+  };
+  continuation?: {need_id: string; question: string; reason: string};
   alternative?: Pick<Extract<PrimaryQaResult, { ok: true }>["output"], "investigation_path" | "response">;
   flow: LightSpecialFlowMode | null;
   request: LightSpecialInterviewRequest | null;
@@ -249,7 +254,25 @@ export async function generateLightInterviewPrimaryTurn(
 
   const request = cloneJson(built.request);
   const binding = cloneJson(built.binding);
-  const instructions = built.instructions;
+  let instructions = built.instructions;
+  // Advisory only. The dedicated request keeps next=null and an empty catalog.
+  // Do not mutate the pending session or use this forecast as authority.
+  const pending = input.session.pending_answer_resolution;
+  let forecast: readonly string[] = [];
+  if (built.flow === "pending_answer" && pending && !pending.final_review_c_bind &&
+      pending.unresolved_items.length === 1) {
+    const projected = await inspectLightInterviewDeliveryReadiness({
+      session:{...input.session, pending_answer_resolution:null},
+      persist_ok:true, now:input.now, answered_source_turn_id:input.source_turn_id,
+    });
+    forecast = projected.material_gap_need_ids.filter(id =>
+      !pending.authorized_dir_ids?.some(dir => id === "need:dc:" + dir));
+    if (forecast.length) {
+      instructions += "\nOnly if this reply resolves the single pending item, prepare a conditional proposal in an extra root key continuation:{need_id,question,reason}. Use one different still-needed direction from " +
+        JSON.stringify(forecast) +
+        ". Keep next null. Give the three suggestions as complete, distinct first-person answers to that proposed question. Give a short natural acknowledgment in reply, preserving uncertainty, without a question. Never present the proposal yourself. If unresolved, omit continuation.";
+    }
+  }
   const last = request.last_question;
   if (built.flow === "ordinary" && last) {
     const messages = input.session.messages;
@@ -334,10 +357,14 @@ export async function generateLightInterviewPrimaryTurn(
   }
 
   // Keep optional presentation proposals separate from the evidence-bearing turn.
-  const envelope = built.flow === "ordinary" && typeof raw === "object" && !Array.isArray(raw)
+  const envelope = (built.flow === "ordinary" || built.flow === "pending_answer") && typeof raw === "object" && !Array.isArray(raw)
     ? { ...raw } as Record<string, unknown> : null;
-  const alternative = envelope?.alternative;
-  if (envelope) delete envelope.alternative;
+  const alternative = built.flow === "ordinary" ? envelope?.alternative : null;
+  const clarification = built.flow === "ordinary" ? envelope?.clarification : null;
+  if (built.flow === "ordinary" && envelope) delete envelope.clarification;
+  const continuation = envelope?.continuation;
+  if (envelope && built.flow === "pending_answer") delete envelope.continuation;
+  else if (envelope) delete envelope.alternative;
   const parsed = parseLightSpecialInterviewOutput(
     envelope ?? raw,
     request,
@@ -445,6 +472,33 @@ export async function generateLightInterviewPrimaryTurn(
     }
   }
 
+  if (clarification && typeof clarification === "object" && !Array.isArray(clarification) && envelope) {
+    const {aspect,suggestions} = clarification as Record<string, unknown>;
+    if (typeof aspect === "string" && turn.answer?.unresolved_aspects?.includes(aspect)) {
+      const candidate = parseLightSpecialInterviewOutput(
+        {...envelope,suggestions}, request,input.session,binding,input.understanding,true,
+      );
+      if (candidate.ok) {
+        const checked = parsePrimaryQaModelOutput({
+          ...adapted.primary,
+          response:{response_text:turn.reply,suggested_replies:candidate.output.suggestions},
+        },validationOptions);
+        if (checked.ok && checked.output.response.suggested_replies.length === 3) {
+          byproducts.clarification = {aspect,suggestions:checked.output.response.suggested_replies};
+        }
+      }
+    }
+  }
+  if (forecast.length && continuation && typeof continuation === "object" &&
+      !Array.isArray(continuation) && validated.output.response.suggested_replies.length === 3 &&
+      !/[?？؟]/u.test(validated.output.response.response_text)) {
+    const {need_id,question,reason} = continuation as Record<string,unknown>;
+    if (typeof need_id === "string" && forecast.includes(need_id) &&
+        typeof question === "string" && question.trim() && question.length <= 500 &&
+        typeof reason === "string" && reason.trim() && reason.length <= 500) {
+      byproducts.continuation = {need_id,question,reason};
+    }
+  }
   byproducts.volunteered_evidence = cloneJson(
     parsed.output.volunteered_evidence ?? [],
   );

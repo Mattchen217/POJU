@@ -159,6 +159,7 @@ import {
   buildClarificationPlan,
   continuableUnresolvedItems,
   isActivePendingAnswerResolution,
+  sentAnswerControls,
   isPendingClarificationPlan,
   mergePendingResolution,
   nextResolvingItem,
@@ -1205,6 +1206,9 @@ function overlayUnderstandingForDelivery(
  */
 type Di21PrimaryRequestScope = {
   primaryOutput: PrimaryQaModelOutput | null;
+  continuation?: PrimaryQaModelOutput;
+  clarificationLead?: string;
+  clarification?: LightInterviewPrimaryTurnResult["clarification"];
   alternative?: LightInterviewPrimaryTurnResult["alternative"];
   /** True after generatePrimaryQaTurn was attempted (success or failure). */
   invoked: boolean;
@@ -1353,7 +1357,7 @@ async function invokeDedicatedLightInterviewPrimary(input: {
   legal_candidates: ReturnType<typeof buildLegalCandidatesForUnderstanding>;
   test_hooks?: AdaptiveTurnTestHooks;
   expectedFlow: DedicatedLightInterviewFlow;
-}): Promise<PrimaryQaResult> {
+}): Promise<PrimaryQaResult & Pick<LightInterviewPrimaryTurnResult,"continuation">> {
   const e1Hook = input.test_hooks?.lightInterviewPrimaryE1;
   if (!e1Hook) {
     return generatePrimaryQaTurn({
@@ -1449,6 +1453,51 @@ export async function runAdaptiveQuestionTurn(
   try {
     const result = await runAdaptiveQuestionTurnInner(input, primaryScope);
     const closed = await closeBlockedClarifications(result, input);
+    // Pending plans own the question. Carry the validated lead and only
+    // choices bound to that exact aspect, never the discarded investigation.
+    if (primaryScope.clarificationLead && closed.outcome === "planned" &&
+        closed.authorized_question && closed.plan &&
+        (isPendingClarificationPlan(closed.plan) || isIntakeControlPlan(closed.plan) ||
+          closed.plan.conflict_clarification)) {
+      const control = closed.session.pending_intake_control;
+      const item = control && nextPendingControlItem(control);
+      const choiceSet = primaryScope.clarification;
+      const matches = choiceSet && isIntakeControlPlan(closed.plan) &&
+        control?.clarification_plan_id === closed.plan.plan_id &&
+        item?.kind === "unresolved_aspect" && item.source_turn_id === input.source_turn_id &&
+        item.text === choiceSet.aspect && closed.authorized_question.includes(item.text);
+      return { ...closed, model_response_text: primaryScope.clarificationLead,
+        suggested_replies: matches ? choiceSet.suggestions : undefined };
+    }
+    // Only the marked terminal turn may request a fresh ordinary plan.
+    // A rejected pending item is an audited non-write, not a storage failure.
+    const resume = primaryScope.continuation;
+    if (resume && input.source_turn_id && closed.understanding &&
+        (!closed.persist_error || closed.persist_error === "pending_answer_resolution_rejected") &&
+        closed.session.decision_context_idempotency_keys?.includes(
+          pendingAnswerClarificationTurnKey(closed.session.session_id,input.source_turn_id)) &&
+        !isActivePendingAnswerResolution(closed.session.pending_answer_resolution) &&
+        !isActivePendingIntakeControl(closed.session.pending_intake_control) &&
+        !closed.plan?.conflict_clarification && !isPendingClarificationPlan(closed.plan) &&
+        !isIntakeControlPlan(closed.plan)) {
+      const policy = await deriveLightInterviewDeliveryPolicy({
+        test_hooks:input.test_hooks, session:closed.session, understanding:closed.understanding,
+        now:input.now, phase:"pre_ask_authorization", persist_ok:true,
+        answered_source_turn_id:input.source_turn_id,
+      });
+      if (policy?.continue_ordinary_ask &&
+          policy.material_gap_need_ids.includes(resume.investigation_path.selected_need_id ?? "")) {
+        const understanding = overlayUnderstandingForDelivery(closed.understanding,policy);
+        const intake_layer = understanding.current_intake_layer ?? null;
+        return continueEnrichAfterPrimary({
+          result:{...closed,plan:null,authorized_question:null,ask_error:undefined,persist_error:undefined},
+          input,understanding,primaryOutput:resume,intake_layer,must_ask:true,
+          legal_candidates:buildLegalCandidatesForUnderstanding({
+            session:closed.session,plan:null,intake_layer,locale:input.locale,
+          }),
+        });
+      }
+    }
     return await enrichOrdinaryTurnWithUnderstandingModel(
       closed,
       input,
@@ -3505,6 +3554,7 @@ async function runAdaptiveQuestionTurnInner(
       });
       if (e1.ok) {
         primaryScope.alternative = e1.alternative;
+        primaryScope.clarification = e1.clarification;
         e1VerifiedByproducts = {
           volunteered_evidence: e1.volunteered_evidence,
           correction: e1.correction,
@@ -3584,6 +3634,10 @@ async function runAdaptiveQuestionTurnInner(
       return ordinaryProtection.result;
     }
     current = ordinaryProtection.session;
+    if (lightInterviewCandidateHooksComplete(input.test_hooks)) {
+      const lead = primary.output.response.response_text.trim();
+      if (lead && !/[?？؟]/u.test(lead)) primaryScope.clarificationLead = lead;
+    }
     // Request-scoped only — enrich reads this from the same call stack, never a module Map.
     stashPrimaryOutput(primaryScope, primary.output);
     const interpreted = {
@@ -5018,6 +5072,16 @@ async function handlePendingAnswerResolutionTurn(input: {
   // Stay on pending clarification surface — do not apply Primary enrich / extracted facts.
   discardPrimaryOutput(input.primaryScope);
 
+  // A verbatim, offered certainty choice cannot be promoted to a different
+  // judgment. Never create a write from the button text alone.
+  const controls = pending.clarification_plan_id && sentAnswerControls(current,pending.clarification_plan_id);
+  if (controls && lightInterviewCandidateHooksComplete(input.test_hooks)) {
+    const index = controls.options.indexOf(input.statement.trim());
+    if (index >= 0 && controls.resolutions[index] !== primary.output.pending_answer_resolution?.resolution) {
+      return pendingOrchestrationResult({session:current,pending,answer_event:null,
+        persist_error:"pending_answer_resolution_choice_mismatch", outcome:"planned"});
+    }
+  }
   const auth = authorizePendingAnswerResolution(
     primary.output.pending_answer_resolution,
     resolving,
@@ -5077,6 +5141,17 @@ async function handlePendingAnswerResolutionTurn(input: {
     });
   }
 
+  const proposal = primary.continuation;
+  if (proposal && !pending.final_review_c_bind && lightInterviewCandidateHooksComplete(input.test_hooks)) {
+    input.primaryScope.continuation = {
+      ...primary.output,
+      investigation_path: syncInvestigationPathToNeed({
+        path: emptyInvestigationPath(), need_id:proposal.need_id,
+        formal_question:proposal.question, reason:proposal.reason,
+      }),
+    };
+  }
+
   const parsed = auth;
   // Do not mark the clarification turn until the outcome is finalized.
   // Persist failure must leave the turn unmarked so a retry can re-invoke Primary.
@@ -5116,19 +5191,27 @@ async function handlePendingAnswerResolutionTurn(input: {
   if (parsed.choice.type === "certainty" && parsed.choice.certainty === "unclear") {
     return recordUnclearAttempt();
   }
-  // A repeated "still an estimate" is an answer: it binds below as a
-  // user_estimate fact (never a Constraint) instead of being asked again.
+  // An authorized keep_estimate resolves this item as a user_estimate
+  // on the first light clarification. Preserve the legacy retry contract.
+  const lightPending = lightInterviewCandidateHooksComplete(input.test_hooks);
   const keptAsEstimate =
     parsed.choice.type === "constraint_confirm" &&
     !parsed.choice.confirmed &&
     !parsed.choice.still_uncertain &&
-    (resolving.attempts ?? 0) >= 1;
+    (lightPending || (resolving.attempts ?? 0) >= 1);
   if (
     parsed.choice.type === "constraint_confirm" &&
     !parsed.choice.confirmed &&
     !keptAsEstimate
   ) {
     const stillUncertain = parsed.choice.still_uncertain;
+    if (lightPending && stillUncertain && !pending.final_review_c_bind) {
+      return closeOrContinue(rejectPendingItem({
+        session: current, pending, item: resolving,
+        rejected_at_turn_id: input.source_turn_id, rejected_statement: input.statement,
+        now: input.now, terminal_reason: "user_cannot_determine",
+      }), "pending_item_cannot_determine");
+    }
     const nextReason = stillUncertain
       ? "unclear_certainty"
       : "estimated_constraint_not_persistable";

@@ -137,6 +137,7 @@ import { applyToolLinkingFromLlm } from "@/lib/poju/tool-suggestion";
 import type { UserProfile } from "@/lib/profile/types";
 import { chatPayloadFromWire } from "@/lib/poju/serialize-chat-payload";
 import { bindStoredAssistantAttestation } from "@/lib/poju/shared/assistant-history-provenance";
+import { sentAnswerControls } from "@/lib/poju/decision-intake/pending-answer-resolution";
 import { sanitizeReplyOptions } from "@/lib/poju/reply-options";
 import {
   buildDyadGateTurn,
@@ -1978,7 +1979,9 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           throw Object.assign(new Error("aborted"), { name: "AbortError" });
         }
         const nowClarify = new Date().toISOString();
+        const controls = sentPlan && sentAnswerControls(clarificationSession,sentPlan.plan_id);
         const clarifyAssistant: POJUMessage = {
+          ...(controls ? {options:controls.options} : {}),
           role: "assistant",
           content: sentPlan
             ? sentPlan.question_text
@@ -2834,7 +2837,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         : undefined;
     // Provisional message — auth flags / provenance / attestation applied by
     // finalizeCollectingAssistantTurn after guard + final content settle.
-    let ordinaryOptionsPlanId: string | null = null;
+    let matchedOptionsPlanId: string | null = null;
     let authorizedAskDisplayed = false;
     /** Plan id of the formal ask actually placed into finalContent (D1-FU2). */
     let displayedAskPlanId: string | null = null;
@@ -2953,9 +2956,15 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       const plan = m1EffectivePlan;
       const keepClarificationAsk =
         isPendingClarificationPlan(plan) || isIntakeControlPlan(plan);
-      if (!keepClarificationAsk && !plan.conflict_clarification &&
+      const control = m1CollectingTurn.session.pending_intake_control;
+      const matchedAspect = candidateComplete && isIntakeControlPlan(plan) &&
+        control?.clarification_plan_id === plan.plan_id && control.items.some(item =>
+          item.item_id === control.resolving_item_id && item.kind === "unresolved_aspect" &&
+          item.source_turn_id === messagesWithUser.at(-1)?.client_id &&
+          plan.question_text.includes(item.text));
+      if ((!keepClarificationAsk || matchedAspect) && !plan.conflict_clarification &&
           m1EffectiveAuthorized === plan.question_text.trim()) {
-        ordinaryOptionsPlanId = plan.plan_id;
+        matchedOptionsPlanId = plan.plan_id;
       }
       let sessionForGuard = sessionOut;
       let clarificationReservation: { plan_id: string; claimed_at: string } | null =
@@ -3410,8 +3419,26 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         ? displayedAskPlanId
         : null;
     // Publish the answer choices with the exact question that survived the send guard.
-    const displayed = sessionOut.messages.at(-1);
-    if (replyOptions && finalizePlanId && ordinaryOptionsPlanId === finalizePlanId &&
+    let displayed = sessionOut.messages.at(-1);
+    // A dedicated plan can already have been attached inside orchestration.
+    // Rejoin only the validated lead, without changing the attested question.
+    if (candidateComplete && finalizePlanId && m1EffectivePlan?.plan_id === finalizePlanId &&
+        sessionOut.decision_understanding?.last_sent_question?.plan_id === finalizePlanId &&
+        displayed?.role === "assistant" && displayed.client_id === assistantMessage.client_id &&
+        displayed.content === m1EffectiveAuthorized && composed.natural_reply_displayed &&
+        composed.content.endsWith(displayed.content)) {
+      displayed = { ...displayed, content: composed.content };
+      naturalReplyDisplayed = true;
+      sessionOut = {...sessionOut, messages:[...sessionOut.messages.slice(0,-1), displayed]};
+    }
+    const controls = finalizePlanId && sentAnswerControls(sessionOut, finalizePlanId);
+    if (controls && displayed?.role === "assistant" && displayed.client_id === assistantMessage.client_id &&
+        displayed.content.endsWith(controls.question)) {
+      sessionOut = {
+        ...sessionOut,
+        messages: [...sessionOut.messages.slice(0,-1),{...displayed,options:controls.options}],
+      };
+    } else if (replyOptions && finalizePlanId && matchedOptionsPlanId === finalizePlanId &&
         sessionOut.decision_understanding?.last_sent_question?.plan_id === finalizePlanId &&
         displayed?.role === "assistant" && displayed.client_id === assistantMessage.client_id &&
         m1EffectiveAuthorized && displayed.content.includes(m1EffectiveAuthorized)) {
