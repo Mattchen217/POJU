@@ -668,6 +668,7 @@ async function submitFreshFirst(input: {
 
 async function submitOrdinary(input: {
   prepared: PreparedSession;
+  onCheckpointQuota?: () => Promise<boolean>;
   statement: string;
   clientTurnId: string;
   expectedRevision?: number;
@@ -701,6 +702,7 @@ async function submitOrdinary(input: {
           ],
   };
   return submitAuthoritativeChatTurn({
+    onCheckpointQuota: input.onCheckpointQuota,
     session: withUser,
     user_message: input.statement,
     client_turn_id: input.clientTurnId,
@@ -4319,6 +4321,7 @@ async function rebuildE3AReadyMarcus(
 async function submitE3AFollowup(input: {
   session: POJUSessionState;
   revision: number;
+  onCheckpointQuota?: () => Promise<boolean>;
   statement: string;
   clientTurnId: string;
   capture: CapturedRouteTurn;
@@ -4327,6 +4330,7 @@ async function submitE3AFollowup(input: {
   appendMessage?: boolean;
 }) {
   return submitOrdinary({
+    onCheckpointQuota: input.onCheckpointQuota,
     prepared: {
       session: cloneJson(input.session),
       revision: input.revision,
@@ -5708,9 +5712,15 @@ async function runPreviewInterviewSmoke() {
   const storage=new Map<string,string>();
   Object.assign(process.env,{VERCEL_ENV:"preview",VERCEL_URL:"generated-deployment.vercel.app"});
   await import("fake-indexeddb/auto");
+  const fault=process.argv.find(x=>x.startsWith("--quota="))?.split("=")[1];
+  let retries=0, failures=0;
+  const quota=()=>new DOMException("offline storage full","QuotaExceededError");
   const storageDescriptor=Object.getOwnPropertyDescriptor(globalThis,"localStorage");
   Object.defineProperty(globalThis,"localStorage",{configurable:true,value:{
-    getItem:(k:string)=>storage.get(k),setItem:(k:string,v:string)=>storage.set(k,v)}});
+    getItem:(k:string)=>storage.get(k),setItem:(k:string,v:string)=>{
+      if(fault==="marker") { failures++; throw quota(); }
+      storage.set(k,v);
+    }}});
   const {previewReviewAction,recoverCheckpoint}=await import("../lib/poju/session-authority/preview-checkpoint");
   const {POST:init}=await import("../app/api/poju/session/route");
   let dropped=0;
@@ -5733,6 +5743,12 @@ async function runPreviewInterviewSmoke() {
       const data=JSON.parse(String(init?.body));
       if (!data.preview_op) return route(new URL(String(url),origin).href,opts);
       const send=()=>postChat(new Request(new URL(String(url),origin),opts));
+      if(data.preview_op==="commit" && data.expected_revision===3 && failures<2 &&
+         (fault==="before-cas" || fault==="lost-receipt")) {
+        if(fault==="lost-receipt") assert.equal((await send()).status,200);
+        failures++;
+        throw new Error("offline_disconnect");
+      }
       if(data.preview_op==="commit" && !dropped) {
         auth="other";
         assert.equal((await send()).status,403);
@@ -5934,7 +5950,13 @@ async function runPreviewInterviewSmoke() {
       const click=(action:Record<string,unknown>)=>previewReviewAction(session,action);
       async function post(statement: string) {
         const before = requests.length;
-        const args = {session,revision,statement,clientTurnId:"local_turn_" + (revision-1),capture};
+        const args = {session,revision,statement,clientTurnId:"local_turn_" + (revision-1),capture,
+          onCheckpointQuota:async()=>{
+            assert.equal(fault,"prepare");
+            assert.equal((await requireAuthoritativeSession(session.session_id)).revision,revision);
+            retries++;
+            return true;
+          }};
         const response = replayMax ? await waitWithWatchdog(submitFreshFirst({
           ...args, releaseOnPrimary:true,profile:buildMarcusChicagoProfile(),
           claimed_stored_profile_id:E2C_MARCUS_PROFILE_ID,
@@ -6094,7 +6116,61 @@ async function runPreviewInterviewSmoke() {
         const msg = lastAssistant(session)!;
         assert.equal(msg.content,schoolTurn.acknowledgment+"\n\n"+schoolTurn.next.question);
         assert.deepEqual(msg.options,schoolTurn.suggestions.map(o=>o.complete_answer));
-        await post(msg.options![0]);
+        const beforeSecond=session;
+        const proto=IDBObjectStore.prototype;
+        const put=proto.put;
+        if (fault) proto.put=function(this:IDBObjectStore,value,key) {
+          if (this.name==="turns" && value.revision===3 &&
+            ((fault==="promote" && value.committed) ||
+             (fault==="prepare" && !value.committed && !failures))) {
+            failures++;
+            throw quota();
+          }
+          return put.call(this,value,key);
+        };
+        try {
+          const interrupted=fault==="before-cas" || fault==="lost-receipt";
+          if(interrupted) {
+            await assert.rejects(post(msg.options![0]),/preview_reload_required/);
+            assert.equal(failures,2);
+            assert.equal((await requireAuthoritativeSession(session.session_id)).revision,
+              fault==="before-cas"?2:3);
+          } else await post(msg.options![0]);
+          if (fault) {
+            assert.equal(retries,fault==="prepare"?1:0);
+            assert.ok(failures>0);
+            storage.clear();
+            // Simulate reload: discard all JS identities, preserving only the IndexedDB database.
+            const path=require.resolve("../lib/poju/session-authority/preview-checkpoint");
+            const cached=require.cache[path];
+            delete require.cache[path];
+            const checkpoint=require(path) as typeof import("../lib/poju/session-authority/preview-checkpoint");
+            if(cached) require.cache[path]=cached;
+            assert.notEqual(checkpoint.recoverCheckpoint,recoverCheckpoint);
+            assert.equal(checkpoint.hasCheckpoint(session.session_id),false);
+            const restored=await checkpoint.recoverCheckpoint(beforeSecond);
+            assert.equal(checkpoint.hasCheckpoint(session.session_id),true);
+            assert.ok(restored?.session);
+            if(interrupted) {
+              session=restored.session;
+              revision=restored.session.session_revision!;
+              assert.equal(session.messages.at(-2)?.content,msg.options![0]);
+            }
+            const visible=await checkpoint.mirrorVerifiedCheckpoint(restored.session,async()=>{throw quota();});
+            assert.deepEqual(visible.messages,session.messages);
+            assert.deepEqual(visible.decision_understanding,session.decision_understanding);
+            await assert.rejects(checkpoint.mirrorVerifiedCheckpoint(restored.session,async()=>{
+              throw new Error("owner_mismatch");
+            }),/owner_mismatch/);
+            assert.equal(restored?.session?.session_revision,3);
+            assert.deepEqual(lastAssistant(restored!.session!),lastAssistant(session));
+            assert.equal((await requireAuthoritativeSession(session.session_id)).revision,3);
+            assert.ok(await checkpoint.checkpointForTurn(session.session_id,3));
+            await assert.rejects(checkpoint.checkpointForTurn(session.session_id,2),/reload_required/);
+            assert.equal(requests.length,2);
+            console.log("CHECKPOINT_QUOTA",{fault,failures,retries,revision,calls:requests.length});
+          }
+        } finally { proto.put=put; }
         if (postWrite && postWrite!=="valid" && postWrite!=="prefer-primary") {
           assert.equal(requests.length,2);
           return;

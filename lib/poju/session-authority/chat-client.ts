@@ -23,6 +23,7 @@ export const AUTHORITATIVE_CHAT_ROUTE = "/api/poju/chat";
 export const AUTHORITATIVE_CHAT_STREAM_ROUTE = "/api/poju/chat?stream=1";
 
 export type AuthoritativeChatClientInput = {
+  onCheckpointQuota?: () => Promise<boolean>;
   session: POJUSessionState;
   user_message: string;
   client_turn_id: string;
@@ -512,7 +513,7 @@ export async function readSseAuthoritativeChat(
               parsed.session_revision!==input.expected_revision+1)
             throw new Error("preview_invalid_frame");
           const receipt=await acceptCandidate(input.session.session_id,parsed.preview_ticket,
-            parsed.session_revision, (parsed.session_authority as AuthoritativeSessionEnvelope).expires_at);
+            parsed.session_revision, (parsed.session_authority as AuthoritativeSessionEnvelope).expires_at, input.onCheckpointQuota);
           if(!receipt.session || receipt.schema) throw new Error("preview_invalid_session");
           handleEvent({...parsed,type:"complete",authoritative_session:receipt.session,
             session_authority:receipt.envelope});
@@ -579,9 +580,8 @@ export async function submitAuthoritativeChatTurn(
   input: AuthoritativeChatClientInput,
 ): Promise<AuthoritativeChatClientSuccess> {
   const body = buildRequestBody(input);
-  if(hasCheckpoint(input.session.session_id)) {
-    body.preview_ticket=await checkpointForTurn(input.session.session_id,input.expected_revision);
-  }
+  const ticket=await checkpointForTurn(input.session.session_id,input.expected_revision);
+  if(ticket) body.preview_ticket=ticket;
 
   const response = await fetch(AUTHORITATIVE_CHAT_STREAM_ROUTE, {
     method: "POST",

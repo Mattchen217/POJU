@@ -49,7 +49,7 @@ import {
   willRunDegradedDelivery,
   type PojuActivity,
 } from "@/lib/poju/activity";
-import {hasCheckpoint,previewReviewAction,recoverCheckpoint} from "@/lib/poju/session-authority/preview-checkpoint";
+import {hasCheckpoint,mirrorVerifiedCheckpoint,previewReviewAction,recoverCheckpoint} from "@/lib/poju/session-authority/preview-checkpoint";
 import { getPojuDb } from "@/lib/db/poju-db";
 import {
   createPOJUSession,
@@ -1298,19 +1298,21 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   const recoveredPreview = useRef<string | null>(null);
   const [previewDone,setPreviewDone]=useState<string|null>(null);
   useEffect(()=>{
-    if(sending || !hasCheckpoint(session.session_id) || recoveredPreview.current===session.session_id) return;
+    if(sending || recoveredPreview.current===session.session_id) return;
     let active=true;
     void recoverCheckpoint(session).then(async result=>{
-      if(!active || !result || turnInFlightRef.current) return;
-      recoveredPreview.current=session.session_id;
+      if(!active || turnInFlightRef.current) return;
+      if(!result) return;
       if(result.schema) {setPreviewDone(session.session_id);return;}
       const fresh=result.session;
       if(fresh && (fresh.session_revision??0)>=(session.session_revision??0) &&
           (fresh.session_revision!==session.session_revision ||
           fresh.messages.at(-1)?.client_id!==session.messages.at(-1)?.client_id)) {
-        await mirrorAuthoritativeSessionLocally(fresh);
-        if(active && !turnInFlightRef.current) onSessionUpdate(fresh);
+        await mirrorVerifiedCheckpoint(fresh,mirrorAuthoritativeSessionLocally);
+        if(!active || turnInFlightRef.current || sessionRef.current.session_id!==fresh.session_id) return;
+        onSessionUpdate(fresh);
       }
+      recoveredPreview.current=session.session_id;
     }).catch(()=>{ /* Never infer confirmation from a transport error. */ });
     return ()=>{active=false;};
   },[session,sending,onSessionUpdate]);
@@ -1323,7 +1325,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     localGate.revision === session.session_revision && currentBubble?.role === "assistant" &&
     localGate.assistant === currentBubble.client_id ? localGate : null;
   useEffect(() => {
-    if (sending || !hasCheckpoint(session.session_id) ||
+    if (sending ||
         !currentBubble?.client_id || currentBubble.role !== "assistant" ||
         !session.decision_context || session.decision_understanding?.last_sent_question ||
         localCurrent || session.session_revision == null) return;
@@ -1865,6 +1867,25 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           .catch(() => undefined);
       };
       const chatTurnInput = {
+        onCheckpointQuota: async () => {
+          const current = () => !ac.signal.aborted && gen===sendGenerationRef.current &&
+            sessionRef.current.session_id===baseSession.session_id;
+          if (!current()) return false;
+          const retry = await dialog.confirm(chatLocale.startsWith("zh")
+            ? "浏览器空间不足，本轮尚未提交。请保持页面打开，腾出设备空间，不要清除此站点的数据。确定仅重试保存，不会再次调用模型。取消将放弃本次未保存的回复。"
+            : "Browser storage is full. This turn is not committed yet. Keep this tab open and free device space without clearing this site’s data. OK retries saving only, without another model call. Cancel discards the unsaved reply.");
+          if (!current()) return false;
+          if (!retry) {
+            awaitingActivityDismissRef.current = false;
+            setPaintPendingUser(null);
+            if (errorRestore) {
+              onSessionUpdate(errorRestore.rollbackSession);
+              setInput(errorRestore.typed);
+              setComposerAttachment(errorRestore.attachment);
+            }
+          }
+          return retry;
+        },
         user_message: userMessage,
         client_turn_id: clientTurnId,
         locale: chatLocale,
@@ -2087,7 +2108,9 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
       }
       syncDebugStateLedger(toPersist);
       // Adopt the committed server snapshot into the local mirror (exact revisions).
-      toPersist = await mirrorAuthoritativeSessionLocally(toPersist);
+      toPersist = journalTurn
+        ? await mirrorVerifiedCheckpoint(toPersist,mirrorAuthoritativeSessionLocally)
+        : await mirrorAuthoritativeSessionLocally(toPersist);
       if (gen !== sendGenerationRef.current || sessionRef.current.session_id !== toPersist.session_id) return;
       onSessionUpdate(toPersist);
       // DI21-E F19 — authoritative snapshot must not wipe local analysis; re-merge index.
@@ -2158,6 +2181,23 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     } catch (err) {
       stopWaitCopyCarousel();
       if (err instanceof Error && err.name === "AbortError") return;
+      if (err instanceof Error && err.message==="preview_reload_required") {
+        // A signed pending/newer turn takes precedence over any optimistic local echo.
+        // Let the recovery effect verify its receipt; do not resubmit the user's text.
+        if(gen!==sendGenerationRef.current || sessionRef.current.session_id!==baseSession.session_id) return;
+        recoveredPreview.current=null;
+        awaitingActivityDismissRef.current=false;
+        setPaintPendingUser(null);
+        if(errorRestore) {
+          onSessionUpdate(errorRestore.rollbackSession);
+          setInput(errorRestore.typed);
+          setComposerAttachment(errorRestore.attachment);
+        }
+        await dialog.alert(processLocale(baseSession).startsWith("zh")
+          ? "需要核对最新的保存记录。请勿重发，关闭提示后会尝试恢复。如果仍未显示，请保留本站数据，用同一账号刷新此页。"
+          : "We need to verify the latest saved turn. Please don’t resend it. We’ll try to restore it when you close this message. If it’s still missing, keep this site’s data and refresh here with the same account.");
+        return;
+      }
       console.error("[poju] Send failed:", err);
       awaitingActivityDismissRef.current = false;
       skipActivityRenderReadyRef.current = false;
