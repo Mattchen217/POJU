@@ -29,7 +29,7 @@ import {
   extractGroundedProposedDecisionTarget,
   type LightInterviewD1CorrectionValidator,
 } from "./answer-interpretation";
-import type { LightInterviewAnswerAcceptResult } from "./light-interview-delivery-readiness";
+import { bindPartialAnswerRefinement, type PartialAnswerRefinement, type LightInterviewAnswerAcceptResult } from "./light-interview-delivery-readiness";
 import type { LightInterviewVolunteeredEvidenceItem } from "./light-interview-evidence";
 import { applyAnswerEventToSessionDc } from "./apply-answer-to-dc";
 import {
@@ -45,6 +45,7 @@ import {
 import {
   generateLightInterviewPrimaryTurn,
   type LightInterviewPrimaryTurnResult,
+  type QuestionRepair,
 } from "./light-interview-primary";
 import type { LightSpecialCorrectionBinding } from "./light-interview-special";
 import {
@@ -964,6 +965,7 @@ export type AdaptiveTurnTestHooks = {
    * environment switches.
    */
   lightInterviewPrimaryE1?: {
+    allowOutputCorrection?: boolean;
     lunaCaller: PrimaryQaLunaCaller;
     /**
      * @internal Test-only request-scoped PFA substitute. Forwarded only at the
@@ -977,6 +979,7 @@ export type AdaptiveTurnTestHooks = {
    * call. Bootstrap reads verified byproducts only after e1.ok.
    */
   lightInterviewOpeningCapture?: {
+    repairPlan?: (session: POJUSessionState, gaps: string[]) => Promise<AdaptiveTurnResult | undefined>;
     light_output: unknown;
     primary_parse_ok: boolean;
     volunteered_evidence: LightInterviewVolunteeredEvidenceItem[];
@@ -1102,6 +1105,7 @@ export type AdaptiveTurnTestHooks = {
    * Omitted in production; default path is unchanged when unset.
    */
   lightInterviewDeliveryPolicy?: (input: {
+    refinement?: PartialAnswerRefinement;
     session: POJUSessionState;
     understanding: UnderstandingState;
     now: string;
@@ -1136,6 +1140,7 @@ type LightInterviewDeliveryPlanOpts = {
 };
 
 async function deriveLightInterviewDeliveryPolicy(input: {
+  refinement?: PartialAnswerRefinement;
   test_hooks?: AdaptiveTurnTestHooks;
   session: POJUSessionState;
   understanding: UnderstandingState;
@@ -1148,6 +1153,7 @@ async function deriveLightInterviewDeliveryPolicy(input: {
   if (!hook) return null;
   return (
     (await hook({
+      refinement: input.refinement,
       session: input.session,
       understanding: input.understanding,
       now: input.now,
@@ -1162,7 +1168,13 @@ function overlayUnderstandingForDelivery(
   understanding: UnderstandingState,
   policy: LightInterviewDeliveryPolicyResult | null,
 ): UnderstandingState {
-  if (!policy || policy.disposition === "dedicated_flow") return understanding;
+  if (!policy) return understanding;
+  // Section coverage alone is not permission to present a final review.
+  if (policy.disposition !== "ready_for_review" &&
+      understanding.current_intake_layer === "final_understanding_review") {
+    understanding = { ...understanding, current_intake_layer: "report_details" };
+  }
+  if (policy.disposition === "dedicated_flow") return understanding;
   if (policy.continue_ordinary_ask) {
     return {
       ...understanding,
@@ -1205,6 +1217,8 @@ function overlayUnderstandingForDelivery(
  * fire a second generation merely because primaryOutput was cleared.
  */
 type Di21PrimaryRequestScope = {
+  repairQuestion?: QuestionRepair;
+  refinement?: PartialAnswerRefinement;
   primaryOutput: PrimaryQaModelOutput | null;
   continuation?: PrimaryQaModelOutput;
   committedAspectTurn?:string;
@@ -1428,6 +1442,8 @@ function stashPrimaryOutput(
 function discardPrimaryOutput(scope: Di21PrimaryRequestScope): void {
   scope.invoked = true;
   scope.primaryOutput = null;
+  delete scope.refinement;
+  delete scope.repairQuestion;
   delete scope.alternative;
 }
 
@@ -1905,6 +1921,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
   }
   let understanding = result.understanding!;
   const preAskPolicy = await deriveLightInterviewDeliveryPolicy({
+    refinement: primaryScope.refinement,
     test_hooks: input.test_hooks,
     session: result.session,
     understanding,
@@ -2096,6 +2113,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       decision_question_current,
     );
     const enrichStashed = await continueEnrichAfterPrimary({
+      refinement: primaryScope.refinement,
       result,
       input,
       understanding: applied.understanding,
@@ -2104,6 +2122,25 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       intake_layer,
       must_ask: mustAskPost,
     });
+    // Only a demonstrably undeliverable proposal may spend the single
+    // correction. Never replay answer interpretation, DC writes or PFA.
+    const rejection = enrichStashed.formal_ask_audit?.reason;
+    if (primaryScope.repairQuestion && preAskPolicy?.continue_ordinary_ask &&
+        !codeGateDedicated && !result.persist_error && !enrichStashed.authorized_question &&
+        (rejection === "selected_need_outside_current_report_gaps" ||
+          rejection === "must_ask_without_primary_selection" ||
+          rejection?.startsWith("formal_question_") ||
+          rejection?.startsWith("scope_budget_reject:dir_depth_exhausted"))) {
+      const pair = await primaryScope.repairQuestion(preAskPolicy.material_gap_need_ids,
+        pathNeedId ? "unavailable_need" : "missing_question");
+      if (pair && !input.signal?.aborted) {
+        const repaired = await continueEnrichAfterPrimary({
+          result, input, understanding:applied.understanding, legal_candidates, intake_layer,
+          primaryOutput:{...primaryForEnrich,...pair}, must_ask:mustAskPost,
+        });
+        if (repaired.authorized_question) return repaired;
+      }
+    }
     // Stashed Primary output only exists after validatePrimaryNaturalResponse passed.
     const stashedNaturalValidated = true;
     if (selectionErrorPostDc && !enrichStashed.authorized_question) {
@@ -2151,7 +2188,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
   }
 
   // init_only (or paths that have not yet invoked Primary): exactly one call.
-  // Never legacy Understanding dual-call. Never repair/retry on JSON failure.
+  // No legacy Understanding dual-call. E1 owns any bounded output correction.
   markPrimaryInvoked(primaryScope);
   // DI21-D: start Personal Feature Analysis in parallel with Primary (no await).
   // Forward the PFA substitute only on the same first-round E1 candidate gate.
@@ -2197,6 +2234,8 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       init_only: true,
       now: input.now,
       signal: input.signal,
+      allowOutputCorrection: e1Hook.allowOutputCorrection,
+      onQuestionRepair: repair => { primaryScope.repairQuestion = repair; },
       lunaCaller: e1Hook.lunaCaller,
     });
     const openingCapture = input.test_hooks?.lightInterviewOpeningCapture;
@@ -2369,6 +2408,22 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       intake_layer,
       must_ask: mustAskInit,
     });
+    const capture = input.test_hooks?.lightInterviewOpeningCapture;
+    const repair = primaryScope.repairQuestion;
+    if (capture && repair && !codeGateDedicatedInit && !result.persist_error) {
+      // Opening evidence is applied later by bootstrap. It can request a
+      // replacement only after checking the actual resulting gaps.
+      capture.repairPlan = async (session,gaps) => {
+        const pair = await repair(gaps,pathNeedIdInit ? "unavailable_need" : "missing_question");
+        if (!pair || input.signal?.aborted || !session.decision_understanding) return;
+        const repaired = await continueEnrichAfterPrimary({
+          result:{...result,session}, input, understanding:session.decision_understanding,
+          legal_candidates, intake_layer, must_ask:true,
+          primaryOutput:{...primaryForEnrichInit,...pair},
+        });
+        if (repaired.authorized_question) return repaired;
+      };
+    }
     // primary.ok ⇒ response_text already passed validatePrimaryNaturalResponse.
     const initNaturalValidated = true;
     if (selectionErrorInit && !enrichResult.authorized_question) {
@@ -2444,6 +2499,7 @@ function primaryOutputToCompat(output: PrimaryQaModelOutput) {
 }
 
 async function continueEnrichAfterPrimary(args: {
+  refinement?: PartialAnswerRefinement;
   result: AdaptiveTurnResult;
   input: AdaptiveTurnInput;
   understanding: import("./types").UnderstandingState;
@@ -2560,6 +2616,7 @@ async function continueEnrichAfterPrimary(args: {
         gap_need_ids: input.test_hooks?.lightInterviewDeliveryPolicy
           ? (
               await deriveLightInterviewDeliveryPolicy({
+                refinement: args.refinement,
                 test_hooks: input.test_hooks,
                 session: result.session,
                 understanding,
@@ -2612,6 +2669,7 @@ async function continueEnrichAfterPrimary(args: {
       // Authorize against LIVE post-DC DC/Blueprint identity — do not require
       // pre-Primary Understanding version mirrors (those go stale after DC write).
       const resolved = resolvePrimarySelectedNeed({
+        refinement: args.refinement?.question === ordinaryAsk.formal_question ? args.refinement : undefined,
         selected_need_id: ordinaryAsk.need_id,
         assessment: assessmentItems,
         blueprint,
@@ -2668,7 +2726,15 @@ async function continueEnrichAfterPrimary(args: {
           { stage: "scope_budget", post_dc: "rejected" },
         );
       }
-      nextPlan = bindConflictClarificationToPlan(result.session, built.plan);
+      // A distinct detail in the same direction is a new ask even if the
+      // timestamp/candidate id is unchanged (or truncated). A replay of the
+      // same context retains the same identity.
+      const detail = args.refinement;
+      const plan = detail?.dc === dc && detail.question === ordinaryAsk.formal_question &&
+          detail.need === ordinaryAsk.need_id
+        ? { ...built.plan, plan_id: ("qp_detail_" + dc.version + "_" + built.plan.plan_id).slice(0,120) }
+        : built.plan;
+      nextPlan = bindConflictClarificationToPlan(result.session, plan);
     }
   }
 
@@ -3043,6 +3109,7 @@ async function runAdaptiveQuestionTurnInner(
     }
   }
   let e1VerifiedByproducts: E1VerifiedByproducts | null = null;
+  let proposedDetail: { need_id:string; question:string; reason:string } | undefined;
   const buildUnderstanding = (
     args: Parameters<typeof buildUnderstandingState>[0],
   ): UnderstandingState => {
@@ -3552,9 +3619,19 @@ async function runAdaptiveQuestionTurnInner(
         init_only: false,
         now: input.now,
         signal: input.signal,
+        allowOutputCorrection: e1Hook.allowOutputCorrection,
+        onQuestionRepair: repair => { primaryScope.repairQuestion = repair; },
         lunaCaller: e1Hook.lunaCaller,
       });
       if (e1.ok) {
+        const next = e1.light_output?.next;
+        if (next && e1.flow === "ordinary" && e1.light_output?.answer?.classification === "partial_answer" &&
+            e1.request?.inquiry.material_gaps.includes(next.need_id) &&
+            e1.output.investigation_path.selected_need_id === next.need_id &&
+            e1.output.investigation_path.formal_question === next.question &&
+            e1.output.response.suggested_replies.length === 3) {
+          proposedDetail = next;
+        }
         primaryScope.alternative = e1.alternative;
         primaryScope.clarification = e1.clarification;
         e1VerifiedByproducts = {
@@ -4049,7 +4126,11 @@ async function runAdaptiveQuestionTurnInner(
     });
     let deliveryPlanOpts: LightInterviewDeliveryPlanOpts | null = null;
     if (input.test_hooks?.lightInterviewDeliveryPolicy) {
+      if (proposedDetail && !persist_error && primaryScope.primaryOutput) {
+        primaryScope.refinement = bindPartialAnswerRefinement(current, input.source_turn_id, proposedDetail);
+      }
       const postDcPolicy = await deriveLightInterviewDeliveryPolicy({
+        refinement: primaryScope.refinement,
         test_hooks: input.test_hooks,
         session: current,
         understanding: understanding0,

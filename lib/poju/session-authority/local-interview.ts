@@ -86,7 +86,7 @@ function createInterview(draft: Draft) {
     let accepted = false;
     try {
       const result = await turn({
-        lightInterviewPrimaryE1: { lunaCaller: callQaGptLunaJson },
+        lightInterviewPrimaryE1: { lunaCaller: callQaGptLunaJson, allowOutputCorrection: true },
         lightInterviewDeliveryPolicy: createLightInterviewDeliveryPolicyHook(),
         lightInterviewD1Candidate: {
           canAcceptExistingAnswer,

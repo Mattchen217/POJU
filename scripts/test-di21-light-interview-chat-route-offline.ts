@@ -5738,12 +5738,40 @@ const staleFollowupForTiming = {
       {label:"Flexible",complete_answer:"Both accept enrollment at any time."},
     ],
   };
+const refinementProbe=process.argv.find(v=>v.startsWith("--refinement="))?.slice(13);
+// Exact public response from the failed turn. Prior history and the next response are synthetic.
+const capturedRefinement = {"answer":{"classification":"partial_answer","changes":[{"kind":"reality_fact","source_quote":"We have a spare room, but I use it as my home office.","role_code_hint":"v1/dir/DIR-OPT-CONSTRAINTS/role/hard_constraint","certainty":"explicit"},{"kind":"reality_fact","source_quote":"My husband is supportive but concerned about privacy and our family routines.","role_code_hint":"v1/dir/DIR-OPT-CONSTRAINTS/role/hard_constraint","certainty":"explicit"},{"kind":"constraint","source_quote":"I can't provide daily hands-on care.","role_code_hint":"v1/dir/DIR-OPT-CONSTRAINTS/role/hard_constraint","certainty":"explicit","constraint_category":"responsibility","rigidity":"hard"},{"kind":"constraint","source_quote":"We could contribute up to $350 a month toward my father's living expenses without using our emergency savings.","role_code_hint":"v1/dir/DIR-OPT-CONSTRAINTS/role/hard_constraint","certainty":"explicit","constraint_category":"financial","rigidity":"hard"}]},"understanding":"You are weighing having your father move into your home against helping him live nearby, with his independence ranked first and your household's space and relationships also important. He lives alone, manages most daily tasks without regular help, and you call several times a week and visit about once a month. Your spare room is your home office, your husband supports helping your father but is concerned about privacy and family routines, you cannot provide daily hands-on care, and you could contribute up to $350 a month without using emergency savings. The clearest remaining detail is which practical limit most shapes the choice.","next":{"need_id":"need:dc:DIR-OPT-CONSTRAINTS","question":"Of the limits you mentioned, which one most determines what arrangement is workable for your household?","reason":"You identified limits involving caregiving, finances, space, and family privacy; knowing which is most decisive will help compare the arrangements."},"acknowledgment":"You have defined a meaningful care boundary and a monthly financial ceiling while also considering the privacy and routines of your household.","suggestions":[{"label":"Caregiving is the deciding limit","complete_answer":"The biggest limit is that I can't provide daily hands-on care."},{"label":"The budget is the deciding limit","complete_answer":"The biggest limit is our budget: we could contribute up to $350 a month without using our emergency savings."},{"label":"Household space and privacy are the deciding limits","complete_answer":"The biggest limit is protecting our household's space and privacy: the spare room is my home office, and my husband is concerned about privacy and family routines."}],"intake_protection":{"kind":"valid_answer","evidence_summary":"The user provided specific space, household, caregiving, and financial limits relevant to which living arrangement is workable."},"need_opinions":[]};
+const careProbe=refinementProbe==="care";
+const probeOpening=careProbe?{...familyBackground,next:{need_id:capturedRefinement.next.need_id,
+  question:"What practical limit would most shape which arrangement is workable for your household—for example, space, caregiving time, or cost?",
+  reason:"Compare the practical constraints."},suggestions:["Space","Caregiving time","Cost"].map(label=>({label,complete_answer:label+" would matter most."}))}:schoolTurn;
+const probePartial=careProbe?capturedRefinement:{...schoolFollowup,
+  answer:{...schoolFollowup.answer,classification:"partial_answer"},
+  next:{need_id:schoolTurn.next.need_id,question:"Which type of individual support would help her most?",
+    reason:"The type of support matters for comparing available classrooms."},
+  suggestions:["Reading","Math","Writing"].map(label=>({label,complete_answer:label+" support would help most."}))};
+const probeChoice=probePartial.suggestions[0].complete_answer;
+const ranking="I would rank them: 1) my father's independence, 2) protecting my household's space and relationships, 3) his access to day-to-day support.";
+const familyPriorities={...familyBackground,
+  next:{need_id:"need:dc:DIR-DEF-PRIORITIES",question:"How would you rank the three aims if they conflict?",reason:"Their order changes the trade-off."},
+  suggestions:[ranking,"My household comes first, then independence, then support.","Support first, then independence, then household space."].map((complete_answer,i)=>({complete_answer,label:String(i+1)}))};
+const priorLimitQuestion={...schoolFollowup,next:probeOpening.next,suggestions:probeOpening.suggestions,
+  understanding:ranking,acknowledgment:"His independence comes first for you.",
+  answer:{classification:"clear_answer",changes:[{kind:"reality_fact",source_quote:ranking,
+    role_code_hint:"v1/dir/DIR-DEF-PRIORITIES/role/goal_priority",certainty:"explicit"}]},
+  intake_protection:{kind:"valid_answer",evidence_summary:ranking}};
+const probeNext={...schoolFollowup,...staleFollowupForTiming,
+  next:timelinePrompt,suggestions:timelineReplies,
+  answer:{classification:"clear_answer",changes:[{kind:"reality_fact",source_quote:probeChoice,
+    role_code_hint:probePartial.answer.changes[0].role_code_hint,certainty:"explicit"}]},
+  intake_protection:{kind:"valid_answer",evidence_summary:probeChoice},
+  acknowledgment:"That makes your main consideration clearer.",understanding:probeChoice};
 const staleFollowup = postWrite === "prefer-primary" ? {
   ...schoolFollowup,
   alternative: staleFollowupForTiming,
 } : {
   ...schoolFollowup, next:schoolTurn.next, suggestions:schoolTurn.suggestions,
-  ...(postWrite === "absent" ? {} : {alternative:{
+  ...(postWrite === "absent" || postWrite === "correct" ? {} : {alternative:{
     next:postWrite==="outside" ? {...schoolFollowup.next,need_id:"need:dc:DIR-PAST-ATTEMPTS"} : schoolFollowup.next,
     suggestions:postWrite==="invalid" ? schoolFollowup.suggestions.slice(1) : schoolFollowup.suggestions,
   }}),
@@ -5761,6 +5789,7 @@ async function runPreviewInterviewSmoke() {
   let pfaCalls=0;
   const route = globalThis.fetch;
   const requests: string[] = [];
+  const repairs: string[] = [];
   const host="www.easternos.com";
   const origin="https://"+host;
   const storage=new Map<string,string>();
@@ -5839,13 +5868,32 @@ async function runPreviewInterviewSmoke() {
     assert.equal(b.store, false);
     const req = JSON.parse(b.input.find((m: { role: string }) => m.role === "user").content);
     const statement = req.current_message.text;
+    if (req.allowed_need_ids || JSON.stringify(b).includes("Validation: invalid_json")) {
+      const repairMode=req.allowed_need_ids?"question":"root";
+      repairs.push(repairMode);
+      console.log("CORRECTION",repairMode,requests.length);
+      const valid={next:schoolFollowup.next,suggestions:schoolFollowup.suggestions};
+      const value=alternateProbe==="repair" ? backup :
+        postWrite==="correct" || postWrite==="malformed" ? valid : postWrite==="outside" ?
+        {...valid,answer:{classification:"clear_answer",changes:[]}} :
+        postWrite==="invalid"?{next:schoolTurn.next,suggestions:schoolTurn.suggestions}:null;
+      return new Response("data: "+JSON.stringify({type:"response.completed",response:{
+        id:"gen-repair-"+repairs.length,status:"completed",model:b.model,provider:"Azure",
+        output:[{type:"message",role:"assistant",content:[{type:"output_text",text:JSON.stringify(value)}]}]}})+
+        "\n\ndata: [DONE]\n\n",{headers:{"Content-Type":"text/event-stream"}});
+    }
     const mode = req.special?.mode ?? (req.review_edit ? "review_edit" :
       req.init_only ? "opening" : "ordinary");
     requests.push(mode);
     if(retryGate) await waitWithWatchdog(retryGate.promise,"retry_held");
     console.log("ASTRA outbound", mode, JSON.stringify({model:b.model,
       reasoning:b.reasoning, provider:b.provider, stream:b.stream, store:b.store}));
-    if (contractProbe && !retryProbe && !editProbe) {
+    const resumed = postWrite==="degrade" && requests.length===3;
+    if (resumed) {
+      assert.equal(statement,schoolFollowup.suggestions[1].complete_answer);
+      assert.ok(!req.last_question?.matches_option);
+    }
+    if (!resumed && !refinementProbe && contractProbe && !retryProbe && !editProbe) {
       assert.equal(statement,requests.length === 1 ? schoolInput : requests.length === 2
         ? schoolAnswer : schoolFollowup.suggestions[1].complete_answer);
       if (requests.length > 1) {
@@ -5870,7 +5918,14 @@ async function runPreviewInterviewSmoke() {
     const failing = retryProbe && requests.length >= (retryProbe.startsWith("follow")?2:1) &&
       requests.length < (retryProbe.startsWith("follow")?2:1)+(retryProbe.endsWith("reload")?2:1);
     const noisy=editProbe==="noise" || editProbe==="offtopic";
-    const output = editProbe && (mode==="pending_control" || (noisy && requests.length===2))
+    const output = resumed ? {
+      ...schoolFollowup, ...staleFollowupForTiming,
+      acknowledgment:"The waitlist affects the timing of a transfer.",
+      answer:{classification:"supplement",changes:[]},
+      intake_protection:{kind:"valid_answer",evidence_summary:statement},
+      volunteered_evidence:[{kind:"reality_fact",role_code:"option",need_id:schoolFollowup.next.need_id,
+        source_quote:statement,certainty:"explicit"}],
+    } : refinementProbe ? structuredClone((careProbe?[familyPriorities,priorLimitQuestion,probePartial,probeNext]:[probeOpening,probePartial,probeNext])[requests.length-1]) : editProbe && (mode==="pending_control" || (noisy && requests.length===2))
       ? fixture.syntheticLightSpecialOutput({
         request:req,statement,locale:"en",
         classification:noisy?(editProbe==="noise"?"invalid_input":"off_topic"):"clear_answer",
@@ -5953,7 +6008,7 @@ async function runPreviewInterviewSmoke() {
         evidence_summary:statement,
       });
     }
-    if (!editProbe && !retryProbe && contractProbe && requests.length === 3) {
+    if (!resumed && !refinementProbe && !editProbe && !retryProbe && contractProbe && requests.length === 3) {
       const {next,suggestions}=staleFollowupForTiming;
       Object.assign(output,{next,suggestions,reply:"The waitlist makes timing relevant."});
     }
@@ -5994,6 +6049,9 @@ async function runPreviewInterviewSmoke() {
         });
       }
     }
+    if (requests.length===2 && (postWrite==="malformed" || postWrite==="degrade")) {
+      Object.assign(output,{...schoolFollowup,suggestions:schoolFollowup.suggestions.slice(1)});
+    }
     const response = { id:"gen-local-" + requests.length, status:"completed",
       model:b.model, provider:"Azure", usage:{input_tokens:10,output_tokens:3,total_tokens:13},
       output:[{type:"message",role:"assistant",content:[
@@ -6024,7 +6082,7 @@ async function runPreviewInterviewSmoke() {
       assert.equal(await websiteInterview(site,{session:legacy.session_snapshot},true),undefined);
       assert.equal((await requireAuthoritativeSession(legacy.session_id)).revision,legacy.revision);
       const res=await init(new Request(origin+"/api/poju/session",{method:"POST",headers:{origin},
-        body:JSON.stringify({action:"init",original_question:contextProbe ? contextInput : familyReplay ? familyInput : contractProbe ? schoolInput : fixture.MARCUS_PUBLIC_FIRST,device_id:"offline",
+        body:JSON.stringify({action:"init",original_question:careProbe ? familyInput : contextProbe ? contextInput : familyReplay ? familyInput : contractProbe ? schoolInput : fixture.MARCUS_PUBLIC_FIRST,device_id:"offline",
           selected_stored_profile_id:replayMax?E2C_MARCUS_PROFILE_ID:undefined})}));
       assert.equal(res.status,200);
       let session:POJUSessionState=(await res.json()).session;
@@ -6091,6 +6149,7 @@ async function runPreviewInterviewSmoke() {
           facts:factCount(session), asked:session.decision_understanding?.budget?.session_asked_count };
         console.log("ASTRA chat",JSON.stringify(status));
         assert.equal(requests.length,before+1);
+        if(refinementProbe) console.log("REFINE",message?.meta?.m1_ask_error,box.current_intake_layer,session.intake_answer_sources?.at(-1)?.interpretation?.classification);
         if (replayQuality) {
           assert.ok(!/[\u3400-\u9fff]/u.test(box.current_focus_label ?? ""));
           if (requests.length === 3) {
@@ -6130,7 +6189,8 @@ async function runPreviewInterviewSmoke() {
           assert.ok(message?.content.includes(schoolFollowup.acknowledgment));
           assert.ok(!message?.content.includes(schoolTurn.next.question));
           assert.equal(session.decision_context!.reality_facts.filter(f=>f.statement===schoolAnswer && !f.user_confirmed).length,1);
-          if (postWrite!=="valid" && postWrite!=="prefer-primary") {
+          assert.deepEqual(repairs,postWrite==="valid"||postWrite==="prefer-primary"?[]:["question"]);
+          if (postWrite!=="valid" && postWrite!=="prefer-primary" && postWrite!=="correct" && postWrite!=="malformed") {
             assert.equal(status.options,0);
             assert.equal(status.asked,1);
             assert.equal(box.current_focus_label,null);
@@ -6163,6 +6223,44 @@ async function runPreviewInterviewSmoke() {
         assert.ok(!server.session_snapshot.decision_context);
         assert.equal((await recoverCheckpoint(session))?.session?.session_revision,revision);
       }
+      if(refinementProbe) {
+        await post(careProbe?familyInput:schoolInput);
+        if (careProbe) await post(ranking);
+        const beforeAsked=budgetAsked(session);
+        const beforePlan=session.decision_understanding?.last_sent_question?.plan_id;
+        const beforeProgress=projectDecisionUnderstandingBox(session).progress_percent;
+        assert.equal(session.decision_understanding?.last_sent_question?.question_text,probeOpening.next.question);
+        await post(probePartial.answer.changes.map(row=>row.source_quote).join(" "));
+        const msg=lastAssistant(session)!;
+        const box=projectDecisionUnderstandingBox(session);
+        assert.equal(beforeProgress,careProbe?42:8);
+        assert.equal(box.progress_percent,careProbe?50:17);
+        const sent=session.decision_understanding!.last_sent_question!;
+        assert.notEqual(sent.plan_id,beforePlan);
+        assert.equal(msg.meta?.di2_authorized_ask_plan_id,sent.plan_id);
+        assert.equal(session.intake_answer_sources?.at(-1)?.sent_question_id,beforePlan);
+        assert.equal(await button(),null);
+        assert.equal(msg.meta?.di2_authorized_ask_displayed,true);
+        assert.ok(msg.content.includes(probePartial.acknowledgment));
+        assert.ok(msg.content.includes(probePartial.next.question));
+        assert.equal(box.formal_question_sent,probePartial.next.question);
+        assert.deepEqual(msg.options,probePartial.suggestions.map(row=>row.complete_answer));
+        assert.notEqual(box.current_intake_layer,"final_understanding_review");
+        assert.equal(budgetAsked(session),beforeAsked+1);
+        const dc=session.decision_context!;
+        for(const change of probePartial.answer.changes) {
+          const rows=change.kind==="constraint"?dc.constraints:dc.reality_facts;
+          assert.equal(rows.filter(row=>row.statement===change.source_quote && !row.user_confirmed).length,1);
+        }
+        await post(probeChoice);
+        assert.equal(session.decision_understanding?.last_sent_question?.question_text,probeNext.next.question);
+        assert.equal(budgetAsked(session),beforeAsked+2);
+        assert.equal(session.intake_answer_sources?.at(-1)?.sent_question_id,sent.plan_id);
+        assert.equal(session.decision_context?.reality_facts.filter(f=>f.statement===probeChoice && !f.user_confirmed).length,1);
+        assert.equal(requests.length,careProbe?4:3);
+        assert.deepEqual(repairs,[]);
+        return;
+      }
       if(retryProbe) {
         const {failedIntakePair,rewindIntake,ownsIntakeHistory,claimReload,reusableAnalysis}=await import("../lib/poju/session-authority/interview-retry");
         const ordinary=retryProbe.startsWith("follow");
@@ -6171,6 +6269,7 @@ async function runPreviewInterviewSmoke() {
         await post(opening);
         if(ordinary) await post(schoolAnswer);
         const message=ordinary?schoolAnswer:opening;
+        assert.deepEqual(repairs,outcomeReplay?[]:["root"]);
         const initial=revision;
         const failed=await recoverCheckpoint(session);
         const before=session;
@@ -6334,7 +6433,7 @@ async function runPreviewInterviewSmoke() {
         const msg=lastAssistant(session)!;
         assert.equal(requests.length,1);
         assert.equal(await button(),null);
-        if (repeated) {
+        if (repeated && alternateProbe!=="repair") {
           assert.equal(msg.meta?.m1_ask_error,"business_result_illegal");
           assertNoBusinessSeed(session,"repeat_context");
           assert.ok(msg.content.includes(contextTurn.acknowledgment),msg.content);
@@ -6343,7 +6442,8 @@ async function runPreviewInterviewSmoke() {
           assert.equal(msg.options?.length??0,0);
           assert.ok(!msg.content.includes(contextTurn.next.question));
         } else {
-          const expected=alternateProbe==="valid"?backup:contextTurn;
+          assert.deepEqual(repairs,alternateProbe==="repair"?["question"]:[]);
+          const expected=alternateProbe==="valid" || alternateProbe==="repair"?backup:contextTurn;
           assert.equal(msg.content,contextTurn.acknowledgment+"\n\n"+expected.next.question);
           assert.deepEqual(msg.options,expected.suggestions.map(row=>row.complete_answer));
           assert.deepEqual(session.decision_understanding?.last_sent_question?.need_ids,[expected.next.need_id]);
@@ -6413,6 +6513,7 @@ async function runPreviewInterviewSmoke() {
           const noisy=editProbe==="noise" || editProbe==="offtopic";
           await post(noisy?(editProbe==="noise"?"g%^&/z*4098":"Tell me a joke about cats."):editedStatement);
           const answer=lastAssistant(session)!;
+          assert.deepEqual(repairs,[]);
           console.log("EDIT",answer.meta?.m1_outcome,answer.content,answer.options);
           assert.ok(!answer.meta?.m1_fail_closed);
           if(noisy) {
@@ -6498,7 +6599,25 @@ async function runPreviewInterviewSmoke() {
             console.log("CHECKPOINT_QUOTA",{fault,failures,retries,revision,calls:requests.length});
           }
         } finally { proto.put=put; }
-        if (postWrite && postWrite!=="valid" && postWrite!=="prefer-primary") {
+        if (postWrite==="degrade") {
+          const saved=lastAssistant(session)!;
+          assert.match(saved.content,/Add a relevant detail/);
+          assert.equal(await button(),null);
+          const detail=schoolFollowup.suggestions[1].complete_answer;
+          await post(detail);
+          assert.equal(revision,4);
+          assert.deepEqual(repairs,["question"]);
+          assert.equal(requests.length,3);
+          assert.equal(budgetAsked(session),2);
+          assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,staleFollowupForTiming.next.question);
+          assert.deepEqual(lastAssistant(session)?.options,staleFollowupForTiming.suggestions.map(o=>o.complete_answer));
+          for(const text of [schoolAnswer,detail]) {
+            assert.equal(session.decision_context!.reality_facts.filter(f=>f.statement===text && !f.user_confirmed).length,1,text);
+          }
+          assert.equal(await button(),null);
+          return;
+        }
+        if (postWrite && postWrite!=="valid" && postWrite!=="prefer-primary" && postWrite!=="correct" && postWrite!=="malformed") {
           assert.equal(requests.length,2);
           return;
         }

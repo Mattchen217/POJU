@@ -682,13 +682,13 @@ async function bootstrapLightInterviewOpeningCandidate(input: {
   );
   current = appliedInit.session;
 
-  const openingCapture = {
+  const openingCapture: NonNullable<import("./adaptive-turn").AdaptiveTurnTestHooks["lightInterviewOpeningCapture"]> = {
     light_output: null as unknown,
     primary_parse_ok: false,
     volunteered_evidence: [] as import("./light-interview-evidence").LightInterviewVolunteeredEvidenceItem[],
     e1_ok: false,
   };
-  const turn = await runAdaptiveQuestionTurn({
+  let turn = await runAdaptiveQuestionTurn({
     session: current,
     statement: input.statement,
     source_turn_id: input.source_turn_id,
@@ -790,18 +790,33 @@ async function bootstrapLightInterviewOpeningCandidate(input: {
         persist_ok: true,
       })
     : null;
-  const selected = turn.plan?.need_ids?.[0] ?? null;
-  const structural = selected && evaluatePrimaryNeedStructuralEligibility({
-    need_id: selected, blueprint: candidate.decision_blueprint, dc: candidate.decision_context,
-  });
-  const stillOpen = Boolean(selected && inspected?.can_send_another_ordinary_question &&
-    structural && (structural.eligible
-      ? lightInterviewNeedAllowedByCurrentGaps(selected, inspected.material_gap_need_ids)
-      : await openingContextStillAskable({
-          turn, session: candidate, selected, now: input.now,
-          source: input.source_turn_id, failure: structural.reason, accepted: openingFacts,
-          model: openingCapture.light_output as LightSpecialInterviewOutput | null,
-        })));
+  async function inspectProposal() {
+    const selected = turn.plan?.need_ids?.[0] ?? null;
+    const structural = selected && evaluatePrimaryNeedStructuralEligibility({
+      need_id: selected, blueprint: candidate.decision_blueprint, dc: candidate.decision_context,
+    });
+    const stillOpen = Boolean(selected && inspected?.can_send_another_ordinary_question &&
+      structural && (structural.eligible
+        ? lightInterviewNeedAllowedByCurrentGaps(selected, inspected.material_gap_need_ids)
+        : await openingContextStillAskable({
+            turn, session: candidate, selected, now: input.now,
+            source: input.source_turn_id, failure: structural.reason, accepted: openingFacts,
+            model: openingCapture.light_output as LightSpecialInterviewOutput | null,
+          })));
+    return {selected, structural, stillOpen};
+  }
+  let {selected, structural, stillOpen} = await inspectProposal();
+  if (!stillOpen && openingCapture.repairPlan && inspected?.can_send_another_ordinary_question &&
+      inspected.material_gap_need_ids.length && (turn.outcome === "planned" ||
+        turn.outcome === "ask_authorization_rejected" || turn.outcome === "ready_no_question")) {
+    const repaired = await openingCapture.repairPlan(candidate,inspected.material_gap_need_ids);
+    if (input.signal?.aborted) return candidateFailClosed(inbound,"aborted");
+    if (repaired?.plan && repaired.authorized_question) {
+      turn = repaired;
+      candidate = repaired.session;
+      ({selected, structural, stillOpen} = await inspectProposal());
+    }
+  }
   const authorized =
     selected && turn.plan?.question_text
       ? decideOrdinaryFormalAskAuthorization({

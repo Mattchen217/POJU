@@ -211,6 +211,8 @@ export type LightInterviewAdaptResult =
   | LightInterviewFailure;
 
 export type LightInterviewParseCompat = {
+  /** Server-side salvage only. This shape cannot carry a question or choices. */
+  answer_only?: boolean;
   dedicated_session: "reject" | "allow";
   special_classifications: "reject" | "allow";
 };
@@ -1184,7 +1186,9 @@ export function parseLightInterviewOutput(
 
   const reply = typeof value.reply === "string" ? value.reply.trim() : "";
   if (reply.length < 8) return fail("invalid", "empty_reply");
-  const suggestions = parseSuggestions(value.suggestions);
+  const suggestions = compat.answer_only && !request.init_only && value.next === null &&
+    Array.isArray(value.suggestions) && value.suggestions.length === 0
+    ? [] : parseSuggestions(value.suggestions);
   if (!suggestions) return fail("invalid", "suggestions_invalid");
 
   const protectionRequired = sessionRequiresIntakeProtectionResolution(

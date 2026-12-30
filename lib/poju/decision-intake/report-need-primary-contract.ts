@@ -22,6 +22,7 @@ import type {
   UnderstandingState,
 } from "@/lib/poju/decision-intake/types";
 import { dirDefinitionById } from "@/lib/poju/decision-context/catalog/dir-definition-catalog.v1";
+import type { PartialAnswerRefinement } from "./light-interview-delivery-readiness";
 import { isDirAnsweredForIntake } from "@/lib/poju/decision-intake/intake-answer-coverage";
 import type {
   TopicReassessmentProposal,
@@ -1282,6 +1283,7 @@ type StructuralNeedAssociations = {
  * separately at authorization time.
  */
 export function evaluatePrimaryNeedStructuralEligibility(input: {
+  refinement?: PartialAnswerRefinement;
   need_id: string;
   blueprint: DecisionBlueprint | null | undefined;
   dc: DecisionContext | null | undefined;
@@ -1292,6 +1294,7 @@ export function evaluatePrimaryNeedStructuralEligibility(input: {
   }
   const built = buildStructuralNeedAssociations({
     need_id: needId,
+    refinement: input.refinement,
     blueprint: input.blueprint,
     dc: input.dc,
   });
@@ -1302,6 +1305,7 @@ export function evaluatePrimaryNeedStructuralEligibility(input: {
 }
 
 function buildStructuralNeedAssociations(input: {
+  refinement?: PartialAnswerRefinement;
   need_id: string;
   blueprint: DecisionBlueprint | null | undefined;
   dc: DecisionContext | null | undefined;
@@ -1347,7 +1351,15 @@ function buildStructuralNeedAssociations(input: {
     }
     const eligibility = dcDirStillOpenForInvestigation(input.dc, dirId);
     if (!eligibility.ok) {
-      return { ok: false, reason: eligibility.reason };
+      // Only role coverage is defeasible. Keep all lifecycle, scope,
+      // association, assessment, version and depth checks on the live DC.
+      const detail = input.refinement;
+      if (eligibility.reason !== "dir_answered_for_intake:" + dirId ||
+          detail?.dc !== input.dc || detail.need !== needId || detail.dir !== dirId ||
+          !need.fact_role_refs?.some(r => r.dir_id === dirId &&
+            detail.role === "v1/dir/" + dirId + "/role/" + r.fact_role)) {
+        return { ok: false, reason: eligibility.reason };
+      }
     }
     const resolvedDdr = resolveDdrIdsForDir(dirId, input.blueprint);
     if (!resolvedDdr.length || resolvedDdr.some((id) => id.startsWith("DDR_FOR_"))) {
@@ -1439,6 +1451,7 @@ function buildStructuralNeedAssociations(input: {
  * for DC·Blueprint·DIR·DDR·FactRole checks, then model assessment status.
  */
 export function resolvePrimarySelectedNeed(input: {
+  refinement?: PartialAnswerRefinement;
   selected_need_id: string | null | undefined;
   assessment: readonly ReportNeedAssessmentItem[];
   blueprint: DecisionBlueprint | null | undefined;
@@ -1498,6 +1511,7 @@ export function resolvePrimarySelectedNeed(input: {
   // code reasons are not masked by the assessment gate.
   const built = buildStructuralNeedAssociations({
     need_id: needId,
+    refinement: input.refinement,
     blueprint: input.blueprint,
     dc: input.dc,
   });

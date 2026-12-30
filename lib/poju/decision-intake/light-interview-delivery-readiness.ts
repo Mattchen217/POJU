@@ -86,6 +86,7 @@ export type InspectLightInterviewDeliveryReadinessInput = {
   session: POJUSessionState;
   now: string;
   persist_ok?: boolean;
+  refinement?: PartialAnswerRefinement;
   answered_source_turn_id?: string | null;
 };
 
@@ -408,9 +409,67 @@ export function canSendAnotherOrdinaryQuestion(session: POJUSessionState): boole
   return ordinaryAskBudgetAvailable(session);
 }
 
+// An intake role can have grounded evidence and still need one specific
+// detail. This capability lives only through planning the current turn.
+// Never deserialize one from the model, client history, or a stored plan.
+const verifiedPartial = Symbol("verified partial answer");
+export type PartialAnswerRefinement = {
+  readonly [verifiedPartial]: true;
+  readonly dc: DecisionContext;
+  readonly need: string;
+  readonly dir: string;
+  readonly role: string;
+  readonly source: string;
+  readonly question: string;
+};
+
+export function bindPartialAnswerRefinement(
+  session: POJUSessionState, source: string, next: {need_id:string; question:string; reason:string},
+): PartialAnswerRefinement | undefined {
+  const dc = session.decision_context;
+  const last = session.decision_understanding?.last_sent_question;
+  const record = answerSourceForTurn(session, source);
+  const audit = record?.interpretation;
+  const dir = last?.dir_ids[0];
+  const need = next.need_id;
+  if (!dc || !last || !dir || last.conflict_clarification ||
+      last.need_ids?.length !== 1 || last.need_ids[0] !== need ||
+      record?.turn_kind !== "ordinary_answer" || record.sent_question_id !== last.plan_id ||
+      record.sent_question_text !== last.question_text ||
+      record.authorized_need_ids?.length !== 1 || record.authorized_need_ids[0] !== need ||
+      audit?.classification !== "partial_answer" || audit.rejections.length || audit.unresolved.length ||
+      !session.messages.some(m => m.role === "user" && m.client_id === source &&
+        !m.is_rejected && m.content.trim() === record.raw_user_statement)) return;
+
+  const fold = (s: string) => s.normalize("NFKC").toLowerCase().replace(/[\p{P}\s]+/gu,"");
+  const q = fold(next.question);
+  if (!q || !next.reason.trim() || q === fold(next.reason) ||
+      session.intake_answer_sources?.some(r => fold(r.sent_question_text) === q)) return;
+  for (const write of audit.writes) {
+    const role = "v1/dir/" + write.dir_id + "/role/" + write.fact_role;
+    if (write.status !== "unverified" || write.verification_level !== "user_asserted" ||
+        write.corrects_fact_ids.length || !last.dir_ids.includes(write.dir_id) ||
+        !record.authorized_dir_ids.includes(write.dir_id) ||
+        !last.fact_role_codes?.includes(role) || !record.authorized_role_codes.includes(role)) continue;
+    for (const loc of write.locators) {
+      if (loc.source_turn_id !== source || !loc.source_quote || loc.located_start == null ||
+          loc.located_end == null || record.raw_user_statement.slice(loc.located_start,loc.located_end) !== loc.source_quote) continue;
+      const matches = (row: RealityFact | Constraint) =>
+        row.source_turn_id === source && row.statement === loc.source_quote;
+      if (write.kind === "reality_fact" ? dc.reality_facts.some(f =>
+          matches(f) && explicitFactConfirmable(session,dc,f,write.dir_id,role)) :
+          write.kind === "constraint" && dc.constraints.some(c =>
+          matches(c) && explicitConstraintConfirmable(session,c,write.dir_id,role))) {
+        return { [verifiedPartial]:true, dc, need, dir:write.dir_id, role, source, question:next.question };
+      }
+    }
+  }
+}
+
 function authorizedNeedIds(
   session: POJUSessionState,
   missing: LightInterviewDeliveryMissing[],
+  refinement?: PartialAnswerRefinement,
 ): { need_ids: string[]; unauthorized: boolean } {
   const needIds = new Set<string>();
   let unauthorized = false;
@@ -420,6 +479,7 @@ function authorizedNeedIds(
     for (const needId of candidates) {
       const eligible = evaluatePrimaryNeedStructuralEligibility({
         need_id: needId,
+        refinement,
         blueprint: session.decision_blueprint,
         dc: session.decision_context,
       });
@@ -530,6 +590,8 @@ export async function inspectLightInterviewDeliveryReadiness(
     return empty;
   }
 
+  const refinement = input.refinement?.dc === dc && input.refinement.source === input.answered_source_turn_id
+    ? input.refinement : undefined;
   const missing: LightInterviewDeliveryMissing[] = [];
   const confirmable: LightInterviewConfirmableTarget[] = [];
   const boundaryDirIds: string[] = [];
@@ -595,6 +657,12 @@ export async function inspectLightInterviewDeliveryReadiness(
         explicitConstraintConfirmable(session, constraint, dir.dir_id, role),
       );
       if (factTargets.length > 0 || constraintTargets.length > 0) {
+        // Preserve actual evidence/coverage. Only this proposal stays open,
+        // not every other Need or alias sharing this report role.
+        if (refinement?.dir === dir.dir_id && parseBareRole(refinement.role) === parseBareRole(role)) {
+          missing.push({dir_id:dir.dir_id, role_code:role,
+            need_ids:[refinement.need], reason:"partial_answer_detail"});
+        }
         for (const fact of factTargets) {
           const key = `fact:${fact.fact_id}`;
           if (seenConfirmable.has(key)) continue;
@@ -656,7 +724,7 @@ export async function inspectLightInterviewDeliveryReadiness(
 
   const layerOk = problem.passed && desired.passed;
   const unprocessed = lastSentUnprocessed(session, input.answered_source_turn_id);
-  const authorized = authorizedNeedIds(session, missing);
+  const authorized = authorizedNeedIds(session, missing, refinement);
   const acceptExisting = canAcceptExistingAnswer({
     session,
     now: input.now,
@@ -745,12 +813,14 @@ export function createLightInterviewDeliveryPolicyHook() {
     session: POJUSessionState;
     now: string;
     persist_ok: boolean;
+    refinement?: PartialAnswerRefinement;
     answered_source_turn_id: string | null;
   }) => {
     const inspected = await inspectLightInterviewDeliveryReadiness({
       session: input.session,
       now: input.now,
       persist_ok: input.persist_ok,
+      refinement: input.refinement,
       answered_source_turn_id: input.answered_source_turn_id,
     });
     const canSendNext =

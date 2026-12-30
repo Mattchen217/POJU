@@ -87,7 +87,7 @@ const BY_LOCALE: Record<Lang, PivotChatCopyPack> = {
     planner_blocked_no_ask:
       "【系统】当前仍有未完成的必要调查项，但本轮未能生成合规的授权提问。会话仍在收集中，请重试或换一种表述。",
     ask_auth_failed_note:
-      "【系统】本轮正式调查问题未能完成授权；上述理解回复仍然有效，会话仍在收集中。",
+      "【系统】这次没能生成可用的下一问。请补充一点相关情况，继续对话。",
     answer_interpretation_failed:
       "【系统】本轮回答未能完成语义理解，决策上下文未写入。请稍后重试，或换一种表述。",
     persist_failed:
@@ -133,7 +133,7 @@ const BY_LOCALE: Record<Lang, PivotChatCopyPack> = {
     planner_blocked_no_ask:
       "[System] Required investigation items remain open, but this turn couldn't produce an authorized question. The session is still collecting — please retry or rephrase.",
     ask_auth_failed_note:
-      "[System] This turn's formal investigation question couldn't be authorized; the understanding reply above remains valid, and the session is still collecting.",
+      "[System] I couldn’t prepare the next question. Add a relevant detail to continue the conversation.",
     answer_interpretation_failed:
       "[System] This turn's answer couldn't be interpreted semantically, so the decision context was not written. Please try again later, or rephrase.",
     persist_failed:
@@ -181,7 +181,7 @@ const BY_LOCALE: Record<Lang, PivotChatCopyPack> = {
     planner_blocked_no_ask:
       "[Sistema] Aún hay elementos de investigación pendientes, pero este turno no pudo generar una pregunta autorizada. La sesión sigue recopilando — reintenta o reformula.",
     ask_auth_failed_note:
-      "[Sistema] La pregunta formal de investigación de este turno no pudo autorizarse; la respuesta de comprensión anterior sigue siendo válida y la sesión sigue recopilando.",
+      "[Sistema] No pude preparar la siguiente pregunta. Añade un detalle relevante para continuar.",
     answer_interpretation_failed:
       "[Sistema] La respuesta de este turno no pudo interpretarse semánticamente; el contexto de decisión no se guardó. Inténtalo más tarde o reformula.",
     persist_failed:
@@ -229,7 +229,7 @@ const BY_LOCALE: Record<Lang, PivotChatCopyPack> = {
     planner_blocked_no_ask:
       "[Système] Des éléments d'enquête nécessaires restent ouverts, mais ce tour n'a pas pu produire une question autorisée. La session continue de collecter — réessayez ou reformulez.",
     ask_auth_failed_note:
-      "[Système] La question formelle d'enquête de ce tour n'a pas pu être autorisée ; la réponse de compréhension ci-dessus reste valide et la session continue de collecter.",
+      "[Système] Je n’ai pas pu préparer la question suivante. Ajoutez un détail pertinent pour continuer.",
     answer_interpretation_failed:
       "[Système] La réponse de ce tour n'a pas pu être interprétée sémantiquement ; le contexte de décision n'a pas été enregistré. Réessayez plus tard ou reformulez.",
     persist_failed:
@@ -277,7 +277,7 @@ const BY_LOCALE: Record<Lang, PivotChatCopyPack> = {
     planner_blocked_no_ask:
       "[System] Erforderliche Untersuchungsfragen sind noch offen, aber dieser Zug konnte keine autorisierte Frage erzeugen. Die Sitzung sammelt weiter — bitte erneut versuchen oder umformulieren.",
     ask_auth_failed_note:
-      "[System] Die formelle Untersuchungsfrage dieses Zugs konnte nicht autorisiert werden; die Verstehensantwort oben bleibt gültig, und die Sitzung sammelt weiter.",
+      "[System] Ich konnte die nächste Frage nicht vorbereiten. Ergänze ein relevantes Detail, um fortzufahren.",
     answer_interpretation_failed:
       "[System] Die Antwort dieses Zugs konnte semantisch nicht interpretiert werden; der Entscheidungskontext wurde nicht geschrieben. Bitte später erneut versuchen oder umformulieren.",
     persist_failed:

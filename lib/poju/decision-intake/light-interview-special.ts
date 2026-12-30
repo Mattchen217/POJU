@@ -664,7 +664,7 @@ export function buildLightSpecialInterviewInstructions(
   if (flow === "ordinary") {
     base.push(
       "last_question.matches_option means the user supplied one of your offered answers verbatim. Assess it at the scope actually asked. Quote the full answer including conditions. Do not call it vague merely because further detail might help. Use next for another applicable missing need. Preserve every genuinely unresolved requirement in unresolved_aspects as a concise standalone follow-up question in the user language. Ask for the missing detail without blame. Keep genuine ambiguity, estimates, unknowns, refusal and conflicts intact. Write any clarification notes in the conversation language.",
-      "Choose next from material_gaps AFTER accounting for all facts in this answer. Skip already answered needs and aliases. Prioritize an unclear decision or desired outcome. If this answer may close the proposed need, one optional extra root key is allowed, alternative: {next:{need_id,question,reason},suggestions:[{label,complete_answer} x3]} for a different remaining relevant gap. Same rules, one self-contained question, three direct answers. Only one set can be shown. Keep acknowledgment independent of either question.",
+      "Choose next from material_gaps AFTER accounting for all facts in this answer. Skip already answered needs and aliases. Evidence for a role is not always a complete answer. If a partial_answer provides reliable facts but leaves a material detail of this exact question open, you may select that same need for a distinct follow-up, stating the missing detail and its impact in next.reason. Do not repeat the question or reopen a complete answer. Prioritize an unclear decision or desired outcome. If this answer may close the proposed need, one optional extra root key is allowed, alternative: {next:{need_id,question,reason},suggestions:[{label,complete_answer} x3]} for a different remaining relevant gap. Same rules, one self-contained question, three direct answers. Only one set can be shown. Keep acknowledgment independent of either question.",
       "If unresolved_aspects contains a follow-up question, add clarification:{aspect,suggestions} at the root. Copy the first question exactly into aspect. Supply three distinct {label,complete_answer} replies directly answering that question only. Never mix them with the normal next question's suggestions.",
       "This is an ordinary answer turn. Classify the current message. You may identify a uniquely bindable correction, a contradiction, or a goal change.",
       "A correction returns classification correction, intake_protection valid_correction, exactly one current-message replacement fact, and correction: {target_fact_id, role_code} taken from correctable_prior_answers. Do not batch-correct by role. Do not withdraw without a replacement fact. Do not overwrite a constraint directly.",
@@ -1000,6 +1000,7 @@ export function parseLightSpecialInterviewOutput(
   binding: LightSpecialBindingSnapshot,
   understanding: UnderstandingState,
   d1VolunteeredCorrection = false,
+  answerOnly = false,
 ): LightSpecialParseResult {
   return parseLightSpecialInterviewOutputCore(
     raw,
@@ -1009,6 +1010,8 @@ export function parseLightSpecialInterviewOutput(
     understanding,
     "ordinary",
     d1VolunteeredCorrection,
+    undefined,
+    answerOnly,
   );
 }
 
@@ -1021,6 +1024,7 @@ function parseLightSpecialInterviewOutputCore(
   correctionMode: "ordinary" | "final_review",
   d1VolunteeredCorrection = false,
   d1Capability?: CFinalReviewD1Capability | null,
+  answerOnly = false,
 ): LightSpecialParseResult {
   const stale = verifyLightSpecialBinding({
     binding,
@@ -1135,6 +1139,7 @@ function parseLightSpecialInterviewOutputCore(
     session,
     {
       dedicated_session: "allow",
+      answer_only: answerOnly && ordinaryAnswer,
       special_classifications: flow === "ordinary" ? "allow" : "reject",
     },
   );
