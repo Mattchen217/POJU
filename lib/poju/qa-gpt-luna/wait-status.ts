@@ -181,6 +181,24 @@ export function filterReasoningSummaryForUi(
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
 }
 
+// Public progress uses only transport/receipt milestones, never transcript
+// text, provider reasoning or elapsed-time guesses.
+const turnCopy = {
+  preparing: ["Preparing your message…","正在准备消息…","Preparando tu mensaje…","Préparation du message…","Nachricht wird vorbereitet…"],
+  message_received: ["Message received. Waiting for analysis…","已收到消息，等待分析…","Mensaje recibido. Esperando el análisis…","Message reçu. En attente de l’analyse…","Nachricht erhalten. Analyse steht aus…"],
+  model_submitted: ["Analysis requested. Waiting for a response…","已请求分析，等待模型响应…","Análisis solicitado. Esperando respuesta…","Analyse demandée. En attente de réponse…","Analyse angefordert. Warte auf Antwort…"],
+  model_active: ["The model is working…","模型正在分析…","El modelo está trabajando…","Le modèle est en cours de traitement…","Das Modell arbeitet…"],
+  model_output_started: ["The model is writing its response…","模型正在生成回复…","El modelo está generando su respuesta…","Le modèle rédige sa réponse…","Das Modell erstellt die Antwort…"],
+  saving: ["Saving this turn…","正在保存本轮对话…","Guardando este turno…","Enregistrement de cet échange…","Dieser Austausch wird gespeichert…"],
+  saved: ["Saved","已保存","Guardado","Enregistré","Gespeichert"],
+} as const;
+
+export function chatMilestone(stage: string, locale: string): string {
+  if (!Object.prototype.hasOwnProperty.call(turnCopy, stage)) return "";
+  const index = ["en","zh","es","fr","de"].indexOf(locale.toLowerCase().split(/[-_]/)[0]);
+  return turnCopy[stage as keyof typeof turnCopy][Math.max(0,index)];
+}
+
 export function liveAnalyzingTitle(locale?: string): string {
   return waitCopyAnalyzingTitle(locale);
 }

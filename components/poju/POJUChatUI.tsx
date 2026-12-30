@@ -152,15 +152,7 @@ import {
   reduceLiveReasoningSummary,
   type LiveSummaryEvent,
 } from "@/lib/poju/qa-gpt-luna/live-reasoning-summary-state";
-import { scheduleWaitCopyCarousel } from "@/lib/poju/qa-gpt-luna/wait-copy-carousel";
-import type { WaitCopyCarouselHandle } from "@/lib/poju/qa-gpt-luna/wait-copy-carousel";
-import { getWaitCopyScript } from "@/lib/poju/qa-gpt-luna/wait-copy-library";
-import {
-  assistantPosedClarification,
-  buildWaitCopySelectInput,
-  selectWaitCopyGroup,
-} from "@/lib/poju/qa-gpt-luna/wait-copy-select";
-import { userPickedProvidedOption } from "@/lib/poju/question-status";
+import { chatMilestone } from "@/lib/poju/qa-gpt-luna/wait-status";
 import { INTAKE_CONTINUE_TOKEN, intakeProtectionBannerMessage } from "@/lib/poju/decision-intake/intake-protection";
 import { RegenerateAnalysisAction } from "@/components/poju/RegenerateAnalysisAction";
 import { RegenerateQuestionAction } from "@/components/poju/RegenerateQuestionAction";
@@ -377,9 +369,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   const [thinkingLiveLine, setThinkingLiveLine] = useState<string | null>(null);
   /** Live GPT-6 Luna reasoning_summary_text (not delivery progress copy). */
   const [liveReasoningSummary, setLiveReasoningSummary] = useState<string | null>(null);
-  /** Fixed wait-copy carousel — sole user-visible wait body while a turn is in flight. */
-  const waitCopyCarouselRef = useRef<WaitCopyCarouselHandle | null>(null);
-  const waitCopyOwnsDisplayRef = useRef(false);
+  const chatWaitActiveRef = useRef(false);
   /** Captured before gateSupplementPrompt is cleared on send. */
   const gateSupplementAtSendRef = useRef(false);
   /** Active real model-call phase label (not invented stage copy). */
@@ -1034,60 +1024,15 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     return getActivityLines(slotActivity);
   }, [slotActivity, getActivityLines]);
 
-  const stopWaitCopyCarousel = useCallback(() => {
-    waitCopyCarouselRef.current?.stop();
-    waitCopyCarouselRef.current = null;
-    waitCopyOwnsDisplayRef.current = false;
+  const endChatWait = useCallback(() => {
+    chatWaitActiveRef.current = false;
+    setLiveReasoningSummary(null);
   }, []);
-
-  const startWaitCopyCarousel = useCallback(
-    (input: {
-      turn_id: string;
-      session: POJUSessionState;
-      user_message: string;
-    }) => {
-      stopWaitCopyCarousel();
-      const uiLocale = parseAppLocale(locale);
-      const group_id = selectWaitCopyGroup(
-        buildWaitCopySelectInput({
-          session: input.session,
-          user_message: input.user_message,
-          picked_suggested_option: userPickedProvidedOption(
-            input.session,
-            input.user_message,
-          ),
-          answering_clarification: assistantPosedClarification(
-            input.session.messages,
-          ),
-          gate_supplement: gateSupplementAtSendRef.current,
-        }),
-      );
-      gateSupplementAtSendRef.current = false;
-      const script = getWaitCopyScript(group_id, uiLocale);
-      const turnId = input.turn_id;
-      waitCopyOwnsDisplayRef.current = true;
-      // First onLine fires synchronously inside schedule — accept when ref is
-      // still null (this start) or already bound to this turn_id.
-      const handle = scheduleWaitCopyCarousel({
-        turn_id: turnId,
-        group_id,
-        lines: script.lines,
-        onLine: (text) => {
-          if (!waitCopyOwnsDisplayRef.current) return;
-          const active = waitCopyCarouselRef.current;
-          if (active && active.turn_id !== turnId) return;
-          setLiveReasoningSummary(text);
-        },
-      });
-      waitCopyCarouselRef.current = handle;
-    },
-    [locale, stopWaitCopyCarousel],
-  );
 
   const publishLiveSummaryState = useCallback(() => {
     const s = liveSummaryStateRef.current;
-    // Fixed wait-copy owns the visible body; keep SSE/reducer for diagnostics only.
-    if (!waitCopyOwnsDisplayRef.current) {
+    // Transport milestones own the visible body; keep SSE/reducer for diagnostics only.
+    if (!chatWaitActiveRef.current) {
       setLiveReasoningSummary(s.display_text);
     }
     setLiveModelPhaseLabel(
@@ -1108,12 +1053,11 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
 
   /**
    * Reset SSE/reducer diagnostics only.
-   * Must NOT stop the fixed wait-copy carousel — runUserTurn starts the
-   * carousel before profile load, then calls this right before submit.
+   * Preserve the current wait line — runUserTurn starts it before profile load, then calls this right before submit.
    */
   const resetReasoningSummaryStream = useCallback(() => {
     liveSummaryStateRef.current = createLiveReasoningSummaryState(locale);
-    if (!waitCopyOwnsDisplayRef.current) {
+    if (!chatWaitActiveRef.current) {
       setLiveReasoningSummary(null);
     }
     setLiveModelPhaseLabel(null);
@@ -1127,12 +1071,6 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         request_id?: string | null;
         status: "started" | "completed" | "failed";
       }) => {
-        if (event.status === "started" && event.call_id.trim()) {
-          waitCopyCarouselRef.current?.setCallId(event.call_id);
-        }
-        if (event.status === "failed") {
-          stopWaitCopyCarousel();
-        }
         applyLiveSummaryEvent({
           type:
             event.status === "started"
@@ -1197,14 +1135,6 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         call_id?: string | null;
         phase_name?: string | null;
       }) => {
-        if (event.call_id?.trim()) {
-          waitCopyCarouselRef.current?.setCallId(event.call_id);
-        }
-        // Real first output_text.delta — stop fixed copy immediately.
-        if (event.stage === "model_output_started") {
-          stopWaitCopyCarousel();
-          setLiveReasoningSummary(null);
-        }
         applyLiveSummaryEvent({
           type: "wait_status",
           stage: event.stage,
@@ -1216,17 +1146,17 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         });
       },
     }),
-    [applyLiveSummaryEvent, locale, stopWaitCopyCarousel],
+    [applyLiveSummaryEvent, locale, endChatWait],
   );
 
   /** End live panel with the reply — do not re-attach collapsed summary history. */
   const attachCompletedReasoningSummary = useCallback(
     (_assistantMessageId: string | undefined) => {
-      stopWaitCopyCarousel();
+      endChatWait();
       applyLiveSummaryEvent({ type: "turn_complete" });
       setLiveReasoningSummary(null);
     },
-    [applyLiveSummaryEvent, stopWaitCopyCarousel],
+    [applyLiveSummaryEvent, endChatWait],
   );
 
   const scrollChatToBottom = useCallback((_behavior: ScrollBehavior = "smooth") => {
@@ -1807,17 +1737,13 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     setPendingActivityPlacement("trailing");
     setTypewritingMessageId(null);
     setGenerationStopped(false);
-    // Fixed wait-copy starts immediately with this turn — before the network call.
-    startWaitCopyCarousel({
-      turn_id: `${baseSession.session_id}::${gen}`,
-      session: baseSession,
-      user_message: userMessage,
-    });
+    chatWaitActiveRef.current = true;
+    setLiveReasoningSummary(chatMilestone("preparing",locale));
     scrollChatToBottom("smooth");
     // Paint avatar + spinner before the network call so the row is never delayed.
     await yieldToBrowserPaint();
     if (ac.signal.aborted || gen !== sendGenerationRef.current) {
-      stopWaitCopyCarousel();
+      if (gen === sendGenerationRef.current) endChatWait();
       turnInFlightRef.current = false;
       if (activeTurnKeyRef.current === turnKey) activeTurnKeyRef.current = null;
       if (sendAbortRef.current === ac) sendAbortRef.current = null;
@@ -1944,7 +1870,12 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         claimed_stored_profile_id: profileBundle.resolved_profile_id,
         onPersonalAnalysisEvent,
         releaseOnPrimary: true,
-        ...reasoningSummaryStreamHandlers,
+        onWaitStatus: ({stage}: {stage:string}) => {
+          if (ac.signal.aborted || gen !== sendGenerationRef.current ||
+              sessionRef.current.session_id !== baseSession.session_id || !chatWaitActiveRef.current) return;
+          const line = chatMilestone(stage,locale);
+          if (line) setLiveReasoningSummary(line);
+        },
       } as const;
       resetReasoningSummaryStream();
       let authoritative;
@@ -1968,7 +1899,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           if (sendAbortRef.current === ac) sendAbortRef.current = null;
           turnInFlightRef.current = false;
           activeTurnKeyRef.current = null;
-          stopWaitCopyCarousel();
+          endChatWait();
           awaitingActivityDismissRef.current = false;
           skipActivityRenderReadyRef.current = true;
           flushSync(() => {
@@ -1996,7 +1927,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         turnInFlightRef.current = false;
         if (activeTurnKeyRef.current === turnKey) activeTurnKeyRef.current = null;
         setSending(false);
-        stopWaitCopyCarousel();
+        endChatWait();
         if (!awaitingActivityDismissRef.current) {
           setSlotActivity(null);
           setSlotActivityFading(false);
@@ -2231,7 +2162,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         }
       }
     } catch (err) {
-      stopWaitCopyCarousel();
+      if (gen === sendGenerationRef.current) endChatWait();
       if (!retryAssistant && err instanceof Error && err.name === "AbortError") return;
       if (retryAssistant || (err instanceof Error && err.message==="preview_reload_required")) {
         // A signed pending/newer turn takes precedence over any optimistic local echo.
@@ -2357,9 +2288,9 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           setSlotActivityFading(false);
           setThinkingLiveLine(null);
         }
-        // Silent infra retry re-enters runUserTurn and starts a fresh carousel.
+        // A silent retry starts its own wait state.
         if (!pendingSilent) {
-          stopWaitCopyCarousel();
+          endChatWait();
         }
       } else {
         // Stale Lifecycle B drain after N+1 started — do not clear N+1 flight flags.

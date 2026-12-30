@@ -1,3 +1,4 @@
+import { chatMilestone } from "../qa-gpt-luna/wait-status";
 import {hasCheckpoint, checkpointForTurn, acceptCandidate} from "./preview-checkpoint";
 /**
  * Browser transport for the server-authoritative DI2 chat path.
@@ -306,6 +307,7 @@ export async function readSseAuthoritativeChat(
 
   const handleEvent = (payload: Record<string, unknown>) => {
     const type = typeof payload.type === "string" ? payload.type : "";
+    if (!primarySuccess && (streamError || aborted || input.signal?.aborted)) return;
     if (type === "reasoning_summary_delta") {
       const call_id = typeof payload.call_id === "string" ? payload.call_id : "";
       const phase_name = typeof payload.phase_name === "string" ? payload.phase_name : "";
@@ -366,18 +368,10 @@ export async function readSseAuthoritativeChat(
       return;
     }
     if (type === "wait_status") {
-      const text = typeof payload.text === "string" ? payload.text.trim() : "";
-      if (text) {
-        input.onWaitStatus?.({
-          stage: typeof payload.stage === "string" ? payload.stage : "",
-          text,
-          request_id:
-            typeof payload.request_id === "string" ? payload.request_id : null,
-          call_id: typeof payload.call_id === "string" ? payload.call_id : null,
-          phase_name:
-            typeof payload.phase_name === "string" ? payload.phase_name : null,
-        });
-      }
+      const stage = String(payload.stage ?? "");
+      if (!primarySuccess && !input.signal?.aborted &&
+          ["message_received","model_submitted","model_active","model_output_started"].includes(stage))
+        input.onWaitStatus?.({stage,text:chatMilestone(stage,input.locale)});
       return;
     }
     if (type === "complete") {
@@ -511,12 +505,14 @@ export async function readSseAuthoritativeChat(
         let parsed:Record<string,unknown>;
         try { parsed=JSON.parse(dataLines.join("\n")); } catch {continue;}
         if(parsed?.type==="interview_candidate") {
-          if(primarySuccess || input.signal?.aborted || typeof parsed.preview_ticket!=="string" ||
+          if(primarySuccess || streamError || aborted || input.signal?.aborted || typeof parsed.preview_ticket!=="string" ||
               parsed.session_revision!==input.expected_revision+1)
             throw new Error("preview_invalid_frame");
+          input.onWaitStatus?.({stage:"saving",text:chatMilestone("saving",input.locale)});
           const receipt=await acceptCandidate(input.session.session_id,parsed.preview_ticket,
             parsed.session_revision, (parsed.session_authority as AuthoritativeSessionEnvelope).expires_at, input.onCheckpointQuota);
           if(!receipt.session || receipt.schema) throw new Error("preview_invalid_session");
+          if (!input.signal?.aborted) input.onWaitStatus?.({stage:"saved",text:chatMilestone("saved",input.locale)});
           handleEvent({...parsed,type:"complete",authoritative_session:receipt.session,
             session_authority:receipt.envelope});
         } else {

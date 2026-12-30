@@ -425,6 +425,7 @@ export type PartialAnswerRefinement = {
 
 export function bindPartialAnswerRefinement(
   session: POJUSessionState, source: string, next: {need_id:string; question:string; reason:string},
+  allowVolunteered = false,
 ): PartialAnswerRefinement | undefined {
   const dc = session.decision_context;
   const last = session.decision_understanding?.last_sent_question;
@@ -433,10 +434,10 @@ export function bindPartialAnswerRefinement(
   const dir = last?.dir_ids[0];
   const need = next.need_id;
   if (!dc || !last || !dir || last.conflict_clarification ||
-      last.need_ids?.length !== 1 || last.need_ids[0] !== need ||
+      last.need_ids?.length !== 1 ||
       record?.turn_kind !== "ordinary_answer" || record.sent_question_id !== last.plan_id ||
       record.sent_question_text !== last.question_text ||
-      record.authorized_need_ids?.length !== 1 || record.authorized_need_ids[0] !== need ||
+      record.authorized_need_ids?.length !== 1 || record.authorized_need_ids[0] !== last.need_ids[0] ||
       audit?.classification !== "partial_answer" || audit.rejections.length || audit.unresolved.length ||
       !session.messages.some(m => m.role === "user" && m.client_id === source &&
         !m.is_rejected && m.content.trim() === record.raw_user_statement)) return;
@@ -445,15 +446,24 @@ export function bindPartialAnswerRefinement(
   const q = fold(next.question);
   if (!q || !next.reason.trim() || q === fold(next.reason) ||
       session.intake_answer_sources?.some(r => fold(r.sent_question_text) === q)) return;
+  // A partial answer may refine a different, newly volunteered direction.
+  // Require its own signed source binding, not the previous question's grant.
+  // Only the question can use this proof; coverage and confirmation cannot.
+  const direct = last.need_ids[0] === need;
+  if (!direct && !allowVolunteered) return;
   for (const write of audit.writes) {
     const role = "v1/dir/" + write.dir_id + "/role/" + write.fact_role;
     if (write.status !== "unverified" || write.verification_level !== "user_asserted" ||
-        write.corrects_fact_ids.length || !last.dir_ids.includes(write.dir_id) ||
-        !record.authorized_dir_ids.includes(write.dir_id) ||
-        !last.fact_role_codes?.includes(role) || !record.authorized_role_codes.includes(role)) continue;
+        write.corrects_fact_ids.length) continue;
+    if (direct && (!last.dir_ids.includes(write.dir_id) || !record.authorized_dir_ids.includes(write.dir_id) ||
+        !last.fact_role_codes?.includes(role) || !record.authorized_role_codes.includes(role))) continue;
     for (const loc of write.locators) {
       if (loc.source_turn_id !== source || !loc.source_quote || loc.located_start == null ||
           loc.located_end == null || record.raw_user_statement.slice(loc.located_start,loc.located_end) !== loc.source_quote) continue;
+      if (!direct && !record.volunteered_bindings?.some(b=>
+          b.origin==="ordinary_volunteered" && b.source_turn_id===source && b.need_id===need &&
+          b.dir_id===write.dir_id && b.role_code===write.fact_role && b.source_quote===loc.source_quote &&
+          b.source_start===loc.located_start && b.source_end===loc.located_end)) continue;
       const matches = (row: RealityFact | Constraint) =>
         row.source_turn_id === source && row.statement === loc.source_quote;
       if (write.kind === "reality_fact" ? dc.reality_facts.some(f =>

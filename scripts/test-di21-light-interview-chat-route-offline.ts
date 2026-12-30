@@ -614,6 +614,7 @@ async function prepareFreshAuthoritativeSession(
 }
 
 async function submitFreshFirst(input: {
+  onWaitStatus?: (event:{stage:string;text:string})=>void;
   session: POJUSessionState;
   revision: number;
   statement: string;
@@ -652,6 +653,7 @@ async function submitFreshFirst(input: {
   };
   return submitAuthoritativeChatTurn({
     session: withUser,
+    onWaitStatus: input.onWaitStatus,
     user_message: input.statement,
     client_turn_id: input.clientTurnId,
     expected_revision: input.expectedRevision ?? input.revision,
@@ -5698,6 +5700,39 @@ const schoolTurn = {
     {label:"Confidence",complete_answer:"I want her to feel confident participating in class."},
   ],
 };
+// Captured second turn. The opening and the third (now ordinary) turn use
+// equivalent fixtures, not a forged pending item from a different session.
+const rentInput="My lease is coming up for renewal, and I can't decide whether to stay in my current apartment or move closer to downtown Denver. I'm tired of my commute, but moving would be more expensive. What should I do?";
+const rentGoal="I'd like to cut my commute at least in half and have more time for a life outside work, without stretching my budget too much.";
+const rentLimit="I mean my housing costs. I can spend up to $2,350 a month, including utilities and parking.";
+const rentOpening={...schoolTurn,opening:{disposition:"usable",evidence_summary:"You are deciding whether to renew or move."},
+  understanding:"You are weighing a shorter commute against moving costs.",
+  acknowledgment:"A shorter commute could give you time back but raise housing costs.",
+  next:{...schoolTurn.next,question:"What specific result would make this choice feel worthwhile to you—for example, a meaningfully shorter commute, keeping housing costs below a limit, or a balance of both?"},
+  suggestions:[{label:"Time",complete_answer:"I want to save time."},{label:"Cost",complete_answer:"I want to keep costs down."},{label:"Both",complete_answer:"I want to balance time and cost."}]};
+const rentSecond={"answer":{"classification":"partial_answer","changes":[{"kind":"reality_fact","source_quote":"cut my commute at least in half and have more time for a life outside work","role_code_hint":"v1/dir/DIR-DEF-OUTCOME/role/desired_outcome","certainty":"explicit"},{"kind":"constraint","source_quote":"without stretching my budget too much","role_code_hint":"v1/dir/DIR-OPT-CONSTRAINTS/role/hard_constraint","certainty":"explicit","constraint_category":"financial","rigidity":"soft"}]},"understanding":"You are deciding whether to renew your current apartment lease or move closer to downtown Denver. You want to at least halve your commute and gain more time outside work, while keeping the added cost manageable; the budget limit is not yet quantified.","next":{"need_id":"need:dc:DIR-OPT-CONSTRAINTS","question":"What is the most you would be comfortable paying in additional monthly housing costs to cut your commute by at least half?","reason":"Your budget concern is clear, but a monthly limit would help distinguish affordable options from ones that would stretch your budget too much."},"acknowledgment":"You’ve set a concrete commute goal while also protecting time for life outside work.","suggestions":[{"label":"No increase","complete_answer":"I would not be comfortable paying more per month than I do now."},{"label":"Up to $200 more","complete_answer":"I would be comfortable paying up to $200 more per month."},{"label":"Up to $500 more","complete_answer":"I would be comfortable paying up to $500 more per month."}],"intake_protection":{"kind":"valid_answer","evidence_summary":"You stated a desired commute reduction, more time outside work, and a soft financial limit."},"need_opinions":[]};
+const rentThird={...rentSecond,answer:{classification:"clear_answer",changes:[{...rentSecond.answer.changes[1],source_quote:rentLimit,rigidity:"hard"}]},
+  understanding:"You’re weighing renewing your current apartment against moving closer to downtown Denver. You want to cut your commute at least in half and gain more time outside work; your housing-cost limit is $2,350 per month including utilities and parking.",
+  acknowledgment:"Thanks—that clarifies that the budget concern is about your total monthly housing costs.",
+  intake_protection:{kind:"valid_answer",evidence_summary:"You clarified that the budget concern is about housing costs and gave a monthly limit that includes utilities and parking."},
+  next:{"need_id":"need:dc:DIR-DEF-PRIORITIES","question":"If your commute goal and $2,350 monthly housing limit pull in opposite directions, how would you prioritize them?","reason":"Knowing which goal takes priority will help compare staying and moving when an option meets one goal better than the other."},
+  suggestions:[{"label":"Protect the budget","complete_answer":"I would prioritize staying under $2,350, even if my commute improves by less than half."},{"label":"Protect the commute goal","complete_answer":"I would prioritize cutting my commute in half, while looking only at options within my $2,350 limit."},{"label":"Balance both","complete_answer":"I would look for the best balance within $2,350, even if neither goal is fully met."}]};
+const rentProbe=process.argv.includes("--qa12-rent");
+const fixConflict=process.argv.includes("--qa12-fix-conflict");
+const conflictProbe=fixConflict || process.argv.includes("--qa12-conflict");
+const conflictingGoal="Her confidence is my only concern. I'm no longer sure how that fits my earlier answer.";
+const tentativeGoal="I think my only goal is more individual help";
+const conflictInput=schoolInput+" "+tentativeGoal+", but I am not certain.";
+const conflictPrompt="Which of those goals should I use for this comparison?";
+const conflictChoices=[
+  {label:"Help",value:"I want individual help to be the only goal."},
+  {label:"Confidence",value:"I want confidence to be the only goal."},
+  {label:"Uncertain",value:"I do not know yet which of these matters more."},
+];
+const crossProbe=process.argv.includes("--qa12-cross");
+const term = "The new term starts in September.";
+const legacyProbe=process.argv.includes("--qa12-legacy");
+const reviewProbe=process.argv.includes("--qa12-review");
 const schoolAnswer = schoolTurn.suggestions[0].complete_answer;
 const editProbe=process.argv.find(v=>v.startsWith("--edit="))?.slice(7);
 // Public input supplied by the user. Only the input is historical; model output below is synthetic.
@@ -5785,7 +5820,8 @@ async function runPreviewInterviewSmoke() {
   const clean = installChatFetchProbe(capture,{asyncSse: replayMax});
   const held = createE2CReleaseGate();
   const drains:Promise<unknown[]>[]=[];
-  const events = [createE2CTurnEvidence(),createE2CTurnEvidence()];
+  const events = Array.from({length:rentProbe || editProbe ? 3 : 2},()=>createE2CTurnEvidence());
+  const waits:string[][] = events.map(()=>[]);
   let pfaCalls=0;
   const route = globalThis.fetch;
   const requests: string[] = [];
@@ -5825,7 +5861,23 @@ async function runPreviewInterviewSmoke() {
     if (String(url).includes("/api/poju/chat")) {
       const opts={...init,headers:{...init?.headers,origin}};
       const data=JSON.parse(String(init?.body));
-      if (!data.preview_op || data.preview_op==="retry") return route(new URL(String(url),origin).href,opts);
+      if (!data.preview_op || data.preview_op==="retry") {
+        const response=await route(new URL(String(url),origin).href,opts);
+        if (!legacyProbe || requests.length!==1) return response;
+        // Fixture for a previous release: issue its exact unversioned format
+        // with the isolated test signing key before the first browser CAS.
+        const text=await response.text();
+        const token=/"preview_ticket":"([^"]+)"/.exec(text)?.[1];
+        assert.ok(token);
+        const {gunzipSync,gzipSync}=await import("node:zlib");
+        const {signAuthorityDomain}=await import("../lib/poju/decision-authority/server/signing");
+        const signed=JSON.parse(gunzipSync(Buffer.from(token.split(".")[1],"base64url")).toString());
+        assert.equal(signed.dialogue,2);
+        delete signed.dialogue;
+        const bytes=gzipSync(JSON.stringify(signed)).toString("base64url");
+        const prior=signAuthorityDomain("poju-interview-preview-v1",bytes)+"."+bytes;
+        return new Response(text.replace(token,prior),{headers:response.headers});
+      }
       const send=()=>postChat(new Request(new URL(String(url),origin),opts));
       if(data.preview_op==="commit" && data.expected_revision===3 && failures<2 &&
          (fault==="before-cas" || fault==="lost-receipt")) {
@@ -5867,6 +5919,17 @@ async function runPreviewInterviewSmoke() {
     assert.equal(b.provider.allow_fallbacks, false);
     assert.equal(b.store, false);
     const req = JSON.parse(b.input.find((m: { role: string }) => m.role === "user").content);
+    if (fixConflict && Array.isArray(req.statements)) {
+      assert.equal(requests.length,2);
+      assert.ok(req.statements.includes(tentativeGoal));
+      assert.ok(req.statements.includes("Her confidence is my only concern."));
+      repairs.push("conflict");
+      const value={question:conflictPrompt,suggestions:conflictChoices};
+      return new Response("data: "+JSON.stringify({type:"response.completed",response:{
+        id:"gen-repair-conflict",status:"completed",model:b.model,provider:"Azure",
+        output:[{type:"message",role:"assistant",content:[{type:"output_text",text:JSON.stringify(value)}]}]}})+
+        "\n\ndata: [DONE]\n\n",{headers:{"Content-Type":"text/event-stream"}});
+    }
     const statement = req.current_message.text;
     if (req.allowed_need_ids || JSON.stringify(b).includes("Validation: invalid_json")) {
       const repairMode=req.allowed_need_ids?"question":"root";
@@ -5893,7 +5956,11 @@ async function runPreviewInterviewSmoke() {
       assert.equal(statement,schoolFollowup.suggestions[1].complete_answer);
       assert.ok(!req.last_question?.matches_option);
     }
-    if (!resumed && !refinementProbe && contractProbe && !retryProbe && !editProbe) {
+    if (legacyProbe && requests.length===2) {
+      assert.doesNotMatch(JSON.stringify(b),/You own one conversation/);
+      console.log("QA12 signed legacy policy restored");
+    }
+    if (!crossProbe && !conflictProbe && !rentProbe && !resumed && !refinementProbe && contractProbe && !retryProbe && !editProbe) {
       assert.equal(statement,requests.length === 1 ? schoolInput : requests.length === 2
         ? schoolAnswer : schoolFollowup.suggestions[1].complete_answer);
       if (requests.length > 1) {
@@ -5918,7 +5985,23 @@ async function runPreviewInterviewSmoke() {
     const failing = retryProbe && requests.length >= (retryProbe.startsWith("follow")?2:1) &&
       requests.length < (retryProbe.startsWith("follow")?2:1)+(retryProbe.endsWith("reload")?2:1);
     const noisy=editProbe==="noise" || editProbe==="offtopic";
-    const output = resumed ? {
+    const output = crossProbe ? (requests.length===1 ? schoolTurn : {
+      ...schoolFollowup,answer:{classification:"partial_answer",
+        unresolved_aspects:["The start of term does not establish the deadline to decide."],
+        changes:[...schoolFollowup.answer.changes,
+        {...schoolFollowup.answer.changes[0],role_code_hint:"v1/dir/DIR-TIMING-WINDOW/role/timing_window",source_quote:term}]},
+      next:timelinePrompt,suggestions:timelineReplies,
+    }) : conflictProbe ? mode==="opening"
+      ? {...schoolTurn,volunteered_evidence:[{kind:"reality_fact",role_code:"desired_outcome",
+          need_id:OUTCOME_NEED,source_quote:tentativeGoal,certainty:"estimated"}]}
+      : mode==="ordinary" ? {...schoolFollowup,next:null,
+          acknowledgment:"You are reconsidering which outcome matters for your daughter.",
+          answer:{classification:"contradiction",changes:[{...schoolFollowup.answer.changes[0],
+            source_quote:"Her confidence is my only concern."}]},
+          suggestions:conflictChoices,clarification:fixConflict?undefined:{aspect:conflictPrompt,suggestions:conflictChoices}}
+      : {...e2dDedicatedStub(req,statement),reply:"Individual help matters most to you in this comparison.",
+          continuation:timelinePrompt,suggestions:timelineReplies}
+      : rentProbe ? structuredClone([rentOpening,rentSecond,rentThird][requests.length-1]) : resumed ? {
       ...schoolFollowup, ...staleFollowupForTiming,
       acknowledgment:"The waitlist affects the timing of a transfer.",
       answer:{classification:"supplement",changes:[]},
@@ -5987,6 +6070,9 @@ async function runPreviewInterviewSmoke() {
           unresolved_aspects:detail?[editedAspect]:[]},
         intake_protection:{kind:"valid_uncertain",evidence_summary:"The tradeoff needs clarification."},
         ...(detail?{clarification:{aspect:editedAspect,suggestions:editedChoices}}:{}),
+        ...(process.argv.includes("--qa12-aspect") ? {next:null,clarification:undefined,
+          suggestions:editedChoices,answer:{classification:"vague_answer",changes:[],
+            unresolved_aspects:[editedAspect]}} : {}),
       });
     }
     if (firmness && statement===roughLimit) Object.assign(output,{reply:limitLead});
@@ -6008,7 +6094,7 @@ async function runPreviewInterviewSmoke() {
         evidence_summary:statement,
       });
     }
-    if (!resumed && !refinementProbe && !editProbe && !retryProbe && contractProbe && requests.length === 3) {
+    if (!conflictProbe && !rentProbe && !resumed && !refinementProbe && !editProbe && !retryProbe && contractProbe && requests.length === 3) {
       const {next,suggestions}=staleFollowupForTiming;
       Object.assign(output,{next,suggestions,reply:"The waitlist makes timing relevant."});
     }
@@ -6027,7 +6113,11 @@ async function runPreviewInterviewSmoke() {
       assert.equal(changes.length,1);
       changes[0].source_start = 1;
       changes[0].source_end = 2;
-      changes.push({...changes[0],source_quote:"absent quote 77291"});
+      changes.push({...changes[0],source_quote:"absent quote 77291",
+        ...(reviewProbe ? {role_code_hint:"v1/dir/DIR-DEF-OUTCOME/role/desired_outcome"} : {})});
+      if (reviewProbe) {
+        changes.push({...changes[0],role_code_hint:"v1/dir/invalid/role/invalid"});
+      }
     }
     if (replayQuality && requests.length>1) {
       assert.equal(req.last_question?.matches_option, edited && requests.length === 3 ? undefined : true);
@@ -6049,8 +6139,17 @@ async function runPreviewInterviewSmoke() {
         });
       }
     }
+    if (reviewProbe && requests.length===8) {
+      assert.equal(mode,"ordinary");
+      Object.assign(output,{next:null,suggestions:[]});
+    }
     if (requests.length===2 && (postWrite==="malformed" || postWrite==="degrade")) {
       Object.assign(output,{...schoolFollowup,suggestions:schoolFollowup.suggestions.slice(1)});
+    }
+    if(replayMax && mode !== "opening") {
+      assert.ok(JSON.stringify(b).includes("Include root personal_analysis"));
+      Object.assign(output,{personal_analysis:requests.length===2 && !editProbe ?
+        {source_quote:statement,angle:"New trade-off between protected personal time and financial flexibility"} : null});
     }
     const response = { id:"gen-local-" + requests.length, status:"completed",
       model:b.model, provider:"Azure", usage:{input_tokens:10,output_tokens:3,total_tokens:13},
@@ -6059,7 +6158,12 @@ async function runPreviewInterviewSmoke() {
           ...familyTurn, acknowledgment:undefined, reply:familyTurn.acknowledgment,
           suggestions:familyTurn.suggestions.map(({label,complete_answer})=>({label,value:complete_answer})),
         }) : "{" :JSON.stringify(output)}]}]};
-    return new Response("data: " + JSON.stringify({type:"response.completed",response}) +
+    const signals = replayMax && requests.length===2 ?
+      [{type:"response.reasoning_summary_text.delta",delta:"PRIVATE_TEST_VALUE"},
+       {type:"response.reasoning_summary_text.delta",delta:"PRIVATE_TEST_VALUE"},
+       {type:"response.output_text.delta",delta:response.output[0].content[0].text}]
+       .map(row=>"data: "+JSON.stringify(row)+"\n\n").join("") : "";
+    return new Response(signals+"data: " + JSON.stringify({type:"response.completed",response}) +
       "\n\ndata: [DONE]\n\n", {headers:{"Content-Type":"text/event-stream"}});
   };
   try {
@@ -6082,7 +6186,7 @@ async function runPreviewInterviewSmoke() {
       assert.equal(await websiteInterview(site,{session:legacy.session_snapshot},true),undefined);
       assert.equal((await requireAuthoritativeSession(legacy.session_id)).revision,legacy.revision);
       const res=await init(new Request(origin+"/api/poju/session",{method:"POST",headers:{origin},
-        body:JSON.stringify({action:"init",original_question:careProbe ? familyInput : contextProbe ? contextInput : familyReplay ? familyInput : contractProbe ? schoolInput : fixture.MARCUS_PUBLIC_FIRST,device_id:"offline",
+        body:JSON.stringify({action:"init",original_question:conflictProbe ? conflictInput : rentProbe ? rentInput : careProbe ? familyInput : contextProbe ? contextInput : familyReplay ? familyInput : contractProbe ? schoolInput : fixture.MARCUS_PUBLIC_FIRST,device_id:"offline",
           selected_stored_profile_id:replayMax?E2C_MARCUS_PROFILE_ID:undefined})}));
       assert.equal(res.status,200);
       let session:POJUSessionState=(await res.json()).session;
@@ -6107,6 +6211,19 @@ async function runPreviewInterviewSmoke() {
       session={...session,session_revision:revision,unlock_status:"unlocked"};
 
       assert.ok((await requireAuthoritativeSession(session.session_id)).interview_preview);
+      if (rentProbe && replayMax) {
+        const {readSseAuthoritativeChat}=await import("../lib/poju/session-authority/chat-client");
+        for(const type of ["aborted","error"]) {
+          const seen:string[]=[];
+          const frames=[{type:"wait_status",stage:"message_received",text:"PRIVATE_TEST_VALUE"},
+            {type,message:"stopped"},{type:"wait_status",stage:"model_output_started"}];
+          await assert.rejects(readSseAuthoritativeChat(new Response(
+            frames.map(value=>"data: "+JSON.stringify(value)+"\n\n").join("")),
+            {session,expected_revision:revision,locale:"es",user_message:"offline",client_turn_id:"stopped",
+              onWaitStatus:event=>seen.push(event.text)}));
+          assert.deepEqual(seen,["Mensaje recibido. Esperando el análisis…"]);
+        }
+      }
       const button=async()=>(await previewReviewAction(session)).action??null;
       const click=(action:Record<string,unknown>)=>previewReviewAction(session,action);
       async function post(statement: string) {
@@ -6121,6 +6238,7 @@ async function runPreviewInterviewSmoke() {
         const response = replayMax ? await waitWithWatchdog(submitFreshFirst({
           ...args, releaseOnPrimary:true,profile:buildMarcusChicagoProfile(),
           claimed_stored_profile_id:E2C_MARCUS_PROFILE_ID,
+          onWaitStatus:event=>waits[before].push(event.stage),
           onPrimaryComplete:events[before].onPrimaryComplete,
           onPersonalAnalysisEvent:events[before].onPersonalAnalysisEvent,
         }),"primary_before_stream_close") : revision === 1 ? await submitFreshFirst(args) : await submitE3AFollowup(args);
@@ -6222,6 +6340,89 @@ async function runPreviewInterviewSmoke() {
         assert.equal(server.session_snapshot.messages.length,0);
         assert.ok(!server.session_snapshot.decision_context);
         assert.equal((await recoverCheckpoint(session))?.session?.session_revision,revision);
+      }
+      if(crossProbe) {
+        await post(schoolInput);
+        await post(schoolAnswer+" "+term);
+        assert.equal(session.intake_answer_sources?.at(-1)?.volunteered_bindings?.[0].source_quote,term);
+        assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,timelinePrompt.question);
+        assert.deepEqual(lastAssistant(session)?.options,timelineReplies.map(s=>s.value));
+        assert.deepEqual(repairs,[]);
+        assert.equal(await button(),null);
+        return;
+      }
+      if(conflictProbe) {
+        await post(conflictInput);
+        await post(conflictingGoal);
+        const conflict=session.decision_context?.conflicts.find(c=>c.state==="open");
+        const message=lastAssistant(session)!;
+        console.log("QA12_CONFLICT",message.content,message.meta?.m1_ask_error);
+        assert.ok(conflict && conflict.fact_ids.length===2);
+        assert.equal(session.decision_understanding?.last_sent_question?.conflict_clarification?.conflict_id,conflict.conflict_id);
+        assert.ok(message.content.endsWith(conflictPrompt));
+        assert.deepEqual(message.options,conflictChoices.map(c=>c.value));
+        assert.equal(await button(),null);
+        const first=session.decision_context!.reality_facts.find(f=>f.fact_id===conflict.fact_ids[0])!;
+        await post(message.options![first.statement===tentativeGoal?0:1]);
+        assert.equal(session.decision_context!.conflicts.find(c=>c.conflict_id===conflict.conflict_id)?.state,"clarified");
+        assert.deepEqual(repairs,fixConflict?["conflict"]:[]);
+        assert.deepEqual(requests,["opening","ordinary","conflict_clarification"]);
+        assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,timelinePrompt.question);
+        assert.deepEqual(lastAssistant(session)?.options,timelineReplies.map(c=>c.value));
+        assert.equal(await button(),null);
+        return;
+      }
+      if(rentProbe) {
+        const streams:Promise<void>[]=[];
+        for (const [input,expected] of [[rentInput,rentOpening],[rentGoal,rentSecond],[rentLimit,rentThird]] as const) {
+          await post(input);
+          if(replayMax) {
+            const idx=requests.length-1;
+            console.log("QA12 milestones",idx,waits[idx],pfaCalls);
+            assert.deepEqual(waits[idx],["message_received","model_submitted",
+              ...(idx===1?["model_active","model_output_started"]:[]),"saving","saved"]);
+            streams.push(capture.sse_collect!);
+            if(idx>0) {
+              await capture.sse_collect;
+              assert.ok(!JSON.stringify(capture.sse_frames).includes("PRIVATE_TEST_VALUE"));
+              assert.equal(events[0].evidence.analysis.length,1);
+              assert.equal(pfaCalls,2);
+            }
+          }
+          const msg=lastAssistant(session)!;
+          const box=projectDecisionUnderstandingBox(session);
+          const src=session.intake_answer_sources?.at(-1);
+          console.log("QA12_RECEIPT",JSON.stringify({mode:requests.at(-1),ask:msg.meta?.m1_ask_error,
+            formal:src?.authorized_role_codes,bindings:src?.volunteered_bindings,
+            limits:session.decision_context?.constraints.map(c=>[c.rigidity,c.statement])}));
+          assert.equal(box.formal_question_sent,expected.next.question);
+          assert.ok(msg.content.includes(expected.acknowledgment));
+          assert.deepEqual(msg.options,expected.suggestions.map(row=>row.complete_answer));
+          assert.equal(budgetAsked(session),requests.length);
+          assert.ok(!e2dPendingActive(session));
+          assert.equal(await button(),null);
+          if(input===rentGoal) {
+            assert.ok(session.decision_context?.reality_facts.some(f=>f.statement===rentSecond.answer.changes[0].source_quote));
+            assert.deepEqual(src?.authorized_role_codes,[rentSecond.answer.changes[0].role_code_hint]);
+            assert.equal(src?.volunteered_bindings?.length,1);
+            assert.ok(session.decision_context?.constraints.some(c=>c.rigidity==="soft" && c.statement===rentSecond.answer.changes[1].source_quote));
+          }
+        }
+        assert.deepEqual(repairs,[]);
+        assert.deepEqual(requests,["opening","ordinary","ordinary"]);
+        assert.ok(session.decision_context?.constraints.some(c=>c.rigidity==="hard" && c.statement===rentLimit));
+        if(replayMax) {
+          held.release();
+          await Promise.all(streams);
+          assert.deepEqual(events[2].evidence.analysis,[]);
+          for(const [idx,{evidence}] of events.slice(0,2).entries()){
+            const [pending,completed]=evidence.analysis;
+            assertAvailablePfaEvent({event:completed,sourceTurnId:"local_turn_"+idx,
+              assistantMessageId:lastAssistant(evidence.primary!.session)!.client_id!,attemptId:pending.attempt_id});
+          }
+          console.log("QA12 BC slow first + material second + numeric skip; binding OK");
+        }
+        return;
       }
       if(refinementProbe) {
         await post(careProbe?familyInput:schoolInput);
@@ -6528,6 +6729,9 @@ async function runPreviewInterviewSmoke() {
           assert.ok(answer.meta?.di2_authorized_ask_displayed);
           assert.ok(session.pending_intake_control);
           assert.ok(answer.content.includes(editProbe==="missing"?schoolTurn.next.question:editedAspect));
+          if (process.argv.includes("--qa12-aspect")) {
+            assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,editedAspect);
+          }
           assert.deepEqual(answer.options,(editProbe==="missing"?schoolTurn.suggestions:editedChoices).map(x=>x.complete_answer));
           assert.deepEqual(session.decision_context?.reality_facts,beforeSecond.decision_context?.reality_facts);
           assert.deepEqual(session.decision_context?.constraints,beforeSecond.decision_context?.constraints);
@@ -6536,6 +6740,14 @@ async function runPreviewInterviewSmoke() {
           if(editProbe==="ambiguous") {
             await post(answer.options![0]);
             assert.equal(requests.at(-1),"pending_control");
+            if (replayMax) {
+              await capture.sse_collect;
+              held.release();
+              await Promise.all(drains);
+              assert.equal(pfaCalls,1);
+              assert.deepEqual(events.slice(1).map(x=>x.evidence.analysis),[[],[]]);
+              console.log("QA12 clarification and selection skipped PFA");
+            }
             assert.equal(requests.length,3);
             assert.equal(session.decision_understanding?.last_sent_question?.question_text,timelinePrompt.question);
             assert.deepEqual(lastAssistant(session)?.options,timelineReplies.map(row=>row.value));
@@ -6775,6 +6987,12 @@ async function runPreviewInterviewSmoke() {
       const secondFacts = session.decision_context!.reality_facts.filter(
         row=>row.source_turn_id==="local_turn_1");
       assert.equal(secondFacts.length,1);
+      if (reviewProbe) {
+        assert.deepEqual(repairs,[]);
+        const src=session.intake_answer_sources?.find(r=>r.source_turn_id==="local_turn_1");
+        assert.ok(src);
+        assert.equal(src.volunteered_bindings?.length ?? 0,0);
+      }
       assert.equal(secondFacts[0].statement,"cost stable income and career development opportunities");
       const {sessionToPojuChatMessages}=await import("../lib/poju/chat-transcript-messages");
       const bubbles=sessionToPojuChatMessages({session,deliveryPageActive:false,paintPendingUser:null});

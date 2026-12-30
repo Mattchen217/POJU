@@ -34,7 +34,7 @@ type Run = (services?: InterviewServices) => Promise<Turn>;
 
 // Per-request controller. Never retained after the request.
 type Draft = NonNullable<Parameters<typeof commitAuthoritativeSessionUpdate>[0]["preview"]>;
-function createInterview(draft: Draft) {
+function createInterview(draft: Draft, modelLed: boolean) {
   let freezeKey: string | undefined;
   let owner: { id: string; generation: number } | undefined;
   let busy = false;
@@ -86,7 +86,7 @@ function createInterview(draft: Draft) {
     let accepted = false;
     try {
       const result = await turn({
-        lightInterviewPrimaryE1: { lunaCaller: callQaGptLunaJson, allowOutputCorrection: true },
+        lightInterviewPrimaryE1: { modelLed, lunaCaller: callQaGptLunaJson, allowOutputCorrection: true },
         lightInterviewDeliveryPolicy: createLightInterviewDeliveryPolicyHook(),
         lightInterviewD1Candidate: {
           canAcceptExistingAnswer,
@@ -153,6 +153,7 @@ const domain = "poju-interview-preview-v1";
 type Candidate = {
   scope: string; generation: number; prior: string | null; turn: string;
   session: POJUSessionState; review: ReturnType<Interview["checkpoint"]>;
+  dialogue?: 2;
   retry?:true;
   action: ReturnType<Interview["button"]>; schema?: string;
 };
@@ -240,9 +241,12 @@ export async function websiteInterview(req: Request, body: RequestBody, stream: 
   }
   await assertRecordAllowsIntake(record,record.revision,Date.now());
   const draft = { scope, prior:stamp.witness, witness:null, prepareOnly:true };
-  const live = createInterview(draft);
+  // Pinned by the first signed browser checkpoint, never by request flags.
+  ensure(!saved || saved.dialogue === undefined || saved.dialogue === 2);
+  const modelLed = !saved || saved.dialogue === 2;
+  const live = createInterview(draft, modelLed);
   if (saved) live.restore(saved.session, generation, saved.review);
-  const base = {scope,generation,prior:stamp.witness};
+  const base = {scope,generation,prior:stamp.witness,...(modelLed ? {dialogue:2 as const} : {})};
   const retry = body.preview_op === "retry";
   if (body.preview_op && !retry) {
     ensure(!stream && saved && saved.action && !stamp.editing);

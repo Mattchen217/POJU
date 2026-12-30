@@ -11,7 +11,7 @@ import type { UserProfile } from "@/lib/profile/types";
 import { POJUIntakeTerminalError } from "@/lib/poju/intake-terminal";
 import { executeAuthoritativeChatTurn } from "@/lib/poju/session-authority/chat";
 import { SessionAuthorityError } from "@/lib/poju/session-authority/lifecycle";
-import { buildQaWaitStatusText } from "@/lib/poju/qa-gpt-luna/wait-status";
+import { chatMilestone } from "@/lib/poju/qa-gpt-luna/wait-status";
 import {
   createPersonalFeatureAnalysisBridge,
   runWithPersonalFeatureAnalysisBridgeAsync,
@@ -36,7 +36,7 @@ function sseEncode(encoder: TextEncoder, payload: Record<string, unknown>): Uint
   return encoder.encode(`data: ${JSON.stringify(payload)}\n\n`);
 }
 
-/** SSE stream for POJU chat — live GPT-6 Luna reasoning summary + final authoritative payload. */
+/** SSE stream for POJU chat — public milestones and final authoritative payload only. */
 export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSignal,
   interview?: import("./session-authority/local-interview").WebsiteRunner,
 ): Response {
@@ -67,22 +67,14 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
           body.session,
           String(body.locale ?? "en"),
         );
-        const userStatement =
-          typeof body.user_message === "string" ? body.user_message : "";
-        // Layer-1: immediate real phase — message accepted by this invoke.
-        send({
-          type: "wait_status",
-          stage: "message_received",
-          text: buildQaWaitStatusText({
-            stage: "message_received",
-            locale: sessionLang,
-            user_statement: userStatement,
-          }),
-          request_id: body.session.session_id,
-          call_id: null,
-          phase_name: "chat_turn",
+        const milestone = (stage: string) => send({
+          type: "wait_status", stage, text: chatMilestone(stage,sessionLang),
+          request_id:body.session!.session_id,
         });
-        let emittedModelOutputStarted = false;
+        milestone("message_received");
+        let activeCall: string | undefined;
+        let active = false;
+        let writing = false;
         analysisBridge = createPersonalFeatureAnalysisBridge();
         // Replaying the same signed input only replaces the failed Primary.
         if (interview?.retry) analysisBridge.beginParallel = () => {};
@@ -93,94 +85,27 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
               interview,
               signal: reqSignal,
               reasoning_summary: {
-                onDelta: (event) => {
-                  // Summary deltas update the single-line UI only after client-side
-                  // filter accepts them. Do NOT emit a Layer-1 stage that claims
-                  // "final answer started" — that belongs to model_output_started.
-                  send({
-                    type: "reasoning_summary_delta",
-                    call_id: event.call_id,
-                    phase_name: event.phase_name,
-                    request_id: event.request_id ?? null,
-                    delta: event.delta,
-                    item_id: event.item_id ?? null,
-                    summary_index:
-                      typeof event.summary_index === "number"
-                        ? event.summary_index
-                        : null,
-                    mode: event.mode ?? "append",
-                  });
-                },
-                onDone: (event) => {
-                  send({
-                    type: "reasoning_summary_done",
-                    call_id: event.call_id,
-                    phase_name: event.phase_name,
-                    request_id: event.request_id ?? null,
-                  });
-                },
-                onReset: (event) => {
-                  send({
-                    type: "reasoning_summary_reset",
-                    call_id: event.call_id,
-                    phase_name: event.phase_name,
-                    request_id: event.request_id ?? null,
-                  });
-                },
                 onModelCall: (event) => {
-                  send({
-                    type:
-                      event.status === "started"
-                        ? "model_call_started"
-                        : event.status === "completed"
-                          ? "model_call_completed"
-                          : "model_call_failed",
-                    call_id: event.call_id,
-                    phase_name: event.phase_name,
-                    request_id: event.request_id ?? null,
-                    status: event.status,
-                  });
                   if (event.status === "started") {
-                    send({
-                      type: "wait_status",
-                      stage: "model_submitted",
-                      text: buildQaWaitStatusText({
-                        stage: "model_submitted",
-                        locale: sessionLang,
-                        user_statement: userStatement,
-                      }),
-                      request_id: event.request_id ?? null,
-                      call_id: event.call_id,
-                      phase_name: event.phase_name,
-                    });
+                    activeCall = event.call_id;
+                    active = writing = false;
+                    milestone("model_submitted");
+                  } else if (event.call_id === activeCall) activeCall = undefined;
+                },
+                onDelta: (event) => {
+                  if (!active && !writing && activeCall && event.call_id === activeCall && event.delta.trim()) {
+                    active = true;
+                    milestone("model_active");
                   }
                 },
                 onModelOutputStarted: (event) => {
-                  if (emittedModelOutputStarted) return;
-                  emittedModelOutputStarted = true;
-                  send({
-                    type: "wait_status",
-                    stage: "model_output_started",
-                    text: buildQaWaitStatusText({
-                      stage: "model_output_started",
-                      locale: sessionLang,
-                      user_statement: userStatement,
-                    }),
-                    request_id: event.request_id ?? null,
-                    call_id: event.call_id,
-                    phase_name: event.phase_name,
-                  });
+                  if (!writing && activeCall && event.call_id === activeCall) {
+                    writing = true;
+                    milestone("model_output_started");
+                  }
                 },
-                onWaitStatus: (event) => {
-                  send({
-                    type: "wait_status",
-                    stage: event.stage,
-                    text: event.text,
-                    request_id: event.request_id ?? null,
-                    call_id: event.call_id ?? null,
-                    phase_name: event.phase_name ?? null,
-                  });
-                },
+                onDone: () => {},
+                onReset: () => {},
               },
             }),
         );

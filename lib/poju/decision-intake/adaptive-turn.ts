@@ -25,12 +25,14 @@ import { buildProductionNaValidationContextFromSession } from "@/lib/poju/decisi
 import { persistDcLifecycleChange } from "@/lib/poju/decision-context/production-dc-lifecycle";
 import {
   activeTargets,
+  LONG_ANSWER_ASPECT_TEXT,
   answerEventFromModelDraft,
   extractGroundedProposedDecisionTarget,
   type LightInterviewD1CorrectionValidator,
 } from "./answer-interpretation";
-import { bindPartialAnswerRefinement, type PartialAnswerRefinement, type LightInterviewAnswerAcceptResult } from "./light-interview-delivery-readiness";
+import { bindPartialAnswerRefinement, inspectLightInterviewDeliveryReadiness, type PartialAnswerRefinement, type LightInterviewAnswerAcceptResult } from "./light-interview-delivery-readiness";
 import type { LightInterviewVolunteeredEvidenceItem } from "./light-interview-evidence";
+import { mayBindAdditionalEvidence, modelProposal } from "./interview-orchestrator";
 import { applyAnswerEventToSessionDc } from "./apply-answer-to-dc";
 import {
   applyPrimaryQaToUnderstandingState,
@@ -965,6 +967,7 @@ export type AdaptiveTurnTestHooks = {
    * environment switches.
    */
   lightInterviewPrimaryE1?: {
+    modelLed?: boolean;
     allowOutputCorrection?: boolean;
     lunaCaller: PrimaryQaLunaCaller;
     /**
@@ -1223,6 +1226,7 @@ type Di21PrimaryRequestScope = {
   continuation?: PrimaryQaModelOutput;
   committedAspectTurn?:string;
   clarificationLead?: string;
+  repairConflict?: LightInterviewPrimaryTurnResult["repairConflict"];
   clarification?: LightInterviewPrimaryTurnResult["clarification"];
   alternative?: LightInterviewPrimaryTurnResult["alternative"];
   /** True after generatePrimaryQaTurn was attempted (success or failure). */
@@ -1372,6 +1376,7 @@ async function invokeDedicatedLightInterviewPrimary(input: {
   legal_candidates: ReturnType<typeof buildLegalCandidatesForUnderstanding>;
   test_hooks?: AdaptiveTurnTestHooks;
   expectedFlow: DedicatedLightInterviewFlow;
+  scope?: Di21PrimaryRequestScope;
 }): Promise<PrimaryQaResult & Pick<LightInterviewPrimaryTurnResult,"continuation">> {
   const e1Hook = input.test_hooks?.lightInterviewPrimaryE1;
   if (!e1Hook) {
@@ -1405,6 +1410,9 @@ async function invokeDedicatedLightInterviewPrimary(input: {
       input.locale?.trim() || input.session.locked_output_locale || "zh",
     init_only: false,
     now: input.now,
+    modelLed: e1Hook.modelLed,
+    allowOutputCorrection: e1Hook.modelLed && e1Hook.allowOutputCorrection,
+    onQuestionRepair:repair=>{if (input.scope) input.scope.repairQuestion=repair;},
     signal: input.signal,
     lunaCaller: e1Hook.lunaCaller,
   });
@@ -1479,15 +1487,59 @@ export async function runAdaptiveQuestionTurn(
       const control = closed.session.pending_intake_control;
       const item = control && nextPendingControlItem(control);
       const choiceSet = primaryScope.clarification;
+      const modelLed = input.test_hooks?.lightInterviewPrimaryE1?.modelLed;
       const matches = choiceSet && isIntakeControlPlan(closed.plan) &&
         control?.clarification_plan_id === closed.plan.plan_id &&
         item?.kind === "unresolved_aspect" && item.source_turn_id === input.source_turn_id &&
         item.text === choiceSet.aspect && closed.authorized_question.includes(item.text);
+      if (modelLed && matches && control && closed.understanding) {
+        // Retain the item's source, plan id, budget and claim. The same
+        // question must reach the transcript, the plan and the next ASR.
+        const plan = {...closed.plan,question_text:choiceSet.aspect};
+        const session = sessionWithIntakeControlPlan(closed.session,
+          {...control,clarification_plan:plan},plan);
+        return {...closed,session,plan,understanding:session.decision_understanding!,
+          authorized_question:plan.question_text,model_response_text:primaryScope.clarificationLead,
+          suggested_replies:choiceSet.suggestions};
+      }
+      if (modelLed && closed.plan.conflict_clarification && closed.understanding) {
+        const target = closed.plan.conflict_clarification;
+        const dc = closed.session.decision_context;
+        const facts = target.fact_ids.map(id=>dc?.reality_facts.find(f=>f.fact_id===id));
+        // Cite the actual alternatives required by the conflict guard; never
+        // splice ordinary suggestions into an unrelated conflict question.
+        if (closed.answer_event?.classification==="contradiction" &&
+            facts.every(f=>f?.statement.trim()) &&
+            facts.some(f=>f?.source_turn_id===input.source_turn_id)) {
+          const pair = choiceSet ?? await primaryScope.repairConflict?.(facts.map(f=>f!.statement));
+          if (!pair || input.signal?.aborted) {
+            return {...closed, ...stageModelTurn(closed.session,closed.understanding),outcome:"planner_blocked",
+              model_response_text:primaryScope.clarificationLead,suggested_replies:undefined,
+              ask_error:"conflict_question_unavailable"};
+          }
+          const question = facts.map(f=>"“"+f!.statement+"”").join("\n")+"\n\n"+pair.aspect;
+          const plan = {...closed.plan,question_text:question};
+          const understanding = {...closed.understanding,next_question_plan:plan};
+          return {...closed,plan,understanding,authorized_question:question,
+            session:withUnderstanding(closed.session,understanding,plan,null),
+            model_response_text:primaryScope.clarificationLead,suggested_replies:pair.suggestions};
+        }
+      }
       return { ...closed, model_response_text: primaryScope.clarificationLead,
         suggested_replies: matches ? choiceSet.suggestions : undefined };
     }
-    // Only the marked terminal turn may request a fresh ordinary plan.
-    // A rejected pending item is an audited non-write, not a storage failure.
+    // New interviews have just one final ask owner, including after a
+    // successful clarification. Only a committed resolution can release
+    // the conditional pair. A retry or rejected item has no such marker.
+    if (input.test_hooks?.lightInterviewPrimaryE1?.modelLed &&
+        primaryScope.committedAspectTurn === input.source_turn_id && !closed.persist_error &&
+        !isActivePendingAnswerResolution(closed.session.pending_answer_resolution) &&
+        !isActivePendingIntakeControl(closed.session.pending_intake_control) &&
+        !closed.plan?.conflict_clarification) {
+      primaryScope.primaryOutput = primaryScope.continuation ?? primaryScope.primaryOutput;
+      return await enrichOrdinaryTurnWithUnderstandingModel(closed,input,primaryScope);
+    }
+    // Older pending-bind items keep the original idempotency proof.
     const resume = primaryScope.continuation;
     if (resume && input.source_turn_id && closed.understanding &&
         (!closed.persist_error || closed.persist_error === "pending_answer_resolution_rejected") &&
@@ -1996,6 +2048,54 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
   // primaryScope is request-scoped (passed from runAdaptiveQuestionTurn), never a module Map.
   // Never invent a second Primary when this turn was an idempotent / early-exit path,
   // or when a special-path Primary was already invoked and then discarded.
+  // One decision for a new signed interview: the model owns the pair,
+  // the existing final validator alone can issue a plan. No ranked plan,
+  // intermediate semantic vote, or fallback to legacy generation.
+  const deliver = async (proposal: PrimaryQaModelOutput): Promise<AdaptiveTurnResult> => {
+    const gaps = preAskPolicy?.material_gap_need_ids ?? [];
+    const primary = modelProposal(proposal, gaps, primaryScope.alternative);
+    const applied = applyPrimaryQaToUnderstandingState(understanding, null, {
+      ...primary, question_preferences: [],
+      investigation_path: syncInvestigationPathToNeed({
+        path: primary.investigation_path, need_id: null, formal_question: null,
+        reason: "pending_final_ask_validation",
+      }),
+    }, decision_question_current);
+    const authorize = (output: PrimaryQaModelOutput, state = result) =>
+      continueEnrichAfterPrimary({
+        input, result:state, legal_candidates, intake_layer, primaryOutput:output,
+        understanding:state === result ? applied.understanding : state.session.decision_understanding!,
+        refinement:primaryScope.refinement,
+        must_ask:state !== result || preAskPolicy?.continue_ordinary_ask === true,
+      });
+    const delivery = await authorize(primary);
+    const repair = primaryScope.repairQuestion;
+    if (!repair || result.persist_error || input.signal?.aborted) return delivery;
+    const repairSlot = async (ids: readonly string[], state: AdaptiveTurnResult) => {
+      const pair = await repair(ids, primary.investigation_path.selected_need_id ?
+        "unavailable_need" : "missing_question");
+      if (!pair || input.signal?.aborted || !state.session.decision_understanding) return;
+      const fixed = await authorize({...primary,...pair},state);
+      if (fixed.authorized_question) return fixed;
+    };
+    const opening = input.test_hooks?.lightInterviewOpeningCapture;
+    if (input.init_only && opening) {
+      // Bootstrap must first bind opening evidence and inspect the actual DC.
+      opening.repairPlan = (session,ids) => repairSlot(ids,{...result,session});
+    } else if (!delivery.authorized_question && preAskPolicy?.continue_ordinary_ask) {
+      const reason = delivery.formal_ask_audit?.reason;
+      if (reason === "selected_need_outside_current_report_gaps" ||
+          reason === "must_ask_without_primary_selection" ||
+          reason?.startsWith("formal_question_") ||
+          reason?.startsWith("scope_budget_reject:dir_depth_exhausted")) {
+        return await repairSlot(gaps,result) ?? delivery;
+      }
+    }
+    return delivery;
+  };
+  const modelLed = input.test_hooks?.lightInterviewPrimaryE1?.modelLed;
+  if (modelLed && primaryScope.primaryOutput) return deliver(primaryScope.primaryOutput);
+  if (modelLed && !input.init_only) return result;
   let stashed = primaryScope.primaryOutput;
   const alternative = primaryScope.alternative;
   const alternateId = alternative?.investigation_path.selected_need_id;
@@ -2234,6 +2334,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       init_only: true,
       now: input.now,
       signal: input.signal,
+      modelLed: e1Hook.modelLed,
       allowOutputCorrection: e1Hook.allowOutputCorrection,
       onQuestionRepair: repair => { primaryScope.repairQuestion = repair; },
       lunaCaller: e1Hook.lunaCaller,
@@ -2298,6 +2399,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     };
   }
   stashPrimaryOutput(primaryScope, primary.output);
+  if (modelLed) return deliver(primary.output);
 
   {
     const readinessCanAskInit = understanding.readiness.can_ask !== false;
@@ -3317,6 +3419,7 @@ async function runAdaptiveQuestionTurnInner(
         legal_candidates: legalPre,
         test_hooks: input.test_hooks,
         expectedFlow: "conflict_clarification",
+        scope: primaryScope,
       });
       if (!primary.ok) {
         discardPrimaryOutput(primaryScope);
@@ -3378,8 +3481,9 @@ async function runAdaptiveQuestionTurnInner(
         return conflictProtection.result;
       }
       current = conflictProtection.session;
-      discardPrimaryOutput(primaryScope);
-      return applyConflictClarificationFromPrimary({
+      const modelLed = input.test_hooks?.lightInterviewPrimaryE1?.modelLed;
+      if (!modelLed) discardPrimaryOutput(primaryScope);
+      const resolved = await applyConflictClarificationFromPrimary({
         current,
         original: failureSession,
         statement,
@@ -3391,12 +3495,22 @@ async function runAdaptiveQuestionTurnInner(
         model_response_text: primary.output.response.response_text,
         suggested_replies: primary.output.response.suggested_replies,
         buildUnderstanding,
-        planFromState,
+        planFromState: modelLed ? stageAfterResolution : planFromState,
         withUnderstanding,
         outcomeFromPlanResult,
         errorText,
         persistOverride: input.test_hooks?.conflictClarifyPersist,
       });
+      if (modelLed && !resolved.persist_error &&
+          isConflictClarificationTurnAlreadyApplied(resolved.session,input.source_turn_id,clarifyTarget)) {
+        primaryScope.committedAspectTurn=input.source_turn_id;
+        primaryScope.primaryOutput=primary.output;
+        const next=primary.continuation;
+        if (next) primaryScope.continuation={...primary.output,
+          investigation_path:syncInvestigationPathToNeed({path:emptyInvestigationPath(),
+            need_id:next.need_id,formal_question:next.question,reason:next.reason})};
+      }
+      return resolved;
     }
 
     // Committed source_turn already visible on the inbound DC: short-circuit
@@ -3499,7 +3613,7 @@ async function runAdaptiveQuestionTurnInner(
         locale: input.locale,
         signal: input.signal,
         buildUnderstanding,
-        planFromState,
+        planFromState: input.test_hooks?.lightInterviewPrimaryE1?.modelLed ? stageAfterResolution : planFromState,
         test_hooks: input.test_hooks,
         primaryScope,
       });
@@ -3592,7 +3706,7 @@ async function runAdaptiveQuestionTurnInner(
         understandingPre.current_understanding?.decision_question ?? null,
       locale: input.locale,
       signal: input.signal,
-      eligible: true,
+      eligible: !e1Hook?.modelLed,
       testLunaCaller: ordinaryCandidateE1
         ? e1Hook?.personalFeatureLunaCaller
         : undefined,
@@ -3619,6 +3733,7 @@ async function runAdaptiveQuestionTurnInner(
         init_only: false,
         now: input.now,
         signal: input.signal,
+        modelLed: e1Hook.modelLed,
         allowOutputCorrection: e1Hook.allowOutputCorrection,
         onQuestionRepair: repair => { primaryScope.repairQuestion = repair; },
         lunaCaller: e1Hook.lunaCaller,
@@ -3634,6 +3749,7 @@ async function runAdaptiveQuestionTurnInner(
         }
         primaryScope.alternative = e1.alternative;
         primaryScope.clarification = e1.clarification;
+        primaryScope.repairConflict = e1.repairConflict;
         e1VerifiedByproducts = {
           volunteered_evidence: e1.volunteered_evidence,
           correction: e1.correction,
@@ -3770,11 +3886,13 @@ async function runAdaptiveQuestionTurnInner(
         if (
           volunteeredItems &&
           volunteeredItems.length > 0 &&
-          d1Candidate.volunteeredWritesAllowed({
+          (!dedicatedActive && input.test_hooks?.lightInterviewPrimaryE1?.modelLed
+            ? mayBindAdditionalEvidence(answer_event)
+            : d1Candidate.volunteeredWritesAllowed({
             classification: answer_event.classification,
             unresolved_count: answer_event.unresolved_items.length,
             dedicated_active: dedicatedActive,
-          })
+          }))
         ) {
           const merged = d1Candidate.mergeVolunteeredWrites({
             event: answer_event,
@@ -3833,9 +3951,10 @@ async function runAdaptiveQuestionTurnInner(
       });
     }
     current = recordAnswerInterpretation(current, input.source_turn_id, answer_event, input.now);
-    const pendingUnresolved = continuableUnresolvedItems(
-      answer_event.unresolved_items,
-    );
+    // Keep field-level rejection audit without asking users to resolve
+    // internal role codes. Model-authored unresolved aspects use intake control.
+    const pendingUnresolved = input.test_hooks?.lightInterviewPrimaryE1?.modelLed
+      ? [] : continuableUnresolvedItems(answer_event.unresolved_items);
 
     // Not an answer to the sent question: write nothing, charge nothing, and
     // re-present the same authorized question (same plan_id → no new budget).
@@ -3969,7 +4088,8 @@ async function runAdaptiveQuestionTurnInner(
           now: input.now,
           last_answer_event_id: answer_event.event_id,
         });
-        const planned = await planFromState(current, understanding, input.now);
+        const planned = input.test_hooks?.lightInterviewPrimaryE1?.modelLed
+          ? stageModelTurn(current, understanding) : await planFromState(current, understanding, input.now);
         return {
           session: planned.session,
           outcome: outcomeFromPlanResult(planned),
@@ -4071,7 +4191,24 @@ async function runAdaptiveQuestionTurnInner(
         current = refundSentQuestion(current);
       }
 
-      current = attachIntakeControlFromEvent(current, answer_event, statement, input.now);
+      // Keep partial-answer notes in the source audit. When the model already
+      // supplied a usable follow-up, do not schedule a second, templated ask.
+      // Dedicated clarification, truncation and all other controls retain priority.
+      let controlEvent = answer_event;
+      if (input.test_hooks?.lightInterviewPrimaryE1?.modelLed && proposedDetail &&
+          primaryScope.primaryOutput && !primaryScope.clarification && !persist_error &&
+          answer_event.control_items?.length && answer_event.control_items.every(item =>
+            item.kind === "unresolved_aspect" && item.text !== LONG_ANSWER_ASPECT_TEXT)) {
+        const refinement = bindPartialAnswerRefinement(current, input.source_turn_id, proposedDetail, true);
+        const check = await inspectLightInterviewDeliveryReadiness({
+          session: current, answered_source_turn_id: input.source_turn_id, now: input.now,
+          persist_ok: true, refinement,
+        });
+        if (check.can_send_another_ordinary_question && check.material_gap_need_ids.includes(proposedDetail.need_id)) {
+          controlEvent = { ...answer_event, control_items: [] };
+        }
+      }
+      current = attachIntakeControlFromEvent(current, controlEvent, statement, input.now);
       if (pendingUnresolved.length > 0) {
         discardPrimaryOutput(primaryScope);
         current = finishPendingFromEvent(current, answer_event, statement, input.now);
@@ -4127,7 +4264,9 @@ async function runAdaptiveQuestionTurnInner(
     let deliveryPlanOpts: LightInterviewDeliveryPlanOpts | null = null;
     if (input.test_hooks?.lightInterviewDeliveryPolicy) {
       if (proposedDetail && !persist_error && primaryScope.primaryOutput) {
-        primaryScope.refinement = bindPartialAnswerRefinement(current, input.source_turn_id, proposedDetail);
+        primaryScope.refinement = bindPartialAnswerRefinement(
+          current, input.source_turn_id, proposedDetail, input.test_hooks.lightInterviewPrimaryE1?.modelLed,
+        );
       }
       const postDcPolicy = await deriveLightInterviewDeliveryPolicy({
         refinement: primaryScope.refinement,
@@ -4147,12 +4286,9 @@ async function runAdaptiveQuestionTurnInner(
         };
       }
     }
-    const planned = await planFromState(
-      current,
-      understanding0,
-      input.now,
-      deliveryPlanOpts,
-    );
+    const stage = input.test_hooks?.lightInterviewPrimaryE1?.modelLed
+      ? stageAfterResolution : planFromState;
+    const planned = await stage(current, understanding0, input.now, deliveryPlanOpts);
     return {
       session: planned.session,
       outcome: outcomeFromPlanResult(planned),
@@ -4245,6 +4381,26 @@ async function runAdaptiveQuestionTurnInner(
     };
   }
 }
+
+// An intermediate state is not a send. Keep the actual last sent question
+// as evidence until a new plan passes the final send guard.
+function stageModelTurn(session: POJUSessionState, understanding: UnderstandingState) {
+  const u = {...understanding, next_question_plan:null};
+  return {session:withUnderstanding(session,u,null,null), understanding:u,
+    plan:null, authorized_question:null, planner_block:null};
+}
+
+const stageAfterResolution: typeof planFromState = async (session, understanding, now, policy) => {
+  if (session.decision_context?.conflicts.some(c => c.state === "open")) {
+    // The conflict writer owns the actual ids. Reuse its guarded candidate
+    // binding only; a ranked ordinary question must never escape from here.
+    const bound = await planFromState(session, understanding, now, policy);
+    if (bound.plan?.conflict_clarification) return bound;
+    return {...stageModelTurn(session, understanding),
+      planner_block: {reason_code: "conflict_binding_unavailable", detail: "no_bound_target"}};
+  }
+  return stageModelTurn(session, understanding);
+};
 
 async function planFromState(
   session: POJUSessionState,
@@ -5911,7 +6067,9 @@ async function handlePendingIntakeControlTurn(input: {
         ),
       };
       current = attachIntakeControlFromEvent(current, followUpEvent, input.statement, input.now);
-      current = finishPendingFromEvent(current, answer_event, input.statement, input.now);
+      if (!input.test_hooks?.lightInterviewPrimaryE1?.modelLed) {
+        current = finishPendingFromEvent(current, answer_event, input.statement, input.now);
+      }
     }
     const pending = current.pending_answer_resolution;
     if (isActivePendingAnswerResolution(pending)) {
@@ -5997,6 +6155,7 @@ async function handlePendingIntakeControlTurn(input: {
       legal_candidates: legalPre,
       test_hooks: input.test_hooks,
       expectedFlow: "pending_control",
+      scope: input.primaryScope,
     });
     if (!primary.ok) {
       discardPrimaryOutput(input.primaryScope);
@@ -6524,9 +6683,9 @@ async function handlePendingIntakeControlTurn(input: {
   // Only a committed answer to this specific clarification can advance.
   const primary=input.primaryScope.primaryOutput;
   if (resolving.kind==="unresolved_aspect" && persisted.kind==="committed" &&
-      conditionalAsk && primary && lightInterviewCandidateHooksComplete(input.test_hooks)) {
+      primary && lightInterviewCandidateHooksComplete(input.test_hooks)) {
     input.primaryScope.committedAspectTurn=input.source_turn_id;
-    input.primaryScope.continuation={
+    if (conditionalAsk) input.primaryScope.continuation={
       ...primary,
       investigation_path:syncInvestigationPathToNeed({
         path:emptyInvestigationPath(),need_id:conditionalAsk.need_id,

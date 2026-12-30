@@ -2962,7 +2962,11 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           item.item_id === control.resolving_item_id && item.kind === "unresolved_aspect" &&
           item.source_turn_id === messagesWithUser.at(-1)?.client_id &&
           plan.question_text.includes(item.text));
-      if ((!keepClarificationAsk || matchedAspect) && !plan.conflict_clarification &&
+      const pairedConflict = candidateComplete && interviewDeps?.lightInterviewPrimaryE1?.modelLed &&
+        plan.conflict_clarification && m1CollectingTurn.answer_event?.classification === "contradiction" &&
+        m1CollectingTurn.plan?.plan_id === plan.plan_id &&
+        m1CollectingTurn.plan.question_text === plan.question_text && replyOptions?.length === 3;
+      if (((!keepClarificationAsk || matchedAspect) && !plan.conflict_clarification || pairedConflict) &&
           m1EffectiveAuthorized === plan.question_text.trim()) {
         matchedOptionsPlanId = plan.plan_id;
       }
