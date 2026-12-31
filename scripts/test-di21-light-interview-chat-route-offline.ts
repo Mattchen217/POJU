@@ -5766,6 +5766,7 @@ const term = "The new term starts in September.";
 const legacyProbe=process.argv.includes("--qa12-legacy");
 const reviewProbe=process.argv.includes("--qa12-review");
 const schoolAnswer = schoolTurn.suggestions[0].complete_answer;
+const repeatInvalid = process.argv.includes("--qa14");
 const editProbe=process.argv.find(v=>v.startsWith("--edit="))?.slice(7);
 // Public input supplied by the user. Only the input is historical; model output below is synthetic.
 const careInput="He lives alone, I see him about once a week, and he currently manages most day-to-day tasks without regular help.He lives alone and manages most day-to-day tasks without regular help. I call him several times a week and visit him about once a month.";
@@ -5852,7 +5853,7 @@ async function runPreviewInterviewSmoke() {
   const clean = installChatFetchProbe(capture,{asyncSse: replayMax});
   const held = createE2CReleaseGate();
   const drains:Promise<unknown[]>[]=[];
-  const events = Array.from({length:rentProbe || editProbe ? 3 : 2},()=>createE2CTurnEvidence());
+  const events = Array.from({length:repeatInvalid ? 4 : rentProbe || editProbe ? 3 : 2},()=>createE2CTurnEvidence());
   const waits:string[][] = events.map(()=>[]);
   let pfaCalls=0;
   const route = globalThis.fetch;
@@ -6050,7 +6051,7 @@ async function runPreviewInterviewSmoke() {
       intake_protection:{kind:"valid_answer",evidence_summary:statement},
       volunteered_evidence:[{kind:"reality_fact",role_code:"option",need_id:schoolFollowup.next.need_id,
         source_quote:statement,certainty:"explicit"}],
-    } : refinementProbe ? structuredClone((careProbe?[familyPriorities,priorLimitQuestion,probePartial,probeNext]:[probeOpening,probePartial,probeNext])[requests.length-1]) : editProbe && (mode==="pending_control" || (noisy && requests.length===2))
+    } : refinementProbe ? structuredClone((careProbe?[familyPriorities,priorLimitQuestion,probePartial,probeNext]:[probeOpening,probePartial,probeNext])[requests.length-1]) : editProbe && (mode==="pending_control" || (noisy && (requests.length===2 || (repeatInvalid && requests.length===3))))
       ? fixture.syntheticLightSpecialOutput({
         request:req,statement,locale:"en",
         classification:noisy?(editProbe==="noise"?"invalid_input":"off_topic"):"clear_answer",
@@ -6060,7 +6061,8 @@ async function runPreviewInterviewSmoke() {
       request:req,statement,locale:"en",classification:"estimate",protectionKind:"valid_uncertain",
       changes:[e2dLocatedChange({statement,quote:statement,role:req.last_question!.role_codes[0],certainty:"estimated"})],
       authorizedNeedIds:req.last_question!.need_ids,authorizedRoleCodes:req.last_question!.role_codes,
-    }) : contextProbe ? contextTurn : familyReplay && requests.length === 1 ? familyTurn : contractProbe && requests.length <= 2 ? (requests.length === 1 ? schoolTurn : postWrite ? staleFollowup : schoolFollowup) : replayQuality && requests.length===1 ? max3First
+    }) : repeatInvalid && noisy && requests.length === 4 ? structuredClone(schoolFollowup)
+      : contextProbe ? contextTurn : familyReplay && requests.length === 1 ? familyTurn : contractProbe && requests.length <= 2 ? (requests.length === 1 ? schoolTurn : postWrite ? staleFollowup : schoolFollowup) : replayQuality && requests.length===1 ? max3First
       : replayQuality && requests.length===2 ? max3Second
       : replayQuality || familyReplay || contractProbe ? fixture.d1BuildOrdinarySyntheticTurn({
           request:req,statement,locale:"en",classification:"clear_answer",protectionKind:"valid_answer",
@@ -6193,6 +6195,15 @@ async function runPreviewInterviewSmoke() {
       assert.ok(JSON.stringify(b).includes("Include root personal_analysis"));
       Object.assign(output,{personal_analysis:requests.length===2 && !editProbe ?
         {source_quote:statement,angle:"New trade-off between protected personal time and financial flexibility"} : null});
+    }
+    if (repeatInvalid && noisy && requests.length > 1) {
+      if (requests.length === 4) {
+        assert.equal(req.last_question?.matches_option,true);
+        assert.equal(statement,schoolAnswer);
+      } else {
+        Object.assign(output,{next:null,suggestions:requests.length===2 ? [] : [{label:"ignore",value:"invalid"}],
+          personal_analysis:{source_quote:statement,angle:"This proposal must not trigger an analysis"}});
+      }
     }
     const response = { id:"gen-local-" + requests.length, status:"completed",
       model:b.model, provider:"Azure", usage:{input_tokens:10,output_tokens:3,total_tokens:13},
@@ -6836,6 +6847,41 @@ async function runPreviewInterviewSmoke() {
             assert.equal(session.intake_protection?.last_kind,editProbe==="noise"?"invalid_unusable":"invalid_off_topic");
             assert.equal(budgetAsked(session),budgetAsked(beforeSecond));
             assert.deepEqual(session.decision_context?.reality_facts,beforeSecond.decision_context?.reality_facts);
+            if (repeatInvalid) {
+              const {deriveActiveComposerOptions}=await import("../lib/poju/composer-options");
+              const {filterVisibleChatMessages}=await import("../lib/poju/chat-transcript-messages");
+              for (const streak of [1,2]) {
+                if (streak===2) await post(editProbe==="noise"?"#%~&^(*":"Can we discuss another subject?");
+                const warning=lastAssistant(session)!;
+                assert.equal(warning.meta?.m1_outcome,"intake_warned");
+                assert.equal(session.intake_protection?.invalid_streak,streak);
+                assert.ok(warning.content.endsWith(schoolTurn.next.question));
+                if(streak===2) assert.match(warning.content,/later/);
+                assert.deepEqual(session.decision_understanding?.last_sent_question,beforeSecond.decision_understanding?.last_sent_question);
+                assert.equal(budgetAsked(session),budgetAsked(beforeSecond));
+                assert.deepEqual(session.decision_context,beforeSecond.decision_context);
+                assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,schoolTurn.next.question);
+                assert.equal(projectDecisionUnderstandingBox(session).progress_percent,projectDecisionUnderstandingBox(beforeSecond).progress_percent);
+                const chips=deriveActiveComposerOptions({visibleMessages:filterVisibleChatMessages(session),composerLocked:false,
+                  sending:false,understandingGatePending:false,deliveryConfirmPending:false});
+                assert.deepEqual(chips,msg.options);
+                console.log("QA14",streak,requests.length,budgetAsked(session),chips?.length);
+                if(streak===2) await post(chips![0]);
+              }
+              assert.equal(session.intake_protection?.invalid_streak,0);
+              assert.equal(requests.length,4);
+              assert.equal(session.decision_context!.reality_facts.filter(f=>f.statement===schoolAnswer).length,1);
+              assert.ok(lastAssistant(session)!.content.includes(schoolFollowup.next.question));
+              assert.deepEqual(repairs,[]);
+              if (replayMax) {
+                await capture.sse_collect;
+                held.release();
+                await Promise.all(drains);
+                assert.equal(pfaCalls,1);
+                assert.deepEqual(events.slice(1).map(x=>x.evidence.analysis),[[],[],[]]);
+              }
+              console.log("QA14_RESUMED",budgetAsked(session),pfaCalls);
+            }
             return;
           }
           assert.ok(answer.meta?.di2_authorized_ask_displayed);

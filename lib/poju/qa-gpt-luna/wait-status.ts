@@ -186,9 +186,9 @@ export function filterReasoningSummaryForUi(
 const turnCopy = {
   preparing: ["Preparing your message…","正在准备消息…","Preparando tu mensaje…","Préparation du message…","Nachricht wird vorbereitet…"],
   message_received: ["Message received. Waiting for analysis…","已收到消息，等待分析…","Mensaje recibido. Esperando el análisis…","Message reçu. En attente de l’analyse…","Nachricht erhalten. Analyse steht aus…"],
-  model_submitted: ["Analysis requested. Waiting for a response…","已请求分析，等待模型响应…","Análisis solicitado. Esperando respuesta…","Analyse demandée. En attente de réponse…","Analyse angefordert. Warte auf Antwort…"],
-  model_active: ["The model is working…","模型正在分析…","El modelo está trabajando…","Le modèle est en cours de traitement…","Das Modell arbeitet…"],
-  model_output_started: ["The model is writing its response…","模型正在生成回复…","El modelo está generando su respuesta…","Le modèle rédige sa réponse…","Das Modell erstellt die Antwort…"],
+  model_submitted: ["Analysis requested. Waiting for a response…","已请求分析，等待 Eastern OS 响应…","Análisis solicitado. Esperando respuesta…","Analyse demandée. En attente de réponse…","Analyse angefordert. Warte auf Antwort…"],
+  model_active: ["Eastern OS is working…","Eastern OS 正在分析…","Eastern OS está trabajando…","Eastern OS est en cours de traitement…","Eastern OS arbeitet…"],
+  model_output_started: ["Eastern OS is writing its response…","Eastern OS 正在生成回复…","Eastern OS está generando su respuesta…","Eastern OS rédige sa réponse…","Eastern OS erstellt die Antwort…"],
   saving: ["Saving this turn…","正在保存本轮对话…","Guardando este turno…","Enregistrement de cet échange…","Dieser Austausch wird gespeichert…"],
   saved: ["Saved","已保存","Guardado","Enregistré","Gespeichert"],
 } as const;

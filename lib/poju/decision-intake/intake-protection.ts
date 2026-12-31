@@ -236,6 +236,7 @@ export function applyIntakeProtection(input: {
   kind: IntakeInputKind;
   nowIso: string;
   turnId: string;
+  keepQuestionOpen?: boolean;
 }): IntakeProtectionDecision {
   const nowMs = Date.parse(input.nowIso);
   const base = { ...input.state };
@@ -329,7 +330,7 @@ export function applyIntakeProtection(input: {
   }
 
   const streak = base.invalid_streak + 1;
-  if (streak <= 1) {
+  if (streak <= 1 || input.keepQuestionOpen) {
     const warned: IntakeProtectionState = {
       ...base,
       invalid_streak: streak,
@@ -424,15 +425,16 @@ export function intakeProtectionUserMessage(
   const question = originalQuestion?.trim();
   switch (decision.action) {
     case "warn_and_reask": {
-      const prompts:Record<string,[string,string]>={
-        zh:["我没能读懂这条消息，请重新输入。","为了让分析符合你的实际情况，请认真回答当前问题。不确定也可以直接说。"],
-        en:["I couldn’t read that message. Please enter your answer again.","Please focus on this question so the analysis reflects your situation. It’s fine to say you’re unsure."],
-        es:["No pude entender el mensaje. Vuelve a escribir tu respuesta.","Por favor, céntrate en esta pregunta para que el análisis refleje tu situación. Puedes decir que no lo sabes."],
-        fr:["Je n’ai pas compris ce message. Saisissez à nouveau votre réponse.","Pour que l’analyse reflète votre situation, répondez à cette question. Vous pouvez dire que vous hésitez."],
-        de:["Ich konnte die Nachricht nicht verstehen. Bitte gib deine Antwort erneut ein.","Bitte bleib bei dieser Frage, damit die Analyse zu deiner Situation passt. Du kannst auch sagen, dass du unsicher bist."],
+      const prompts: Record<string, [string, string, string]> = {
+        zh: ["Eastern OS 无法识别你的输入，请重新输入正确的内容。", "你输入的内容与本次决策对话没有关联。请重新回答下面的问题，这对后续交付的决策报告至关重要。", "如果现在不方便，你可以先暂停，等有空时再回来继续这段对话。"],
+        en: ["Eastern OS couldn’t understand your message. Please enter your answer again.", "That message seems unrelated to this decision. Please focus on this question so your decision report reflects your situation.", "If now isn’t convenient, you can pause and come back to this conversation later."],
+        es: ["Eastern OS no pudo entender el mensaje. Vuelve a escribir tu respuesta.", "El mensaje no parece relacionado con esta decisión. Vuelve a responder a la pregunta para que el informe refleje tu situación.", "Si ahora no te viene bien, puedes hacer una pausa y volver más tarde."],
+        fr: ["Eastern OS n’a pas compris ce message. Saisissez à nouveau votre réponse.", "Ce message semble sans rapport avec votre décision. Merci de répondre à la question pour que le rapport reflète votre situation.", "Vous pouvez faire une pause et reprendre cette conversation plus tard."],
+        de: ["Eastern OS konnte deine Nachricht nicht verstehen. Bitte gib deine Antwort erneut ein.", "Diese Nachricht scheint nicht zu deiner Entscheidung zu gehören. Bitte beantworte die Frage, damit der Bericht deine Situation widerspiegelt.", "Du kannst eine Pause machen und das Gespräch später fortsetzen."],
       };
-      const copy=prompts[locale.toLowerCase().split("-")[0]] ?? prompts.en;
-      return [copy[decision.kind==="invalid_off_topic"?1:0],question].filter(Boolean).join("\n\n");
+      const copy = prompts[locale.toLowerCase().split("-")[0]] ?? prompts.en;
+      const reminder = copy[decision.kind === "invalid_off_topic" ? 1 : 0];
+      return [reminder, decision.state.invalid_streak > 1 && copy[2], question].filter(Boolean).join("\n\n");
     }
     case "lock":
     case "reject_locked": {

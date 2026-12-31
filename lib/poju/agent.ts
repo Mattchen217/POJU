@@ -2590,7 +2590,20 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     const protectText =
       m1CollectingTurn.user_visible_message?.trim() ||
       "This session cannot continue the current question right now.";
+    // Redisplay only the immediately preceding, actually delivered pair.
+    // This is display provenance, not a second authorization or send.
+    const sent = m1CollectingTurn.session.decision_understanding?.last_sent_question;
+    const previous = messagesWithUser.at(-2);
+    const repeated = interviewDeps?.lightInterviewPrimaryE1?.modelLed &&
+      m1CollectingTurn.outcome === "intake_warned" && sent?.plan_id && sent.question_text &&
+      previous?.role === "assistant" && !previous.is_rejected &&
+      previous.meta?.di2_authorized_ask_displayed === true &&
+      previous.meta.di2_authorized_ask_plan_id === sent.plan_id &&
+      previous.content.includes(sent.question_text) && protectText.endsWith(sent.question_text) &&
+      previous.options?.length === 3 && previous.options.every(option => option.trim())
+      ? { planId: sent.plan_id, options: [...previous.options] } : null;
     const protectAssistant: POJUMessage = {
+      ...(repeated ? { options: repeated.options } : {}),
       role: "assistant",
       content: protectText,
       timestamp: nowProtect,
@@ -2631,7 +2644,8 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         ...m1AuditFields(m1CollectingTurn.session, sessionForLlm),
       }),
       session_id: sessionForLlm.session_id,
-      authorized_ask_displayed: false,
+      authorized_ask_displayed: !!repeated,
+      authorized_ask_plan_id: repeated?.planId,
       natural_reply_displayed: false,
       primary_partial: m1CollectingTurn.primary_partial ?? null,
       formal_ask_audit: m1CollectingTurn.formal_ask_audit ?? null,

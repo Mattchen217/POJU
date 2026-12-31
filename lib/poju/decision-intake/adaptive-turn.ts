@@ -430,6 +430,7 @@ function commitIntakeProtectionFromPrimary(input: {
   nowIso: string;
   turnId: string;
   locale: string;
+  keepQuestionOpen?: boolean;
 }): IntakeProtectionCommit {
   const nowMs = Date.parse(input.nowIso);
   const gate = inspectIntakeProtectionGate(
@@ -446,6 +447,7 @@ function commitIntakeProtectionFromPrimary(input: {
   const decision = applyIntakeProtection({
     state: readIntakeProtection(input.session),
     kind: auth.kind,
+    keepQuestionOpen: input.keepQuestionOpen,
     nowIso: input.nowIso,
     turnId: input.turnId,
   });
@@ -3459,6 +3461,7 @@ async function runAdaptiveQuestionTurnInner(
         );
       }
       const conflictProtection = commitIntakeProtectionFromPrimary({
+        keepQuestionOpen: input.test_hooks?.lightInterviewPrimaryE1?.modelLed,
         session: current,
         resolution: primary.output.intake_protection_resolution,
         nowIso: input.now,
@@ -3807,6 +3810,7 @@ async function runAdaptiveQuestionTurnInner(
       );
     }
     const ordinaryProtection = commitIntakeProtectionFromPrimary({
+      keepQuestionOpen: input.test_hooks?.lightInterviewPrimaryE1?.modelLed,
       session: current,
       resolution: primary.output.intake_protection_resolution,
       nowIso: input.now,
@@ -5286,6 +5290,7 @@ async function handlePendingAnswerResolutionTurn(input: {
     });
   }
   const pendingAnswerProtection = commitIntakeProtectionFromPrimary({
+    keepQuestionOpen: input.test_hooks?.lightInterviewPrimaryE1?.modelLed,
     session: current,
     resolution: primary.output.intake_protection_resolution,
     nowIso: input.now,
@@ -6195,6 +6200,7 @@ async function handlePendingIntakeControlTurn(input: {
       };
     }
     const controlProtection = commitIntakeProtectionFromPrimary({
+      keepQuestionOpen: input.test_hooks?.lightInterviewPrimaryE1?.modelLed,
       session: current,
       resolution: primary.output.intake_protection_resolution,
       nowIso: input.now,
