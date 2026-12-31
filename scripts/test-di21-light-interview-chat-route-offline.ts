@@ -5702,6 +5702,38 @@ const schoolTurn = {
 };
 // Captured second turn. The opening and the third (now ordinary) turn use
 // equivalent fixtures, not a forged pending item from a different session.
+const classEstimate=process.argv.includes("--estimate-free");
+const finishEstimate=process.argv.includes("--estimate-finish");
+const estimateProbe=finishEstimate || classEstimate || process.argv.includes("--estimate-path");
+const shopInput="I run a small bike repair business. I'm torn between renting space in a shared workshop a couple of days a week and continuing to do mobile repairs. I want to work fewer hours without losing my regular customers. What should I do?";
+// User supplied second reply. The initial question and middle choice are
+// known, the remaining opening fields are controlled test inputs.
+const shopReply={"answer":{"classification":"estimate","changes":[{"kind":"reality_fact","source_quote":"I work about 35 hours a week: around 20 hours on repairs, 10 hours traveling between customers, and 5 hours on admin.","role_code_hint":"v1/dir/DIR-STATUS-QUO/role/status_quo","certainty":"estimated"}]},"understanding":"You run a small bike repair business and are weighing renting space in a shared workshop a couple of days a week against continuing mobile repairs. You want to reduce your hours without losing regular customers. Your current workload is about 35 hours a week, roughly split into 20 hours of repairs, 10 hours of travel, and 5 hours of admin.","next":{"need_id":"need:dc:DIR-OPT-CONSTRAINTS","question":"What weekly rent and minimum commitment are you considering for the shared workshop, and what limit would feel affordable to you?","reason":"The rent and commitment could determine whether trying the workshop is practical and financially manageable."},"acknowledgment":"Travel takes up a substantial share of your estimated workweek, making the mobile-versus-workshop tradeoff especially concrete.","suggestions":[{"label":"Low cost, flexible","complete_answer":"The space costs $80 a week with a one-month minimum, and I could comfortably afford up to $100 a week."},{"label":"Higher cost, longer commitment","complete_answer":"The space costs $200 a week with a six-month minimum, which is more than I can commit to right now."},{"label":"Still comparing","complete_answer":"I haven't chosen a space yet, but I would consider a month-to-month option costing no more than $150 a week."}],"intake_protection":{"kind":"valid_answer","evidence_summary":"You gave an estimated weekly workload and estimated hours for repairs, travel, and admin."},"need_opinions":[],"personal_analysis":null};
+const shopOpening={...schoolTurn,opening:{disposition:"usable",evidence_summary:"Choosing a repair business format."},
+  understanding:"You want to reduce your working hours while keeping your customers.",
+  acknowledgment:"Keeping regular customers matters as much as freeing up time.",
+  volunteered_evidence:[
+    {need_id:OUTCOME_NEED,role_code:"desired_outcome",kind:"reality_fact",source_quote:"I want to work fewer hours without losing my regular customers.",certainty:"explicit"},
+    {need_id:"need:dc:DIR-OPT-ON-TABLE",role_code:"option",kind:"reality_fact",source_quote:"renting space in a shared workshop a couple of days a week",certainty:"explicit"}],
+  next:{need_id:"need:dc:DIR-STATUS-QUO",question:"About how many hours a week do you currently work, and roughly how are those hours divided between repairs, travel, and admin?",reason:"Current workload is the baseline."},
+  suggestions:[{label:"20 hours",complete_answer:"About 20 hours, including 10 repairing, 8 driving and 2 on admin."},
+    {label:"35 hours",complete_answer:shopReply.answer.changes[0].source_quote},
+    {label:"50 hours",complete_answer:"About 50 hours, including 35 repairing, 10 driving and 5 on admin."}]};
+const stakeQuote="I could lose my regular customers.";
+const estimateInput=finishEstimate ? shopInput+" "+stakeQuote : classEstimate ? schoolInput+" "+schoolTurn.suggestions[0].complete_answer : shopInput;
+const estimateOpening=finishEstimate ? {...shopOpening,volunteered_evidence:[
+  ...shopOpening.volunteered_evidence,{need_id:"need:dc:DIR-DEF-STAKES",role_code:"stakes",kind:"reality_fact",source_quote:stakeQuote,certainty:"explicit"}]} : classEstimate ? {...schoolTurn,
+  volunteered_evidence:[{...shopOpening.volunteered_evidence[0],source_quote:schoolTurn.suggestions[0].complete_answer}],
+  next:{...shopOpening.next,question:"How large is her current class?",reason:"The comparison depends on the current class size."},
+  suggestions:[10,20,30].map(n=>({label:String(n),complete_answer:"There are about "+n+" pupils."})),
+} : shopOpening;
+const estimateText=classEstimate?"I think her class has around 26 children.":shopOpening.suggestions[1].complete_answer;
+const estimateReply=classEstimate ? {...shopReply,understanding:"You want her to get individual help and estimate her class has 26 pupils.",
+  acknowledgment:"That gives a rough baseline for comparing class sizes.",
+  answer:{...shopReply.answer,changes:[{...shopReply.answer.changes[0],source_quote:estimateText}]},
+  intake_protection:{kind:"valid_answer",evidence_summary:"The current class size is an estimate."},
+  next:timelinePrompt,suggestions:timelineReplies.map(({label,value})=>({label,complete_answer:value})),
+} : shopReply;
 const rentInput="My lease is coming up for renewal, and I can't decide whether to stay in my current apartment or move closer to downtown Denver. I'm tired of my commute, but moving would be more expensive. What should I do?";
 const rentGoal="I'd like to cut my commute at least in half and have more time for a life outside work, without stretching my budget too much.";
 const rentLimit="I mean my housing costs. I can spend up to $2,350 a month, including utilities and parking.";
@@ -5960,7 +5992,15 @@ async function runPreviewInterviewSmoke() {
       assert.doesNotMatch(JSON.stringify(b),/You own one conversation/);
       console.log("QA12 signed legacy policy restored");
     }
-    if (!crossProbe && !conflictProbe && !rentProbe && !resumed && !refinementProbe && contractProbe && !retryProbe && !editProbe) {
+    if (estimateProbe && requests.length<=2) {
+      assert.equal(statement,requests.length===1?estimateInput:estimateText);
+      if (requests.length===2) {
+        assert.equal(Boolean(req.last_question.matches_option),!classEstimate);
+        assert.equal(req.last_question.text,estimateOpening.next.question);
+        assert.ok(req.inquiry.material_gaps.includes(estimateReply.next.need_id));
+      }
+    }
+    if (!estimateProbe && !crossProbe && !conflictProbe && !rentProbe && !resumed && !refinementProbe && contractProbe && !retryProbe && !editProbe) {
       assert.equal(statement,requests.length === 1 ? schoolInput : requests.length === 2
         ? schoolAnswer : schoolFollowup.suggestions[1].complete_answer);
       if (requests.length > 1) {
@@ -6001,7 +6041,9 @@ async function runPreviewInterviewSmoke() {
           suggestions:conflictChoices,clarification:fixConflict?undefined:{aspect:conflictPrompt,suggestions:conflictChoices}}
       : {...e2dDedicatedStub(req,statement),reply:"Individual help matters most to you in this comparison.",
           continuation:timelinePrompt,suggestions:timelineReplies}
-      : rentProbe ? structuredClone([rentOpening,rentSecond,rentThird][requests.length-1]) : resumed ? {
+      : estimateProbe && requests.length>2 ? e3aOpeningOrOrdinaryOutput({
+          request:req,statement,opening:{statement:estimateInput,volunteeredOpening:true}})
+      : estimateProbe ? structuredClone(requests.length===1 ? estimateOpening : estimateReply) : rentProbe ? structuredClone([rentOpening,rentSecond,rentThird][requests.length-1]) : resumed ? {
       ...schoolFollowup, ...staleFollowupForTiming,
       acknowledgment:"The waitlist affects the timing of a transfer.",
       answer:{classification:"supplement",changes:[]},
@@ -6094,7 +6136,8 @@ async function runPreviewInterviewSmoke() {
         evidence_summary:statement,
       });
     }
-    if (!conflictProbe && !rentProbe && !resumed && !refinementProbe && !editProbe && !retryProbe && contractProbe && requests.length === 3) {
+    if (finishEstimate && requests.length===8) Object.assign(output,{next:null,suggestions:[]});
+    if (!estimateProbe && !conflictProbe && !rentProbe && !resumed && !refinementProbe && !editProbe && !retryProbe && contractProbe && requests.length === 3) {
       const {next,suggestions}=staleFollowupForTiming;
       Object.assign(output,{next,suggestions,reply:"The waitlist makes timing relevant."});
     }
@@ -6186,7 +6229,7 @@ async function runPreviewInterviewSmoke() {
       assert.equal(await websiteInterview(site,{session:legacy.session_snapshot},true),undefined);
       assert.equal((await requireAuthoritativeSession(legacy.session_id)).revision,legacy.revision);
       const res=await init(new Request(origin+"/api/poju/session",{method:"POST",headers:{origin},
-        body:JSON.stringify({action:"init",original_question:conflictProbe ? conflictInput : rentProbe ? rentInput : careProbe ? familyInput : contextProbe ? contextInput : familyReplay ? familyInput : contractProbe ? schoolInput : fixture.MARCUS_PUBLIC_FIRST,device_id:"offline",
+        body:JSON.stringify({action:"init",original_question:estimateProbe ? estimateInput : conflictProbe ? conflictInput : rentProbe ? rentInput : careProbe ? familyInput : contextProbe ? contextInput : familyReplay ? familyInput : contractProbe ? schoolInput : fixture.MARCUS_PUBLIC_FIRST,device_id:"offline",
           selected_stored_profile_id:replayMax?E2C_MARCUS_PROFILE_ID:undefined})}));
       assert.equal(res.status,200);
       let session:POJUSessionState=(await res.json()).session;
@@ -6370,6 +6413,75 @@ async function runPreviewInterviewSmoke() {
         assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,timelinePrompt.question);
         assert.deepEqual(lastAssistant(session)?.options,timelineReplies.map(c=>c.value));
         assert.equal(await button(),null);
+        return;
+      }
+      if(estimateProbe) {
+        await post(estimateInput);
+        const chosen=classEstimate ? estimateText : lastAssistant(session)?.options?.[1];
+        assert.equal(chosen,estimateReply.answer.changes[0].source_quote);
+        await post(chosen!);
+        const state=await inspectLightInterviewDeliveryReadiness({session,now:fixture.DI21_SYNTH_NOW,persist_ok:true});
+        console.log("ESTIMATE",state.disposition,state.blocked_reason,state.material_gap_need_ids,state.missing.map(m=>[m.dir_id,m.reason]));
+        const fact=session.decision_context!.reality_facts.find(f=>f.statement===chosen)!;
+        assert.equal(fact.verification_level,"user_estimate");
+        assert.equal(fact.status,"unverified");
+        assert.ok(!fact.user_confirmed && !state.confirmable_targets.some(x=>x.id===fact.fact_id));
+        assert.equal(await button(),null);
+        assert.equal(state.disposition,"continue_collecting");
+        assert.ok(state.boundary_dir_ids.includes("DIR-STATUS-QUO"));
+        assert.ok(!state.missing.some(m=>m.dir_id==="DIR-STATUS-QUO"));
+        assert.ok(!state.material_gap_need_ids.includes(estimateOpening.next.need_id));
+        assert.ok(state.material_gap_need_ids.includes(estimateReply.next.need_id));
+        assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,estimateReply.next.question);
+        assert.ok(lastAssistant(session)?.content.includes(estimateReply.acknowledgment));
+        assert.deepEqual(lastAssistant(session)?.options,estimateReply.suggestions.map(row=>row.complete_answer));
+        assert.equal(session.confirmation_events?.length??0,0);
+        assert.deepEqual(requests,["opening","ordinary"]);
+        assert.equal(budgetAsked(session),2);
+        assert.deepEqual(repairs,[]);
+        if (finishEstimate) {
+          const source=session.intake_answer_sources!.find(r=>r.source_turn_id===fact.source_turn_id)!;
+          console.log("DIRECT",JSON.stringify(source.interpretation?.writes),session.decision_context!.dirs.find(d=>d.dir_id==="DIR-STATUS-QUO")?.may_affect_p5_ranking);
+          for(let i=0;i<6;i++){
+            assert.equal(await button(),null);
+            await post(ordinaryAnswerForPending(pendingFromSession(session)).statement);
+          }
+          const end=await inspectLightInterviewDeliveryReadiness({session,now:fixture.DI21_SYNTH_NOW,persist_ok:true});
+          console.log("END",end.disposition,end.blocked_reason,JSON.stringify(end.missing),end.boundary_dir_ids);
+          assert.equal(end.disposition,"ready_for_review");
+          assert.ok(end.boundary_dir_ids.includes("DIR-STATUS-QUO"));
+          assert.equal(requests.length,8);
+          assert.deepEqual(repairs,[]);
+          for(const fault of ["source","role","ranking"]){
+            const altered=structuredClone(session);
+            const record=altered.intake_answer_sources!.find(r=>r.source_turn_id===source.source_turn_id)!;
+            if(fault==="source") record.interpretation!.writes[0].locators[0].located_start=1;
+            if(fault==="role") record.authorized_role_codes=[];
+            if(fault==="ranking") altered.decision_context!.dirs.find(d=>d.dir_id==="DIR-STATUS-QUO")!.may_affect_p5_ranking=true;
+            const rejected=await inspectLightInterviewDeliveryReadiness({session:altered,now:fixture.DI21_SYNTH_NOW,persist_ok:true});
+            assert.equal(rejected.disposition,"blocked",fault);
+            assert.ok(rejected.missing.some(row=>row.dir_id==="DIR-STATUS-QUO"),fault);
+          }
+          console.log("Estimate negative checks OK; summary includes quote",lastAssistant(session)?.content.includes(chosen!));
+          const latest=await button();
+          assert.ok(latest);
+          const outcome=await click(latest);
+          assert.equal(outcome.schema,"m2.2-eight-page-v1");
+          const journal=await (await import("idb")).openDB("poju-preview-intake-v1",1);
+          const [entry]=await journal.getAll("turns");
+          journal.close();
+          const frozen:POJUSessionState=JSON.parse(require("node:zlib").gunzipSync(
+            Buffer.from(entry.ticket.split(".")[1],"base64url")).toString()).session;
+          assert.equal(frozen.decision_context?.status,"final");
+          const saved=frozen.decision_context!.reality_facts.find(f=>f.fact_id===fact.fact_id)!;
+          assert.equal(saved.verification_level,"user_estimate");
+          assert.equal(saved.statement,chosen);
+          assert.equal(saved.status,"unverified");
+          assert.ok(!saved.user_confirmed);
+          assert.deepEqual(frozen.intake_answer_sources?.find(r=>r.source_turn_id===source.source_turn_id),source);
+          assert.equal((await click(latest)).ok,false);
+          console.log("ESTIMATE FINAL",outcome.schema,requests.length,repairs.length);
+        }
         return;
       }
       if(rentProbe) {

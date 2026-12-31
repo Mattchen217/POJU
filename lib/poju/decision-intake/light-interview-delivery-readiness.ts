@@ -287,6 +287,33 @@ function lastSentUnprocessed(
   return lastSentAwaitingOrdinaryAnswer(session, answeredSourceTurnId);
 }
 
+// The same non-ranking boundary as volunteered estimates, with the
+// ordinary sent plan and the audited write as the independent proof.
+function directEstimateSource(session: POJUSessionState, fact: RealityFact, dir: string, role: string): boolean {
+  const source = fact.source_turn_id;
+  if (!source || !fact.statement.trim() || volunteeredFactLooksLikeD1Evidence(session, fact)) return false;
+  const record = answerSourceForTurn(session, source);
+  const bare = parseBareRole(role);
+  if (record?.turn_kind !== "ordinary_answer" || !record.sent_question_id ||
+      !record.sent_question_text || !record.authorized_dir_ids.includes(dir) ||
+      !record.authorized_role_codes.includes("v1/dir/"+dir+"/role/"+bare) ||
+      !record.authorized_need_ids?.some(id => needIdsForDir(dir).includes(id))) return false;
+  const index = session.messages.findIndex(m => m.role === "user" && !m.is_rejected &&
+    m.client_id === source && m.content.trim() === record.raw_user_statement);
+  const sent = session.messages[index-1];
+  if (sent?.role !== "assistant" || sent.is_rejected || !sent.meta?.di2_authorized_ask_displayed ||
+      sent.meta.di2_authorized_ask_plan_id !== record.sent_question_id ||
+      !sent.content.includes(record.sent_question_text)) return false;
+  return record.interpretation?.writes.some(w =>
+    w.kind === "reality_fact" && w.dir_id === dir && w.fact_role === bare &&
+    w.status === "unverified" && w.verification_level === "user_estimate" &&
+    !w.corrects_fact_ids.length && w.locators.some(loc =>
+      loc.source_turn_id === source && loc.source_quote === fact.statement &&
+      loc.located_start != null && loc.located_start >= 0 && loc.located_end != null &&
+      loc.located_end <= record.raw_user_statement.length &&
+      record.raw_user_statement.slice(loc.located_start, loc.located_end) === fact.statement)) === true;
+}
+
 function explicitFactConfirmable(
   session: POJUSessionState,
   dc: DecisionContext,
@@ -480,12 +507,12 @@ function authorizedNeedIds(
   session: POJUSessionState,
   missing: LightInterviewDeliveryMissing[],
   refinement?: PartialAnswerRefinement,
-): { need_ids: string[]; unauthorized: boolean } {
+): string[] {
+  // A missing role is not necessarily askable (e.g. an unconfirmed estimate).
+  // Its evidence still blocks review, but it cannot veto an independent Need.
   const needIds = new Set<string>();
-  let unauthorized = false;
   for (const row of missing) {
     const candidates = row.need_ids.length > 0 ? row.need_ids : needIdsForDir(row.dir_id);
-    let any = false;
     for (const needId of candidates) {
       const eligible = evaluatePrimaryNeedStructuralEligibility({
         need_id: needId,
@@ -495,11 +522,9 @@ function authorizedNeedIds(
       });
       if (!eligible.eligible) continue;
       needIds.add(needId);
-      any = true;
     }
-    if (!any) unauthorized = true;
   }
-  return { need_ids: [...needIds], unauthorized };
+  return [...needIds];
 }
 
 function applicableRequiredDirs(session: POJUSessionState, dc: DecisionContext): DIR[] {
@@ -696,16 +721,16 @@ export async function inspectLightInterviewDeliveryReadiness(
         continue;
       }
       // Intake cannot ask an already answered non-ranking role again.
-      // Keep a verified, volunteered estimate as an explicit information
+      // Keep a source-verified estimate as an explicit information
       // boundary only. It never enters the confirmation target set.
       if (!dirUnknownAffectsP5Ranking(dir) && dc.reality_facts.some(fact =>
         factHasRole(fact, dir.dir_id, role) &&
         fact.status === "unverified" && fact.verification_level === "user_estimate" &&
         !fact.user_confirmed && !factHasBeenCorrected(dc, fact.fact_id) &&
-        findValidatedVolunteeredBinding({
+        (directEstimateSource(session, fact, dir.dir_id, role) || findValidatedVolunteeredBinding({
           session, source_turn_id: fact.source_turn_id ?? "", dir_id: dir.dir_id,
           role: parseBareRole(role), statement: fact.statement, fact,
-        }) !== null
+        }) !== null)
       )) {
         if (!boundaryDirIds.includes(dir.dir_id)) boundaryDirIds.push(dir.dir_id);
         continue;
@@ -749,7 +774,7 @@ export async function inspectLightInterviewDeliveryReadiness(
         confirmable_targets: confirmable,
         boundary_dir_ids: boundaryDirIds,
         blocking_conflict_ids: [],
-        material_gap_need_ids: authorized.need_ids,
+        material_gap_need_ids: authorized,
       });
     }
     if (missing.length > 0 && !canSendAnotherOrdinaryQuestion(session) && layerOk) {
@@ -769,7 +794,7 @@ export async function inspectLightInterviewDeliveryReadiness(
       confirmable_targets: confirmable,
       boundary_dir_ids: boundaryDirIds,
       blocking_conflict_ids: [],
-      material_gap_need_ids: authorized.need_ids,
+      material_gap_need_ids: authorized,
     });
   }
 
@@ -795,16 +820,14 @@ export async function inspectLightInterviewDeliveryReadiness(
       material_gap_need_ids: [],
     });
   }
-  if (authorized.unauthorized || authorized.need_ids.length === 0) {
+  if (authorized.length === 0) {
     return finish({
       disposition: "blocked",
       missing,
       confirmable_targets: confirmable,
       boundary_dir_ids: boundaryDirIds,
       blocking_conflict_ids: [],
-      blocked_reason: authorized.unauthorized
-        ? "no_authorized_need"
-        : "insufficient_required_information",
+      blocked_reason: "no_authorized_need",
       material_gap_need_ids: [],
     });
   }
@@ -814,7 +837,7 @@ export async function inspectLightInterviewDeliveryReadiness(
     confirmable_targets: confirmable,
     boundary_dir_ids: boundaryDirIds,
     blocking_conflict_ids: [],
-    material_gap_need_ids: authorized.need_ids,
+    material_gap_need_ids: authorized,
   });
 }
 
