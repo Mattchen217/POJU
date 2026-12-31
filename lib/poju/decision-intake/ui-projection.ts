@@ -148,29 +148,7 @@ function looksLikeDesiredOutcome(statement: string, factRoles?: string[] | null)
 }
 
 // Only localize the catalog inventory, never quotes or model-authored questions.
-const areaLabels: Record<string, readonly string[]> = {
-  "DIR-DEF-QUESTION": ["The decision to make","Decisión que tomar","Décision à prendre","Anstehende Entscheidung"],
-  "DIR-DEF-OUTCOME": ["Desired outcome","Resultado deseado","Résultat souhaité","Gewünschtes Ergebnis"],
-  "DIR-DEF-STAKES": ["What you could lose","Qué podrías perder","Ce que vous pourriez perdre","Was auf dem Spiel steht"],
-  "DIR-DEF-PRIORITIES": ["Your priorities","Tus prioridades","Vos priorités","Deine Prioritäten"],
-  "DIR-DEF-UNACCEPTABLE": ["Unacceptable outcomes","Resultados inaceptables","Résultats inacceptables","Inakzeptable Ergebnisse"],
-  "DIR-OPT-ON-TABLE": ["Available options","Opciones disponibles","Options possibles","Verfügbare Möglichkeiten"],
-  "DIR-STATUS-QUO": ["Your current situation","Situación actual","Situation actuelle","Aktuelle Situation"],
-  "DIR-OPT-CONSTRAINTS": ["Limits on time, money and responsibilities","Límites de tiempo, dinero y obligaciones","Limites de temps, de budget et de disponibilité","Grenzen bei Zeit, Geld und Verpflichtungen"],
-  "DIR-OPT-IRREV": ["What would be hard to reverse","Qué sería difícil de revertir","Ce qui serait difficile à annuler","Schwer umkehrbare Folgen"],
-  "DIR-PAST-ATTEMPTS": ["Past attempts and lessons","Intentos anteriores y aprendizajes","Essais passés et enseignements","Bisherige Versuche und Erkenntnisse"],
-  "DIR-TIMING-WINDOW": ["Decision deadline","Plazo para decidir","Délai de décision","Entscheidungsfrist"],
-  "DIR-RISK-TOLERANCE": ["Worst outcome you could tolerate","Peor resultado tolerable","Pire résultat acceptable","Schlimmster tragbarer Ausgang"],
-  "DIR-EXIT-CRITERIA": ["When to stop or change course","Cuándo parar o cambiar de rumbo","Quand arrêter ou changer de cap","Wann ein Wechsel oder Ausstieg nötig ist"],
-  "DIR-VALIDATION-CAPACITY": ["What you can check at low cost","Qué puedes comprobar a bajo coste","Ce que vous pouvez vérifier à peu de frais","Was sich günstig prüfen lässt"],
-  "DIR-STAKEHOLDERS": ["People affected","Personas afectadas","Personnes concernées","Betroffene Personen"],
-  "DIR-REL-DYNAMICS": ["Relationship dynamics","Dinámica de las relaciones","Dynamique des relations","Beziehungsdynamik"],
-  "DIR-JOB-OFFER": ["Job offer details","Detalles de la oferta laboral","Détails de l’offre d’emploi","Details zum Stellenangebot"],
-  "DIR-BIZ-MODEL": ["Business model","Modelo de negocio","Modèle économique","Geschäftsmodell"],
-  "DIR-LOCALE-MOVE": ["Relocation details","Detalles de la mudanza","Détails du déménagement","Umzugsdetails"],
-  "DIR-EDU-PATH": ["Education options","Opciones educativas","Parcours possibles","Bildungswege"],
-};
-
+import { areaLabels } from "./interview-review-display";
 function localizedArea(id: string | null | undefined, locale?: string | null): string {
   const index = ["en", "es", "fr", "de"].indexOf(locale?.toLowerCase().split("-")[0] ?? "");
   return areaLabels[id ?? ""]?.[Math.max(0, index)] ?? "";
@@ -770,7 +748,9 @@ export function projectDecisionUnderstandingBox(
   const understoodSet = new Set(already.map((i) => i.label.toLowerCase()));
   const hasDesiredOutcome = already.some((i) => i.kind === "desired_outcome");
   const seenLabels = new Set<string>();
-  const stillNeedDetailsFiltered = ui.need_details
+  const reviewing = complete && !!session.decision_understanding?.review_decision &&
+    ui.current_intake_layer === "final_understanding_review" && !ui.formal_question_sent;
+  const stillNeedDetailsFiltered = (reviewing ? [] : ui.need_details)
     .map((item) => {
       const raw = sanitizeNeedLabel(item.label);
       const label = !isZh && /[\u3400-\u9fff]/u.test(raw)

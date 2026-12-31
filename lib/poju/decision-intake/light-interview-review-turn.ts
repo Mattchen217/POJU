@@ -259,25 +259,9 @@ function sameJson(left: unknown, right: unknown): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-export function formatReviewProjection(review: FinalReviewProjection): string {
-  const lines: string[] = [];
-  if (review.decision_question?.trim()) lines.push(review.decision_question.trim());
-  if (review.desired_outcome?.trim()) lines.push(review.desired_outcome.trim());
-  for (const detail of review.key_details) {
-    const text = detail.display_text.trim();
-    // The opening seed is the verbatim (possibly truncated) start of the
-    // question. Keep the entire question once; never hide a distinct detail.
-    if (!text || text === review.desired_outcome?.trim()) continue;
-    if (review.decision_question?.trim().startsWith(text) &&
-        detail.evidence_ids.some(id => review.evidence_refs.some(ref =>
-          ref.id === id && ref.roles.includes("opening_user_statement")))) continue;
-    lines.push(text);
-  }
-  for (const boundary of review.information_boundaries) {
-    if (boundary.trim()) lines.push(boundary.trim());
-  }
-  return lines.join("\n");
-}
+export { renderReview as formatReviewProjection } from "./interview-review-display";
+import { renderReview as formatReviewProjection } from "./interview-review-display";
+import { inspectLightInterviewDeliveryReadiness, reviewCoverage } from "./light-interview-delivery-readiness";
 
 function compactReferences(
   references: Parameters<FinalReviewInterpret>[0]["references"],
@@ -885,7 +869,7 @@ export function createLightInterviewReviewTurn(options?: {
         const built = await live.buildSummary(cloneJson(incoming));
         lastBuiltSummary = built;
         if (built.ok) {
-          displayedProjection = formatReviewProjection(built.review);
+          displayedProjection = formatReviewProjection(built.review, incoming);
           pendingAccept = true;
           pendingKind = "summary";
           actionsEnabled = false;
@@ -912,7 +896,7 @@ export function createLightInterviewReviewTurn(options?: {
       const built = await live.buildSummary(cloneJson(incoming));
       lastBuiltSummary = built;
       if (built.ok) {
-        displayedProjection = formatReviewProjection(built.review);
+        displayedProjection = formatReviewProjection(built.review, incoming);
         pendingAccept = true;
         pendingKind = "summary";
         actionsEnabled = false;
@@ -1167,7 +1151,19 @@ export function createLightInterviewReviewTurn(options?: {
       if (!rebuilt.ok) {
         return ownedFailClosed(inbound, rebuilt.reason);
       }
-      displayedProjection = formatReviewProjection(rebuilt.review);
+      // D2 rebuilds the understanding from the new evidence. Revalidate
+      // the conditional scope against that exact snapshot, not the prior UI.
+      const proof = committed?.decision_understanding?.review_decision;
+      if (proof) {
+        const checked = await inspectLightInterviewDeliveryReadiness({
+          session:rebuilt.session, now:nowIso(), persist_ok:true,
+        });
+        if (!stillOwnsOperation(turnId,generation)) return staleResult();
+        const refreshed = reviewCoverage(rebuilt.session, proof, checked);
+        if (!refreshed || !rebuilt.session.decision_understanding) return ownedFailClosed(inbound,"review_coverage_incomplete");
+        Object.assign(rebuilt.session.decision_understanding,refreshed);
+      }
+      displayedProjection = formatReviewProjection(rebuilt.review, rebuilt.session);
       lastBuiltSummary = rebuilt;
       pendingAccept = true;
       pendingKind = "review_ready";
@@ -1287,7 +1283,7 @@ export function createLightInterviewReviewTurn(options?: {
         actionsEnabled = false;
         return { ok: false, reason: built.reason };
       }
-      const projection = formatReviewProjection(built.review);
+      const projection = formatReviewProjection(built.review, session);
       if (previousDisplayed && projection !== previousDisplayed) {
         actionsEnabled = false;
         return { ok: false, reason: "review_update_projection_mismatch" };

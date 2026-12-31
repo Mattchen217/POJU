@@ -30,7 +30,7 @@ import {
   extractGroundedProposedDecisionTarget,
   type LightInterviewD1CorrectionValidator,
 } from "./answer-interpretation";
-import { bindPartialAnswerRefinement, inspectLightInterviewDeliveryReadiness, type PartialAnswerRefinement, type LightInterviewAnswerAcceptResult } from "./light-interview-delivery-readiness";
+import { reviewCoverage, conditionalQuestionIds, canSendAnotherOrdinaryQuestion, type ReviewProposal, bindPartialAnswerRefinement, inspectLightInterviewDeliveryReadiness, type PartialAnswerRefinement, type LightInterviewAnswerAcceptResult } from "./light-interview-delivery-readiness";
 import type { LightInterviewVolunteeredEvidenceItem } from "./light-interview-evidence";
 import { mayBindAdditionalEvidence, modelProposal } from "./interview-orchestrator";
 import { applyAnswerEventToSessionDc } from "./apply-answer-to-dc";
@@ -969,6 +969,7 @@ export type AdaptiveTurnTestHooks = {
    * environment switches.
    */
   lightInterviewPrimaryE1?: {
+    reviewProposal?: ReviewProposal;
     modelLed?: boolean;
     allowOutputCorrection?: boolean;
     lunaCaller: PrimaryQaLunaCaller;
@@ -1156,8 +1157,7 @@ async function deriveLightInterviewDeliveryPolicy(input: {
 }): Promise<LightInterviewDeliveryPolicyResult | null> {
   const hook = input.test_hooks?.lightInterviewDeliveryPolicy;
   if (!hook) return null;
-  return (
-    (await hook({
+  const policy = (await hook({
       refinement: input.refinement,
       session: input.session,
       understanding: input.understanding,
@@ -1165,8 +1165,14 @@ async function deriveLightInterviewDeliveryPolicy(input: {
       phase: input.phase,
       persist_ok: input.persist_ok,
       answered_source_turn_id: input.answered_source_turn_id,
-    })) ?? null
-  );
+    })) ?? null;
+  const selected = input.test_hooks?.lightInterviewPrimaryE1?.reviewProposal?.selected;
+  if (!policy || !selected || !input.persist_ok ||
+      !["continue_collecting","ready_for_review"].includes(policy.disposition) ||
+      !canSendAnotherOrdinaryQuestion(input.session) ||
+      !conditionalQuestionIds(input.session).includes(selected)) return policy;
+  return {...policy, disposition:"continue_collecting", continue_ordinary_ask:true,
+    stop_ordinary_ask:false, material_gap_need_ids:[...new Set([...policy.material_gap_need_ids,selected])]};
 }
 
 function overlayUnderstandingForDelivery(
@@ -1412,6 +1418,7 @@ async function invokeDedicatedLightInterviewPrimary(input: {
       input.locale?.trim() || input.session.locked_output_locale || "zh",
     init_only: false,
     now: input.now,
+    reviewProposal: e1Hook.reviewProposal,
     modelLed: e1Hook.modelLed,
     allowOutputCorrection: e1Hook.modelLed && e1Hook.allowOutputCorrection,
     onQuestionRepair:repair=>{if (input.scope) input.scope.repairQuestion=repair;},
@@ -1974,6 +1981,30 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     };
   }
   let understanding = result.understanding!;
+  // Resolve a premature stop after writes, before planning. Only the
+  // question slot can change. Never replay interpretation or DC persistence.
+  const slot = input.test_hooks?.lightInterviewPrimaryE1?.reviewProposal;
+  if (slot?.repair && !slot.selected && primaryScope.primaryOutput && !input.init_only &&
+      !result.persist_error && !input.signal?.aborted && canSendAnotherOrdinaryQuestion(result.session)) {
+    const snapshot = result.session;
+    const inspected = await inspectLightInterviewDeliveryReadiness({
+      session:snapshot, now:input.now, persist_ok:true, answered_source_turn_id:input.source_turn_id,
+    });
+    if (inspected.disposition === "ready_for_review" && !reviewCoverage(snapshot,slot.decision,inspected)) {
+      const allowed = conditionalQuestionIds(snapshot);
+      if (allowed.length) {
+        const repair = slot.repair;
+        delete slot.repair;
+        slot.decision = await repair(allowed);
+        const pair = slot.repairedQuestion;
+        const selected = pair?.investigation_path.selected_need_id;
+        if (pair && selected && allowed.includes(selected) && !input.signal?.aborted) {
+          slot.selected = selected;
+          primaryScope.primaryOutput = {...primaryScope.primaryOutput,...pair};
+        }
+      }
+    }
+  }
   const preAskPolicy = await deriveLightInterviewDeliveryPolicy({
     refinement: primaryScope.refinement,
     test_hooks: input.test_hooks,
@@ -2336,6 +2367,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       init_only: true,
       now: input.now,
       signal: input.signal,
+      reviewProposal: e1Hook.reviewProposal,
       modelLed: e1Hook.modelLed,
       allowOutputCorrection: e1Hook.allowOutputCorrection,
       onQuestionRepair: repair => { primaryScope.repairQuestion = repair; },
@@ -3736,6 +3768,7 @@ async function runAdaptiveQuestionTurnInner(
         init_only: false,
         now: input.now,
         signal: input.signal,
+        reviewProposal: e1Hook.reviewProposal,
         modelLed: e1Hook.modelLed,
         allowOutputCorrection: e1Hook.allowOutputCorrection,
         onQuestionRepair: repair => { primaryScope.repairQuestion = repair; },

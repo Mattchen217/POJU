@@ -16,7 +16,7 @@ import {
 import {
   buildModelInterpretationContext,
 } from "./answer-interpretation-model";
-import { inspectLightInterviewDeliveryReadiness } from "./light-interview-delivery-readiness";
+import { conditionalReviewScope, conditionalQuestionIds, type ReviewProposal, inspectLightInterviewDeliveryReadiness } from "./light-interview-delivery-readiness";
 import {
   applyLightInterviewOpeningVolunteeredEvidence,
   compactLightInterviewCatalogRoleMapping,
@@ -68,6 +68,7 @@ export type LightInterviewPrimaryTurnInput = {
   lunaCaller: PrimaryQaLunaCaller;
   allowOutputCorrection?: boolean;
   onQuestionRepair?: (repair: QuestionRepair) => void;
+  reviewProposal?: ReviewProposal;
 };
 
 export type LightInterviewPrimaryByproducts = {
@@ -312,6 +313,15 @@ export async function generateLightInterviewPrimaryTurn(
       if(prior.options.includes(request.current_message.text)) last.matches_option = true;
     }
   }
+  const reviewSlot = input.modelLed && input.reviewProposal;
+  if (reviewSlot) {
+    const optional = conditionalReviewScope(input.session);
+    if (built.flow === "ordinary" && request.inquiry.can_ask) {
+      const additional = conditionalQuestionIds(input.session);
+      request.inquiry.material_gaps = [...new Set([...request.inquiry.material_gaps, ...additional])];
+    }
+    instructions += "\nYou decide if the applicable report information is sufficient AFTER this answer. Consider concrete terms, dependencies, unknowns and what could change the decision. If a material detail is missing, ask one focused question with three answers, including applicable conditional needs. Do not ask for immaterial detail. Only when sufficient, use next:null, no continuation, suggestions:[] and add root review:{decision,reason,not_material}. decision: one concise neutral description of the choice in the user's language, no recommendation or new facts. reason: briefly justify sufficiency and any exclusions. not_material: array of conditional direction IDs that do not affect this comparison. Account for each unanswered conditional direction; do not exclude necessary unknowns. Conditional direction IDs: " + JSON.stringify(optional);
+  }
   const user_json = lightSpecialRequestJson(request);
   byproducts.flow = built.flow;
   const assessAnalysis = input.modelLed && !input.init_only &&
@@ -400,6 +410,8 @@ export async function generateLightInterviewPrimaryTurn(
   // Keep optional presentation proposals separate from the evidence-bearing turn.
   const envelope = (built.flow === "opening" || built.flow === "ordinary" || built.flow === "pending_answer" || resolvingAspect || resolvingConflict) && typeof raw === "object" && !Array.isArray(raw)
     ? { ...raw } as Record<string, unknown> : null;
+  const review = reviewSlot && envelope?.review;
+  if (reviewSlot && envelope) delete envelope.review;
   const analysis = assessAnalysis ? envelope?.personal_analysis : null;
   if (assessAnalysis && envelope) delete envelope.personal_analysis;
   const alternative = built.flow === "ordinary" || built.flow === "opening" ? envelope?.alternative : null;
@@ -452,7 +464,7 @@ export async function generateLightInterviewPrimaryTurn(
     binding,
     input.understanding,
     true,
-    Boolean(input.modelLed && cleanTurn && envelope?.next === null && !clarification),
+    Boolean(input.modelLed && (cleanTurn || review) && envelope?.next === null && !clarification && !continuation),
   );
   // An unlocatable proposal conveys no write authority. Route the input
   // through normal unresolved-aspect control, never an empty clear answer.
@@ -706,14 +718,14 @@ export async function generateLightInterviewPrimaryTurn(
       })};
     });
   }
+  let validateReviewPair: ((pair: unknown) => LightInterviewPrimaryByproducts["alternative"]) | undefined;
   // A late correction can only substitute a question/choice pair. Parse it
   // against the same binding, then retain the first turn's entire evidence.
   if (input.onQuestionRepair && allowRepair && cleanTurn && envelope &&
       byproducts.caller_invoke_count === 1 && !turn.answer?.unresolved_aspects?.length &&
       !turn.correction && !byproducts.clarification) {
-    input.onQuestionRepair(async (gaps,reason) => {
-      const pair = await repairPair(gaps,reason,turn.next?.need_id);
-      if (!pair || input.signal?.aborted) return;
+    const validatePair = (pair: unknown) => {
+      if (!pair || typeof pair !== "object" || input.signal?.aborted) return;
       const retry = parseLightSpecialInterviewOutput({...envelope,...pair},request,input.session,binding,input.understanding,true);
       if (!retry.ok || !retry.output.next || retry.output.next.question === turn.next?.question ||
           retry.output.next.question === last?.text) return;
@@ -726,7 +738,10 @@ export async function generateLightInterviewPrimaryTurn(
       if (!checked || !checked.ok || checked.output.response.suggested_replies.length !== 3) return;
       return { investigation_path:checked.output.investigation_path,
         response:{...validated.output.response,suggested_replies:checked.output.response.suggested_replies} };
-    });
+    };
+    validateReviewPair = validatePair;
+    input.onQuestionRepair(async (gaps,reason) =>
+      validatePair(await repairPair(gaps,reason,turn.next?.need_id)));
   }
   byproducts.volunteered_evidence = cloneJson(
     parsed.output.volunteered_evidence ?? [],
@@ -734,6 +749,36 @@ export async function generateLightInterviewPrimaryTurn(
   byproducts.correction = parsed.output.correction
     ? cloneJson(parsed.output.correction)
     : null;
+
+  if (reviewSlot) {
+    const selected = turn.next?.need_id ?? byproducts.continuation?.need_id;
+    if (selected) reviewSlot.selected = selected;
+    else if (envelope && envelope.next === null && !continuation && !clarification &&
+        !turn.answer?.unresolved_aspects?.length && !byproducts.clarification &&
+        !["invalid_input","off_topic","vague_answer","contradiction","goal_change"].includes(turn.answer?.classification ?? "")) {
+      reviewSlot.decision = review;
+      // Share the existing one-repair deadline and call budget. No extra writes.
+      reviewSlot.repair = async (allowed = []) => {
+        const ids = validateReviewPair && request.inquiry.can_ask ? allowed.filter(id =>
+          request.inquiry.catalog.some(row => row.need_id === id && row.formal_selection_eligible)) : [];
+        const patch = await repair(instructions +
+          "\nYour proposed stop lacked a complete review assessment. Keep the original answer and acknowledgment fixed. " +
+          "If sufficient return ONLY {decision,reason,not_material}. Never exclude a material need. " +
+          (ids.length ? "If incomplete, instead return ONLY {next:{need_id,question,reason},suggestions:[{label,complete_answer} x3]}. " +
+            "Use one allowed_need_id and three distinct complete answers in the conversation language. " : "") +
+          "Otherwise return null. No new facts or changes.",
+          JSON.stringify({...request,allowed_need_ids:ids,accepted_answer:turn.answer}));
+        if (!patch || typeof patch !== "object" || !("next" in patch)) return patch;
+        const pair = patch as Record<string,unknown>;
+        if (Object.keys(pair).some(k=>k!=="next" && k!=="suggestions") ||
+            !ids.includes((pair.next as {need_id:string})?.need_id) ||
+            !Array.isArray(pair.suggestions) || pair.suggestions.length!==3 ||
+            !pair.suggestions.every(s=>typeof s?.complete_answer==="string")) return null;
+        reviewSlot.repairedQuestion = validateReviewPair?.(pair);
+        return null;
+      };
+    }
+  }
 
   // Advisory only. Never forward the model's rationale as user evidence.
   if (analysis && typeof analysis === "object" && !Array.isArray(analysis) &&

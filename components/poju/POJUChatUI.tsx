@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { hasCompleteReview, reviewCopy } from "@/lib/poju/decision-intake/interview-review-display";
 import { flushSync } from "react-dom";
 import { useTranslations } from "next-intl";
 import { useRouter } from "@/i18n/navigation";
@@ -1223,10 +1224,8 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   /** Pivot process copy (gates / delivery confirm) ? follows locked session language, not website UI. */
   /** Output language ≡ website UI locale (single SSOT). */
   const sessionLang = resolvePivotSessionLang(session, locale);
-  const interviewZh = sessionLang.startsWith("zh");
-  const handoffDone = interviewZh
-    ? "已确认。开发测试已完成交接，未生成报告。"
-    : "Confirmed. The test handoff is complete. No report was generated.";
+  const reviewText = reviewCopy(sessionLang).label;
+  const handoffDone = reviewText("done");
   const processLocale = useCallback(
     (s?: POJUSessionState) => resolvePivotSessionLang(s ?? sessionRef.current, locale),
     [locale],
@@ -4513,6 +4512,28 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
       )}
     </div>
   );
+  const reviewActive = !sending && !!localCurrent && hasCompleteReview(session) && previewDone !== session.session_id;
+  const reviewControls = reviewActive && localCurrent ? (
+    <div className="flex flex-col items-center gap-1 px-2 pb-2" aria-live="polite">
+      {localCurrent.status === "ready" && localCurrent.action ? (
+          <button type="button" disabled={composerLocked} className="mt-1 rounded-full bg-emerald-900 px-5 py-3 text-white"
+            onClick={async () => {
+              if (turnInFlightRef.current || !localCurrent.action || sessionRef.current.session_revision !== localCurrent.revision) return;
+              turnInFlightRef.current = true;
+              setLocalGate({...localCurrent,status:"busy"});
+              try {
+                const result = await previewReviewAction(session,localCurrent.action);
+                if(result.ok && result.schema) setPreviewDone(session.session_id);
+                setLocalGate({...localCurrent,action:null,status:result.ok && result.schema ? "done" : "failed"});
+              } catch {
+                setLocalGate({...localCurrent,action:null,status:"failed"});
+              } finally { turnInFlightRef.current = false; }
+            }}>{reviewText("confirm")}</button>
+      ) : null}
+      <small role="status">{localCurrent.status === "done" ? handoffDone :
+        reviewText(localCurrent.status === "ready" ? "test" : localCurrent.status)}</small>
+    </div>
+  ) : null;
   const composerTopNode =
     showIntakeBanner && intakeProtection ? (
       <div className="px-1 py-2 text-xs text-muted-foreground">
@@ -5113,29 +5134,6 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
 
     if(previewDone===session.session_id && lastAssistantKey) {
       followUps[lastAssistantKey] = <small role="status">{handoffDone}</small>;
-    } else if (localCurrent && !sending && localCurrent.assistant === lastAssistantKey) {
-      const mid = localCurrent.assistant;
-      followUps[mid] = <>{followUps[mid]}
-        {localCurrent.status === "ready" && localCurrent.action ? (
-          <button type="button" disabled={composerLocked} className="my-3 rounded-full bg-emerald-900 px-5 py-3 text-white"
-            onClick={async () => {
-              if (turnInFlightRef.current || !localCurrent.action || sessionRef.current.session_revision !== localCurrent.revision) return;
-              turnInFlightRef.current = true;
-              setLocalGate({...localCurrent,status:"busy"});
-              try {
-                const result = await previewReviewAction(session,localCurrent.action);
-                if(result.ok && result.schema) setPreviewDone(session.session_id);
-                setLocalGate({...localCurrent,action:null,status:result.ok && result.schema ? "done" : "failed"});
-              } catch {
-                setLocalGate({...localCurrent,action:null,status:"failed"});
-              } finally { turnInFlightRef.current = false; }
-            }}>{interviewZh ? "确认并生成报告" : "Confirm and generate report"}</button>
-        ) : null}
-        <small role="status">{localCurrent.status === "done" ? handoffDone :
-          localCurrent.status === "failed" ? (interviewZh ? "无法确认最新状态，请勿重复提交。" : "Could not verify confirmation. Please do not submit again.") :
-          localCurrent.status === "busy" ? (interviewZh ? "正在确认…" : "Confirming…") :
-          (interviewZh ? "开发测试仅验证确认和交接，不生成报告。" : "Development test only. This checks confirmation and handoff without generating a report.")}</small>
-      </>;
     }
     return {
       messageSlots: slots,
@@ -5151,7 +5149,6 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     visibleMessages,
     localCurrent,
     previewDone,
-    interviewZh,
     handoffDone,
     composerLocked,
     locale,
@@ -5190,6 +5187,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   ]);
 
   const activeComposerOptions = useMemo(() => {
+    if (reviewActive) return undefined;
     return deriveActiveComposerOptions({
       visibleMessages,
       composerLocked,
@@ -5204,6 +5202,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         isWelcomeHeroMessage(m as Parameters<typeof isWelcomeHeroMessage>[0]),
     });
   }, [
+    reviewActive,
     visibleMessages,
     understandingGatePending,
     deliveryConfirmPending,
@@ -5575,7 +5574,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         composerInputDisabled={false}
         hideComposer={hideComposer}
         scrollHeader={deliveryPageActive ? undefined : scrollHeaderNode}
-        composerTop={composerTopNode}
+        composerTop={reviewControls ?? composerTopNode}
         centerSlot={deliveryShelfNode}
         messageSlots={messageSlots}
         bareMessageSlotIds={bareMessageSlotIds}
@@ -5598,7 +5597,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         initialScrollPosition={initialScrollPosition}
         onActivityRenderReady={handleActivityRenderReady}
         inputPlaceholder={
-          confirmationGateOpen || gateSupplementPrompt
+          reviewActive ? reviewText("hint") : confirmationGateOpen || gateSupplementPrompt
             ? t("input_placeholder_gate_revise")
             : activeComposerOptions
               ? t("input_placeholder_with_options")

@@ -8,6 +8,7 @@ import { toAuthoritativeEnvelope } from "./lifecycle";
 import type { POJUSessionState } from "../types";
 import { d2AuthoritativeEvidenceFingerprint } from "../decision-intake/light-interview-freeze-handoff";
 import { callQaGptLunaJson } from "../qa-gpt-luna/call-json";
+import { hasCompleteReview } from "../decision-intake/interview-review-display";
 import { createLightInterviewReviewTurn } from "../decision-intake/light-interview-review-turn";
 import {
   canAcceptExistingAnswer, createLightInterviewDeliveryPolicyHook,
@@ -250,6 +251,7 @@ export async function websiteInterview(req: Request, body: RequestBody, stream: 
   const retry = body.preview_op === "retry";
   if (body.preview_op && !retry) {
     ensure(!stream && saved && saved.action && !stamp.editing);
+    if (modelLed) ensure(hasCompleteReview(saved.session));
     const last = saved.session.messages.at(-1);
     ensure(last?.role === "assistant" && last.client_id && last.client_id === body.assistant &&
       last.content === body.content);
@@ -323,7 +325,7 @@ export async function websiteInterview(req: Request, body: RequestBody, stream: 
     if (!result.ok) return result;
     ensure(!result.idempotent && result.envelope.revision === record.revision+1 &&
       result.session.decision_context?.status !== "final");
-    const action = live.button();
+    const action = !modelLed || hasCompleteReview(result.session) ? live.button() : null;
     const reviewState = live.checkpoint();
     const failure = failedIntakePair(result.session);
     if (previous && failure?.userId === turn && !action && !reviewState &&

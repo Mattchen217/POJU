@@ -35,6 +35,8 @@ import {
   REPORT_INFORMATION_NEEDS,
   type ReportInformationNeed,
 } from "./report-information-needs.v1";
+import { computeInformationCollectionProgress } from "./information-collection-progress";
+import type { ReviewDecision } from "./types";
 import { computeReportSectionCoverage } from "./report-section-coverage";
 import {
   findValidatedVolunteeredBinding,
@@ -537,6 +539,58 @@ function applicableRequiredDirs(session: POJUSessionState, dc: DecisionContext):
     );
     return hardNeed || dirUnknownAffectsP5Ranking(dir);
   });
+}
+
+// Only optional active directions can be excluded by the model.
+export function conditionalReviewScope(session: POJUSessionState) {
+  const dc = session.decision_context;
+  const ids = session.decision_blueprint?.dir_ids;
+  if (!dc || !ids?.length) return [];
+  const required = new Set(applicableRequiredDirs(session, dc));
+  return dc.dirs.filter(dir => dir.id_lifecycle === "active" && ids.includes(dir.dir_id) &&
+    dir.required_fact_roles.length && !required.has(dir)).map(dir => dir.dir_id);
+}
+
+export function conditionalQuestionIds(session: POJUSessionState) {
+  const dirs = conditionalReviewScope(session);
+  return REPORT_INFORMATION_NEEDS.filter(n => n.source_kind === "decision_context" &&
+    n.ask_policy === "ask_if_material" && n.dir_ids.some(id => dirs.includes(id)) &&
+    evaluatePrimaryNeedStructuralEligibility({need_id:n.need_id, blueprint:session.decision_blueprint,
+      dc:session.decision_context}).eligible).map(n => n.need_id);
+}
+
+export type ReviewProposal = {
+  selected?: string;
+  decision?: unknown;
+  repair?: (allowed?: string[]) => Promise<unknown>;
+  repairedQuestion?: import("./light-interview-primary").LightInterviewPrimaryByproducts["alternative"];
+};
+
+// Recount applicable roles on the post-write snapshot after the independent
+// evidence, conflict and unknown checks. Never trust a proposed percentage.
+export function reviewCoverage(session: POJUSessionState, proposal: unknown,
+  inspected: LightInterviewDeliveryReadiness) {
+  const dc = session.decision_context, blueprint = session.decision_blueprint;
+  if (!dc || !blueprint || inspected.disposition !== "ready_for_review" ||
+      inspected.missing.length || inspected.blocking_conflict_ids.length ||
+      !proposal || typeof proposal !== "object") return null;
+  const {decision,reason,not_material} = proposal as Partial<ReviewDecision>;
+  const optional = conditionalReviewScope(session);
+  if (typeof decision !== "string" || !decision.trim() || decision.length > 480 ||
+      typeof reason !== "string" || !reason.trim() || reason.length > 800 ||
+      !Array.isArray(not_material) || !not_material.every(id => optional.includes(id))) return null;
+  const count = (dir_ids: string[]) => computeInformationCollectionProgress({
+    dc, blueprint:{...blueprint,dir_ids},
+    verifiedConstraint: (id,role) => dc.constraints.some(c =>
+      explicitConstraintConfirmable(session,c,id,role)),
+  });
+  // A later supplement may now answer a previously excluded direction.
+  const omitted = new Set(not_material.filter(id => !count([id]).complete));
+  const progress = count(blueprint.dir_ids.filter(id => !omitted.has(id)));
+  if (!progress.complete || !progress.total_count || progress.collected_count !== progress.total_count) return null;
+  return { readiness_progress: progress, review_decision: {
+    decision:decision.trim(), reason:reason.trim(), not_material:[...omitted],
+  }, current_intake_layer:"final_understanding_review" as const };
 }
 
 function stampDeliveryAskGates(

@@ -58,6 +58,7 @@ function roleHasResponse(
 function dirUnitResponded(
   dc: Pick<DecisionContext, "reality_facts" | "explicit_na_evidence">,
   dir: Pick<DIR, "dir_id" | "current_state" | "required_fact_roles">,
+  verifiedConstraint?: (dir: string, role: string) => boolean,
 ): { total: number; collected: number } | null {
   const roles = [...new Set(dir.required_fact_roles ?? [])].filter(Boolean);
   // Align with dirIntakeAnswerCoverage: no required roles → not intake-answerable.
@@ -65,7 +66,7 @@ function dirUnitResponded(
   if (roles.length === 0) return null;
   let collected = 0;
   for (const role of roles) {
-    if (roleHasResponse(dc, dir, role)) collected += 1;
+    if (roleHasResponse(dc, dir, role) || verifiedConstraint?.(dir.dir_id, role)) collected += 1;
   }
   return { total: roles.length, collected };
 }
@@ -76,6 +77,7 @@ function dirUnitResponded(
 export function computeInformationCollectionProgress(input: {
   dc: DecisionContext;
   blueprint: DecisionBlueprint;
+  verifiedConstraint?: (dir: string, role: string) => boolean;
 }): InformationCollectionProgress {
   const empty: InformationCollectionProgress = {
     percent: 0,
@@ -106,7 +108,7 @@ export function computeInformationCollectionProgress(input: {
   let total = 0;
   let collected = 0;
   for (const dir of byId.values()) {
-    const unit = dirUnitResponded(input.dc, dir);
+    const unit = dirUnitResponded(input.dc, dir, input.verifiedConstraint);
     if (!unit) continue;
     total += unit.total;
     collected += unit.collected;

@@ -58,7 +58,7 @@ import {
 import { ClientSessionAuthorityError } from "../lib/poju/session-authority/client";
 import {
   createLightInterviewDeliveryPolicyHook,
-  inspectLightInterviewDeliveryReadiness,
+  inspectLightInterviewDeliveryReadiness, reviewCoverage,
 } from "../lib/poju/decision-intake/light-interview-delivery-readiness";
 import {
   createLightInterviewFreezeHandoff,
@@ -5704,6 +5704,13 @@ const schoolTurn = {
 // equivalent fixtures, not a forged pending item from a different session.
 const classEstimate=process.argv.includes("--estimate-free");
 const finishEstimate=process.argv.includes("--estimate-finish");
+const rejectReviewPair=process.argv.includes("--qa16-invalid-pair");
+const resumeReview=process.argv.includes("--qa16-continue") || rejectReviewPair;
+const extraExit="I would stop if I lost my regular customers.";
+const reviewQuestion="What have you learned from previous attempts to save time?";
+const reviewChoices=["I have never tried a change.","Shorter visits helped.","Changing my schedule did not help."];
+const incompleteReview=process.argv.includes("--qa16-incomplete");
+const moreReview=process.argv.includes("--qa16-more");
 const estimateProbe=finishEstimate || classEstimate || process.argv.includes("--estimate-path");
 const shopInput="I run a small bike repair business. I'm torn between renting space in a shared workshop a couple of days a week and continuing to do mobile repairs. I want to work fewer hours without losing my regular customers. What should I do?";
 // User supplied second reply. The initial question and middle choice are
@@ -5720,9 +5727,9 @@ const shopOpening={...schoolTurn,opening:{disposition:"usable",evidence_summary:
     {label:"35 hours",complete_answer:shopReply.answer.changes[0].source_quote},
     {label:"50 hours",complete_answer:"About 50 hours, including 35 repairing, 10 driving and 5 on admin."}]};
 const stakeQuote="I could lose my regular customers.";
-const estimateInput=finishEstimate ? shopInput+" "+stakeQuote : classEstimate ? schoolInput+" "+schoolTurn.suggestions[0].complete_answer : shopInput;
+const estimateInput=finishEstimate ? shopInput+" "+stakeQuote+(resumeReview?" "+extraExit:"") : classEstimate ? schoolInput+" "+schoolTurn.suggestions[0].complete_answer : shopInput;
 const estimateOpening=finishEstimate ? {...shopOpening,volunteered_evidence:[
-  ...shopOpening.volunteered_evidence,{need_id:"need:dc:DIR-DEF-STAKES",role_code:"stakes",kind:"reality_fact",source_quote:stakeQuote,certainty:"explicit"}]} : classEstimate ? {...schoolTurn,
+  ...shopOpening.volunteered_evidence,...(resumeReview?[{need_id:"need:dc:DIR-EXIT-CRITERIA",role_code:"exit_criterion",kind:"reality_fact",source_quote:extraExit,certainty:"explicit"}]:[]),{need_id:"need:dc:DIR-DEF-STAKES",role_code:"stakes",kind:"reality_fact",source_quote:stakeQuote,certainty:"explicit"}]} : classEstimate ? {...schoolTurn,
   volunteered_evidence:[{...shopOpening.volunteered_evidence[0],source_quote:schoolTurn.suggestions[0].complete_answer}],
   next:{...shopOpening.next,question:"How large is her current class?",reason:"The comparison depends on the current class size."},
   suggestions:[10,20,30].map(n=>({label:String(n),complete_answer:"There are about "+n+" pupils."})),
@@ -5952,6 +5959,20 @@ async function runPreviewInterviewSmoke() {
     assert.equal(b.provider.allow_fallbacks, false);
     assert.equal(b.store, false);
     const req = JSON.parse(b.input.find((m: { role: string }) => m.role === "user").content);
+    if (incompleteReview && JSON.stringify(b).includes("Your proposed stop lacked")) {
+      repairs.push("review");
+      if (resumeReview) {
+        assert.ok(req.allowed_need_ids.includes("need:dc:DIR-PAST-ATTEMPTS"));
+        assert.ok(req.accepted_answer.changes.length);
+      }
+      return new Response("data: "+JSON.stringify({type:"response.completed",response:{
+        id:"gen-review-refused",status:"completed",model:b.model,provider:"Azure",
+        output:[{type:"message",role:"assistant",content:[{type:"output_text",text:resumeReview?JSON.stringify({
+          next:{need_id:rejectReviewPair?"need:dc:DIR-DEF-OUTCOME":"need:dc:DIR-PAST-ATTEMPTS",question:reviewQuestion,reason:"Prior experience could change the choice."},
+          suggestions:reviewChoices.map((complete_answer,i)=>({complete_answer,label:String(i+1)})),
+        }):"null"}]}]}})+
+        "\n\ndata: [DONE]\n\n",{headers:{"Content-Type":"text/event-stream"}});
+    }
     if (fixConflict && Array.isArray(req.statements)) {
       assert.equal(requests.length,2);
       assert.ok(req.statements.includes(tentativeGoal));
@@ -6138,7 +6159,7 @@ async function runPreviewInterviewSmoke() {
         evidence_summary:statement,
       });
     }
-    if (finishEstimate && requests.length===8) Object.assign(output,{next:null,suggestions:[]});
+    if (finishEstimate && requests.length===(resumeReview?7:8)) Object.assign(output,{next:null,suggestions:[]});
     if (!estimateProbe && !conflictProbe && !rentProbe && !resumed && !refinementProbe && !editProbe && !retryProbe && contractProbe && requests.length === 3) {
       const {next,suggestions}=staleFollowupForTiming;
       Object.assign(output,{next,suggestions,reply:"The waitlist makes timing relevant."});
@@ -6183,6 +6204,22 @@ async function runPreviewInterviewSmoke() {
           unresolved_aspects:["What scenario you mean by the role ending, and how large or long a temporary pay cut you could tolerate."],
         });
       }
+    }
+    if (moreReview && requests.length===7) {
+      assert.ok(req.inquiry.material_gaps.includes("need:dc:DIR-PAST-ATTEMPTS"));
+      Object.assign(output,{
+        next:{need_id:"need:dc:DIR-PAST-ATTEMPTS",question:"What did you learn from trying either option before?",
+          reason:"Prior attempts could change whether a trial would be useful."},
+        suggestions:["I have not tried either option.","I tried both and the cost was too high.","I tried one and it saved time."].map((value,i)=>({value,label:String(i+1)})),
+      });
+    }
+    if ((reviewProbe || finishEstimate) && requests.length===(resumeReview?7:8)) {
+      assert.ok(JSON.stringify(b).includes("not_material"));
+      Object.assign(output,{review:{
+        decision:finishEstimate ? "Compare two ways to provide repairs" : "Compare the two job paths",
+        reason:"Past experience would not affect the current comparison.",
+        not_material: incompleteReview ? [] : ["DIR-PAST-ATTEMPTS"],
+      }});
     }
     if (reviewProbe && requests.length===8) {
       assert.equal(mode,"ordinary");
@@ -6456,10 +6493,66 @@ async function runPreviewInterviewSmoke() {
           for(let i=0;i<6;i++){
             assert.equal(await button(),null);
             await post(ordinaryAnswerForPending(pendingFromSession(session)).statement);
+            if (resumeReview && requests.length===7) {
+              const box=projectDecisionUnderstandingBox(session);
+              assert.equal(box.progress_percent,92);
+              assert.deepEqual(repairs,["review"]);
+              const latest=session.intake_answer_sources!.at(-1)!;
+              assert.equal(session.intake_answer_sources!.filter(s=>s.source_turn_id===latest.source_turn_id).length,1);
+              assert.equal(session.decision_context!.reality_facts.filter(f=>f.source_turn_id===latest.source_turn_id).length,1);
+              assert.equal(session.session_revision,8);
+              if (rejectReviewPair) {
+                assert.ok(!box.formal_question_sent && !lastAssistant(session)?.options?.length);
+                assert.equal(await button(),null);
+                assert.equal(budgetAsked(session),6);
+                return;
+              }
+              assert.equal(box.formal_question_sent,reviewQuestion);
+              assert.deepEqual(lastAssistant(session)?.options,reviewChoices);
+              assert.ok(lastAssistant(session)?.content.includes(reviewQuestion));
+              assert.ok(!lastAssistant(session)?.content.includes("[System]"));
+              assert.equal(await button(),null);
+              assert.equal(budgetAsked(session),7);
+              assert.equal(session.confirmation_events?.length??0,0);
+              return;
+            }
+            if (moreReview && requests.length===7) {
+              assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,"What did you learn from trying either option before?");
+              assert.equal(lastAssistant(session)?.options?.length,3);
+              assert.equal(await button(),null);
+              assert.deepEqual(repairs,[]);
+              return;
+            }
           }
           const end=await inspectLightInterviewDeliveryReadiness({session,now:fixture.DI21_SYNTH_NOW,persist_ok:true});
           console.log("END",end.disposition,end.blocked_reason,JSON.stringify(end.missing),end.boundary_dir_ids);
           assert.equal(end.disposition,"ready_for_review");
+          const summary = lastAssistant(session)!;
+          const snapshot = projectDecisionUnderstandingBox(session);
+          console.log("QA16",session.decision_understanding?.readiness_progress,summary.content);
+          if(incompleteReview){
+            assert.deepEqual(repairs,["review"]);
+            assert.equal(snapshot.progress_percent,92);
+            assert.notEqual(snapshot.current_intake_layer,"final_understanding_review");
+            assert.equal(await button(),null);
+            assert.equal(session.confirmation_events?.length??0,0);
+            return;
+          }
+          assert.equal(snapshot.progress_percent,100);
+          assert.equal(snapshot.current_intake_layer,"final_understanding_review");
+          assert.deepEqual(snapshot.still_need_groups,[]);
+          const approved = session.decision_understanding!.review_decision!;
+          assert.equal(reviewCoverage(session, {...approved,not_material:["DIR-DEF-OUTCOME"]},end),null);
+          assert.equal(reviewCoverage(session, undefined,end),null);
+          assert.ok(!reviewCoverage(session,{...approved,not_material:[]},end));
+          const {parseReadingBlocks}=await import("../lib/reading/parse-reading-blocks");
+          const blocks=parseReadingBlocks(summary.content);
+          const estimates=blocks.findIndex(b=>b.type==="h3" && b.content==="Your current situation");
+          assert.ok(estimates>=0);
+          const estimateList=blocks[estimates+1];
+          assert.ok(estimateList?.type==="ul" && estimateList.items.includes("[Estimate, unverified] "+chosen));
+          assert.ok(summary.content.includes("Review your decision details"));
+          assert.ok(!summary.options?.length);
           assert.ok(end.boundary_dir_ids.includes("DIR-STATUS-QUO"));
           assert.equal(requests.length,8);
           assert.deepEqual(repairs,[]);
@@ -7158,6 +7251,7 @@ async function runPreviewInterviewSmoke() {
       assert.equal(bubbles.at(-1)?.content,lastAssistant(session)?.content);
       const old = await button();
       assert.ok(old);
+      if(reviewProbe) assert.equal(projectDecisionUnderstandingBox(session).progress_percent,100);
       duringEdit=async()=>{
         assert.equal((await click(old)).ok,false);
         assert.equal((await requireAuthoritativeSession(session.session_id)).interview_preview?.editing,true);
@@ -7181,6 +7275,20 @@ async function runPreviewInterviewSmoke() {
       const latest = await button();
       assert.ok(latest);
       assert.ok(lastAssistant(session)?.content?.includes(E3B1_CORRECTION_QUOTE));
+      if (reviewProbe) {
+        assert.equal(projectDecisionUnderstandingBox(session).progress_percent,100);
+        assert.ok(lastAssistant(session)?.content.includes("Review your decision details"));
+        assert.ok(!lastAssistant(session)?.options?.length);
+        const du = session.decision_understanding!;
+        assert.deepEqual(du.review_decision?.not_material,[]);
+        assert.equal(du.readiness_progress?.collected_count,12);
+        assert.equal(du.readiness_progress?.total_count,12);
+        const {parseReadingBlocks}=await import("../lib/reading/parse-reading-blocks");
+        const blocks=parseReadingBlocks(lastAssistant(session)!.content);
+        assert.ok(blocks.some(b=>b.type==="ul" && b.items.includes(E3B2A_BOUND_VAGUE_QUOTE)));
+        assert.ok(blocks.some(b=>b.type==="ul" && b.items.includes(E3B1_CORRECTION_QUOTE)));
+        console.log("QA16_UPDATED",du.readiness_progress,lastAssistant(session)?.content);
+      }
       assert.equal((await click(recovered)).ok,false);
 
       const outcome = await click(latest);

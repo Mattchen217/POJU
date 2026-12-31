@@ -810,7 +810,15 @@ export type IntakeGateVerdictSnapshot = {
   critical_ambiguities: string[];
 };
 
+export type ReviewDecision = {
+  decision: string;
+  reason: string;
+  not_material: string[];
+};
+
 export type UnderstandingState = {
+  /** Signed display state. Never a source of facts or confirmation. */
+  review_decision?: ReviewDecision;
   understanding_id: string;
   session_id: string;
   context_id: string;

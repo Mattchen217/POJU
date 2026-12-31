@@ -1,3 +1,4 @@
+import { reviewCoverage, type ReviewProposal } from "./decision-intake/light-interview-delivery-readiness";
 import { safeRandomUUID } from "@/lib/client/safe-crypto";
 import { loadSessionProfileBundle, resolveSessionHasProfile, withSessionProfileFlags } from "@/lib/poju/session-profile";
 import { logBaseAnalysisPayload } from "@/lib/poju/base-analysis-diagnostics";
@@ -1661,15 +1662,22 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
     skipWhenSystemTurn: false,
   });
   let sessionBase = injectionPrep.session;
-  const interviewDeps = input.interviewServices ?? input.__testOnlyM1Hooks;
+  const services = input.interviewServices ?? input.__testOnlyM1Hooks;
+  const reviewProposal: ReviewProposal = {};
+  const interviewDeps = services?.lightInterviewPrimaryE1?.modelLed
+    ? {...services, lightInterviewPrimaryE1:{...services.lightInterviewPrimaryE1, reviewProposal}}
+    : services;
+  const modelInterview = !!interviewDeps?.lightInterviewPrimaryE1?.modelLed;
   const candidateComplete = lightInterviewCompleteCandidate(interviewDeps);
   const finalizeFailedTurn = async (args: Parameters<typeof finalizeCollectingAssistantTurn>[0]) => {
     const failed = await finalizeCollectingAssistantTurn(args);
     return candidateComplete ? stampDecisionUnderstandingBoxOnLastUser(failed, true) : failed;
   };
-  const candidateInboundStop = candidateComplete
-    ? await inspectCandidateInboundStop(sessionBase)
-    : null;
+  const detectedStop = candidateComplete ? await inspectCandidateInboundStop(sessionBase) : null;
+  // Required roles can be filled while an applicable conditional question
+  // is still open. Only a committed review owns the post-summary path.
+  const candidateInboundStop = detectedStop === "ready_for_review" && modelInterview &&
+    !interviewDeps?.lightInterviewReviewUpdate?.currentCommittedSession() ? null : detectedStop;
 
   // Gate free-text = revise in the input (no「补充并修正」chip). Flip phase first so
   // Opening/collecting absorb the content — never re-run an identical gate summary.
@@ -1944,14 +1952,15 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           attempt_server_sign: Boolean(input.server_invoke),
           sign: input.__testOnlyCollectingFinalizeSign,
         });
+        const stampedSummary = stampDecisionUnderstandingBoxOnLastUser(finalizedSummary);
         const bindSummary = sessionForAuthoritativeReceiptBind(
-          finalizedSummary,
+          stampedSummary,
           input.__authoritativeLocalPrivateTurn,
         );
         if (bindSummary) {
           await reviewUpdate.holdDisplayedSummary(bindSummary);
         }
-        return finalizedSummary;
+        return stampedSummary;
       }
       if (updateResult?.ok && updateResult.status === "needs_clarification") {
         const sendPlan = resolveFinalReviewClarificationSendPlan({
@@ -1977,6 +1986,12 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         if (signal?.aborted) {
           reviewUpdate.discardStaging();
           throw Object.assign(new Error("aborted"), { name: "AbortError" });
+        }
+        // Retain the last signed assessment, but not the action, while this
+        // edit is being clarified. Resolution must pass coverage again.
+        if (clarificationSession.decision_understanding && sessionBase.decision_understanding?.review_decision) {
+          clarificationSession.decision_understanding.review_decision = sessionBase.decision_understanding.review_decision;
+          clarificationSession.decision_understanding.current_intake_layer = "report_details";
         }
         const nowClarify = new Date().toISOString();
         const controls = sentPlan && sentAnswerControls(clarificationSession,sentPlan.plan_id);
@@ -2738,10 +2753,26 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
           messages: messagesWithUser,
         })
       : null;
-    if (
-      inspected?.disposition === "ready_for_review" &&
-      inspected.missing.length === 0
-    ) {
+    const state = m1CollectingTurn.session.decision_understanding;
+    const ready = inspected?.disposition === "ready_for_review" && !inspected.missing.length;
+    let approved = !modelInterview;
+    if (modelInterview && ready && state && !state.last_sent_question &&
+        !m1CollectingTurn.persist_error && !reviewProposal.selected) {
+      const prior = interviewDeps?.lightInterviewReviewUpdate?.currentCommittedSession();
+      const disposition = prior?.pending_answer_resolution?.final_review_c_bind
+        ? prior.decision_understanding?.review_decision : reviewProposal.decision;
+      let coverage = reviewCoverage(m1CollectingTurn.session, disposition, inspected);
+      if (!coverage && reviewProposal.repair && !signal?.aborted) {
+        coverage = reviewCoverage(m1CollectingTurn.session, await reviewProposal.repair(), inspected);
+      }
+      if (coverage && !signal?.aborted) {
+        const updated = {...state,...coverage};
+        m1CollectingTurn = {...m1CollectingTurn, understanding:updated,
+          session:{...m1CollectingTurn.session, decision_understanding:updated}};
+        approved = true;
+      }
+    }
+    if (ready && approved) {
       const built = await buildCandidateD2Summary(
         {
           ...m1CollectingTurn.session,
@@ -2753,7 +2784,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
         built.ok && interviewDeps?.lightInterviewReviewUpdate,
       );
       const projection = built.ok
-        ? formatReviewProjection(built.review)
+        ? formatReviewProjection(built.review, m1CollectingTurn.session)
         : "";
       candidateStopDisplay =
         [m1NaturalReplyText, projection].filter(Boolean).join("\n\n") ||
@@ -2762,6 +2793,12 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             sessionForLlm.locked_output_locale ||
             "zh",
         ).planner_blocked_no_ask;
+    } else if (ready && !approved && state) {
+      const ongoing = {...state, current_intake_layer:"report_details" as const};
+      m1CollectingTurn = {...m1CollectingTurn,understanding:ongoing,
+        session:{...m1CollectingTurn.session,decision_understanding:ongoing}};
+      candidateStopDisplay = [m1NaturalReplyText, pivotChatCopy(
+        m1CollectingTurn.session.locked_output_locale || "en").planner_blocked_no_ask].filter(Boolean).join("\n\n");
     } else if (
       inspected?.disposition === "blocked" ||
       m1ReadinessSource?.readiness.can_ask === false
