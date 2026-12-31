@@ -18,6 +18,8 @@ import {
 } from "@/lib/poju/chat-transcript-messages";
 import { yieldToBrowserPaint } from "@/lib/utils/yield-to-paint";
 import PojuChat from "@/components/poju/PojuChat";
+import { RichReadingText } from "@/components/cross-product/RichReadingText";
+import { AssistantMessageActions } from "@/components/poju/AssistantMessageActions";
 import { QuietGpuGuard } from "@/components/spline/QuietGpuGuard";
 import { PassPurchaseModal } from "@/components/account/PassPurchaseModal";
 import {
@@ -324,6 +326,19 @@ function buildOptimisticUserMessage(content: string): POJUMessage {
     timestamp: new Date().toISOString(),
     client_id: safeRandomUUID(),
   };
+}
+
+function noDecisionDetailsAddedNotice(sessionLang: string): string {
+  return (
+    (
+      {
+        zh: "本轮未记录新的决策信息。",
+        es: "No se añadieron detalles de la decisión en este turno.",
+        fr: "Aucun détail de décision n'a été ajouté pour ce tour.",
+        de: "In diesem Zug wurden keine Entscheidungsdetails hinzugefügt.",
+      } as Record<string, string>
+    )[sessionLang.split("-")[0] ?? ""] ?? "No decision details were added this turn."
+  );
 }
 
 export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }: Props) {
@@ -4463,8 +4478,22 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     return null;
   }, []);
 
+  const lastRenderedAssistant = [...visibleMessages]
+    .reverse()
+    .find(
+      (m) =>
+        m.role === "assistant" &&
+        !m.is_rejected &&
+        !isEnergyMatrixMessage(m) &&
+        !isWelcomeHeroMessage(m),
+    );
+  const currentCorrectionWarningRendered =
+    lastRenderedAssistant?.meta?.m1_outcome === "intake_warned";
   const showIntakeBanner = Boolean(
-    intakeProtection && (intakeSessionBlocked || intakeContinueReady || intakeProtection.status === "warned"),
+    intakeProtection &&
+      (intakeSessionBlocked ||
+        intakeContinueReady ||
+        (intakeProtection.status === "warned" && !currentCorrectionWarningRendered)),
   );
   const showUnderstandingDock = !di2ReportSurfaceActive;
   // Fixed welcome stays in scrollHeader; Decision Understanding is per user turn
@@ -4930,7 +4959,12 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
             </>
           );
         }
-        if(!pfa && analysisLoaded===session.session_id && analysisLineage(session,mid)) {
+        if(
+          !pfa &&
+          analysisLoaded===session.session_id &&
+          analysisLineage(session,mid) &&
+          m.meta?.m1_outcome !== "intake_warned"
+        ) {
           followUps[mid]=<>
             {followUps[mid]}
             <button type="button" className="pchat__pfa-corner__retry"
@@ -4954,6 +4988,31 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
               {({zh:"重试本轮",es:"Reintentar este turno",fr:"Réessayer ce tour",de:"Erneut versuchen"} as Record<string,string>)[sessionLang.split("-")[0]] ?? "Retry this turn"}
             </button>
           </>;
+        }
+        if (
+          m.meta?.m1_outcome === "intake_warned" &&
+          !bareIds.has(mid) &&
+          !slots[mid]
+        ) {
+          // Non-bare slot: HEAD renderAssistantBody paints this inside .pchat__ai
+          // and skips default RichReadingText/actions, so both are restated exactly.
+          slots[mid] = (
+            <>
+              <RichReadingText
+                text={m.content}
+                locale={locale}
+                dualLayer
+                className="pchat__reading-body"
+              />
+              <AssistantMessageActions content={m.content} locale={locale} />
+              <span
+                className="block w-full text-right leading-snug text-muted-foreground"
+                style={{ fontSize: 12, lineHeight: 1.35, marginTop: "0.35rem" }}
+              >
+                {noDecisionDetailsAddedNotice(sessionLang)}
+              </span>
+            </>
+          );
         }
         const below: ReactNode[] = [];
         if (showStateDebug && m.meta?.llm_debug) {
