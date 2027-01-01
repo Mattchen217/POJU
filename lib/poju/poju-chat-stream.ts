@@ -76,8 +76,10 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
         let active = false;
         let writing = false;
         analysisBridge = createPersonalFeatureAnalysisBridge();
-        // Replaying the same signed input only replaces the failed Primary.
-        if (interview?.retry) analysisBridge.beginParallel = () => {};
+        // A legacy retry only replaces Primary. A newly successful
+        // model-led retry may instead establish the first clear decision.
+        const startReading=analysisBridge.beginParallel;
+        if (interview?.retry) analysisBridge.beginParallel=()=>{};
         const turn = await runWithPersonalFeatureAnalysisBridgeAsync(
           analysisBridge,
           () =>
@@ -116,7 +118,6 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
         }
         const llm = turn.llm;
 
-        // Bind Task B to the committed assistant bubble (never cloud-persist artifact).
         const lastAssistant = [...(turn.session.messages ?? [])]
           .reverse()
           .find((m) => m.role === "assistant" && !m.is_rejected);
@@ -124,7 +125,8 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
           lastAssistant?.client_id?.trim() ||
           lastAssistant?.timestamp?.trim() ||
           null;
-        analysisBridge.attachAssistantMessageId(assistantMessageId);
+        const topic=turn.session.dilemma_analysis;
+        if (analysisBridge.started()) analysisBridge.attachAssistantMessageId(assistantMessageId);
 
         // Lifecycle A — Primary + CAS succeeded. Unlock chat HERE; do not wait for Task B.
         send({
@@ -149,6 +151,17 @@ export function createPojuChatStreamResponse(body: ChatBody, reqSignal?: AbortSi
           turn_idempotent: turn.idempotent,
         });
 
+        if (interview && turn.previewTicket && topic && topic.assistant===assistantMessageId &&
+            topic.source===body.client_turn_id && !turn.idempotent) {
+          const {awaitDilemmaReceipt}=await import("./session-authority/local-interview");
+          const accepted=await awaitDilemmaReceipt(turn.session.session_id,turn.previewTicket,turn.envelope.revision)
+            .catch(()=>false);
+          if (accepted) {
+            startReading({session:turn.session,source_turn_id:topic.source,
+              user_statement:turn.session.messages.at(-2)?.content,current_question:topic.question,locale:sessionLang});
+            analysisBridge.attachAssistantMessageId(assistantMessageId);
+          }
+        }
         // Lifecycle B — analysis may still be running; emit then close.
         // Failures here must never roll back the Primary complete above.
         if (analysisBridge.started()) {

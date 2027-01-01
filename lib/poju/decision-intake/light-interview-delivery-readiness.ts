@@ -6,6 +6,7 @@
  * authority. Final freeze still uses the original sufficiency contract.
  */
 
+import { dirIntakeAnswerCoverage } from "./intake-answer-coverage";
 import { buildProductionNaValidationContextFromSession } from "@/lib/poju/decision-context/na-validation-from-session";
 import { aggregateDirStateIntake } from "@/lib/poju/decision-context/dir-aggregator-intake";
 import { resolveDirRoleEvidence } from "@/lib/poju/decision-context/role-resolver";
@@ -559,7 +560,20 @@ export function conditionalQuestionIds(session: POJUSessionState) {
       dc:session.decision_context}).eligible).map(n => n.need_id);
 }
 
+// Use only post-write, authorized gaps. Resolved boundaries and dedicated
+// clarifications never grant a new ordinary ask.
+export function interviewPrerequisite(session: POJUSessionState, gaps: readonly string[]): string | undefined {
+  const dc=session.decision_context;
+  if (!dc) return;
+  for (const id of ["DIR-DEF-QUESTION","DIR-DEF-OUTCOME"]) {
+    const need="need:dc:"+id;
+    const dir=dc.dirs.find(row=>row.dir_id===id && row.id_lifecycle==="active");
+    if (dir && gaps.includes(need) && !dirIntakeAnswerCoverage(dc,dir).answered) return need;
+  }
+}
+
 export type ReviewProposal = {
+  dilemma?: {state:"clear"|"changed"; question:string; quote:string; proposal?:string};
   selected?: string;
   decision?: unknown;
   repair?: (allowed?: string[]) => Promise<unknown>;

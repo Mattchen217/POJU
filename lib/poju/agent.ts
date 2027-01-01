@@ -1,4 +1,4 @@
-import { reviewCoverage, type ReviewProposal } from "./decision-intake/light-interview-delivery-readiness";
+import { canSendAnotherOrdinaryQuestion, reviewCoverage, type ReviewProposal } from "./decision-intake/light-interview-delivery-readiness";
 import { safeRandomUUID } from "@/lib/client/safe-crypto";
 import { loadSessionProfileBundle, resolveSessionHasProfile, withSessionProfileFlags } from "@/lib/poju/session-profile";
 import { logBaseAnalysisPayload } from "@/lib/poju/base-analysis-diagnostics";
@@ -708,9 +708,19 @@ async function inspectCandidateDeliveryReadiness(session: POJUSessionState) {
   });
 }
 
+function voluntaryIntakeHint(locale:string) {
+  return ({
+    zh:"已达到提问上限，暂不能确认。你仍可在输入框补充面板中待了解的信息，估计或不确定的地方请注明。",
+    fr:"La limite de questions est atteinte. Avant de confirmer, vous pouvez encore préciser les points ouverts du panneau et signaler vos incertitudes.",
+    es:"Se alcanzó el límite de preguntas. Antes de confirmar, puedes añadir los datos pendientes del panel e indicar qué es incierto.",
+    de:"Das Fragenlimit ist erreicht. Vor der Bestätigung kannst du die offenen Punkte aus der Übersicht ergänzen und Unsicherheiten angeben.",
+  } as Record<string,string>)[locale.toLowerCase().split("-")[0]] ??
+    "The question limit has been reached. Confirmation is still on hold. You can add details for the open items in the panel here, noting any estimates or uncertainties.";
+}
+
 async function inspectCandidateInboundStop(
   session: POJUSessionState,
-): Promise<"ready_for_review" | "blocked" | null> {
+): Promise<"ready_for_review" | "budget_exhausted" | "blocked" | null> {
   if (!candidateSessionHasDraftAuthority(session)) return null;
   const inspected = await inspectCandidateDeliveryReadiness(session);
   if (
@@ -719,7 +729,8 @@ async function inspectCandidateInboundStop(
   ) {
     return "ready_for_review";
   }
-  if (inspected.disposition === "blocked") return "blocked";
+  if (inspected.disposition === "blocked")
+    return inspected.blocked_reason==="budget_exhausted" ? "budget_exhausted" : "blocked";
   return null;
 }
 
@@ -1663,7 +1674,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
   });
   let sessionBase = injectionPrep.session;
   const services = input.interviewServices ?? input.__testOnlyM1Hooks;
-  const reviewProposal: ReviewProposal = {};
+  const reviewProposal: ReviewProposal = services?.lightInterviewPrimaryE1?.reviewProposal ?? {};
   const interviewDeps = services?.lightInterviewPrimaryE1?.modelLed
     ? {...services, lightInterviewPrimaryE1:{...services.lightInterviewPrimaryE1, reviewProposal}}
     : services;
@@ -1676,7 +1687,7 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
   const detectedStop = candidateComplete ? await inspectCandidateInboundStop(sessionBase) : null;
   // Required roles can be filled while an applicable conditional question
   // is still open. Only a committed review owns the post-summary path.
-  const candidateInboundStop = detectedStop === "ready_for_review" && modelInterview &&
+  const candidateInboundStop = (detectedStop === "ready_for_review" || detectedStop==="budget_exhausted") && modelInterview &&
     !interviewDeps?.lightInterviewReviewUpdate?.currentCommittedSession() ? null : detectedStop;
 
   // Gate free-text = revise in the input (no「补充并修正」chip). Flip phase first so
@@ -2793,6 +2804,13 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
             sessionForLlm.locked_output_locale ||
             "zh",
         ).planner_blocked_no_ask;
+    } else if (modelInterview && state && !state.last_sent_question &&
+        (inspected?.blocked_reason==="budget_exhausted" || (ready && !canSendAnotherOrdinaryQuestion(m1CollectingTurn.session)))) {
+      const ongoing={...state,current_intake_layer:"report_details" as const};
+      m1CollectingTurn={...m1CollectingTurn,understanding:ongoing,
+        session:{...m1CollectingTurn.session,decision_understanding:ongoing}};
+      candidateStopDisplay=[m1NaturalReplyText,voluntaryIntakeHint(
+        m1CollectingTurn.session.locked_output_locale || sessionOutputLocale || "en")].filter(Boolean).join("\n\n");
     } else if (ready && !approved && state) {
       const ongoing = {...state, current_intake_layer:"report_details" as const};
       m1CollectingTurn = {...m1CollectingTurn,understanding:ongoing,
@@ -3010,9 +3028,18 @@ async function runAgentTurn(input: HandleInput, internalTurn: InternalTurn): Pro
       const control = m1CollectingTurn.session.pending_intake_control;
       const matchedAspect = candidateComplete && isIntakeControlPlan(plan) &&
         control?.clarification_plan_id === plan.plan_id && control.items.some(item =>
-          item.item_id === control.resolving_item_id && item.kind === "unresolved_aspect" &&
+          item.item_id === control.resolving_item_id &&
           item.source_turn_id === messagesWithUser.at(-1)?.client_id &&
-          plan.question_text.includes(item.text));
+          ((modelInterview && item.kind==="goal_change" && item.proposed_decision_target &&
+            control.clarification_plan?.question_text===plan.question_text &&
+            plan.question_text.includes(item.proposed_decision_target)) ||
+          item.kind==="unresolved_aspect" && (plan.question_text.includes(item.text) ||
+            (modelInterview && replyOptions?.length===3 &&
+              control.clarification_plan?.question_text===plan.question_text &&
+              m1CollectingTurn?.plan?.plan_id===plan.plan_id &&
+              m1CollectingTurn.plan.question_text===plan.question_text &&
+              m1CollectingTurn.answer_event?.control_items?.some(entry=>
+                entry.kind==="unresolved_aspect" && entry.text===item.text)))));
       const pairedConflict = candidateComplete && interviewDeps?.lightInterviewPrimaryE1?.modelLed &&
         plan.conflict_clarification && m1CollectingTurn.answer_event?.classification === "contradiction" &&
         m1CollectingTurn.plan?.plan_id === plan.plan_id &&

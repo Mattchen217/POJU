@@ -53,7 +53,7 @@ import {
   type PojuActivity,
 } from "@/lib/poju/activity";
 import {analysisLineage,claimReload,suppressReload,failedIntakePair,ownsIntakeHistory,rewindIntake,reusableAnalysis} from "@/lib/poju/session-authority/interview-retry";
-import {hasCheckpoint,mirrorVerifiedCheckpoint,previewReviewAction,recoverCheckpoint} from "@/lib/poju/session-authority/preview-checkpoint";
+import {checkpointForTurn,hasCheckpoint,mirrorVerifiedCheckpoint,previewReviewAction,recoverCheckpoint} from "@/lib/poju/session-authority/preview-checkpoint";
 import { getPojuDb } from "@/lib/db/poju-db";
 import {
   createPOJUSession,
@@ -358,6 +358,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   const [personalFeatureByMessageId, setPersonalFeatureByMessageId] = useState<
     Record<string, PersonalFeatureLocalRecord>
   >({});
+  const [awaitingReading,setAwaitingReading]=useState<string|null>(null);
   const [analysisLoaded,setAnalysisLoaded]=useState<string|null>(null);
   const [personalFeatureRetryBusyId, setPersonalFeatureRetryBusyId] = useState<string | null>(
     null,
@@ -1884,6 +1885,10 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         claimed_stored_profile_id: profileBundle.resolved_profile_id,
         onPersonalAnalysisEvent,
         releaseOnPrimary: true,
+        onAnalysisSettled: () => {
+          const id=primaryAssistant;
+          if (id) void analysisWrites.finally(()=>setAwaitingReading(old=>old===id ? null : old));
+        },
         onWaitStatus: ({stage}: {stage:string}) => {
           if (ac.signal.aborted || gen !== sendGenerationRef.current ||
               sessionRef.current.session_id !== baseSession.session_id || !chatWaitActiveRef.current) return;
@@ -1908,6 +1913,8 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           const assistant = earlySession.messages.at(-1);
           primaryAssistant = assistant?.role === "assistant"
             ? assistant.client_id ?? assistant.timestamp : undefined;
+          if (primaryAssistant && earlySession.dilemma_analysis?.assistant===primaryAssistant)
+            setAwaitingReading(primaryAssistant);
           // The old reader now owns only its analysis. A later Stop must
           // only target the current, not-yet-committed primary.
           if (sendAbortRef.current === ac) sendAbortRef.current = null;
@@ -4630,10 +4637,11 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   const handlePersonalFeatureRetry = useCallback(
     async (messageId: string, prior: PersonalFeatureLocalRecord | null) => {
       const chain=analysisLineage(session,messageId);
-      if (personalFeatureRetryBusyId || (!prior && !chain) ||
+      if (session.dilemma_assistants && session.dilemma_analysis?.assistant!==messageId) return;
+      if (personalFeatureRetryBusyId || (!prior && !chain && session.dilemma_analysis?.assistant!==messageId) ||
           livePersonalFeatureMessageIdsRef.current.has(messageId) ||
           chain?.ids.some(id=>livePersonalFeatureMessageIdsRef.current.has(id))) return;
-      const source=chain?.source ?? prior?.source_turn_id ?? null;
+      const source=session.dilemma_analysis?.assistant===messageId ? session.dilemma_analysis.source : chain?.source ?? prior?.source_turn_id ?? null;
       setPersonalFeatureRetryBusyId(messageId);
       livePersonalFeatureMessageIdsRef.current.add(messageId);
       let pendingAttempt: PersonalFeatureLocalRecord | null = null;
@@ -4651,7 +4659,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           source_turn_id: source,
           locale: processLocale(session),
           prior,
-          retryLineage:chain?.ids,
+          retryLineage:chain?.ids ?? [messageId],
         });
         setPersonalFeatureByMessageId((prev) => ({
           ...prev,
@@ -4662,7 +4670,10 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           headers: { "Content-Type": "application/json" },
           credentials: "same-origin",
           body: JSON.stringify({
-            session: stripPersonalFeatureAnalysisFromSession(session),
+            ...(hasCheckpoint(session.session_id) ? {
+              preview_ticket:await checkpointForTurn(session.session_id,session.session_revision??0),
+              session:{session_id:session.session_id},
+            } : {session:stripPersonalFeatureAnalysisFromSession(session)}),
             session_id: session.session_id,
             expected_revision: session.session_revision ?? null,
             assistant_message_id: messageId,
@@ -4962,17 +4973,20 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         );
       }
       if (m.role === "assistant" && !m.is_rejected) {
+        const currentReading=session.dilemma_analysis?.assistant===mid;
         const pfa = reusableAnalysis(session,mid,personalFeatureByMessageId);
         if (pfa) {
           followUps[mid] = (
             <>
               {followUps[mid]}
               <PersonalFeatureAnalysisCorner
+                dilemma={currentReading || session.dilemma_assistants?.includes(mid)}
                 record={pfa}
                 locale={locale}
                 retryBusy={personalFeatureRetryBusyId === mid}
                 onRetry={
-                  pfa.status === "failed" || pfa.status === "interrupted"
+                  ((!session.dilemma_assistants && !session.dilemma_analysis) || currentReading) && awaitingReading!==mid &&
+                    (pfa.status === "failed" || pfa.status === "interrupted")
                     ? () => void handlePersonalFeatureRetry(mid, pfa)
                     : undefined
                 }
@@ -4982,8 +4996,8 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         }
         if(
           !pfa &&
-          analysisLoaded===session.session_id &&
-          analysisLineage(session,mid) &&
+          awaitingReading!==mid && analysisLoaded===session.session_id &&
+          (currentReading || (!session.dilemma_assistants && !session.dilemma_analysis && analysisLineage(session,mid))) &&
           m.meta?.m1_outcome !== "intake_warned"
         ) {
           followUps[mid]=<>
@@ -4991,7 +5005,10 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
             <button type="button" className="pchat__pfa-corner__retry"
               disabled={!!personalFeatureRetryBusyId}
               onClick={()=>void handlePersonalFeatureRetry(mid,null)}>
-              {({
+              {currentReading ? ({
+                zh:"请求本次困境分析",fr:"Demander l’analyse du dilemme",es:"Solicitar análisis del dilema",
+                de:"Analyse des Dilemmas anfordern",
+              } as Record<string,string>)[sessionLang.split("-")[0]] ?? "Request dilemma analysis" : ({
                 zh:"本地未找到个人分析，点击重新请求",
                 es:"No hay análisis personal local. Solicitar análisis",
                 fr:"Aucune analyse personnelle locale. Demander une analyse",
@@ -5179,6 +5196,9 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     paintPendingUser,
     personalFeatureByMessageId,
     analysisLoaded,
+    awaitingReading,
+    session.dilemma_analysis,
+    session.dilemma_assistants,
     retryAssistantId,
     expired,
     intakeSessionBlocked,

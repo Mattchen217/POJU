@@ -340,6 +340,11 @@ export interface SituationAnalysisCacheEntry {
 }
 
 export interface POJUSessionState {
+  /** Private, covered by the signed browser checkpoint. No write or report authority. */
+  dilemma_assistants?: string[];
+  dilemma_analysis?: {
+    version: number; source: string; assistant: string; question: string; quote: string; proposal?: string;
+  };
   session_id: string;
   /**
    * Phase 3 S1 — Session CAS mirror of POJUSessionRecord.session_revision.

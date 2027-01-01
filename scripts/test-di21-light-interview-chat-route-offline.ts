@@ -1651,6 +1651,7 @@ function assertNoPfaLeak(input: {
 }
 
 function assertAvailablePfaEvent(input: {
+  expectedPlain?: string;
   event: E2CAnalysisEvent;
   sourceTurnId: string;
   assistantMessageId: string | null;
@@ -1666,7 +1667,7 @@ function assertAvailablePfaEvent(input: {
     : null;
   assert.ok(artifact, "completed PFA must carry a real parser artifact");
   assert.equal(artifact?.status, "available");
-  assert.equal(artifact?.plain_analysis, E2C_PFA_PLAIN);
+  assert.equal(artifact?.plain_analysis, input.expectedPlain ?? E2C_PFA_PLAIN);
   assert.equal(typeof artifact?.basis_text, "string");
   assert.ok(String(artifact?.basis_text ?? "").trim().length > 0);
   assert.ok(Array.isArray(artifact?.basis_segments));
@@ -5774,6 +5775,14 @@ const legacyProbe=process.argv.includes("--qa12-legacy");
 const reviewProbe=process.argv.includes("--qa12-review");
 const schoolAnswer = schoolTurn.suggestions[0].complete_answer;
 const repeatInvalid = process.argv.includes("--qa14");
+const pastDetail=process.argv.includes("--past-detail");
+const pastInput="I explored both options, but the results were mixed.";
+const pastQuestion="What did you try and how did each option work out?";
+const pastChoices=["I tested both and saved time with one.","I tried each briefly without any clear benefit.","I only researched them, and have not tried either."];
+const validationQuote="I have two days to run a small trial.";
+const reversalQuote="After the trial I can return to the old schedule.";
+const budgetHold=process.argv.includes("--budget-hold");
+const earlyStop=process.argv.includes("--early-stop");
 const editProbe=process.argv.find(v=>v.startsWith("--edit="))?.slice(7);
 // Public input supplied by the user. Only the input is historical; model output below is synthetic.
 const careInput="He lives alone, I see him about once a week, and he currently manages most day-to-day tasks without regular help.He lives alone and manages most day-to-day tasks without regular help. I call him several times a week and visit him about once a month.";
@@ -5863,6 +5872,23 @@ async function runPreviewInterviewSmoke() {
   const events = Array.from({length:repeatInvalid ? 4 : rentProbe || editProbe ? 3 : 2},()=>createE2CTurnEvidence());
   const waits:string[][] = events.map(()=>[]);
   let pfaCalls=0;
+  const triggered=createE2CReleaseGate();
+  const stillUnclear=process.argv.includes("--still-unclear");
+  const lateClear=stillUnclear || process.argv.includes("--late-clear");
+  const delayedGoal=process.argv.includes("--delayed-goal");
+  const skipGoal=process.argv.includes("--skip-goal");
+  const readingRetry=process.argv.includes("--reading-retry");
+  const changedGap=process.argv.includes("--changed-gap");
+  const replaceDecision=changedGap || process.argv.includes("--replace-decision");
+  const newTarget="whether to share housing or live alone";
+  const switchQuestion="Should I change our focus to "+newTarget+"?";
+  const switchOptions=["Yes, replace the earlier decision with that choice.","No, keep the initial decision.","I want to revise that description."];
+  const uncertainStart="I need to make a decision about housing, but I'm stuck.";
+  const identify="Which housing decision do you need to make?";
+  const questionAnswers=["Should I move closer to work or stay in my current apartment?",
+    "Should I renew my lease now or wait?","Should I share a home or live on my own?"];
+  const reading={pattern:E2C_PFA_PLAIN,tension:"You may feel torn between control and flexibility.",
+    timing:"Treat timing as a hypothesis rather than a forecast.",checks:"Verify the tradeoffs against actual commitments."};
   const route = globalThis.fetch;
   const requests: string[] = [];
   const repairs: string[] = [];
@@ -5946,9 +5972,24 @@ async function runPreviewInterviewSmoke() {
     if (replayMax && b.model === "openai/gpt-6-luna-pro") {
       assert.equal(b.reasoning.effort,"high");
       const user=JSON.parse(b.input.find((m:{role:string})=>m.role==="user").content);
+      assert.deepEqual(b.provider.only,["azure","openai"]);
+      assert.equal(b.provider.allow_fallbacks,false);
+      assert.ok(user.dilemma?.grounding && user.dilemma?.question);
+      assert.ok(Number.isFinite(Date.parse(user.dilemma.consultation_at)));
+      assert.equal(user.dilemma.version,replaceDecision ? 1+pfaCalls : 1);
+      if (readingRetry && pfaCalls) {
+        assert.ok(!JSON.stringify(user.turn).includes(rentSecond.answer.changes[0].source_quote));
+        assert.deepEqual(user.dilemma.statements,[]);
+      }
+      if(replaceDecision && pfaCalls) {
+        assert.equal(user.dilemma.question,newTarget);
+        assert.deepEqual(user.dilemma.statements,["I want to replace that question with "+newTarget+"."]);
+        assert.ok(!JSON.stringify(user.turn).includes(rentInput));
+      }
+      triggered.release();
       if (++pfaCalls===1) await held.promise;
       const response={id:"gen-pfa-"+pfaCalls,status:"completed",model:b.model,provider:"Azure",
-        output:[{type:"message",role:"assistant",content:[{type:"output_text",text:JSON.stringify(pfaAvailableFromUser(user))}]}]};
+        output:[{type:"message",role:"assistant",content:[{type:"output_text",text:JSON.stringify({...pfaAvailableFromUser(user),reading:readingRetry && pfaCalls===1 ? {...reading,timing:""} : reading})}]}]};
       return new Response("data: "+JSON.stringify({type:"response.completed",response})+
         "\n\ndata: [DONE]\n\n",{headers:{"Content-Type":"text/event-stream"}});
     }
@@ -5959,6 +6000,20 @@ async function runPreviewInterviewSmoke() {
     assert.equal(b.provider.allow_fallbacks, false);
     assert.equal(b.store, false);
     const req = JSON.parse(b.input.find((m: { role: string }) => m.role === "user").content);
+    if (earlyStop && JSON.stringify(b).includes("Your proposed stop lacked")) {
+      assert.equal(requests.length,7);
+      assert.ok(req.accepted_answer.changes.length);
+      const need_id="need:dc:DIR-EXIT-CRITERIA";
+      console.log("PREMATURE_REVIEW",req.allowed_need_ids);
+      assert.ok(req.allowed_need_ids.includes(need_id));
+      repairs.push("review");
+      return new Response("data: "+JSON.stringify({type:"response.completed",response:{
+        id:"gen-continue",status:"completed",model:b.model,provider:"Azure",
+        output:[{type:"message",role:"assistant",content:[{type:"output_text",text:JSON.stringify({
+          next:{need_id,question:"When would you call off the trial?",reason:"A stopping condition is still needed."},
+          suggestions:["If hours increase.","If costs double.","If I lose customers."].map((complete_answer,i)=>({complete_answer,label:String(i+1)})),
+        })}]}]}})+"\n\ndata: [DONE]\n\n",{headers:{"Content-Type":"text/event-stream"}});
+    }
     if (incompleteReview && JSON.stringify(b).includes("Your proposed stop lacked")) {
       repairs.push("review");
       if (resumeReview) {
@@ -5990,7 +6045,13 @@ async function runPreviewInterviewSmoke() {
       repairs.push(repairMode);
       console.log("CORRECTION",repairMode,requests.length);
       const valid={next:schoolFollowup.next,suggestions:schoolFollowup.suggestions};
-      const value=alternateProbe==="repair" ? backup :
+      if (skipGoal) assert.ok(req.allowed_need_ids.includes(rentOpening.next.need_id));
+      if (changedGap) assert.deepEqual(req.allowed_need_ids,[OUTCOME_NEED]);
+      if(stillUnclear) assert.deepEqual(req.allowed_need_ids,["need:dc:DIR-DEF-QUESTION"]);
+      const value=stillUnclear ? {next:{need_id:"need:dc:DIR-DEF-QUESTION",question:"Which housing options are you deciding between?",reason:"Clarify the choice."},
+        suggestions:questionAnswers.map((complete_answer,i)=>({label:String(i+1),complete_answer}))} : changedGap ? {next:{...rentOpening.next,question:"What would make sharing a home or living alone work well for you?"},
+        suggestions:rentOpening.suggestions.map(({label,complete_answer})=>({label,value:complete_answer}))} : delayedGoal ? {next:{...rentOpening.next,question:"Which outcome matters most to you?"},suggestions:rentOpening.suggestions} : skipGoal ? {next:rentOpening.next,suggestions:rentOpening.suggestions} :
+        alternateProbe==="repair" ? backup :
         postWrite==="correct" || postWrite==="malformed" ? valid : postWrite==="outside" ?
         {...valid,answer:{classification:"clear_answer",changes:[]}} :
         postWrite==="invalid"?{next:schoolTurn.next,suggestions:schoolTurn.suggestions}:null;
@@ -6063,6 +6124,34 @@ async function runPreviewInterviewSmoke() {
           suggestions:conflictChoices,clarification:fixConflict?undefined:{aspect:conflictPrompt,suggestions:conflictChoices}}
       : {...e2dDedicatedStub(req,statement),reply:"Individual help matters most to you in this comparison.",
           continuation:timelinePrompt,suggestions:timelineReplies}
+      : budgetHold && requests.length>=8 ? {
+        acknowledgment:"That helps distinguish a useful trial from a costly one.",
+        understanding:"The aim is to protect regular customers while reducing work hours.",
+        answer:requests.length===8 ? {classification:"clear_answer",changes:[
+          {kind:"reality_fact",certainty:"explicit",role_code_hint:req.last_question.role_codes[0],source_quote:statement}]} :
+          {classification:"supplement",changes:[]},
+        volunteered_evidence:requests.length===9?[{need_id:"need:dc:DIR-EXIT-CRITERIA",role_code:"exit_criterion",
+          kind:"reality_fact",source_quote:statement,certainty:"explicit"}]:requests.length===10?[
+          {need_id:"need:dc:DIR-VALIDATION-CAPACITY",role_code:"validation_capacity",kind:"reality_fact",source_quote:validationQuote,certainty:"explicit"},
+          {need_id:"need:dc:DIR-OPT-IRREV",role_code:"irreversibility",kind:"reality_fact",source_quote:reversalQuote,certainty:"explicit"},
+        ]:[],
+        review:{decision:"Compare two work arrangements",reason:"The trial boundaries are clear.",not_material:[]},
+        next:null,suggestions:[],intake_protection:{kind:"valid_answer",evidence_summary:statement},need_opinions:[],
+      }
+      : pastDetail && requests.length===5 ? {
+          ...e2dDedicatedStub(req,statement),reply:"You tested both options without a clear benefit.",
+          continuation:timelinePrompt,suggestions:timelineReplies}
+      : pastDetail && requests.length===4 ? {
+        acknowledgment:"The mixed results make the differences worth understanding.",
+        understanding:"Past experience may help you compare your options.",
+        answer:{classification:"partial_answer",
+          changes:[{kind:"reality_fact",source_quote:"I explored both options",certainty:"explicit",
+            role_code_hint:"v1/dir/DIR-PAST-ATTEMPTS/role/past_attempt"}],
+          unresolved_aspects:["The specific attempts and what happened with each are not yet clear."]},
+        next:{need_id:"need:dc:DIR-PAST-ATTEMPTS",question:pastQuestion,reason:"The results could affect the comparison."},
+        suggestions:pastChoices.map((complete_answer,i)=>({label:String(i+1),complete_answer})),
+        intake_protection:{kind:"valid_answer",evidence_summary:"The user has explored both options."},need_opinions:[],
+      }
       : estimateProbe && requests.length>2 ? e3aOpeningOrOrdinaryOutput({
           request:req,statement,opening:{statement:estimateInput,volunteeredOpening:true}})
       : estimateProbe ? structuredClone(requests.length===1 ? estimateOpening : estimateReply) : rentProbe ? structuredClone([rentOpening,rentSecond,rentThird][requests.length-1]) : resumed ? {
@@ -6205,7 +6294,14 @@ async function runPreviewInterviewSmoke() {
         });
       }
     }
-    if (moreReview && requests.length===7) {
+    if (pastDetail && requests.length===3) {
+      Object.assign(output,{next:{need_id:"need:dc:DIR-PAST-ATTEMPTS",question:reviewQuestion,reason:"Prior experience matters."},
+        suggestions:reviewChoices.map((complete_answer,i)=>({label:String(i+1),complete_answer}))});
+    }
+    if (earlyStop && requests.length===7) {
+      Object.assign(output,{next:null,suggestions:[],review:{decision:"Compare two work arrangements",
+        reason:"The terms of the trial seem clear.",not_material:["DIR-PAST-ATTEMPTS"]}});
+    } else if ((budgetHold || moreReview) && requests.length===7) {
       assert.ok(req.inquiry.material_gaps.includes("need:dc:DIR-PAST-ATTEMPTS"));
       Object.assign(output,{
         next:{need_id:"need:dc:DIR-PAST-ATTEMPTS",question:"What did you learn from trying either option before?",
@@ -6221,6 +6317,10 @@ async function runPreviewInterviewSmoke() {
         not_material: incompleteReview ? [] : ["DIR-PAST-ATTEMPTS"],
       }});
     }
+    if ((reviewProbe || earlyStop || budgetHold || pastDetail) && mode==="opening") {
+      Object.assign(output,{dilemma:{state:"clear",question:reviewProbe?"Which job should I choose?":
+        "Which work arrangement should I choose?",source_quote:statement}});
+    }
     if (reviewProbe && requests.length===8) {
       assert.equal(mode,"ordinary");
       Object.assign(output,{next:null,suggestions:[]});
@@ -6228,8 +6328,48 @@ async function runPreviewInterviewSmoke() {
     if (requests.length===2 && (postWrite==="malformed" || postWrite==="degrade")) {
       Object.assign(output,{...schoolFollowup,suggestions:schoolFollowup.suggestions.slice(1)});
     }
-    if(replayMax && mode !== "opening") {
-      assert.ok(JSON.stringify(b).includes("Include root personal_analysis"));
+    if(replayMax) {
+      assert.ok(JSON.stringify(b).includes("Return root dilemma"));
+      if(changedGap && requests.length===1) Object.assign(output,{
+        volunteered_evidence:[{kind:"reality_fact",role_code:"desired_outcome",source_quote:"I’m looking for less travel.",need_id:OUTCOME_NEED,certainty:"explicit"}],
+        next:timelinePrompt,suggestions:timelineReplies.map(({label,value})=>({label,complete_answer:value}))});
+      if (replaceDecision && requests.length===2) {
+        const suggestions=switchOptions.map((complete_answer,i)=>({label:String(i+1),complete_answer}));
+        for(const key of Object.keys(output)) delete (output as Record<string,unknown>)[key];
+        Object.assign(output,e2dOpeningOrPlannedOutput({request:req,statement,plan:{kind:"goal_change",statement,quote:newTarget}}),
+          {reply:"This changes the choice you want to explore.",next:null,clarification:{aspect:switchQuestion,suggestions},suggestions});
+      } else if (replaceDecision && requests.length===3) {
+        for(const key of Object.keys(output)) delete (output as Record<string,unknown>)[key];
+        Object.assign(output,e2dDedicatedStub(req,statement),{continuation:changedGap?timelinePrompt:rentOpening.next,
+          reply:"You want to compare sharing a home with living alone.",suggestions:changedGap?timelineReplies:rentOpening.suggestions});
+      }
+      if (lateClear) {
+        assert.ok(req.inquiry.catalog.some((n:{need_id:string})=>n.need_id.endsWith("DIR-DEF-QUESTION")));
+        if (requests.length===1) Object.assign(output,{
+          understanding:"You feel stuck on a housing choice.",acknowledgment:"It can be hard to find a starting point.",
+          opening:{disposition:"usable",evidence_summary:"An open housing decision."},volunteered_evidence:[],
+          next:{need_id:"need:dc:DIR-DEF-QUESTION",question:identify,reason:"Identify the decision before discussing goals."},
+          suggestions:questionAnswers.map((complete_answer,i)=>({complete_answer,label:String(i+1)}))});
+        else Object.assign(output,{understanding:"You are comparing a move with staying.",
+          acknowledgment:"The choice is whether to move or stay.",
+          answer:{classification:"clear_answer",changes:[{kind:"reality_fact",certainty:"explicit",
+            source_quote:statement,role_code_hint:"v1/dir/DIR-DEF-QUESTION/role/decision_question"}]},
+          next:rentOpening.next,suggestions:rentOpening.suggestions});
+      }
+      if((delayedGoal || stillUnclear) && requests.length===2) Object.assign(output,{
+        acknowledgment:"The deadline is important to your planning.",
+        understanding:"You have a deadline but the desired result is still open.",
+        answer:{classification:"supplement",changes:[]},
+        volunteered_evidence:[{need_id:timelinePrompt.need_id,role_code:"timing_window",kind:"reality_fact",certainty:"explicit",source_quote:statement}],
+        next:rentSecond.next,suggestions:rentSecond.suggestions,
+        intake_protection:{kind:"valid_answer",evidence_summary:statement}});
+      if(skipGoal && requests.length===1) Object.assign(output,{
+        next:timelinePrompt,suggestions:timelineReplies.map(({label,value})=>({label,complete_answer:value})),
+      });
+      const start=stillUnclear?3:lateClear?2:1;
+      Object.assign(output,{dilemma:requests.length===start?
+        {state:"clear",question:rentProbe?"Which housing arrangement works better?":"Which alternative fits?",source_quote:statement}:
+        {state:requests.length<start?"unclear":"same",question:null,source_quote:null}});
       Object.assign(output,{personal_analysis:requests.length===2 && !editProbe ?
         {source_quote:statement,angle:"New trade-off between protected personal time and financial flexibility"} : null});
     }
@@ -6242,6 +6382,12 @@ async function runPreviewInterviewSmoke() {
           personal_analysis:{source_quote:statement,angle:"This proposal must not trigger an analysis"}});
       }
     }
+    if (retryProbe==="unclear-button" && !failing) Object.assign(output,{
+      understanding:"You are unsure which housing question to address.",acknowledgment:"We can narrow this down together.",
+      opening:{disposition:"usable",evidence_summary:"An open housing decision."},volunteered_evidence:[],
+      dilemma:{state:"unclear",question:null,source_quote:null},
+      next:{need_id:"need:dc:DIR-DEF-QUESTION",question:identify,reason:"Identify the decision first."},
+      suggestions:questionAnswers.map((complete_answer,i)=>({complete_answer,label:String(i+1)}))});
     const response = { id:"gen-local-" + requests.length, status:"completed",
       model:b.model, provider:"Azure", usage:{input_tokens:10,output_tokens:3,total_tokens:13},
       output:[{type:"message",role:"assistant",content:[
@@ -6277,7 +6423,7 @@ async function runPreviewInterviewSmoke() {
       assert.equal(await websiteInterview(site,{session:legacy.session_snapshot},true),undefined);
       assert.equal((await requireAuthoritativeSession(legacy.session_id)).revision,legacy.revision);
       const res=await init(new Request(origin+"/api/poju/session",{method:"POST",headers:{origin},
-        body:JSON.stringify({action:"init",original_question:estimateProbe ? estimateInput : conflictProbe ? conflictInput : rentProbe ? rentInput : careProbe ? familyInput : contextProbe ? contextInput : familyReplay ? familyInput : contractProbe ? schoolInput : fixture.MARCUS_PUBLIC_FIRST,device_id:"offline",
+        body:JSON.stringify({action:"init",original_question:lateClear ? uncertainStart : estimateProbe ? estimateInput : conflictProbe ? conflictInput : rentProbe ? rentInput : careProbe ? familyInput : contextProbe ? contextInput : familyReplay ? familyInput : contractProbe ? schoolInput : fixture.MARCUS_PUBLIC_FIRST,device_id:"offline",
           selected_stored_profile_id:replayMax?E2C_MARCUS_PROFILE_ID:undefined})}));
       assert.equal(res.status,200);
       let session:POJUSessionState=(await res.json()).session;
@@ -6342,6 +6488,17 @@ async function runPreviewInterviewSmoke() {
         assert.equal(response.session_revision, revision+1);
         revision = response.session_revision;
         session = response.session;
+        if (reviewProbe || earlyStop || budgetHold || pastDetail) {
+          assert.equal(session.dilemma_analysis?.version,1);
+          assert.equal(session.dilemma_analysis?.source,"local_turn_0");
+        }
+        if (session.dilemma_analysis) {
+          const head=await requireAuthoritativeSession(session.session_id);
+          assert.equal(head.session_snapshot.dilemma_analysis,undefined);
+          assert.equal(head.session_snapshot.messages.length,0);
+          assert.ok(head.interview_preview?.analysisWitness);
+          assert.ok(!JSON.stringify(head.interview_preview).includes(session.dilemma_analysis.question));
+        }
         const message = lastAssistant(session);
         const question = session.decision_understanding?.last_sent_question;
         const reading = await inspectLightInterviewDeliveryReadiness({
@@ -6430,6 +6587,7 @@ async function runPreviewInterviewSmoke() {
         assert.equal(server.revision,revision);
         assert.equal(server.session_snapshot.messages.length,0);
         assert.ok(!server.session_snapshot.decision_context);
+        assert.ok(!server.session_snapshot.dilemma_analysis);
         assert.equal((await recoverCheckpoint(session))?.session?.session_revision,revision);
       }
       if(crossProbe) {
@@ -6493,6 +6651,50 @@ async function runPreviewInterviewSmoke() {
           for(let i=0;i<6;i++){
             assert.equal(await button(),null);
             await post(ordinaryAnswerForPending(pendingFromSession(session)).statement);
+            if (budgetHold && requests.length===7) {
+              assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,"What did you learn from trying either option before?");
+              await post("I tried a shorter week, but it was not sustainable.");
+              console.log("CAP",lastAssistant(session)?.content,budgetAsked(session));
+              assert.equal(budgetAsked(session),7);
+              assert.equal(await button(),null);
+              assert.ok(projectDecisionUnderstandingBox(session).progress_percent!<100);
+              await post(extraExit);
+              const latest=session.intake_answer_sources?.at(-1);
+              console.log("VOLUNTARY",latest?.turn_kind,latest?.volunteered_bindings?.length,lastAssistant(session)?.content.slice(0,120));
+              assert.equal(requests.length,9);
+              assert.equal(budgetAsked(session),7);
+              assert.equal(session.decision_context?.reality_facts.filter(f=>f.statement===extraExit).length,1);
+              assert.ok(!latest?.authorized_role_codes.length);
+              assert.equal(latest?.volunteered_bindings?.length,1);
+              assert.equal(await button(),null);
+              await post(validationQuote+" "+reversalQuote);
+              console.log("CAP_RECOVERY",session.intake_answer_sources?.at(-1)?.volunteered_bindings?.length,
+                (await inspectLightInterviewDeliveryReadiness({session,now:fixture.DI21_SYNTH_NOW,persist_ok:true})).missing);
+              assert.equal(session.intake_answer_sources?.at(-1)?.volunteered_bindings?.length,2);
+              assert.equal(budgetAsked(session),7);
+              assert.equal(projectDecisionUnderstandingBox(session).progress_percent,100);
+              assert.ok(await button());
+              return;
+            }
+            if (pastDetail && requests.length===3) {
+              assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,reviewQuestion);
+              await post(pastInput);
+              const msg=lastAssistant(session)!;
+              console.log("PARTIAL",msg.content,msg.options,!!session.pending_intake_control);
+              assert.ok(msg.content.includes("The mixed results"));
+              assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,pastQuestion);
+              assert.deepEqual(msg.options,pastChoices);
+              assert.deepEqual(repairs,[]);
+              assert.equal(requests.length,4);
+              await post(pastChoices[1]);
+              assert.equal(requests.at(-1),"pending_control");
+              assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,timelinePrompt.question);
+              assert.deepEqual(lastAssistant(session)?.options,timelineReplies.map(row=>row.value));
+              assert.equal(session.decision_context?.reality_facts.filter(f=>f.statement===pastChoices[1]).length,1);
+              assert.deepEqual(repairs,[]);
+              assert.equal(requests.length,5);
+              return;
+            }
             if (resumeReview && requests.length===7) {
               const box=projectDecisionUnderstandingBox(session);
               assert.equal(box.progress_percent,92);
@@ -6514,6 +6716,17 @@ async function runPreviewInterviewSmoke() {
               assert.equal(await button(),null);
               assert.equal(budgetAsked(session),7);
               assert.equal(session.confirmation_events?.length??0,0);
+              return;
+            }
+            if (earlyStop && requests.length===7) {
+              const view=projectDecisionUnderstandingBox(session);
+              assert.ok(view.progress_percent!<100);
+              assert.equal(view.formal_question_sent,"When would you call off the trial?");
+              assert.equal(lastAssistant(session)?.options?.length,3);
+              assert.equal(await button(),null);
+              assert.deepEqual(repairs,["review"]);
+              const latest=session.intake_answer_sources!.at(-1)!;
+              assert.equal(session.intake_answer_sources!.filter(s=>s.source_turn_id===latest.source_turn_id).length,1);
               return;
             }
             if (moreReview && requests.length===7) {
@@ -6588,6 +6801,153 @@ async function runPreviewInterviewSmoke() {
         }
         return;
       }
+      if(delayedGoal) {
+        await post(rentInput);
+        await waitWithWatchdog(triggered.promise,"first");
+        held.release();
+        await capture.sse_collect;
+        await post(timelineReplies[0].value);
+        await capture.sse_collect;
+        const state=await inspectLightInterviewDeliveryReadiness({session,now:fixture.DI21_SYNTH_NOW,persist_ok:true});
+        console.log("CROSS",state.material_gap_need_ids,state.missing.map(m=>m.dir_id),repairs);
+        assert.ok(state.material_gap_need_ids.includes(OUTCOME_NEED));
+        assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,"Which outcome matters most to you?");
+        assert.ok(lastAssistant(session)?.content.endsWith("Which outcome matters most to you?"));
+        assert.equal(budgetAsked(session),2);
+        assert.equal(lastAssistant(session)?.meta?.di2_authorized_ask_plan_id,session.decision_understanding?.last_sent_question?.plan_id);
+        assert.deepEqual(lastAssistant(session)?.options,rentOpening.suggestions.map(x=>x.complete_answer));
+        assert.deepEqual(repairs,["question"]);
+        assert.equal(session.decision_context?.reality_facts.filter(f=>f.statement===timelineReplies[0].value).length,1);
+        assert.equal(pfaCalls,1);
+        return;
+      }
+      if (skipGoal) {
+        await post(rentInput);
+        held.release();
+        await capture.sse_collect;
+        console.log("GOAL_ORDER",projectDecisionUnderstandingBox(session).formal_question_sent,repairs);
+        assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,rentOpening.next.question);
+        assert.deepEqual(lastAssistant(session)?.options,rentOpening.suggestions.map(row=>row.complete_answer));
+        assert.deepEqual(repairs,["question"]);
+        assert.equal(budgetAsked(session),1);
+        assert.equal(pfaCalls,1);
+        // No volunteered facts here, so there is no opening volunteered ASR.
+        assert.equal(session.intake_answer_sources?.length ?? 0,0);
+        const decisions=session.decision_context!.reality_facts.filter(f=>f.fact_roles?.includes("decision_question"));
+        assert.equal(decisions.length,1);
+        assert.equal(decisions[0].source_turn_id,session.dilemma_analysis?.source);
+        assert.equal(decisions[0].user_confirmed,false);
+        assert.equal(requests.length,1);
+        return;
+      }
+      if (readingRetry) {
+        await post(rentInput);
+        await waitWithWatchdog(triggered.promise,"v1");
+        assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,rentOpening.next.question);
+        const topic=session.dilemma_analysis!;
+        assert.ok(!held.released && topic);
+        held.release();
+        await capture.sse_collect;
+        assert.equal(events[0].evidence.analysis.at(-1)?.type,"personal_analysis_failed");
+        const {checkpointForTurn}=await import("../lib/poju/session-authority/preview-checkpoint");
+        const {POST}=await import("../app/api/poju/personal-feature-analysis/route");
+        const rate=await import("../lib/poju/decision-intake/personal-feature-analysis-retry-gate");
+        const {MemoryKv}=await import("../lib/kv/memory-kv");
+        rate.__testOnlySetPersonalFeatureRetryRateLimitStore(new MemoryKv());
+        try {
+          // Retry after a subsequent answer. Only the original context is eligible.
+          await post(rentGoal);
+          await capture.sse_collect;
+          assert.equal(session.dilemma_analysis?.assistant,topic.assistant);
+          const ticket=(await checkpointForTurn(session.session_id,revision))!;
+          const call=(token:string)=>POST(new Request(origin+"/api/poju/personal-feature-analysis",{
+            method:"POST",headers:{origin,host,"Content-Type":"application/json"},
+            body:JSON.stringify({session_id:session.session_id,session:{session_id:session.session_id},
+              expected_revision:revision,source_turn_id:topic.source,assistant_message_id:topic.assistant,
+              preview_ticket:token,attempt_id:"reading_retry",attempt_seq:2,attempt_started_at:new Date().toISOString(),locale:"en"})}));
+          const bad=await call("x"+ticket);
+          assert.equal(bad.status,403,await bad.text());
+          assert.equal(pfaCalls,1);
+          const accepted=await call(ticket);
+          const result=await accepted.json();
+          assert.equal(accepted.status,200,result.reason);
+          assert.equal(result.type,"personal_analysis_completed",result.reason);
+          assert.equal(result.session_cas_written,false);
+          assert.equal(result.source_turn_id,topic.source);
+          assert.equal(result.assistant_message_id,topic.assistant);
+          assert.equal(pfaCalls,2);
+          assert.equal(requests.length,2);
+          assert.deepEqual(repairs,[]);
+          console.log("READING_RECOVERY",bad.status,result.type,revision,requests.length,pfaCalls);
+        } finally { rate.__testOnlyResetPersonalFeatureRetryRateLimits(); }
+        return;
+      }
+      if (replaceDecision) {
+        await post(changedGap?rentInput+" I’m looking for less travel.":rentInput);
+        if(changedGap) assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,timelinePrompt.question);
+        await waitWithWatchdog(triggered.promise,"v1");
+        const topic=structuredClone(session.dilemma_analysis!);
+        const {checkpointForTurn}=await import("../lib/poju/session-authority/preview-checkpoint");
+        const {verifiedDilemmaRetry}=await import("../lib/poju/session-authority/local-interview");
+        const request=new Request(origin+"/api/poju/personal-feature-analysis",{headers:{origin}});
+        const ticket=(await checkpointForTurn(session.session_id,revision))!;
+        assert.ok((await verifiedDilemmaRetry(request,ticket,session.session_id,topic.assistant,topic.source)).dilemma_analysis);
+        await post("I want to replace that question with "+newTarget+".");
+        await capture.sse_collect;
+        assert.equal(pfaCalls,1);
+        assert.deepEqual(session.dilemma_analysis,topic);
+        console.log("PROPOSE",lastAssistant(session)?.content,lastAssistant(session)?.options);
+        assert.deepEqual(lastAssistant(session)?.options,switchOptions);
+        await post(switchOptions[0]);
+        await capture.sse_collect;
+        console.log("REPLACEMENT",session.dilemma_analysis?.version,session.decision_context?.definition.decision_question,pfaCalls);
+        assert.equal(session.dilemma_analysis?.version,2);
+        assert.deepEqual(session.dilemma_assistants,[topic.assistant,session.dilemma_analysis!.assistant]);
+        assert.equal(session.dilemma_analysis?.question,newTarget);
+        assert.equal(pfaCalls,2);
+        assert.equal(events[2].evidence.analysis.at(-1)?.type,"personal_analysis_completed");
+        await assert.rejects(verifiedDilemmaRetry(request,ticket,session.session_id,topic.assistant,topic.source));
+        await assert.rejects(verifiedDilemmaRetry(request,(await checkpointForTurn(session.session_id,revision))!,session.session_id,topic.assistant,topic.source));
+        held.release();
+        await Promise.all(drains);
+        assert.equal(events[0].evidence.analysis.at(-1)?.assistant_message_id,topic.assistant);
+        assert.equal(events[2].evidence.analysis.at(-1)?.assistant_message_id,session.dilemma_analysis?.assistant);
+        if(changedGap) {
+          assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,"What would make sharing a home or living alone work well for you?");
+          assert.equal(lastAssistant(session)?.options?.length,3);
+          assert.ok(session.decision_context?.reality_facts.some(f=>f.statement==="I’m looking for less travel." && f.status==="not_applicable"));
+        }
+        assert.deepEqual(repairs,changedGap?["question"]:[]);
+        return;
+      }
+      if (lateClear) {
+        await post(uncertainStart);
+        await capture.sse_collect;
+        assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,identify);
+        assert.deepEqual(lastAssistant(session)?.options,questionAnswers);
+        assert.equal(session.dilemma_analysis,undefined);
+        assert.deepEqual(session.dilemma_assistants,[]);
+        assert.equal(pfaCalls,0);
+        if(stillUnclear) {
+          await post(timelineReplies[0].value);
+          await capture.sse_collect;
+          assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,"Which housing options are you deciding between?");
+          assert.deepEqual(lastAssistant(session)?.options,questionAnswers);
+          assert.deepEqual(session.dilemma_assistants,[]);
+          assert.deepEqual(repairs,["question"]);
+          assert.equal(pfaCalls,0);
+          return;
+        }
+        await post(questionAnswers[0]);
+        await waitWithWatchdog(triggered.promise,"after_clear");
+        assert.equal(projectDecisionUnderstandingBox(session).formal_question_sent,rentOpening.next.question);
+        assert.equal(pfaCalls,1);
+        held.release();
+        await capture.sse_collect;
+        assert.equal(events[1].evidence.analysis.at(-1)?.type,"personal_analysis_completed");
+        assert.deepEqual(repairs,[]);
+        return;
+      }
       if(rentProbe) {
         const streams:Promise<void>[]=[];
         for (const [input,expected] of [[rentInput,rentOpening],[rentGoal,rentSecond],[rentLimit,rentThird]] as const) {
@@ -6598,12 +6958,18 @@ async function runPreviewInterviewSmoke() {
             assert.deepEqual(waits[idx],["message_received","model_submitted",
               ...(idx===1?["model_active","model_output_started"]:[]),"saving","saved"]);
             streams.push(capture.sse_collect!);
-            if(idx>0) {
+            const start=0;
+            if(idx===start) {
+              assert.ok(events[idx].evidence.primary);
+              await waitWithWatchdog(triggered.promise,"new_dilemma_after_commit");
+              assert.ok(!held.released);
+            } else {
               await capture.sse_collect;
               assert.ok(!JSON.stringify(capture.sse_frames).includes("PRIVATE_TEST_VALUE"));
-              assert.equal(events[0].evidence.analysis.length,1);
-              assert.equal(pfaCalls,2);
+              assert.deepEqual(events[idx].evidence.analysis,[]);
             }
+            assert.equal(session.dilemma_analysis?.version,idx<start?undefined:1);
+            assert.equal(pfaCalls,idx<start?0:1);
           }
           const msg=lastAssistant(session)!;
           const box=projectDecisionUnderstandingBox(session);
@@ -6631,12 +6997,15 @@ async function runPreviewInterviewSmoke() {
           held.release();
           await Promise.all(streams);
           assert.deepEqual(events[2].evidence.analysis,[]);
-          for(const [idx,{evidence}] of events.slice(0,2).entries()){
+          const idx=0;
+          {
+            const {evidence}=events[idx];
             const [pending,completed]=evidence.analysis;
             assertAvailablePfaEvent({event:completed,sourceTurnId:"local_turn_"+idx,
+              expectedPlain:Object.values(reading).join("\n\n"),
               assistantMessageId:lastAssistant(evidence.primary!.session)!.client_id!,attemptId:pending.attempt_id});
           }
-          console.log("QA12 BC slow first + material second + numeric skip; binding OK");
+          console.log("DILEMMA single delayed reading + continued Q&A; binding OK");
         }
         return;
       }
@@ -6682,7 +7051,7 @@ async function runPreviewInterviewSmoke() {
         const {failedIntakePair,rewindIntake,ownsIntakeHistory,claimReload,reusableAnalysis}=await import("../lib/poju/session-authority/interview-retry");
         const ordinary=retryProbe.startsWith("follow");
         const reload=retryProbe.endsWith("reload");
-        const opening=outcomeReplay?familyInput:schoolInput;
+        const opening=retryProbe==="unclear-button"?uncertainStart:outcomeReplay?familyInput:schoolInput;
         await post(opening);
         if(ordinary) await post(schoolAnswer);
         const message=ordinary?schoolAnswer:opening;
@@ -6746,6 +7115,7 @@ async function runPreviewInterviewSmoke() {
         assert.deepEqual(fresh?.session?.messages,completed.messages);
         assert.equal(completed.messages.length,before.messages.length);
         assert.equal(completed.unlock_status,"unlocked");
+        assert.deepEqual(completed.dilemma_assistants,[]);
         assert.equal(completed.decision_understanding?.budget?.session_asked_count,ordinary?2:1);
         assert.equal(lastAssistant(completed)?.options?.length,3);
         assert.equal(failedIntakePair(completed),undefined);
@@ -6753,7 +7123,12 @@ async function runPreviewInterviewSmoke() {
         assert.equal(bubbles.at(-1)?.id,lastAssistant(completed)?.client_id);
         assert.equal(bubbles.filter(b=>b.id===pair.userId).length,1);
         assert.ok(!bubbles.some(b=>b.id===pair.assistantId || b.content===polluted.messages.at(-1)?.content));
-        assert.ok(projectDecisionUnderstandingBox(completed).progress_percent>projectDecisionUnderstandingBox(before).progress_percent);
+        if (retryProbe==="unclear-button") {
+          assert.equal(projectDecisionUnderstandingBox(completed).progress_percent,0);
+          assert.equal(projectDecisionUnderstandingBox(completed).formal_question_sent,identify);
+          assert.deepEqual(lastAssistant(completed)?.options,questionAnswers);
+          assert.equal(completed.dilemma_analysis,undefined);
+        } else assert.ok(projectDecisionUnderstandingBox(completed).progress_percent>projectDecisionUnderstandingBox(before).progress_percent);
         assert.equal(claimReload(completed,completed,true),false);
         const prior={status:"available",session_id:before.session_id,source_turn_id:pair.userId,
           assistant_message_id:pair.assistantId,analysis_id:"old",attempt_id:"analysis"};
@@ -6819,21 +7194,29 @@ async function runPreviewInterviewSmoke() {
           const {handlePersonalFeatureRetryPost,authorizePersonalFeatureRetry}=
             await import("../lib/poju/decision-intake/personal-feature-analysis-retry-gate");
           const pending=(await current())!;
-          const postAnalysis=async(assistant_message_id:string)=>handlePersonalFeatureRetryPost(
+          const {checkpointForTurn}=await import("../lib/poju/session-authority/preview-checkpoint");
+          const ticket=await checkpointForTurn(completed.session_id,completed.session_revision!);
+          const head=await requireAuthoritativeSession(completed.session_id);
+          const postAnalysis=async(assistant_message_id:string,legacy=false)=>handlePersonalFeatureRetryPost(
             new Request(origin+"/api/poju/personal-feature-analysis",{method:"POST",
               headers:{origin,host:new URL(origin).host,"content-type":"application/json"},body:JSON.stringify({
-                ...opts,assistant_message_id,session:store.stripPersonalFeatureAnalysisFromSession(completed),
+                ...opts,assistant_message_id,preview_ticket:legacy?undefined:ticket,session:store.stripPersonalFeatureAnalysisFromSession(completed),
                 expected_revision:completed.session_revision,attempt_id:pending.attempt_id,
                 attempt_started_at:pending.attempt_started_at,attempt_seq:pending.attempt_seq,locale:"en",
               })}),{
-              authorize:input=>authorizePersonalFeatureRetry({...input,assertRateLimitFn:async()=>({ok:true})}),
+              authorize:input=>authorizePersonalFeatureRetry({...input,assertRateLimitFn:async()=>({ok:true}),
+                ...(legacy?{requireAuthoritativeSessionFn:async()=>({...head,interview_preview:undefined})}:{})}),
               generate:async(input)=>{
                 assert.equal(input.source_turn_id,pair.userId);
                 throw new Error("offline_manual_failure");
               },
             });
           assert.equal((await postAnalysis(pair.assistantId)).status,403);
-          const response=await postAnalysis(mid);
+          const denied=await postAnalysis(mid);
+          assert.equal(denied.status,403);
+          assert.equal((await denied.json()).reason,"analysis_version_mismatch");
+          // Previous manual retry positive control applies to pre-checkpoint records only.
+          const response=await postAnalysis(mid,true);
           const event=await response.json();
           assert.equal(event.reason,"offline_manual_failure",JSON.stringify(event));
           assert.equal(event.assistant_message_id,mid);
@@ -7145,6 +7528,7 @@ async function runPreviewInterviewSmoke() {
           else assert.equal(fact?.verification_level,idx===3?"user_estimate":"user_asserted");
         }
         const firstDrain=capture.sse_collect!;
+        await waitWithWatchdog(triggered.promise,"first_reading_after_cas");
         assert.equal(pfaCalls,1);
         assert.equal(events[0].evidence.primary?.session_revision,2);
         assert.equal(events[0].evidence.analysis[0]?.type,"personal_analysis_pending");
@@ -7155,16 +7539,19 @@ async function runPreviewInterviewSmoke() {
         held.release();
         await firstDrain;
         for (const stream of drains) assert.ok((await stream).includes("interview_candidate"));
-        for(const [idx,{evidence}] of events.entries()){
+        assert.equal(pfaCalls,1);
+        assert.deepEqual(events[1].evidence.analysis,[]);
+        for(const [idx,{evidence}] of events.slice(0,1).entries()){
           const [pending,completed]=evidence.analysis;
           assertAvailablePfaEvent({event:completed,sourceTurnId:"local_turn_"+idx,
+            expectedPlain:Object.values(reading).join("\n\n"),
             assistantMessageId:lastAssistant(evidence.primary!.session)!.client_id!,attemptId:pending.attempt_id});
           assert.ok(isPlainObject(completed.artifact));
           assert.equal(completed.artifact.attempt_id,pending.attempt_id);
           assert.equal(completed.artifact.session_id,session.session_id);
           assert.equal(completed.artifact.source_turn_id,"local_turn_"+idx);
         }
-        console.log("MAX2 primary rev2, rev3 before first PFA; both attempts matched");
+        console.log("MAX2 primary rev2, rev3 before first reading; single attempt matched");
         return;
       }
       assert.ok(openingAsk && lastAssistant(session)?.meta?.di2_authorized_ask_displayed);
@@ -7300,8 +7687,10 @@ async function runPreviewInterviewSmoke() {
       const journal=await (await import("idb")).openDB("poju-preview-intake-v1",1);
       const [entry]=await journal.getAll("turns");
       journal.close();
-      const final={decisionContext:JSON.parse(require("node:zlib").gunzipSync(
-        Buffer.from(entry.ticket.split(".")[1],"base64url")).toString()).session.decision_context};
+      const finalSession=JSON.parse(require("node:zlib").gunzipSync(
+        Buffer.from(entry.ticket.split(".")[1],"base64url")).toString()).session;
+      if (reviewProbe) assert.deepEqual(finalSession.dilemma_analysis,session.dilemma_analysis);
+      const final={decisionContext:finalSession.decision_context};
       assert.equal(final.decisionContext.status,"final");
       const frozenFacts = final.decisionContext.reality_facts;
       const clarified = frozenFacts.filter(f => f.source_turn_id === "local_turn_8");

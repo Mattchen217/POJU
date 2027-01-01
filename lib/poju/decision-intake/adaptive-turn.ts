@@ -30,7 +30,7 @@ import {
   extractGroundedProposedDecisionTarget,
   type LightInterviewD1CorrectionValidator,
 } from "./answer-interpretation";
-import { reviewCoverage, conditionalQuestionIds, canSendAnotherOrdinaryQuestion, type ReviewProposal, bindPartialAnswerRefinement, inspectLightInterviewDeliveryReadiness, type PartialAnswerRefinement, type LightInterviewAnswerAcceptResult } from "./light-interview-delivery-readiness";
+import { interviewPrerequisite, reviewCoverage, conditionalQuestionIds, canSendAnotherOrdinaryQuestion, type ReviewProposal, bindPartialAnswerRefinement, inspectLightInterviewDeliveryReadiness, type PartialAnswerRefinement, type LightInterviewAnswerAcceptResult } from "./light-interview-delivery-readiness";
 import type { LightInterviewVolunteeredEvidenceItem } from "./light-interview-evidence";
 import { mayBindAdditionalEvidence, modelProposal } from "./interview-orchestrator";
 import { applyAnswerEventToSessionDc } from "./apply-answer-to-dc";
@@ -1166,7 +1166,13 @@ async function deriveLightInterviewDeliveryPolicy(input: {
       persist_ok: input.persist_ok,
       answered_source_turn_id: input.answered_source_turn_id,
     })) ?? null;
-  const selected = input.test_hooks?.lightInterviewPrimaryE1?.reviewProposal?.selected;
+  const proposal=input.test_hooks?.lightInterviewPrimaryE1?.reviewProposal;
+  if (input.test_hooks?.lightInterviewPrimaryE1?.modelLed && policy?.continue_ordinary_ask && input.persist_ok && input.phase==="pre_ask_authorization" &&
+      input.answered_source_turn_id && !input.test_hooks?.lightInterviewOpeningCapture) {
+    const prerequisite=interviewPrerequisite(input.session,policy.material_gap_need_ids);
+    if (prerequisite) return {...policy,material_gap_need_ids:[prerequisite]};
+  }
+  const selected = proposal?.selected;
   if (!policy || !selected || !input.persist_ok ||
       !["continue_collecting","ready_for_review"].includes(policy.disposition) ||
       !canSendAnotherOrdinaryQuestion(input.session) ||
@@ -1499,12 +1505,14 @@ export async function runAdaptiveQuestionTurn(
       const modelLed = input.test_hooks?.lightInterviewPrimaryE1?.modelLed;
       const matches = choiceSet && isIntakeControlPlan(closed.plan) &&
         control?.clarification_plan_id === closed.plan.plan_id &&
-        item?.kind === "unresolved_aspect" && item.source_turn_id === input.source_turn_id &&
-        item.text === choiceSet.aspect && closed.authorized_question.includes(item.text);
+        item?.source_turn_id === input.source_turn_id &&
+        ((item.kind==="unresolved_aspect" && item.text===choiceSet.aspect && closed.authorized_question.includes(item.text)) ||
+          (item.kind==="goal_change" && item.proposed_decision_target &&
+           choiceSet.aspect.includes(item.proposed_decision_target)));
       if (modelLed && matches && control && closed.understanding) {
         // Retain the item's source, plan id, budget and claim. The same
         // question must reach the transcript, the plan and the next ASR.
-        const plan = {...closed.plan,question_text:choiceSet.aspect};
+        const plan = {...closed.plan,question_text:choiceSet.question ?? choiceSet.aspect};
         const session = sessionWithIntakeControlPlan(closed.session,
           {...control,clarification_plan:plan},plan);
         return {...closed,session,plan,understanding:session.decision_understanding!,
@@ -1990,8 +1998,10 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
     const inspected = await inspectLightInterviewDeliveryReadiness({
       session:snapshot, now:input.now, persist_ok:true, answered_source_turn_id:input.source_turn_id,
     });
-    if (inspected.disposition === "ready_for_review" && !reviewCoverage(snapshot,slot.decision,inspected)) {
-      const allowed = conditionalQuestionIds(snapshot);
+    const incomplete = inspected.disposition === "continue_collecting" && inspected.can_send_another_ordinary_question;
+    if (incomplete || (inspected.disposition === "ready_for_review" && !reviewCoverage(snapshot,slot.decision,inspected))) {
+      const prerequisite=incomplete && interviewPrerequisite(snapshot,inspected.material_gap_need_ids);
+      const allowed = prerequisite ? [prerequisite] : incomplete ? inspected.material_gap_need_ids : conditionalQuestionIds(snapshot);
       if (allowed.length) {
         const repair = slot.repair;
         delete slot.repair;
@@ -2338,7 +2348,7 @@ async function enrichOrdinaryTurnWithUnderstandingModel(
       understanding.current_understanding?.decision_question ?? null,
     locale: input.locale,
     signal: input.signal,
-    eligible: true,
+    eligible: !e1Hook?.modelLed,
     testLunaCaller: openingCandidateE1
       ? e1Hook?.personalFeatureLunaCaller
       : undefined,
@@ -2866,7 +2876,12 @@ async function continueEnrichAfterPrimary(args: {
       // timestamp/candidate id is unchanged (or truncated). A replay of the
       // same context retains the same identity.
       const detail = args.refinement;
-      const plan = detail?.dc === dc && detail.question === ordinaryAsk.formal_question &&
+      const previous=result.session.decision_understanding?.last_sent_question;
+      const changedPair=input.test_hooks?.lightInterviewPrimaryE1?.modelLed &&
+        previous?.plan_id===built.plan.plan_id && previous.question_text!==ordinaryAsk.formal_question;
+      const plan = changedPair && input.source_turn_id
+        ? {...built.plan,plan_id:("qp_follow_"+input.source_turn_id+"_"+built.plan.plan_id).slice(0,120)}
+        : detail?.dc === dc && detail.question === ordinaryAsk.formal_question &&
           detail.need === ordinaryAsk.need_id
         ? { ...built.plan, plan_id: ("qp_detail_" + dc.version + "_" + built.plan.plan_id).slice(0,120) }
         : built.plan;
@@ -3245,6 +3260,7 @@ async function runAdaptiveQuestionTurnInner(
     }
   }
   let e1VerifiedByproducts: E1VerifiedByproducts | null = null;
+  let pendingDetail: LightInterviewPrimaryTurnResult["clarification"];
   let proposedDetail: { need_id:string; question:string; reason:string } | undefined;
   const buildUnderstanding = (
     args: Parameters<typeof buildUnderstandingState>[0],
@@ -3785,6 +3801,18 @@ async function runAdaptiveQuestionTurnInner(
         }
         primaryScope.alternative = e1.alternative;
         primaryScope.clarification = e1.clarification;
+        // A partial answer may describe the missing detail separately from
+        // the actual next question. Preserve both, bound to this same role.
+        const partial = e1.light_output?.answer;
+        if (e1Hook.modelLed && e1.flow==="ordinary" && partial?.classification==="partial_answer" &&
+            partial.unresolved_aspects?.length===1 && next &&
+            e1.request?.last_question?.dir_ids?.some(dir=>next.need_id==="need:dc:"+dir) &&
+            e1.output.investigation_path.selected_need_id===next.need_id &&
+            e1.output.investigation_path.formal_question===next.question &&
+            e1.output.response.suggested_replies.length===3) {
+          pendingDetail={aspect:partial.unresolved_aspects[0],question:next.question,
+            suggestions:e1.output.response.suggested_replies};
+        }
         primaryScope.repairConflict = e1.repairConflict;
         e1VerifiedByproducts = {
           volunteered_evidence: e1.volunteered_evidence,
@@ -3908,7 +3936,16 @@ async function runAdaptiveQuestionTurnInner(
         now: input.now,
         source_turn_id: input.source_turn_id,
       });
-      if (acceptExisting.ok) {
+      // The cap ends formal questioning, not the user's ability to volunteer
+      // evidence. Never revive a consumed send or direct answer authority.
+      const voluntary = !acceptExisting.ok && acceptExisting.reason==="missing_sent_plan" &&
+        e1Hook?.modelLed && !canSendAnotherOrdinaryQuestion(current) &&
+        interpreted.draft.classification==="supplement" && !interpreted.draft.extracted_items.length &&
+        !answer_event.proposed_writes.length && !answer_event.control_items?.length &&
+        !answer_event.unresolved_items.length && !e1Correction &&
+        current.messages.some(m=>m.role==="user" && !m.is_rejected &&
+          m.client_id===input.source_turn_id && m.content.trim()===statement);
+      if (acceptExisting.ok || voluntary) {
         answer_event = d1Candidate.projectGroundedWrites(
           answer_event,
           answer_event.raw_text,
@@ -3924,7 +3961,7 @@ async function runAdaptiveQuestionTurnInner(
           volunteeredItems &&
           volunteeredItems.length > 0 &&
           (!dedicatedActive && input.test_hooks?.lightInterviewPrimaryE1?.modelLed
-            ? mayBindAdditionalEvidence(answer_event)
+            ? voluntary || mayBindAdditionalEvidence(answer_event)
             : d1Candidate.volunteeredWritesAllowed({
             classification: answer_event.classification,
             unresolved_count: answer_event.unresolved_items.length,
@@ -3962,7 +3999,9 @@ async function runAdaptiveQuestionTurnInner(
                 ].slice(0, 40),
               };
             } else {
-              answer_event = merged.event;
+              // Without a sent plan the ordinary event carries no target.
+              // Only successfully bound volunteered items can form a supplement.
+              answer_event = voluntary ? {...merged.event,classification:"supplement"} : merged.event;
               current = attached.session;
             }
           } else {
@@ -4244,6 +4283,10 @@ async function runAdaptiveQuestionTurnInner(
         if (check.can_send_another_ordinary_question && check.material_gap_need_ids.includes(proposedDetail.need_id)) {
           controlEvent = { ...answer_event, control_items: [] };
         }
+      }
+      if (!persist_error && pendingDetail && controlEvent.control_items?.some(item =>
+          item.kind==="unresolved_aspect" && item.text===pendingDetail?.aspect)) {
+        primaryScope.clarification=pendingDetail;
       }
       current = attachIntakeControlFromEvent(current, controlEvent, statement, input.now);
       if (pendingUnresolved.length > 0) {
@@ -6368,6 +6411,7 @@ async function handlePendingIntakeControlTurn(input: {
     );
     const goalHyp = primaryOut?.investigation_path?.topic_hypothesis ?? null;
     const goalTopic = topicScopeFromValidatedHypothesis(goalHyp);
+    const repairAfterConfirmation=input.primaryScope.repairQuestion;
     discardPrimaryOutput(input.primaryScope);
     if (choice === "confirm") {
       let applied: Awaited<ReturnType<typeof applyConfirmedGoalChange>>;
@@ -6419,6 +6463,24 @@ async function handlePendingIntakeControlTurn(input: {
         );
       }
       current = applied.session;
+      const e1=input.test_hooks?.lightInterviewPrimaryE1;
+      const target=current.decision_context?.definition.decision_question;
+      if (e1?.modelLed && primaryOut && target && target===resolving.proposed_decision_target) {
+        // Only the committed explicit confirmation can replace the signed topic.
+        // The proposal itself, revisions, and ordinary detail changes never do.
+        if (e1.reviewProposal && target!==input.original.decision_context?.definition.decision_question) {
+          e1.reviewProposal.dilemma={state:input.original.dilemma_analysis?"changed":"clear",
+            question:target,quote:input.statement,proposal:resolving.source_turn_id};
+        }
+        input.primaryScope.committedAspectTurn=input.source_turn_id;
+        input.primaryScope.repairQuestion=repairAfterConfirmation;
+        input.primaryScope.primaryOutput=primaryOut;
+        const next=conditionalAsk as LightInterviewPrimaryTurnResult["continuation"];
+        if (next) input.primaryScope.continuation={...primaryOut,investigation_path:syncInvestigationPathToNeed({
+          path:emptyInvestigationPath(),need_id:next.need_id,formal_question:next.question,reason:next.reason,
+        })};
+        return advance(current.pending_intake_control ?? control,null,undefined);
+      }
       return advance(
         current.pending_intake_control ?? control,
         null,

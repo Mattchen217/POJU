@@ -20,7 +20,7 @@ export type ServerSessionAssociations = {
 export type ServerSessionRecord = ServerSessionAssociations & {
   v: typeof SERVER_SESSION_RECORD_VERSION;
   // Opaque scope and last CAS witness only. No interview content.
-  interview_preview?: { scope: string; witness: string | null; editing?: true; retrying?: true };
+  interview_preview?: { scope: string; witness: string | null; analysisWitness?: string; editing?: true; retrying?: true };
   session_id: string;
   session_generation: number;
   revision: number;

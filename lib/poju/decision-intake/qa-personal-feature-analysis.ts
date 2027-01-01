@@ -284,7 +284,7 @@ export function composeBasisFromSegments(input: {
 }
 
 export function parseQaPersonalFeatureModelOutput(
-  raw: string,
+  raw: string, dilemma=false,
 ):
   | { ok: true; output: QaPersonalFeatureModelOutput }
   | { ok: false; reason: string; detail?: string } {
@@ -307,6 +307,14 @@ export function parseQaPersonalFeatureModelOutput(
     return { ok: false, reason: "invalid_status", detail: statusRaw || "(empty)" };
   }
 
+  if (dilemma && statusRaw==="available") {
+    const reading=root.reading as Record<string,unknown>|undefined;
+    const parts=["pattern","tension","timing","checks"].map(key=>reading?.[key])
+      .map(x=>typeof x==="string"? x.trim().replace(/\s+/gu," "):"");
+    if (parts.some(x=>!x) || new Set(parts).size!==4 || parts.join("\n\n").length>4000)
+      return {ok:false,reason:"incomplete_dilemma_reading"};
+    root.plain_analysis=parts.join("\n\n");
+  }
   // Legacy free-text basis_text without segments is rejected on main path.
   if (statusRaw === "available" && root.basis_segments == null && root.basis_text != null) {
     return { ok: false, reason: "legacy_basis_text_rejected" };
@@ -490,9 +498,25 @@ export function buildQaPersonalFeatureUserPayload(input: {
     input.profile,
     input.locale,
   );
+  const topic=input.session.dilemma_analysis;
+  // A replacement starts at the user's proposal, not the confirmation
+  // alone. A later manual retry must not import subsequent answers or the
+  // superseded decision's facts. This projection never changes the real DC.
+  const history=input.session.messages;
+  const first=topic?.proposal ? history.findIndex(m=>m.role==="user" && m.client_id===topic.proposal) : 0;
+  const last=topic ? history.findIndex(m=>m.role==="user" && m.client_id===topic.source) : history.length-1;
+  const statements=topic && first>=0 && last>=first
+    ? history.slice(first,last+1).filter(m=>m.role==="user" && !m.is_rejected)
+    : [];
+  const sources=new Set(statements.map(m=>m.client_id).filter(Boolean));
+  const dc=input.session.decision_context;
+  const context=topic && dc ? {...input.session,decision_context:{...dc,
+    reality_facts:dc.reality_facts.filter(f=>f.source_turn_id && sources.has(f.source_turn_id)),
+    constraints:dc.constraints.filter(c=>c.source_turn_id && sources.has(c.source_turn_id)),
+  }} : input.session;
   const turn = buildPfaTurnProjection({
-    session: input.session,
-    formal_decision_goal: resolveDecisionGoal(input.session),
+    session: context,
+    formal_decision_goal: topic?.question ?? resolveDecisionGoal(input.session),
     current_question: input.current_question,
     user_utterance: input.user_statement,
     source_turn_id: input.source_turn_id,
@@ -501,6 +525,11 @@ export function buildQaPersonalFeatureUserPayload(input: {
   });
   const user_object = {
     language: input.locale,
+    ...(topic ? {dilemma:{version:topic.version,question:topic.question,grounding:topic.quote,
+      consultation_at:history.find(m=>m.role==="assistant" && m.client_id===topic.assistant)?.timestamp ?? null,
+      statements:statements.filter(m=>m.client_id!==topic.source &&
+        (m.client_id===topic.proposal || input.session.intake_answer_sources?.some(row=>row.source_turn_id===m.client_id &&
+          (row.turn_kind==="opening" || row.interpretation?.writes?.length)))).map(m=>m.content)}} : {}),
     turn,
     personal_profile,
   };
@@ -753,7 +782,7 @@ export async function generateQaPersonalFeatureAnalysis(
       messages: [
         {
           role: "system",
-          content: buildQaPersonalFeatureAnalysisDeveloperPrompt(locale),
+          content: buildQaPersonalFeatureAnalysisDeveloperPrompt(locale,!!input.session.dilemma_analysis),
         },
         { role: "user", content: payload.text },
       ],
@@ -773,7 +802,7 @@ export async function generateQaPersonalFeatureAnalysis(
       mode: "production",
     });
 
-    const parsed = parseQaPersonalFeatureModelOutput(luna.content ?? "");
+    const parsed = parseQaPersonalFeatureModelOutput(luna.content ?? "",!!input.session.dilemma_analysis);
     if (!parsed.ok) {
       console.warn("[qa-pfa] rejected", "parse", parsed.reason);
       return finish(

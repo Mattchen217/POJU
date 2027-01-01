@@ -906,7 +906,14 @@ export async function commitAuthoritativeSessionUpdate(input: {
     last_committed_turn_id: input.last_committed_turn_id,
     content_policy: SERVER_SESSION_CONTENT_POLICY,
     ...associationsFromSnapshot(snapshot),
-    ...(pv ? {interview_preview: {scope: pv.scope, witness: pv.witness}} : {}),
+    ...(pv ? {interview_preview: {scope: pv.scope, witness: pv.witness,
+      // Only a signed CAS-winning turn can start this version. Carry its
+      // opaque receipt across fast subsequent turns, never the private topic.
+      ...(snapshot.dilemma_analysis && !pv.prepareOnly ? {
+        analysisWitness: snapshot.dilemma_analysis.source===input.last_committed_turn_id
+          ? pv.witness ?? undefined : stamp?.analysisWitness,
+      } : {}),
+    }} : {}),
   };
   if (pv?.prepareOnly) return next;
   let result;

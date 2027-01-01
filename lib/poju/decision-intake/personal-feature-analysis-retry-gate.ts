@@ -573,9 +573,20 @@ export async function authorizePersonalFeatureRetry(
     return { ok: false, status: 403, reason: "session_not_allowed" };
   }
 
-  const session = stripPersonalFeatureAnalysisFromSession(
-    sessionRaw as POJUSessionState,
-  );
+  let session: POJUSessionState;
+  if (!record.interview_preview) {
+    const legacy=sessionRaw as POJUSessionState;
+    if (legacy.dilemma_analysis) return {ok:false,status:403,reason:"analysis_version_mismatch"};
+    if (typeof legacy.session_id!=="string" || !Array.isArray(legacy.messages))
+      return {ok:false,status:400,reason:"session_required"};
+    session=stripPersonalFeatureAnalysisFromSession(legacy);
+  } else {
+    try {
+      const {verifiedDilemmaRetry}=await import("../session-authority/local-interview");
+      session=await verifiedDilemmaRetry(input.req,String(body.preview_ticket??""),sessionIdRaw,
+        assistantMessageId,String(body.source_turn_id??""));
+    } catch {return {ok:false,status:403,reason:"analysis_version_mismatch"};}
+  }
   if (session.session_id.trim() !== sessionIdRaw) {
     return { ok: false, status: 403, reason: "session_mismatch" };
   }
@@ -676,6 +687,8 @@ export async function handlePersonalFeatureRetryPost(
     const result = await generate({
       session: gate.session,
       source_turn_id: gate.source_turn_id,
+      current_question:gate.session.dilemma_analysis?.question,
+      user_statement:gate.session.messages.find(m=>m.role==="user"&&m.client_id===gate.source_turn_id)?.content,
       attempt_id: gate.attempt_id,
       locale: gate.locale,
       testLunaCaller: deps.testLunaCaller,

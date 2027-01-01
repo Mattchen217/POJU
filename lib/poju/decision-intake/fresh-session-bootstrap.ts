@@ -12,6 +12,7 @@
 
 import type { DIR } from "@/lib/poju/decision-context/types";
 import { buildRealityFact } from "@/lib/poju/decision-context/fact-combination";
+import { computeReadinessProgress } from "./understanding-state";
 import { reaggregateDirs } from "@/lib/poju/decision-context/dir-aggregator";
 import type { POJUSessionState } from "@/lib/poju/types";
 import { createInitialAgentState } from "@/lib/poju/agent-state";
@@ -35,6 +36,7 @@ import {
 } from "./light-interview-evidence";
 import {
   inspectLightInterviewDeliveryReadiness,
+  interviewPrerequisite,
   lightInterviewNeedAllowedByCurrentGaps,
 } from "./light-interview-delivery-readiness";
 import {
@@ -679,6 +681,7 @@ async function bootstrapLightInterviewOpeningCandidate(input: {
     input.now,
     true,
     input.source_turn_id,
+    !!input.test_hooks?.lightInterviewPrimaryE1?.modelLed,
   );
   current = appliedInit.session;
 
@@ -761,6 +764,12 @@ async function bootstrapLightInterviewOpeningCandidate(input: {
   }
 
   let candidate = turn.session;
+  // The raw opening is context, not proof that a choice has been identified.
+  // Do not pre-fill a question role before the primary can ask for it.
+  const modelLed=input.test_hooks?.lightInterviewPrimaryE1?.modelLed;
+  if (modelLed && turn.plan?.need_ids?.[0]!=="need:dc:DIR-DEF-QUESTION") {
+    candidate=seedDecisionQuestionFact(candidate,input.statement,input.source_turn_id,input.now);
+  }
   let openingFacts: AuthorizedVolunteeredEvidence[] = [];
   if (
     openingCapture.volunteered_evidence.length > 0 &&
@@ -790,12 +799,15 @@ async function bootstrapLightInterviewOpeningCandidate(input: {
         persist_ok: true,
       })
     : null;
+  const prerequisite=inspected && modelLed ? interviewPrerequisite(
+    candidate,inspected.material_gap_need_ids,
+  ) : undefined;
   async function inspectProposal() {
     const selected = turn.plan?.need_ids?.[0] ?? null;
     const structural = selected && evaluatePrimaryNeedStructuralEligibility({
       need_id: selected, blueprint: candidate.decision_blueprint, dc: candidate.decision_context,
     });
-    const stillOpen = Boolean(selected && inspected?.can_send_another_ordinary_question &&
+    const stillOpen = Boolean(selected && (!prerequisite || selected===prerequisite) && inspected?.can_send_another_ordinary_question &&
       structural && (structural.eligible
         ? lightInterviewNeedAllowedByCurrentGaps(selected, inspected.material_gap_need_ids)
         : await openingContextStillAskable({
@@ -809,7 +821,7 @@ async function bootstrapLightInterviewOpeningCandidate(input: {
   if (!stillOpen && openingCapture.repairPlan && inspected?.can_send_another_ordinary_question &&
       inspected.material_gap_need_ids.length && (turn.outcome === "planned" ||
         turn.outcome === "ask_authorization_rejected" || turn.outcome === "ready_no_question")) {
-    const repaired = await openingCapture.repairPlan(candidate,inspected.material_gap_need_ids);
+    const repaired = await openingCapture.repairPlan(candidate,prerequisite ? [prerequisite] : inspected.material_gap_need_ids);
     if (input.signal?.aborted) return candidateFailClosed(inbound,"aborted");
     if (repaired?.plan && repaired.authorized_question) {
       turn = repaired;
@@ -963,9 +975,14 @@ async function bootstrapLightInterviewOpeningCandidate(input: {
       session_revision: persisted.session.session_revision,
       dc_write_revision: persisted.session.dc_write_revision,
     };
+    if (modelLed && session.decision_understanding && session.decision_blueprint) {
+      session.decision_understanding={...session.decision_understanding,
+        readiness_progress:computeReadinessProgress({dc:persistedDc,blueprint:session.decision_blueprint})};
+    }
     return {
       ...turn,
       session,
+      understanding:session.decision_understanding ?? turn.understanding,
       bootstrapped: true,
       blueprint_scope_source:
         session.decision_blueprint?.scope_source ?? appliedInit.scope_source,
@@ -981,6 +998,7 @@ function applyBlueprintInit(
   now: string,
   recompute: boolean,
   source_turn_id?: string,
+  deferOpening = false,
 ): { session: POJUSessionState; scope_source: "catalog" | "starter_fallback" } {
   let current = withDecisionQuestion(session, statement, now);
   try {
@@ -989,14 +1007,14 @@ function applyBlueprintInit(
       recompute_scope: recompute,
     });
     current = bp.session;
-    current = seedOpeningAssertedFacts(
+    if (!deferOpening) current = seedOpeningAssertedFacts(
       current,
       statement,
       source_turn_id ?? `open_${now}`,
       now,
       current.locked_output_locale ?? "zh",
     );
-    current = seedDecisionQuestionFact(
+    if (!deferOpening) current = seedDecisionQuestionFact(
       current,
       statement,
       source_turn_id ?? `opening:${current.session_id}`,
@@ -1030,14 +1048,14 @@ function applyBlueprintInit(
       recompute_scope: true,
     });
     let fallbackSession = bp.session;
-    fallbackSession = seedOpeningAssertedFacts(
+    if (!deferOpening) fallbackSession = seedOpeningAssertedFacts(
       fallbackSession,
       statement,
       source_turn_id ?? `open_${now}`,
       now,
       fallbackSession.locked_output_locale ?? "zh",
     );
-    fallbackSession = seedDecisionQuestionFact(
+    if (!deferOpening) fallbackSession = seedDecisionQuestionFact(
       fallbackSession,
       statement,
       source_turn_id ?? `opening:${fallbackSession.session_id}`,

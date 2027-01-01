@@ -86,8 +86,9 @@ function createInterview(draft: Draft, modelLed: boolean) {
     busy = true;
     let accepted = false;
     try {
+      const reviewProposal: import("../decision-intake/light-interview-delivery-readiness").ReviewProposal = {};
       const result = await turn({
-        lightInterviewPrimaryE1: { modelLed, lunaCaller: callQaGptLunaJson, allowOutputCorrection: true },
+        lightInterviewPrimaryE1: { modelLed, reviewProposal, lunaCaller: callQaGptLunaJson, allowOutputCorrection: true },
         lightInterviewDeliveryPolicy: createLightInterviewDeliveryPolicyHook(),
         lightInterviewD1Candidate: {
           canAcceptExistingAnswer,
@@ -101,6 +102,27 @@ function createInterview(draft: Draft, modelLed: boolean) {
         lightInterviewReviewUpdate: review,
       });
       if (result.ok) {
+        const topic = reviewProposal.dilemma;
+        const last = result.session.messages.at(-1);
+        const source = result.session.messages.at(-2);
+        const prior = session.dilemma_analysis;
+        if (modelLed && topic && last?.role==="assistant" && last.client_id &&
+            source?.role==="user" && source.client_id && source.content.includes(topic.quote) &&
+            !last.is_rejected && !source.is_rejected && !last.meta?.m1_fail_closed &&
+            !last.meta?.m1_persist_error && last.meta?.m1_outcome!=="intake_warned" &&
+            !failedIntakePair(result.session) && result.session.decision_context &&
+            (prior ? topic.state==="changed" && prior.question!==topic.question : topic.state==="clear")) {
+          result.session.dilemma_analysis={version:(prior?.version??0)+1,
+            source:source.client_id,assistant:last.client_id,question:topic.question,quote:topic.quote,
+            ...(topic.proposal ? {proposal:topic.proposal} : {})};
+        } else if (prior) result.session.dilemma_analysis=prior;
+        if (modelLed) {
+          // Empty is intentional: this interview has no per-turn analysis.
+          const ids=new Set(session.dilemma_assistants ?? []);
+          if (prior) ids.add(prior.assistant);
+          if (result.session.dilemma_analysis) ids.add(result.session.dilemma_analysis.assistant);
+          result.session.dilemma_assistants=[...ids];
+        }
         const receipt = await review.acceptCommitted({
           session: result.session,
           revision: result.envelope.revision,
@@ -155,6 +177,7 @@ type Candidate = {
   scope: string; generation: number; prior: string | null; turn: string;
   session: POJUSessionState; review: ReturnType<Interview["checkpoint"]>;
   dialogue?: 2;
+  legacyAnalysisThrough?: number;
   retry?:true;
   action: ReturnType<Interview["button"]>; schema?: string;
 };
@@ -181,6 +204,42 @@ function open(ticket: string): Candidate {
   ensure(!rest.length && /^[0-9a-f]{64}$/.test(sig) && data &&
     data.length <= 2_000_000 && verifyAuthorityDomain(domain, data, sig));
   return JSON.parse(gunzipSync(Buffer.from(data,"base64url"), {maxOutputLength:12_000_000}).toString());
+}
+
+// Browser-private text must be authenticated before an explicit analysis retry.
+export async function verifiedDilemmaRetry(req: Request, ticket:string, id:string, assistant:string, source:string) {
+  const saved=open(ticket);
+  const head=await requireAuthoritativeSession(id);
+  const {previewScope}=await import("./preview-scope");
+  const scope=await previewScope(req);
+  const topic=saved.session.dilemma_analysis;
+  ensure(scope && saved.scope===scope && head.interview_preview?.scope===scope &&
+    head.interview_preview.witness===ticket.split(".")[0] && head.session_generation===saved.generation &&
+    saved.session.session_id===id && saved.session.session_revision===head.revision &&
+    head.session_snapshot.unlock_status==="unlocked" && !head.interview_preview.retrying &&
+    !head.interview_preview.editing && head.last_committed_turn_id===saved.turn && !saved.schema);
+  const rows=saved.session.messages;
+  const index=rows.findIndex(m=>m.role==="assistant" && !m.is_rejected && m.client_id===assistant);
+  ensure(index>0 && rows[index-1].role==="user" && rows[index-1].client_id===source);
+  if (!topic) {
+    ensure(index < (saved.legacyAnalysisThrough ?? rows.length));
+    return saved.session;
+  }
+  ensure(topic.assistant===assistant && topic.source===source);
+  // Replay only the original context, never later answers as if known then.
+  return {...saved.session,messages:rows.slice(0,index+1)};
+}
+
+// A streamed candidate is provisional. Start only the winning signed turn,
+// after browser journaling and CAS. Never block the primary response.
+export async function awaitDilemmaReceipt(id:string, ticket:string, revision:number) {
+  for (const delay of [120,260,520,1000,1800,3000]) {
+    await new Promise(resolve=>setTimeout(resolve,delay));
+    const head=await requireAuthoritativeSession(id);
+    if (head.revision>=revision) return head.lifecycle_status==="active" &&
+      head.interview_preview?.analysisWitness===ticket.split(".")[0];
+  }
+  return false;
 }
 
 export async function websiteInterview(req: Request, body: RequestBody, stream: boolean) {
@@ -247,7 +306,8 @@ export async function websiteInterview(req: Request, body: RequestBody, stream: 
   const modelLed = !saved || saved.dialogue === 2;
   const live = createInterview(draft, modelLed);
   if (saved) live.restore(saved.session, generation, saved.review);
-  const base = {scope,generation,prior:stamp.witness,...(modelLed ? {dialogue:2 as const} : {})};
+  const legacyAnalysisThrough=saved ? saved.legacyAnalysisThrough ?? saved.session.messages.length : 0;
+  const base = {scope,generation,prior:stamp.witness,...(modelLed ? {dialogue:2 as const,legacyAnalysisThrough} : {})};
   const retry = body.preview_op === "retry";
   if (body.preview_op && !retry) {
     ensure(!stream && saved && saved.action && !stamp.editing);
@@ -294,7 +354,7 @@ export async function websiteInterview(req: Request, body: RequestBody, stream: 
     }
   } else {
     const initial = body.session;
-    ensure(!initial.decision_blueprint && !initial.pending_intake_control &&
+    ensure(!initial.dilemma_assistants && !initial.dilemma_analysis && !initial.decision_blueprint && !initial.pending_intake_control &&
       !initial.last_answer_event && !initial.adaptive_ask_plan && !initial.intake_ask_plan &&
       !initial.decision_context_versions?.length && !initial.freeze_bound_report_jobs?.length &&
       !initial.pending_decision_report_job_id && !initial.dc_ledger &&

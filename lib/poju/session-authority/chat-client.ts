@@ -86,6 +86,8 @@ export type AuthoritativeChatClientInput = {
   onPrimaryComplete?: (success: AuthoritativeChatClientSuccess) => void;
   /** Resolve the UI send at journal commit, keeping the SSE reader alive for analysis. */
   releaseOnPrimary?: boolean;
+  /** Lifecycle B has drained (including early disconnect before pending). */
+  onAnalysisSettled?: () => void;
   /**
    * DI21-D Lifecycle B — personal analysis events after Primary complete.
    * Must not flip a successful Primary into failure.
@@ -612,7 +614,7 @@ export async function submitAuthoritativeChatTurn(
             if (hasCheckpoint(success.session.session_id)) resolve(success);
             input.onPrimaryComplete?.(success);
           },
-        }).then(resolve, reject);
+        }).then(resolve, reject).finally(input.onAnalysisSettled);
       });
     }
     return readSseAuthoritativeChat(response, input);
