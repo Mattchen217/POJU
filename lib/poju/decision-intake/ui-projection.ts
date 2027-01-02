@@ -555,6 +555,11 @@ function projectCurrentFocusLabel(session: POJUSessionState): string | null {
   const lastSent = session.decision_understanding?.last_sent_question;
   if (!lastSent) return null;
 
+  // The first direction's inventory label omits the other parts of a
+  // combined question. Pending-control labels can contain internal notes.
+  // Use only the question already verified as sent on this turn.
+  if ((lastSent.need_ids?.length ?? 0)>1 ||
+      session.pending_intake_control?.clarification_plan_id===lastSent.plan_id) return formal;
   const sentPlan = matchingSentPlan(session, lastSent.plan_id);
   const focusSource =
     focusLabelFromSentAssociation(session, sentPlan) ??

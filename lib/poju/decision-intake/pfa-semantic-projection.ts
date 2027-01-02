@@ -285,6 +285,20 @@ function addManifest(
   return true;
 }
 
+/** Consultation-only provenance. Never add an annual term to the natal chart
+ * or cite a similar glyph from a different pillar/decade for this year. */
+export function withConsultationYearTerms(
+  terms: readonly PfaAllowedTerm[], year: {stem:string;branch:string}, locale:string,
+): PfaAllowedTerm[] {
+  const manifest=new Map(terms.map(term=>[term.term_id,{...term}] as const));
+  const stem=stemSlugFromSsot(year.stem);
+  const branch=branchSlugFromSsot(year.branch);
+  const loc=normalizeLocale(locale);
+  if (stem) addManifest(manifest,stem,["structured.consultation_year.stem"],"stem",loc);
+  if (branch) addManifest(manifest,branch,["structured.consultation_year.branch"],"branch",loc);
+  return [...manifest.values()];
+}
+
 function pushUnresolved(
   list: PfaUnresolvedTerm[],
   raw: string,

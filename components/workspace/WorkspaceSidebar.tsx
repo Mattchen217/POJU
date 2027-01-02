@@ -383,7 +383,7 @@ function HistoryItemRow({
       </div>
       </div>
       {showTimeline ? (
-        <SessionStageTimeline stage={row.journey_stage ?? 1} />
+        <SessionStageTimeline status={row.journey_status} stage={row.journey_stage ?? 1} />
       ) : null}
     </div>
   );

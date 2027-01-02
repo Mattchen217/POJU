@@ -575,6 +575,8 @@ export function interviewPrerequisite(session: POJUSessionState, gaps: readonly 
 export type ReviewProposal = {
   dilemma?: {state:"clear"|"changed"; question:string; quote:string; proposal?:string};
   selected?: string;
+  boundaries?: unknown[];
+  topic?: {anchor:string; question:string; related:string[]};
   decision?: unknown;
   repair?: (allowed?: string[]) => Promise<unknown>;
   repairedQuestion?: import("./light-interview-primary").LightInterviewPrimaryByproducts["alternative"];

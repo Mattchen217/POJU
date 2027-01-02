@@ -67,6 +67,7 @@ export function getDocVaultUnreadIds(): Set<string> {
 
 export function countDocVaultUnreadBySection(): Record<DocVaultSection, number> {
   const counts: Record<DocVaultSection, number> = {
+    dilemma: 0,
     foundation: 0,
     pivot: 0,
     reminders: 0,

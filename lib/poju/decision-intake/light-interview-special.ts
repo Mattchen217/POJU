@@ -634,13 +634,8 @@ export function buildLightSpecialInterviewInstructions(
   const conversational = flow === "opening" || flow === "ordinary";
   const structure = lightInterviewPublicOutputStructureLines(true, conversational, modelLed && flow === "ordinary");
   const base = [
-    "You help the user clarify the decision they face, the result they want, and the information still needed for a reliable judgment.",
-    "Read the complete effective conversation and understand what is new this turn. Do not repeat questions about information that is already clear. Distinguish user statements, estimates, unconfirmed items, and unknowns.",
-    "Independently decide the next most useful thing to learn only on an ordinary interview turn. Investigate only when it may affect the decision judgment, practical feasibility, or an important report conclusion.",
-    "First consider this turn's answer and any volunteered evidence already in the conversation. Ask a next question only when a real remaining report gap still exists after that information. Do not ask a catalog need that is structurally eligible but is not a current remaining gap.",
-    "Do not make the user's final decision. Do not generate a report. Do not analyze a birth chart. Do not treat prior assistant guesses as user facts. Do not display internal rules, fields, or investigation workflow.",
-    "Quotes used as evidence must be copied from the current user message. Keep facts and constraints as separate identities. Do not invent goals, options, or facts from keyword lists.",
-    "Read the whole conversation and judge this turn by meaning. Short wording, spelling mistakes, hesitation, or mixed languages are not invalid by themselves. If the user still gives substantial decision information, understand the valid content first.",
+    "Understand the entire conversation by meaning. Capture only exact current user evidence, including volunteered details. Separate constraints, estimates and unknowns. Never treat prior assistant suggestions as facts.",
+    "Investigate only material gaps for this decision after this answer. Never choose for the user, generate a report, interpret charts or expose internal rules.",
     lightInterviewPublicClassificationGuidance(),
     ...structure,
     `All displayed prose, answer choices and clarification questions use the current website language. Preserve verbatim source quotes. Website language: ${language}.`,
@@ -649,7 +644,7 @@ export function buildLightSpecialInterviewInstructions(
     base.push(
       "acknowledgment: one short, warm observation connecting this user's actual circumstances or latest answer to the choice. No generic thanks, recap, questions, requests or previews. Only next.question asks anything: one focused, answerable question in the user's language.",
       "Establish the decision and desired outcome first. Extract volunteered_evidence for clear goals, options and applicable details even on opening; preserve qualifiers. Never infer a ranking, confirmation or certainty. Choose the next material gap after those facts.",
-      "Give three distinct, specific, immediately usable first-person answers. Each complete_answer MUST fully answer next.question on its own, including any requested order, conditions or limit. Imagine the user submitted it unchanged. If you would call it vague or need to ask the same thing again, rewrite it now. No 'other', promises to elaborate, blanks or instructions. Before sending, check each value would be sufficient as-is. Narrow the question if necessary.",
+      "Give three distinct, specific, immediately usable first-person answers. Each complete_answer MUST fully answer next.question on its own, including any requested order, conditions or limit. Test each choice against the premise and constraints, especially mutually exclusive alternatives. Imagine the user submitted it unchanged. If you would call it vague or need to ask the same thing again, rewrite it now. No 'other', promises to elaborate, blanks or instructions. Before sending, check each value would be sufficient as-is. Narrow the question if necessary.",
     );
   }
   if (flow === "opening") {
@@ -665,18 +660,17 @@ export function buildLightSpecialInterviewInstructions(
   if (flow === "ordinary") {
     if (modelLed) base.push(
       "You own one conversation. Consider every applicable report requirement, including information offered outside the last question. In answer.changes use last_question.role_codes for direct facts and the catalog's v1/dir/<dir_id>/role/<fact_role> for additional ones. Same evidence once only. Soft limits stay soft. Do not turn internal role or binding uncertainty into a question.",
-      "A partial answer can be meaningful. When a missing detail would change the decision, ask for it in next even across directions. Only unresolved meaning within this message needs an aspect clarification. In that case use next:null, ONE standalone question in answer.unresolved_aspects and its three complete answers in suggestions. Do not ask a second question. Do not guess a side. If sufficient for review, next:null.",
+      "For genuine ambiguity or conflicting meanings WITHIN this answer: put one neutral clarification in next for the same need, its three complete answers in suggestions and one short internal note in unresolved_aspects. Do not pick a side. A useful partial answer merely missing further details: extract reliable facts and use next without notes.",
     );
     base.push(
       modelLed
         ? "last_question.matches_option is a direct answer. Interpret it at the scope asked, preserving conditions. Further useful detail is a new question, not a failure by the user. Assess edited choices in full."
         : "last_question.matches_option means the user supplied one of your offered answers verbatim. Assess it at the scope actually asked. Quote the full answer including conditions. Do not call it vague merely because further detail might help. Use next for another applicable missing need. Preserve every genuinely unresolved requirement in unresolved_aspects as a concise standalone follow-up question in the user language. Ask for the missing detail without blame. Keep genuine ambiguity, estimates, unknowns, refusal and conflicts intact. Write any clarification notes in the conversation language.",
-      "Choose next from material_gaps AFTER accounting for all facts in this answer. Skip already answered needs and aliases. Evidence for a role is not always a complete answer. If a partial_answer provides reliable facts but leaves a material detail of this exact question open, you may select that same need for a distinct follow-up, stating the missing detail and its impact in next.reason. Do not repeat the question or reopen a complete answer. Prioritize an unclear decision or desired outcome. If this answer may close the proposed need, one optional extra root key is allowed, alternative: {next:{need_id,question,reason},suggestions:[{label,complete_answer} x3]} for a different remaining relevant gap. Same rules, one self-contained question, three direct answers. Only one set can be shown. Keep acknowledgment independent of either question.",
+      "Choose an eligible material gap after this answer. A partial answer may merit a distinct follow-up on that need: explain the remaining gap in next.reason. Optional alternative:{next,suggestions} for a different remaining gap if this answer may close the first. Keep acknowledgment independent.",
       ...(modelLed ? [] : ["If unresolved_aspects contains a follow-up question, add clarification:{aspect,suggestions} at the root. Copy the first question exactly into aspect. Supply three distinct {label,complete_answer} replies directly answering that question only. Never mix them with the normal next question's suggestions."]),
-      "This is an ordinary answer turn. Classify the current message. You may identify a uniquely bindable correction, a contradiction, or a goal change.",
       "A correction returns classification correction, intake_protection valid_correction, exactly one current-message replacement fact, and correction: {target_fact_id, role_code} taken from correctable_prior_answers. Do not batch-correct by role. Do not withdraw without a replacement fact. Do not overwrite a constraint directly.",
       modelLed
-        ? "When two parts of this message disagree with no explicit replacement, ask one neutral clarification (under 200 characters) in unresolved_aspects. Extract only independent facts. Use vague_answer with valid_uncertain and changes:[] when nothing else is safe."
+        ? "When two parts of this message disagree with no explicit replacement, clarify in next as above. Extract only independent facts. Use vague_answer with valid_uncertain and changes:[] when nothing else is safe."
         : "Treat edited choices as new input. Compare the whole current message, not just its first or last clause. If statements within it disagree and the user has not clearly replaced one, ask which applies. Put the conflict in unresolved_aspects and clarification, not in changes. Use vague_answer with valid_uncertain and changes:[] if nothing else is safe. For partial_answer only extract independent facts using unique contiguous verbatim quotes, never merge, repair punctuation, or pick a side.",
       modelLed
         ? "For a contradiction with an earlier fact, retain both statements. Do not resolve it. Quote only the new evidence in changes. Use the same three answers at root and in clarification:{aspect,suggestions} with one short neutral question asking which statement applies, and three distinct complete replies (one per alternative and uncertainty). The verified statements will be displayed with it. Use next:null."
@@ -685,7 +679,7 @@ export function buildLightSpecialInterviewInstructions(
       modelLed
         ? "Choose next from eligible material_gaps only when inquiry.can_ask. A clarification replaces the ordinary question this turn. Omit the ordinary question if the applicable report needs are satisfied. No suggestions unrelated to the presented question."
         : "When a formal question is needed, choose one real need_id from inquiry.catalog where formal_selection_eligible is true. Do not ask when inquiry.can_ask is false. When inquiry.must_ask is true, a formal question is required unless protection makes the reply invalid.",
-      "A new topic revision proposal is unsupported on this light path. Return only {\"unsupported\":{\"reason\":\"topic_change\"}}. Do not invent a topic_hypothesis. Confirming an already queued topic proposal happens only on a dedicated pending-control turn.",
+      "A topic_hypothesis revision outside goal_change is unsupported. Return only {\"unsupported\":{\"reason\":\"topic_change\"}}. Do not invent a topic_hypothesis. Confirming an already queued topic proposal happens only on a dedicated pending-control turn.",
     );
     return base.join("\n");
   }

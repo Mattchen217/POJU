@@ -7,9 +7,10 @@ import { listArchive, type ArchiveSummary } from "@/lib/archive/archive-service"
 import { ARCHIVE_UPDATED_EVENT } from "@/lib/archive/runtime-archive";
 import { listActivePojuSessionsForPicker } from "@/lib/cross-product/list-active-poju-sessions-for-picker";
 import { sessionListTopicLine } from "@/lib/poju/session-list-label";
+import {journey,deliveredReadings,portraitReadable} from "@/lib/poju/dilemma-journey";
 import { journeyStageFromHint } from "@/lib/poju/session-journey-stage";
 import { loadPOJUSession } from "@/lib/poju/session-manager";
-import { listStoredProfiles } from "@/lib/profile/stored-profiles-service";
+import { getStoredProfile, listStoredProfiles } from "@/lib/profile/stored-profiles-service";
 import { LOCAL_OWNER_CHANGED_EVENT } from "@/lib/storage/local-owner";
 
 export type WorkspaceProductId = "atmos" | "poju" | "match" | "syncro" | "glyph";
@@ -43,9 +44,11 @@ export function useWorkspaceProductHistory(product: WorkspaceProductId, limit = 
         if (gen !== refreshGenRef.current) return;
         const profileById = new Map(profiles.map((p) => [p.profile_id, p]));
 
+        const readers=new Map<string,ReturnType<typeof getStoredProfile>>();
         const slice = sessions.slice(0, limit);
         const rows: ArchiveSummary[] = await Promise.all(
           slice.map(async (s) => {
+            let journey_status:ArchiveSummary["journey_status"];
             let birthLabel = "";
             let jointDecision = false;
             let jointDecisionId: string | undefined;
@@ -58,6 +61,16 @@ export function useWorkspaceProductHistory(product: WorkspaceProductId, limit = 
                 state?.selected_stored_profile_id?.trim() ||
                 state?.agent_v2?.selected_profile_id?.trim() ||
                 "";
+              if(state){
+                const current=state.dilemma_analysis?.assistant;
+                const delivered=!!current && (await deliveredReadings(state)).some(r=>r.mid===current);
+                let portrait=portraitReadable(state,pid);
+                if(!portrait && pid && profileById.has(pid)){
+                  if(!readers.has(pid)) readers.set(pid,getStoredProfile(pid).catch(()=>null));
+                  portrait=portraitReadable(state,pid,(await readers.get(pid))?.user_profile);
+                }
+                journey_status=journey(state,portrait,delivered);
+              }
               if (pid) {
                 const p = profileById.get(pid);
                 birthLabel = p?.display_name?.trim() || p?.birth_date?.trim() || "";
@@ -72,6 +85,7 @@ export function useWorkspaceProductHistory(product: WorkspaceProductId, limit = 
               product: "poju" as const,
               session_id: s.session_id,
               created_at: s.created_at || s.last_interaction_at,
+              journey_status,
               journey_stage: journeyStageFromHint(
                 s.current_state_hint,
                 Boolean(s.main_delivery_done),
@@ -108,12 +122,14 @@ export function useWorkspaceProductHistory(product: WorkspaceProductId, limit = 
     const onUpdate = () => {
       void refresh();
     };
+    window.addEventListener("pojulife:doc-vault-updated",onUpdate);
     window.addEventListener(ARCHIVE_UPDATED_EVENT, onUpdate);
     window.addEventListener(LOCAL_OWNER_CHANGED_EVENT, onUpdate);
     // Do not refresh on window `focus`: closing the delete confirm restores
     // focus and can finish a pre-delete list read after a successful delete,
     // painting the removed row back until a hard reload.
     return () => {
+      window.removeEventListener("pojulife:doc-vault-updated",onUpdate);
       window.removeEventListener(ARCHIVE_UPDATED_EVENT, onUpdate);
       window.removeEventListener(LOCAL_OWNER_CHANGED_EVENT, onUpdate);
     };

@@ -8,6 +8,7 @@
  * Normative: docs/eastern-os/decision-intake-2.1/PERSONAL-FEATURE-ANALYSIS.md
  */
 
+import { getCurrentLiunian } from "@/lib/calculations/liunian";
 import { OPENROUTER_DEFAULT_TIMEOUT_MS } from "@/lib/llm/openrouter-shared";
 import {
   bareMingliWordInPlain,
@@ -40,6 +41,7 @@ import {
   containsHanIdeograph,
   isSourceFieldAllowedForTerm,
   type PfaAllowedTerm,
+  withConsultationYearTerms,
 } from "./pfa-semantic-projection";
 import { isVernacularPersonalInsightText } from "./understanding-response-model";
 import { buildPfaTurnProjection } from "./pfa-user-turn-payload";
@@ -86,7 +88,10 @@ export type QaPersonalFeatureBasisSegment =
   | QaPersonalFeatureBasisTextSegment
   | QaPersonalFeatureBasisTermSegment;
 
+const chapters=["pattern","tension","timing","checks"] as const;
+export type DilemmaBook = {version:number; question:string; date:string; evidence:string[]};
 export type QaPersonalFeatureModelOutput = {
+  chapterSizes?: number[];
   status: QaPersonalFeatureModelStatus;
   plain_analysis: string;
   basis_segments: QaPersonalFeatureBasisSegment[];
@@ -95,6 +100,7 @@ export type QaPersonalFeatureModelOutput = {
 };
 
 export type QaPersonalFeatureArtifact = {
+  book?: DilemmaBook;
   analysis_id: string;
   schema_version: typeof QA_PERSONAL_FEATURE_ANALYSIS_SCHEMA_VERSION;
   source_turn_id: string | null;
@@ -307,12 +313,28 @@ export function parseQaPersonalFeatureModelOutput(
     return { ok: false, reason: "invalid_status", detail: statusRaw || "(empty)" };
   }
 
+  const chapterSizes:number[]=[];
   if (dilemma && statusRaw==="available") {
     const reading=root.reading as Record<string,unknown>|undefined;
-    const parts=["pattern","tension","timing","checks"].map(key=>reading?.[key])
-      .map(x=>typeof x==="string"? x.trim().replace(/\s+/gu," "):"");
+    const parts=chapters.map(key=>reading?.[key])
+      .map(x=>typeof x==="string"? x.trim().replace(/\s*\n+\s*/gu,"\n").replace(/[^\S\n]+/gu," "):"");
     if (parts.some(x=>!x) || new Set(parts).size!==4 || parts.join("\n\n").length>4000)
       return {ok:false,reason:"incomplete_dilemma_reading"};
+    const grouped=root.chapter_basis as Record<string,unknown>|undefined;
+    const segments:QaPersonalFeatureBasisSegment[]=[];
+    for (const key of chapters) {
+      const rows=grouped?.[key];
+      if (!Array.isArray(rows) || !rows.length || rows.length+segments.length>64)
+        return {ok:false,reason:"invalid_chapter_basis"};
+      const parsed=parseBasisSegments(rows);
+      if (!parsed.ok) return parsed;
+      if (!parsed.segments.some(s=>s.type==="text") ||
+          ((key==="pattern" || key==="tension") && !parsed.segments.some(s=>s.type==="term")))
+        return {ok:false,reason:"missing_chapter_grounding"};
+      chapterSizes.push(parsed.segments.length);
+      segments.push(...parsed.segments);
+    }
+    root.basis_segments=segments;
     root.plain_analysis=parts.join("\n\n");
   }
   // Legacy free-text basis_text without segments is rejected on main path.
@@ -342,6 +364,7 @@ export function parseQaPersonalFeatureModelOutput(
     output: {
       status: statusRaw,
       plain_analysis: asString(root.plain_analysis, 4000),
+      ...(chapterSizes.length ? {chapterSizes} : {}),
       basis_segments: segmentsParsed.segments,
       source_fields: asStringArray(root.source_fields, 16, 120),
       analysis_notes: asStringArray(root.analysis_notes, 8, 240),
@@ -523,10 +546,21 @@ export function buildQaPersonalFeatureUserPayload(input: {
     attempt_id: input.attempt_id,
     intake_stage: resolveIntakeStage(input.session),
   });
+  const consultation=history.find(m=>m.role==="assistant" && m.client_id===topic?.assistant)?.timestamp;
+  const date=consultation ? new Date(consultation) : null;
+  // Use the same Li Chun calendar as the local engine, pinned to the original UTC day on retry.
+  const annual=topic && date && Number.isFinite(date.getTime())
+    ? getCurrentLiunian(new Date(date.getUTCFullYear(),date.getUTCMonth(),date.getUTCDate(),12)) : null;
+  if (annual && personal_profile.structured) {
+    // Only the local, per-request projection receives the computed cycle.
+    Object.assign(personal_profile.structured, {consultation_year: annual});
+    personal_profile.allowed_term_manifest=withConsultationYearTerms(
+      personal_profile.allowed_term_manifest??[], annual, input.locale);
+  }
   const user_object = {
     language: input.locale,
     ...(topic ? {dilemma:{version:topic.version,question:topic.question,grounding:topic.quote,
-      consultation_at:history.find(m=>m.role==="assistant" && m.client_id===topic.assistant)?.timestamp ?? null,
+      consultation_at:consultation ?? null, annual_cycle:annual,
       statements:statements.filter(m=>m.client_id!==topic.source &&
         (m.client_id===topic.proposal || input.session.intake_answer_sources?.some(row=>row.source_turn_id===m.client_id &&
           (row.turn_kind==="opening" || row.interpretation?.writes?.length)))).map(m=>m.content)}} : {}),
@@ -551,6 +585,7 @@ function baseArtifact(input: {
   now: string;
   status: QaPersonalFeatureStatus;
   reason: string | null;
+  book?: DilemmaBook;
   plain_analysis?: string;
   basis_text?: string;
   basis_text_marked?: string;
@@ -559,6 +594,7 @@ function baseArtifact(input: {
   analysis_notes?: string[];
 }): QaPersonalFeatureArtifact {
   return {
+    ...(input.book ? {book:input.book} : {}),
     analysis_id: newId("pfa"),
     schema_version: QA_PERSONAL_FEATURE_ANALYSIS_SCHEMA_VERSION,
     source_turn_id: input.source_turn_id,
@@ -831,7 +867,7 @@ export async function generateQaPersonalFeatureAnalysis(
 
     const validated = validateQaPersonalFeatureModelOutput({
       output: parsed.output,
-      profile,
+      profile: input.session.dilemma_analysis ? payload.personal_profile : profile,
       locale,
       allowed_term_manifest: payload.personal_profile.allowed_term_manifest ?? [],
     });
@@ -974,6 +1010,16 @@ export async function generateQaPersonalFeatureAnalysis(
         now,
         status: "available",
         reason: null,
+        ...(input.session.dilemma_analysis && out.chapterSizes ? {
+          book:{version:input.session.dilemma_analysis.version,question:input.session.dilemma_analysis.question,
+            date:input.session.messages.find(m=>m.client_id===input.session.dilemma_analysis?.assistant)?.timestamp ?? "",
+            evidence:out.chapterSizes.map((length,i,sizes)=>{
+              const start=sizes.slice(0,i).reduce((sum,n)=>sum+n,0);
+              const page=composeBasisFromSegments({segments:out.basis_segments.slice(start,start+length),locale,allowed:allowedMap});
+              if (!page.ok) throw new Error("invalid_chapter_basis");
+              return page.basis_text_marked;
+            })}
+        } : {}),
         plain_analysis: out.plain_analysis,
         basis_text: composed.basis_text,
         basis_text_marked: composed.basis_text_marked,

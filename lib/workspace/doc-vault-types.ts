@@ -3,6 +3,7 @@
 import type { PojuMatrixPayload } from "@/lib/poju/build-matrix-payload";
 
 export type DocVaultSection =
+  | "dilemma"
   | "foundation"
   | "pivot"
   | "reminders"
@@ -12,6 +13,7 @@ export type DocVaultSection =
   | "glyph";
 
 export type DocVaultKind =
+  | "dilemma_book"
   | "energy_matrix"
   | "energy_report"
   | "pivot_delivery"
@@ -22,6 +24,7 @@ export type DocVaultKind =
   | "atmos_doc";
 
 export type DocVaultOpenTarget =
+  | { type:"dilemma_book"; sessionId:string; assistant:string; analysisId:string }
   | { type: "profile_matrix"; profileId: string }
   | { type: "profile_report"; profileId: string }
   | { type: "pivot_delivery"; sessionId: string }
@@ -43,6 +46,7 @@ export type DocVaultItem = {
 
 export const DOC_VAULT_SECTION_ORDER: DocVaultSection[] = [
   "foundation",
+  "dilemma",
   "pivot",
   "reminders",
   "atmos",
@@ -54,6 +58,7 @@ export const DOC_VAULT_SECTION_ORDER: DocVaultSection[] = [
 /** Right-rail「历史交付」— three fixed categories only. */
 export const DOC_VAULT_DELIVERY_SECTIONS: DocVaultSection[] = [
   "foundation",
+  "dilemma",
   "pivot",
   "reminders",
 ];

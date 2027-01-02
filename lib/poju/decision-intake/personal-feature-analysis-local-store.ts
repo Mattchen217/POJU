@@ -23,6 +23,7 @@ export type PersonalFeatureUiStatus =
   | "interrupted";
 
 export type PersonalFeatureLocalRecord = {
+  book?: QaPersonalFeatureArtifact["book"];
   /** Composite primary key: session_id|assistant_message_id|attempt_id */
   id: string;
   owner_key: string;
@@ -188,6 +189,7 @@ export function recordFromArtifact(input: {
     attempt_seq: input.attempt_seq ?? 1,
     source_turn_id: input.artifact.source_turn_id,
     status,
+    ...(status==="available" && input.artifact.book ? {book:input.artifact.book} : {}),
     plain_analysis: input.artifact.plain_analysis ?? "",
     basis_text: input.artifact.basis_text ?? "",
     basis_text_marked: input.artifact.basis_text_marked ?? "",
@@ -210,7 +212,7 @@ export async function upsertPersonalFeatureLocalRecord(
 ): Promise<"written" | "skipped"> {
   if (typeof window === "undefined") return "skipped";
   const db = await ensurePojuDbReady();
-  return await db.transaction(
+  const result = await db.transaction(
     "rw",
     db.personal_feature_analysis_local,
     async () => {
@@ -224,9 +226,13 @@ export async function upsertPersonalFeatureLocalRecord(
         return "skipped";
       }
       await db.personal_feature_analysis_local.put(record);
-      return "written";
+      return "written" as const;
     },
   );
+  if (result==="written" && record.status==="available") {
+    window.dispatchEvent(new Event("pojulife:doc-vault-updated"));
+  }
+  return result==="written" ? "written" : "skipped";
 }
 
 export async function listPersonalFeatureLocalBySession(
@@ -288,6 +294,11 @@ export async function getLatestPersonalFeatureLocalForMessage(input: {
  * On refresh / remount: pending with no live SSE/retry task → interrupted.
  * Live message ids (current page Task B / retry) are preserved as pending.
  */
+export function readingLeaseMs(start?:string,now=Date.now()) {
+  const age=now-Date.parse(start??"");
+  return Number.isFinite(age) && age>=-30000 ? Math.min(300000,Math.max(0,300000-age)) : 0;
+}
+
 export async function convertOrphanPendingPersonalFeatureToInterrupted(
   sessionId: string,
   opts?: { liveAssistantMessageIds?: ReadonlySet<string> | null },

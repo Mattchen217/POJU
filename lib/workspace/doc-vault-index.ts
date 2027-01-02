@@ -6,6 +6,7 @@
 import { listArchive } from "@/lib/archive/archive-service";
 import { ensurePojuDbReady, getPojuDb } from "@/lib/db/poju-db";
 import { getPojuDeviceId } from "@/lib/poju/client-device-id";
+import { deliveredReadings } from "@/lib/poju/dilemma-journey";
 import { loadPOJUSession } from "@/lib/poju/session-manager";
 import { listStoredProfiles } from "@/lib/profile/stored-profiles-service";
 import { resolveLocalOwnerKey } from "@/lib/storage/local-owner";
@@ -84,9 +85,19 @@ export async function listDocVaultItems(locale = "en"): Promise<DocVaultItem[]> 
     .toArray();
 
   for (const row of sessionRows) {
-    if (!row.main_delivery_done) continue;
+
     if (row.device_id && row.device_id !== deviceId) continue;
     const sid = row.session_id;
+    const state=await loadPOJUSession(sid).catch(()=>null);
+    if (state?.dilemma_analysis) {
+      for(const {mid,doc} of await deliveredReadings(state).catch(()=>[])) {
+        items.push({id:"dilemma:"+sid+":"+mid,section:"dilemma",kind:"dilemma_book",
+          title:doc.book?.question || (mid===state.dilemma_analysis.assistant ? state.dilemma_analysis.question : row.original_question) || "Eastern OS",
+          createdAt:doc.updated_at,subjectLabel:"",unread:false,
+          openTarget:{type:"dilemma_book",sessionId:sid,assistant:mid,analysisId:doc.analysis_id}});
+      }
+    }
+    if (!row.main_delivery_done) continue;
     const id = deliveryDocId(sid);
     const deliveredAt =
       row.main_delivery_at instanceof Date
@@ -97,7 +108,7 @@ export async function listDocVaultItems(locale = "en"): Promise<DocVaultItem[]> 
 
     let subject = "";
     try {
-      const state = await loadPOJUSession(sid);
+
       const pid = state?.selected_stored_profile_id?.trim();
       if (pid) {
         const p = profileById.get(pid);
@@ -212,6 +223,7 @@ export function groupDocVaultBySection(
   items: DocVaultItem[],
 ): Record<DocVaultSection, DocVaultItem[]> {
   const groups: Record<DocVaultSection, DocVaultItem[]> = {
+    dilemma: [],
     foundation: [],
     pivot: [],
     reminders: [],
@@ -231,6 +243,7 @@ export function countDocVaultBySection(
 ): Record<DocVaultSection, number> {
   const groups = groupDocVaultBySection(items);
   return {
+    dilemma:groups.dilemma.length,
     foundation: groups.foundation.length,
     pivot: groups.pivot.length,
     reminders: groups.reminders.length,

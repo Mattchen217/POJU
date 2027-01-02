@@ -1,5 +1,6 @@
 "use client";
 
+import {bookWords} from "@/components/poju/DilemmaReader";
 import { useLocale, useTranslations } from "next-intl";
 
 import { WorkspaceDocVaultCard } from "@/components/workspace/WorkspaceDocVaultCard";
@@ -24,6 +25,7 @@ export function WorkspaceRightDocVault() {
     switch (section) {
       case "foundation":
         return t("type_baseline");
+      case "dilemma": return bookWords(locale)[0];
       case "pivot":
         return t("type_delivery");
       case "reminders":

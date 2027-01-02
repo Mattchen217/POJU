@@ -9,15 +9,21 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import { useTranslations } from "next-intl";
+import { useTranslations,useLocale } from "next-intl";
 
-const STAGE_COUNT = 5;
-const TITLE_KEYS = ["stage1", "stage2", "stage3", "stage4", "stage5"] as const;
-
+const STAGE_COUNT = 6;
+const titles=[
+ ["出生信息已提供","个人基础画像已交付","问题与困境收集","困境分析报告","期望与细节收集","决策报告"],
+ ["Birth information","Personal portrait","Clarify the dilemma","Dilemma analysis","Goals and details","Decision report"],
+ ["Nacimiento","Perfil personal","Aclarar el dilema","Análisis del dilema","Objetivos y detalles","Informe de decisión"],
+ ["Naissance","Portrait personnel","Clarifier le dilemme","Analyse du dilemme","Objectifs et détails","Rapport de décision"],
+ ["Geburtsdaten","Persönliches Profil","Dilemma klären","Analyse des Dilemmas","Ziele und Details","Entscheidungsbericht"],
+];
 type TipCoords = { top: number; left: number };
 
 type Props = {
   /** 0 = never started (all gray); 1-5 = current (breathe); 6 = all complete; undefined -> treat as 1 */
+  status?: {current:number;done:boolean[]};
   stage?: number;
   className?: string;
 };
@@ -26,7 +32,7 @@ type Props = {
  * Per-session How+Get stage timeline (SoT workbench/11-session-stage-timeline.md).
  * Idle: line + dots only. Hover/click reveals stage title tooltip (portaled to body).
  */
-export function SessionStageTimeline({ stage = 1, className }: Props) {
+export function SessionStageTimeline({ stage = 1, className,status }: Props) {
   const t = useTranslations("workspace.sessionStage");
   const baseId = useId();
   const rootRef = useRef<HTMLDivElement>(null);
@@ -35,13 +41,9 @@ export function SessionStageTimeline({ stage = 1, className }: Props) {
   const [tipCoords, setTipCoords] = useState<TipCoords>({ top: 0, left: 0 });
   const [mounted, setMounted] = useState(false);
 
-  const neverStarted = stage === 0;
-  const complete = !neverStarted && stage >= 6;
-  const current = neverStarted
-    ? null
-    : complete
-      ? null
-      : Math.min(5, Math.max(1, Math.floor(stage || 1)));
+  const locale=useLocale().split("-")[0];
+  const labels=titles[["zh","en","es","fr","de"].indexOf(locale)]??titles[1];
+  const current=status?.current ?? (stage>=6 ? 0 : Math.min(stage,3));
 
   const close = useCallback(() => setOpenIdx(null), []);
 
@@ -87,7 +89,7 @@ export function SessionStageTimeline({ stage = 1, className }: Props) {
     };
   }, [openIdx, close, reposition]);
 
-  const tipTitle = openIdx != null ? t(TITLE_KEYS[openIdx]) : "";
+  const tipTitle = openIdx != null ? labels[openIdx] : "";
   const tipId = openIdx != null ? `${baseId}-tip-${openIdx + 1}` : undefined;
 
   const tipPortal =
@@ -114,14 +116,14 @@ export function SessionStageTimeline({ stage = 1, className }: Props) {
       role="group"
       aria-label={t("aria")}
     >
-      <div className="session-stage-timeline__track" aria-hidden>
+      <div className="session-stage-timeline__track">
         {Array.from({ length: STAGE_COUNT }, (_, i) => {
           const n = i + 1;
-          const done = complete || (current != null && n < current);
-          const isCurrent = !complete && current === n;
+          const done = status?.done[i] ?? (stage>=6 ? n===6 : false);
+          const isCurrent = !done && current === n;
           const upcoming = !done && !isCurrent;
           const tipOpen = openIdx === i;
-          const title = t(TITLE_KEYS[i]);
+          const title = labels[i];
           return (
             <div key={n} className="session-stage-timeline__slot">
               {i > 0 ? (
@@ -141,7 +143,7 @@ export function SessionStageTimeline({ stage = 1, className }: Props) {
                 }${isCurrent ? " is-current" : ""}${
                   upcoming ? " is-upcoming" : ""
                 }`}
-                aria-label={title}
+                aria-current={isCurrent?"step":undefined} aria-label={title}
                 aria-describedby={tipOpen ? tipId : undefined}
                 onMouseEnter={() => setOpenIdx(i)}
                 onMouseLeave={() => setOpenIdx((v) => (v === i ? null : v))}

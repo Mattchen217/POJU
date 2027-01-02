@@ -183,6 +183,7 @@ import {
   hasResolvedProposedDecisionTarget,
   isActivePendingIntakeControl,
   isIntakeControlPlan,
+  buildIntakeControlPlan,
   nextPendingControlItem,
   recordUncertainControlAttempt,
   reviseGoalChangePending,
@@ -1506,7 +1507,8 @@ export async function runAdaptiveQuestionTurn(
       const matches = choiceSet && isIntakeControlPlan(closed.plan) &&
         control?.clarification_plan_id === closed.plan.plan_id &&
         item?.source_turn_id === input.source_turn_id &&
-        ((item.kind==="unresolved_aspect" && item.text===choiceSet.aspect && closed.authorized_question.includes(item.text)) ||
+        ((item.kind==="unresolved_aspect" && item.text===choiceSet.aspect &&
+            buildIntakeControlPlan({session:closed.session,control,item,now:closed.plan.built_at})?.plan_id===closed.plan.plan_id) ||
           (item.kind==="goal_change" && item.proposed_decision_target &&
            choiceSet.aspect.includes(item.proposed_decision_target)));
       if (modelLed && matches && control && closed.understanding) {
@@ -2755,11 +2757,7 @@ async function continueEnrichAfterPrimary(args: {
       blueprint,
       dc: result.session.decision_context,
     });
-    if (
-      ordinaryAsk.authorize &&
-      d1NeedOutsideCurrentGaps({
-        selected_need_id: ordinaryAsk.need_id,
-        gap_need_ids: input.test_hooks?.lightInterviewDeliveryPolicy
+    const actualGaps = ordinaryAsk.authorize && input.test_hooks?.lightInterviewDeliveryPolicy
           ? (
               await deriveLightInterviewDeliveryPolicy({
                 refinement: args.refinement,
@@ -2772,7 +2770,12 @@ async function continueEnrichAfterPrimary(args: {
                 answered_source_turn_id: input.source_turn_id ?? null,
               })
             )?.material_gap_need_ids
-          : null,
+          : null;
+    if (
+      ordinaryAsk.authorize &&
+      d1NeedOutsideCurrentGaps({
+        selected_need_id: ordinaryAsk.need_id,
+        gap_need_ids: actualGaps,
         dedicated: dedicatedAuthorityPlan,
         hooks: input.test_hooks,
       })
@@ -2885,6 +2888,27 @@ async function continueEnrichAfterPrimary(args: {
           detail.need === ordinaryAsk.need_id
         ? { ...built.plan, plan_id: ("qp_detail_" + dc.version + "_" + built.plan.plan_id).slice(0,120) }
         : built.plan;
+      const topic=input.test_hooks?.lightInterviewPrimaryE1?.reviewProposal?.topic;
+      if (topic && topic.anchor===ordinaryAsk.need_id && topic.question===plan.question_text &&
+          actualGaps && !interviewPrerequisite(result.session,actualGaps)) {
+        for (const id of topic.related) {
+          if (!actualGaps.includes(id)) continue;
+          const permission=decideOrdinaryFormalAskAuthorization({selected_need_id:id,
+            formal_question:topic.question,must_ask,assessment:assessmentItems,blueprint,dc});
+          if (!permission.authorize || permission.need_id!==id) continue;
+          const part=resolvePrimarySelectedNeed({selected_need_id:id,assessment:assessmentItems,
+            blueprint,dc,context_id:dc.context_id,context_version:dc.version,
+            blueprint_version:blueprint.blueprint_version,report_information_needs_version:REPORT_INFORMATION_NEEDS_VERSION});
+          if (!part.ok) continue;
+          const extra=buildAdaptiveQuestionPlanFromPrimaryNeed({resolved:part,formal_question:topic.question,
+            selection_reason:ordinaryAsk.selection_reason,blueprint,dc,budget:understanding.budget,now:plan.built_at});
+          if (!extra.validation.ok || !extra.plan.fact_role_codes.length || !ordinaryPlanNeedIdsValid(extra.plan)) continue;
+          plan.question_shape="bundle";
+          plan.need_ids=[...(plan.need_ids??[]),id];
+          for (const key of ["dir_ids","ddr_ids","fact_role_codes"] as const)
+            plan[key]=[...new Set([...plan[key],...extra.plan[key]])];
+        }
+      }
       nextPlan = bindConflictClarificationToPlan(result.session, plan);
     }
   }
@@ -3804,14 +3828,17 @@ async function runAdaptiveQuestionTurnInner(
         // A partial answer may describe the missing detail separately from
         // the actual next question. Preserve both, bound to this same role.
         const partial = e1.light_output?.answer;
-        if (e1Hook.modelLed && e1.flow==="ordinary" && partial?.classification==="partial_answer" &&
-            partial.unresolved_aspects?.length===1 && next &&
+        if (e1Hook.modelLed && e1.flow==="ordinary" && (partial?.classification==="partial_answer" || partial?.classification==="vague_answer") &&
+            partial.unresolved_aspects?.length && next &&
             e1.request?.last_question?.dir_ids?.some(dir=>next.need_id==="need:dc:"+dir) &&
             e1.output.investigation_path.selected_need_id===next.need_id &&
             e1.output.investigation_path.formal_question===next.question &&
             e1.output.response.suggested_replies.length===3) {
           pendingDetail={aspect:partial.unresolved_aspects[0],question:next.question,
             suggestions:e1.output.response.suggested_replies};
+          // A no-write answer enters pending control before the writer.
+          // The send guard still binds the exact source, item and plan.
+          if (partial.classification==="vague_answer" || !partial.changes.length) primaryScope.clarification=pendingDetail;
         }
         primaryScope.repairConflict = e1.repairConflict;
         e1VerifiedByproducts = {
@@ -3950,6 +3977,35 @@ async function runAdaptiveQuestionTurnInner(
           answer_event,
           answer_event.raw_text,
         );
+        const scoped=e1Hook?.modelLed && e1Hook.reviewProposal?.boundaries;
+        const sent=current.decision_understanding?.last_sent_question;
+        if (acceptExisting.ok && scoped && sent && (sent.need_ids?.length??0)>1 &&
+            !answer_event.unresolved_items.length && !answer_event.control_items?.length &&
+            ["partial_answer","clear_answer","estimate","unknown","declined"].includes(answer_event.classification)) {
+          const raw=answer_event.raw_text;
+          // Never spread a scoped refusal/unknown over the other members of a bundle.
+          const writes=answer_event.proposed_writes.filter(w=>w.status!=="unknown" && w.status!=="declined");
+          for (const code of sent.fact_role_codes??[]) {
+            const rows=scoped.filter((v):v is Record<string,unknown>=>!!v && typeof v==="object" &&
+              "role_code" in v && v.role_code===code);
+            if (rows.length!==1) continue;
+            const {status,source_quote:q}=rows[0];
+            const match=/^v1\/dir\/([^/]+)\/role\/([^/]+)$/.exec(code);
+            if (!match || !sent.dir_ids.includes(match[1]) || (status!=="unknown" && status!=="declined") ||
+                typeof q!=="string" || !q.trim() || q.length>500 || !raw.includes(q) ||
+                raw.indexOf(q)!==raw.lastIndexOf(q) || writes.some(w=>w.related_dir_ids.includes(match[1]) &&
+                  w.fact_roles.includes(match[2]))) continue;
+            const start=raw.indexOf(q);
+            if (writes.some(w=>w.provenance?.some(v=>v.located_start!=null && v.located_end!=null &&
+                v.located_start<start+q.length && v.located_end>start))) continue;
+            writes.push({kind:"reality_fact",statement:q,status,verification_level:"none",
+              fact_roles:[match[2]],related_dir_ids:[match[1]],provenance:[{
+                source_turn_id:input.source_turn_id,statement_basis:"raw_user_statement",source_quote:q,
+                located_start:start,located_end:start+q.length,extracted_index:null,extracted_text:null,
+                model_source_start:null,model_source_end:null}]});
+          }
+          answer_event={...answer_event,proposed_writes:writes};
+        }
         const groundedOrdinaryWrites = answer_event.proposed_writes;
         const volunteeredItems = e1VerifiedByproducts
           ? e1VerifiedByproducts.volunteered_evidence

@@ -4,6 +4,7 @@
  * DI21-E — MessageBubble corner UI for per-turn Personal Feature Analysis.
  * Default chat body unchanged; expand only after explicit click.
  */
+import { DilemmaReader,bookWords } from "./DilemmaReader";
 import { useState } from "react";
 import { useTranslations } from "next-intl";
 import { RichReadingText } from "@/components/cross-product/RichReadingText";
@@ -82,6 +83,10 @@ export function PersonalFeatureAnalysisCorner({
   }
 
   // available
+  if (dilemma && status==="available") return <div className="pchat__pfa-corner pchat__pfa-corner--ready">
+    <button type="button" className="pchat__pfa-corner__view" onClick={()=>setExpanded(true)}>{bookWords(locale)[10]}</button>
+    {expanded && <DilemmaReader record={record} locale={locale} close={()=>setExpanded(false)}/>}
+  </div>;
   if (!expanded) {
     return (
       <div className="pchat__pfa-corner pchat__pfa-corner--ready">

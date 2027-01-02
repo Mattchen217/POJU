@@ -185,7 +185,7 @@ function TermMark({
 
   const portal =
     typeof document !== "undefined" && popNode
-      ? createPortal(popNode, document.body)
+      ? createPortal(popNode, anchorRef.current?.closest("dialog.eos-reading") ?? document.body)
       : null;
 
   // Soft golden word + underline carries interaction (desktop hover / tap / keyboard).

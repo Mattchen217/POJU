@@ -1,0 +1,19 @@
+.eos-reading{margin:auto;padding:0;background:#15191c;color:#f6f1e6;border:1px solid #50483a;border-radius:18px;box-shadow:0 25px 90px #0008;font:15px/1.65 system-ui,sans-serif;max-width:96vw;max-height:94dvh}
+.eos-reading::backdrop{background:#06090cba;backdrop-filter:blur(6px)}
+.eos-reading[open]{display:flex;flex-direction:column;overflow:visible}.eos-pages{box-sizing:border-box}.eos-reading *{box-sizing:border-box}
+.eos-reading header,.eos-reading footer,.eos-writing{display:flex;gap:14px;align-items:center;padding:15px 26px}
+.eos-writing{flex-direction:column;padding:42px 60px}.eos-writing progress{accent-color:#e3c481}
+.eos-reading header{color:#e8cc99;letter-spacing:.04em;border-bottom:1px solid #ffffff1f;justify-content:space-between}
+.eos-reading footer{border-top:1px solid #ffffff1f}.eos-reading small{color:#c8b894;font-size:13px;margin-right:auto}
+.eos-reading button{background:transparent;border:1px solid #ffffff24;color:inherit;cursor:pointer;border-radius:10px;padding:7px 13px;white-space:nowrap}
+.eos-reading button[aria-current],.eos-reading button:hover:not(:disabled){background:#ebca8f1c;color:#ffdf9f;border-color:#c8ab7055}
+.eos-reading button:disabled{opacity:.4;cursor:default}
+.eos-pages{display:grid;grid-template-columns:minmax(195px,28%) 1fr;width:var(--ws-doc-reader-w,min(960px,94vw));height:min(68dvh,620px);min-height:0;overflow:hidden;grid-template-rows:minmax(0,1fr)}
+.eos-pages aside,.eos-pages article{overflow:auto;overflow-wrap:anywhere}
+.eos-pages aside{background:#0f1316;padding:26px 16px}.eos-pages aside h2{font-size:16px;font-weight:500;margin:14px 0 28px}
+.eos-pages nav{display:grid;gap:8px}.eos-pages nav button{text-align:left;white-space:normal;font-size:14px}
+.eos-pages article{padding:32px clamp(20px,4vw,52px);font-size:17px;line-height:1.85}
+.eos-pages article h2{font:500 27px/1.3 Georgia,serif;margin:10px 0 24px}
+.eos-pages p{margin:0 0 1em}.eos-pages section{margin-top:28px;padding:18px 20px;background:#ffffff08;border-left:2px solid #ae9567;font-size:15px;color:#dedbd3}
+.eos-pages h3{margin:0 0 8px;font-weight:500;color:#edd19d}
+@media(max-width:680px){.eos-pages{display:block;height:68dvh;overflow:auto}.eos-pages aside{padding:10px 20px}.eos-pages aside h2{margin:0}.eos-pages nav,.eos-pages aside small{display:none}.eos-reading header,.eos-reading footer{padding:12px;gap:6px}.eos-reading button{padding:7px}.eos-reading footer small{font-size:11px;line-height:1.4}.eos-pages article{padding-top:15px}}

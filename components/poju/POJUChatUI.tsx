@@ -75,6 +75,8 @@ import {
   isRecoverableSessionAuthorityCode,
   shouldApplyAuthoritativeSessionAfterSseDrain,
 } from "@/lib/poju/session-authority/chat-client";
+import { readingLeaseMs, upsertPersonalFeatureLocalRecord } from "@/lib/poju/decision-intake/personal-feature-analysis-local-store";
+import { DilemmaReader } from "./DilemmaReader";
 import { PersonalFeatureAnalysisCorner } from "@/components/poju/PersonalFeatureAnalysisCorner";
 import type { PersonalFeatureLocalRecord } from "@/lib/poju/decision-intake/personal-feature-analysis-local-store";
 import {
@@ -1325,7 +1327,65 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     return () => { active = false; };
   }, [session, currentBubble, sending, localCurrent]);
 
+  const [openReading,setOpenReading]=useState<PersonalFeatureLocalRecord|null>(null);
+  const topicId=session.dilemma_analysis?.assistant;
+  const activeReading=topicId && personalFeatureByMessageId[topicId];
+  const topic=session.dilemma_analysis;
+  const visibleBook=openReading && topic && openReading.session_id===session.session_id &&
+    openReading.assistant_message_id===topic.assistant && openReading.source_turn_id===topic.source &&
+    openReading.book?.version===topic.version && openReading.book.question===topic.question ? openReading : null;
+  const issuedAt=topicId ? session.messages.find(m=>m.client_id===topicId)?.timestamp : undefined;
+  const [expiredLease,setExpiredLease]=useState<string>();
+  // A remount is not evidence that the server stopped. Observe the local
+  // attempt (including other tabs), never start another request on restore.
+  const leaseKey=topicId+":"+(activeReading ? activeReading.attempt_id : issuedAt);
+  const restoring=!!topicId && analysisLoaded===session.session_id &&
+    !personalFeatureRetryBusyId && awaitingReading!==topicId &&
+    (!activeReading || activeReading.status==="pending") && expiredLease!==leaseKey;
+  useEffect(()=>{
+    if(!restoring || !topicId || !topic) return;
+    let cancelled=false;
+    let timer:ReturnType<typeof setTimeout>;
+    const sid=session.session_id;
+    const check=async()=>{
+      const index=await remergePersonalFeatureUiAfterAuthoritativeSession({session_id:sid});
+      if(cancelled || sessionRef.current.session_id!==sid) return;
+      const found=index[topicId];
+      if(found && found.source_turn_id!==topic.source) {setExpiredLease(leaseKey);return;}
+      if(found && found.status!=="pending"){
+        setPersonalFeatureByMessageId(prev=>({...prev,[topicId]:found}));
+        if(found.status==="available" && found.book?.version===topic.version && found.book.question===topic.question)
+          setOpenReading(found);
+        return;
+      }
+      const left=readingLeaseMs(found?.updated_at ?? issuedAt);
+      if(left>0){
+        timer=setTimeout(()=>void check().catch(fail),Math.min(5000,left));
+        return;
+      }
+      if(found){
+        await upsertPersonalFeatureLocalRecord({...found,status:"interrupted",reason:"sse_or_page_lifecycle_lost",updated_at:new Date().toISOString()});
+        const after=await remergePersonalFeatureUiAfterAuthoritativeSession({session_id:sid});
+        if(!cancelled) setPersonalFeatureByMessageId(after);
+      }
+      if(!cancelled) setExpiredLease(leaseKey);
+    };
+    const fail=()=>{if(!cancelled) setExpiredLease(leaseKey)};
+    void check().catch(fail);
+    return ()=>{cancelled=true;clearTimeout(timer)};
+  },[restoring,topicId,topic?.version,topic?.source,topic?.question,session.session_id,issuedAt,leaseKey]);
+  const writing=!!topicId && (awaitingReading===topicId || personalFeatureRetryBusyId===topicId ||
+    (restoring && (activeReading || readingLeaseMs(issuedAt)>0)));
+  const [dismissedWait,setDismissedWait]=useState<string>();
+  const waitKey=String(topicId)+":"+String(activeReading && activeReading.attempt_id);
+  useEffect(()=>{
+    if (!writing) {setDismissedWait(undefined);return;}
+    const timer=setTimeout(()=>setDismissedWait(waitKey),300000);
+    return ()=>clearTimeout(timer);
+  },[writing,waitKey]);
+  const writingLock=!!writing && dismissedWait!==waitKey;
   const composerLocked =
+    writingLock || !!visibleBook ||
     checkingRetry===session.session_id || !!retryAssistantId ||
     previewDone===session.session_id || localCurrent?.status === "busy" || localCurrent?.status === "done" ||
     expired ||
@@ -1539,7 +1599,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     void (async () => {
       try {
         const index = await loadPersonalFeatureUiIndexForSession(sid, {
-          liveAssistantMessageIds: livePersonalFeatureMessageIdsRef.current,
+          liveAssistantMessageIds: new Set([...livePersonalFeatureMessageIdsRef.current,...(topicId?[topicId]:[])]),
         });
         if (cancelled) return;
         setPersonalFeatureByMessageId(index);
@@ -1792,6 +1852,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
       let journalTurn = false;
       let primaryAssistant: string | undefined;
       let analysisAttempt: string | undefined;
+      let readingDeadline: ReturnType<typeof setTimeout> | undefined;
       let analysisWrites = Promise.resolve();
       const onPersonalAnalysisEvent = (event: {
         type: string;
@@ -1851,6 +1912,10 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
             const record = index[mid];
             if (record?.attempt_id !== analysisAttempt || record?.source_turn_id !== clientTurnId) return;
             setPersonalFeatureByMessageId(prev => ({ ...prev, [mid]: record }));
+            const topic=sessionRef.current.dilemma_analysis;
+            if (topic?.assistant===mid && topic.source===record.source_turn_id &&
+                record.status==="available" && record.book?.version===topic.version)
+              setOpenReading(record);
           })
           .catch(() => undefined);
       };
@@ -1886,6 +1951,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         onPersonalAnalysisEvent,
         releaseOnPrimary: true,
         onAnalysisSettled: () => {
+          clearTimeout(readingDeadline);
           const id=primaryAssistant;
           if (id) void analysisWrites.finally(()=>setAwaitingReading(old=>old===id ? null : old));
         },
@@ -1913,8 +1979,11 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           const assistant = earlySession.messages.at(-1);
           primaryAssistant = assistant?.role === "assistant"
             ? assistant.client_id ?? assistant.timestamp : undefined;
-          if (primaryAssistant && earlySession.dilemma_analysis?.assistant===primaryAssistant)
+          if (primaryAssistant && earlySession.dilemma_analysis?.assistant===primaryAssistant) {
             setAwaitingReading(primaryAssistant);
+            // Only the auxiliary stream remains after the primary receipt.
+            readingDeadline=setTimeout(()=>ac.abort(),300000);
+          }
           // The old reader now owns only its analysis. A later Stop must
           // only target the current, not-yet-committed primary.
           if (sendAbortRef.current === ac) sendAbortRef.current = null;
@@ -4669,6 +4738,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           method: "POST",
           headers: { "Content-Type": "application/json" },
           credentials: "same-origin",
+          signal: AbortSignal.timeout(300000),
           body: JSON.stringify({
             ...(hasCheckpoint(session.session_id) ? {
               preview_ticket:await checkpointForTurn(session.session_id,session.session_revision??0),
@@ -4716,7 +4786,13 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
           artifact: data?.artifact,
           reason: data?.reason ?? (res.ok ? null : "retry_failed"),
         });
-        if(sessionRef.current.session_id===session.session_id) setPersonalFeatureByMessageId(index);
+        if(sessionRef.current.session_id===session.session_id) {
+          setPersonalFeatureByMessageId(index);
+          const record=index[messageId],topic=sessionRef.current.dilemma_analysis;
+          if (topic?.assistant===messageId && record?.attempt_id===pendingAttempt.attempt_id &&
+              record.status==="available" && record.book?.version===topic.version)
+            setOpenReading(record);
+        }
       } catch (e) {
         console.warn("[di21-e] personal feature retry failed", e);
         if (!pendingAttempt) {
@@ -4996,7 +5072,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
         }
         if(
           !pfa &&
-          awaitingReading!==mid && analysisLoaded===session.session_id &&
+          awaitingReading!==mid && (!currentReading || !restoring) && analysisLoaded===session.session_id &&
           (currentReading || (!session.dilemma_assistants && !session.dilemma_analysis && analysisLineage(session,mid))) &&
           m.meta?.m1_outcome !== "intake_warned"
         ) {
@@ -5196,6 +5272,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
     paintPendingUser,
     personalFeatureByMessageId,
     analysisLoaded,
+    restoring,
     awaitingReading,
     session.dilemma_analysis,
     session.dilemma_assistants,
@@ -5364,6 +5441,7 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   }
 
   function handleComposerOptionPick(opt: string) {
+    if (writingLock || visibleBook) return;
     const dyadAction = matchDyadGateAction(opt, sessionLang);
     if (dyadAction === "skip_partner_bazi") {
       void handleDyadSkip();
@@ -5455,6 +5533,8 @@ export function POJUChatUI({ session, onSessionUpdate, locale, layout = "full" }
   return (
     <>
       <QuietGpuGuard reason="poju-chat" />
+      {visibleBook ? <DilemmaReader record={visibleBook} locale={sessionLang} close={()=>setOpenReading(null)}/> :
+        writingLock ? <DilemmaReader record={null} locale={sessionLang}/> : null}
       <input
         ref={fileRef}
         type="file"
